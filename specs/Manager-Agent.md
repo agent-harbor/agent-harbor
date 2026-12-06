@@ -2125,7 +2125,7 @@ remote-mode launch (decision Q93). The posture is part of the launch
 configuration (`launchConfig.sandbox`), so the forks the host starts match S:
 `"local"` makes their task request ask for the sandbox with `allow-network`, and
 `"none"` runs them unsandboxed. The launcher states the posture on every process
-it starts (`--sandbox-type local --allow-network true`, or `--no-sandbox`) rather
+it starts (`--sandbox-profile local --allow-network true`, or `--no-sandbox`) rather
 than leaving it to the launching user's defaults. The workspace may turn the
 sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
 --no-sandbox` does it for one launch: the operator's own launcher starts the

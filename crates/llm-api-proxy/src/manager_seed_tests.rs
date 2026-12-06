@@ -264,11 +264,10 @@ fn tools_offered_mid_conversation_count() {
     }
 }
 
-/// The seeded start's first main-loop turn under a subscription login (m4's
-/// step 0 in local mode, 2026-12-05): the request carries no `tools` of its
-/// own, or an empty array, and offers every tool by a `tool_addition` in a
-/// system-role message. It is the main loop, so it gets step 1, not the fixed
-/// reply a side request gets.
+/// A seeded start's first main-loop turn that carries no `tools` of its own,
+/// or an empty array, and offers every tool by a `tool_addition` in a
+/// system-role message (Claude Code's `inline-tools` shape). It is the main
+/// loop, so it gets step 1, not the fixed reply a side request gets.
 #[test]
 fn a_first_turn_offering_its_tools_only_inline_gets_step_one() {
     let mut inline = request(vec![
