@@ -443,6 +443,17 @@ session_list_busy` against 14 answers. Each identical list waited for a
   turn of its own, and every list held its turn for more than 30 s.
   On production every fleet poller is the same principal (above), so the
   caller in the key splits none of their polls.
+- **A list copies no session's history (hotfix hff23).** A list, the
+  roster of active sessions, the inbox's sessions by id and the background
+  list read the hub's cached sessions for the fields their rows lack. They
+  copy each cached session without its events, logs or observed timeline,
+  and keep every other field. A live session's cached events have no bound,
+  so before hff23 every list deep-copied the whole event history of every
+  cached session it listed, and freed the copy only when it answered.
+  Production 2026-12-06, from 06:41Z: the hub's memory climbed about
+  1.2 GB a minute while every history-load counter stayed flat. The only
+  load was `GET /api/v1/sessions`: 12–23 lists a minute, each taking 6–61 s,
+  with 5–6 in flight at once.
 - **A background reader reads only what it needs.** The paused-process
   retirer (`paused_by_budget` sessions) and the eager upgrade check
   (`running` sessions) read the sessions in that status through an indexed
@@ -537,6 +548,13 @@ session_list_busy` against 14 answers. Each identical list waited for a
     answer;
   - three identical lists log one `session_list` line, naming two joined
     lists, its rows, its read-pool acquisitions and its phases.
+  - two cached sessions holding 2,000 events each, one written and one
+    still cache-only: the whole-table list, the roster's rows, the sessions
+    by id and the background list copy none of their events, and the cache
+    keeps them;
+  - a copy keeps every field of the cached session except its events, logs
+    and observed timeline (a field added later fails to build the test
+    until a copy is decided for it).
 
 #### The enrollment channel (server ⇄ executor)
 

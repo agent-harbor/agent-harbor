@@ -1,0 +1,82 @@
+#+TITLE: The drifting-restart inbox test bounds its first read at 100 ms, which a shared host at load 30-60 misses with or without the change under test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor hotfix hff20 gate on gpu-server-002: base bare hff18 (10628df5) and hff20 v2 (tree c463afed)
+  :area: crates/ah-rest-server/src/inbox_tests.rs (test_restart_with_status_drift_answers_in_100ms_for_5k_sessions, ~3140; also test_restart_reads_rows_with_zero_replay_for_5k_sessions, ~1948)
+  :kind: test-reliability
+  :severity: medium
+  :source: hub-perf-roster and hub-perf-ingest, hff20 gate, 2026-12-05/06
+  :END:
+
+* Observed
+
+  hff20's gate ran =lib inbox::tests= on gpu-server-002 at a 1-minute load of
+  about 63. Two of its 31 tests failed on their timing asserts alone; all their
+  functional asserts passed:
+
+  #+begin_example
+  the inbox over 5000 sessions answered in 222.25ms          (bound 100 ms, inbox_tests.rs:2030)
+  first read after a drifting restart took 392.67ms (50 items; the second took 642.97ms)   (inbox_tests.rs:3226)
+  #+end_example
+
+  Ingest then built both tests with their bounds set to 0 ms, so every run
+  printed its time. It ran them 5 + 5 times alternating base and hff20, with
+  =--test-threads 1=. Raw output is in
+  =gpu-server-002:~/ah/hub-perf-ingest/hff20t4-002/= (=status=,
+  =run-b1..h5.log=).
+
+  | test        | base, ms                            | hff20, ms                            | medians       |
+  |-------------+-------------------------------------+--------------------------------------+---------------|
+  | drift first | 142.6, 197.7, 399.3, 296.3, 128.2   | 255.1, 1230.8, 666.0, 392.6, 126.5   | 197.7 / 392.6 |
+  | zero replay | (median 197.4)                      | (median 182.3)                       | 197.4 / 182.3 |
+
+  Load per pair, base/hff20: 29/33, 39/38, 44/55, 51/56, 55/42.
+
+  The base tree, without the change under test, misses the 100 ms bound in
+  most runs too. At the medians both trees take about 2x the bound. One run
+  ranges from 126 ms to 1,231 ms with the same code.
+
+* What is known
+
+  - The timed first read reads through the main pool:
+    =inbox_for= -> =ranked_inbox= -> =waiting_sessions_from_rows=
+    (=state.db.pool()=), =drifted_waits=, =sessions_by_ids_for_team=.
+  - Its background work (cache-warmth hydrations, the drift catch-up) is
+    queued only after it answers. So the spread is the host's CPU and I/O,
+    not other work in the hub (code read, hff20 tree).
+  - The bound comes from the inbox's own budget for this case: the first read
+    after a restart that drifted thousands of sessions answers within 100 ms
+    (milestone M16 review). On a quiet, dedicated machine that holds; on a
+    shared build host at load 30-60 it does not.
+  - A failure here blocks a hotfix gate without saying anything about the
+    change under test. hff20's gate needed a 5 + 5 timing comparison, an ABBA
+    re-measure, and possibly a third arm to clear it.
+
+* Proposed
+
+  Keep what the bound protects: no replay, and no per-session work in the
+  first read. Stop measuring the host instead. Either:
+
+  1. *A relative bound.* In the same test run, time a baseline read with no
+     drift, over the same 5,000 rows after the same restart. Assert the
+     drifting restart's first read is within a factor of it (say 3x), plus a
+     small absolute slack. Load slows both reads alike, while a regression
+     that adds per-session work to the drifting read (replays, row-by-row
+     writes before the answer) still multiplies it. The no-replay and
+     no-history-load asserts stay absolute; they are counts, not times.
+  2. *A quiet-host guard.* Keep the 100 ms bound, but assert it only when the
+     host is quiet: the 1-minute load average below the core count / 4, or an
+     explicit =AH_TIMING_ASSERTS=1= set by a dedicated runner. Otherwise log
+     the time and skip only the timing assert, with a visible note. The
+     functional asserts always run.
+
+  Option 1 keeps the check meaningful on every host, so I prefer it. Option 2
+  is smaller but drops the timing check exactly where the gates run.
+  The same applies to =test_restart_reads_rows_with_zero_replay_for_5k_sessions=,
+  which missed its 100 ms bound at load 63 (222 ms) the same way.
+
+  Each change needs a pinned revert: a deliberate per-session sleep or replay
+  added to the drifting read must still fail the relative bound.

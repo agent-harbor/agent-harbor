@@ -2679,6 +2679,9 @@ pub(crate) const ENDED_SESSIONS_CACHED: usize = 256;
 #[derive(Default)]
 pub(crate) struct SessionCache {
     map: HashMap<String, InternalSession>,
+    /// The events the copies handed out held ([`Self::summaries_of`]): none,
+    /// since a copy leaves its session's history behind. Read by the tests.
+    events_copied: std::sync::atomic::AtomicU64,
 }
 
 impl std::ops::Deref for SessionCache {
@@ -2730,17 +2733,69 @@ impl SessionCache {
         }
     }
 
-    /// Copies of the cached entries of `session_ids`, and of no other.
-    pub(crate) fn copies_of<'a>(
+    /// Copies of the cached entries of `session_ids`, and of no other, each
+    /// without its history ([`summary_of`]): every reader of these copies
+    /// (the session list, the roster, the inbox's sessions by id, the task
+    /// bindings) keeps the session and its settings, never its events, logs
+    /// or observed timeline. A live session's events are unbounded, and a
+    /// list used to copy all of them for every cached session it listed
+    /// (REST-Service/API.md HPA-AREQ4, production 2026-12-06).
+    pub(crate) fn summaries_of<'a>(
         &self,
         session_ids: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, InternalSession> {
         session_ids
             .into_iter()
             .filter_map(|session_id| {
-                self.map.get(session_id).map(|cached| (session_id.to_string(), cached.clone()))
+                self.map.get(session_id).map(|cached| {
+                    let copy = summary_of(cached);
+                    self.events_copied.fetch_add(
+                        u64::try_from(copy.events.len()).unwrap_or(u64::MAX),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    (session_id.to_string(), copy)
+                })
             })
             .collect()
+    }
+
+    /// [`Self::summaries_of`] every cached session.
+    pub(crate) fn summaries(&self) -> HashMap<String, InternalSession> {
+        self.summaries_of(self.map.keys().map(String::as_str))
+    }
+
+    /// The events the copies handed out so far held.
+    #[cfg(test)]
+    pub(crate) fn events_copied(&self) -> u64 {
+        self.events_copied.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A copy of `cached` without its history: its events and logs empty and no
+/// observed timeline; every other field as it is. Naming every field keeps a
+/// field added later from being dropped or copied unnoticed.
+fn summary_of(cached: &InternalSession) -> InternalSession {
+    let InternalSession {
+        session,
+        output,
+        logs: _,
+        events: _,
+        observed_timeline: _,
+        fleet_assignment,
+        extensions_request,
+        manager_request,
+        provisioned_workspace_cleanup,
+    } = cached;
+    InternalSession {
+        session: session.clone(),
+        output: *output,
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: None,
+        fleet_assignment: fleet_assignment.clone(),
+        extensions_request: extensions_request.clone(),
+        manager_request: manager_request.clone(),
+        provisioned_workspace_cleanup: provisioned_workspace_cleanup.clone(),
     }
 }
 
@@ -4277,7 +4332,7 @@ impl DatabaseSessionStore {
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         // Only the listed rows' entries are copied, never the cache.
         let cached_sessions =
-            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
+            self.sessions.read().await.summaries_of(session_ids.iter().map(String::as_str));
         let task_records = task_store.list_by_sessions(&session_ids).await?;
         // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
         let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
@@ -4387,10 +4442,11 @@ impl DatabaseSessionStore {
         )
     }
 
-    /// A copy of every cached session, for the readers of the whole list;
-    /// a page copies only its own ([`SessionCache::copies_of`]).
+    /// A copy of every cached session without its history, for the readers
+    /// of the whole list; a page copies only its own
+    /// ([`SessionCache::summaries_of`]).
     async fn cached_sessions_by_id(&self) -> HashMap<String, InternalSession> {
-        self.sessions.read().await.map.clone()
+        self.sessions.read().await.summaries()
     }
 
     /// The sessions cached and not yet written to the database (the create
@@ -4414,7 +4470,7 @@ impl DatabaseSessionStore {
         };
         let persisted = store.existing_ids(&cached_ids).await?;
         let unwritten = cached_ids.iter().filter(|session_id| !persisted.contains(*session_id));
-        Ok(self.sessions.read().await.copies_of(unwritten.map(String::as_str)))
+        Ok(self.sessions.read().await.summaries_of(unwritten.map(String::as_str)))
     }
 
     pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
@@ -6788,7 +6844,7 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
         let cached_sessions =
-            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
+            self.sessions.read().await.summaries_of(session_ids.iter().map(String::as_str));
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
         let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
@@ -6921,7 +6977,7 @@ impl SessionStore for DatabaseSessionStore {
             .sessions
             .read()
             .await
-            .copies_of(candidates.iter().map(|(session_id, _)| session_id.as_str()));
+            .summaries_of(candidates.iter().map(|(session_id, _)| session_id.as_str()));
         let mut by_task = HashMap::<String, HashSet<String>>::new();
         for (session_id, task_id) in candidates {
             let durable_binding_matches = durable
@@ -9664,6 +9720,197 @@ mod tests {
         assert_eq!(snapshot.total, 1);
         assert_eq!(snapshot.sessions.len(), 1);
         assert_eq!(snapshot.sessions[0].id, session_id);
+        Ok(())
+    }
+
+    /// REST-Service/API.md HPA-AREQ4 (hotfix hff23): a list copies no cached
+    /// session's history. Production 2026-12-06: the hub's memory climbed
+    /// about 1.2 GB a minute while only session lists ran, 5-6 at once, each
+    /// copying the whole event history of every cached live session it
+    /// listed. Here two cached sessions (one written, one still cache-only)
+    /// hold 2,000 events and a log line each; the whole-table list, the
+    /// roster, the sessions by id and the background list copy none of them,
+    /// and the cache keeps them.
+    ///
+    /// Revert check: the copies keep their history (`summary_of` clones the
+    /// whole entry): the reads copy the cached events ("a list copies no
+    /// cached events").
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_list_copies_no_cached_events_logs_or_timeline() -> anyhow::Result<()> {
+        const EVENTS: usize = 2_000;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        let org_id = tenant.org_id().as_str().to_string();
+        let stored = store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let cache_only =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        DbSessionStore::new(db.pool(), &tenant).delete(&cache_only).await?;
+        {
+            let mut cache = store.sessions.write().await;
+            for session_id in [&stored, &cache_only] {
+                let cached = cache.get_mut(session_id).expect("a created session is cached");
+                cached.events.extend((0..EVENTS).map(|index| {
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("event {index}"),
+                        None,
+                        index as u64,
+                    )
+                }));
+                cached.logs.push(LogEntry {
+                    level: LogLevel::Info,
+                    message: "a log line".to_string(),
+                    ts: Utc::now(),
+                });
+            }
+        }
+        let copied_before = store.sessions.read().await.events_copied();
+
+        let listed = store
+            .list_session_prefix_for_team(&FilterQuery::default(), &org_id, None, true, None)
+            .await?;
+        let listed_ids =
+            listed.sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
+        assert!(
+            listed_ids.contains(&stored) && listed_ids.contains(&cache_only),
+            "the list holds both cached sessions: {listed_ids:?}"
+        );
+        let roster = store.roster_rows(Some(std::slice::from_ref(&stored))).await?;
+        assert!(
+            roster.iter().any(|row| row.session.id == stored),
+            "the roster's rows hold the written session"
+        );
+        let by_ids = store
+            .sessions_by_ids_for_team(
+                &[stored.clone(), cache_only.clone()],
+                &FilterQuery::default(),
+                &org_id,
+                None,
+                true,
+            )
+            .await?;
+        assert!(
+            by_ids.iter().any(|session| session.id == stored),
+            "the sessions by id hold the written session"
+        );
+        store.list_sessions(&FilterQuery::default()).await?;
+
+        let cache = store.sessions.read().await;
+        for session_id in [&stored, &cache_only] {
+            let cached = cache.get(session_id.as_str()).expect("still cached");
+            assert!(
+                cached.events.len() >= EVENTS && !cached.logs.is_empty(),
+                "the cache keeps the history ({} events)",
+                cached.events.len()
+            );
+        }
+        let copied = cache.events_copied() - copied_before;
+        assert_eq!(
+            copied,
+            0,
+            "a list copies no cached events (copied {copied} of the {} cached)",
+            2 * EVENTS
+        );
+        Ok(())
+    }
+
+    /// A summary ([`summary_of`]) keeps every field of the cached session
+    /// but its history: its events, logs and observed timeline are left
+    /// behind, each other field is equal to the cached one. The patterns
+    /// below name every field, so a field added to
+    /// [`InternalSession`] fails to build here until it is decided whether a
+    /// copy keeps it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_summary_keeps_every_field_but_the_history() -> anyhow::Result<()> {
+        fn same<T: Serialize>(left: &T, right: &T) -> bool {
+            serde_json::to_value(left).expect("serializes")
+                == serde_json::to_value(right).expect("serializes")
+        }
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut cached = store.get_session(&session_id).await?.expect("a created session");
+        cached.output = Some(OutputConfig::default());
+        cached.manager_request = Some(ah_rest_api_contract::ManagerRequest::default());
+        cached.provisioned_workspace_cleanup = Some(ProvisionedWorkspaceCleanup {
+            exec_path: std::path::PathBuf::from("/workspaces/summary"),
+            cleanup_token: "cleanup-token".to_string(),
+            provider: "git".to_string(),
+            workspace_cache_home: None,
+        });
+        cached.events.push(SessionEvent::log(
+            SessionLogLevel::Info,
+            "an event".to_string(),
+            None,
+            1,
+        ));
+        cached.logs.push(LogEntry {
+            level: LogLevel::Info,
+            message: "a log line".to_string(),
+            ts: Utc::now(),
+        });
+
+        let InternalSession {
+            session,
+            output,
+            logs,
+            events,
+            observed_timeline,
+            fleet_assignment,
+            extensions_request,
+            manager_request,
+            provisioned_workspace_cleanup,
+        } = summary_of(&cached);
+        assert!(
+            events.is_empty() && logs.is_empty() && observed_timeline.is_none(),
+            "a summary leaves the history behind"
+        );
+        assert!(
+            !cached.events.is_empty() && !cached.logs.is_empty(),
+            "the cached session has a history to leave behind"
+        );
+        assert!(
+            output.is_some()
+                && manager_request.is_some()
+                && provisioned_workspace_cleanup.is_some(),
+            "the fields set on the cached session are kept"
+        );
+        let InternalSession {
+            session: cached_session,
+            output: cached_output,
+            logs: _,
+            events: _,
+            observed_timeline: _,
+            fleet_assignment: cached_fleet_assignment,
+            extensions_request: cached_extensions_request,
+            manager_request: cached_manager_request,
+            provisioned_workspace_cleanup: cached_provisioned_workspace_cleanup,
+        } = &cached;
+        assert!(same(&session, cached_session), "the session is kept");
+        assert!(same(&output, cached_output), "the output is kept");
+        assert!(
+            same(&fleet_assignment, cached_fleet_assignment),
+            "the fleet assignment is kept"
+        );
+        assert!(
+            same(&extensions_request, cached_extensions_request),
+            "the extensions request is kept"
+        );
+        assert!(
+            same(&manager_request, cached_manager_request),
+            "the Manager request is kept"
+        );
+        assert!(
+            same(
+                &provisioned_workspace_cleanup,
+                cached_provisioned_workspace_cleanup
+            ),
+            "the workspace cleanup is kept"
+        );
         Ok(())
     }
 
