@@ -504,7 +504,10 @@ pub async fn register_direct_session(
     })?;
     if !crate::ahr_events::is_safe_session_id_component(&session_id) {
         log_refused(&session_id, Some(&origin), "invalid_session_id", None, None);
-        return Err(ServerError::BadRequest("invalid session id".to_string()).into_response());
+        return Err(ServerError::BadRequest(
+            ah_rest_api_contract::direct_sessions::INVALID_DIRECT_SESSION_ID.to_string(),
+        )
+        .into_response());
     }
     if let Err(reason) = registration.validate() {
         // The reason names the field and its rule, never the value sent.

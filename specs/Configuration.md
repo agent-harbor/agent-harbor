@@ -3703,6 +3703,28 @@ Starting-point selection and warm-cache policy
 (string, nil UUID default), and a `followers` array whose entries carry `name`,
 `os`, `tags`, `transports`, and `workspace-dir` (path).
 
+### `[fleet-balance]` Section
+
+Settings of the fleet balance model (`FleetBalanceConfig`,
+`crates/ah-config-types/src/fleet_balance.rs`;
+[Fleet-Balance/Balance-Model.md](Fleet-Balance/Balance-Model.md)). The daemon
+reads them from the host layers only (system, user, environment). One daemon
+serves every repository on the host, and the balance is per organization, not
+per workspace. It is a top-level table, and not `[fleet.balance]`, because
+`fleet` is the `[[fleet]]` array of tables
+(decided 2026-11-27, agent-upgrades).
+
+| Key                                  | Type   | Default | Purpose                                                                                    |
+| ------------------------------------ | ------ | ------- | ------------------------------------------------------------------------------------------ |
+| `fleet-balance.burn-prior.five-hour` | number | `0.10`  | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
+| `fleet-balance.burn-prior.weekly`    | number | `0.02`  | The same for a weekly window                                                               |
+
+A value that is not a positive number is reported, naming its key, and the
+default applies. Other window kinds have no prior, and an account whose only
+windows are of those kinds counts as `unknown`. The other `fleet.balance.*` keys
+the Fleet Balance specs name move here as they are wired
+(`issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org`).
+
 ### `[remote]` Section
 
 SSH remote-session target (`RemoteConfig`, `crates/ah-cli/src/config.rs`), mirroring

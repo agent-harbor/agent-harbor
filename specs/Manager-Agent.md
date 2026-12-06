@@ -1185,10 +1185,11 @@ driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and th
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; ☐ creating a feedback request (`POST /tasks/{id}/feedback` and its
-content upload), whose `reframes` the server stamps from the item the Manager evaluates
-(approved 2026-11-27 by ZK (ah-manager-questions q2): "The manager should be able to create
-feedback requests", FM-AREQ55); no secret-bearing read, no terminal, no stop or delete. General scoped
+to any session of its tenant; every feedback route (`/tasks/{id}/feedback…`), as for any
+session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
+"The manager should be able to create feedback requests", FM-AREQ55;
+_Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+routes)._); no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1202,10 +1203,11 @@ variables so no override can substitute them. The executor never holds the signi
 else the first owner who talked to the tenant's Manager (recorded by the conversation routes before the
 Manager's session is launched; only a caller whose role is `owner` is recorded, because the token carries the
 owner role and a member must not obtain it by talking to the Manager), else, on a single-user server, its owner; a multi-tenant server with no
-recorded installer mints nothing. `org_id` is the Manager's tenant. The token lives exactly as long as the
-session's capability token (`AH_SESSION_TOKEN`), and every launch of the session, a relaunch after a park or a
-restart included, mints a fresh one: a running process's environment cannot change, so there is no live
-refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
+recorded installer mints nothing. `org_id` is the Manager's tenant. The installer is stored with the Manager session's durable record
+(`manager_session_installers`, below), so it is known after a restart. A local launch's token lives
+as long as the session's capability token, a placed session's until its placement deadline (below), and every launch of the session, a relaunch after a park or a restart included, mints a
+fresh one: a running process's environment cannot change, so there is no live refresh, and the launch is
+the renewal, as it is for the session's capability token. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
@@ -1227,16 +1229,62 @@ format changes. The token travels only in the dispatch: the placement's stored r
 single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
 §4), in which the token is sealed with the executor credential key no database holds until the executor
 redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
-fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
-credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
-talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
-continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+fresh one, for the installer stored with the session (below). Any other placed session gets neither
+variable. A dispatch that cannot carry one (no executor credential key, no signing key, no installer, a
+session whose lifetime has ended) goes without and logs why.
 
 `AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
 default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
-(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
-approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
-chosen how an executor reaches a self-hosted hub).
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it
+(FM23 step 5, Q1: executors reach the hub at `platform.canonical_origin`; approved 2026-11-29 by operator,
+relayed by fm-mgr).
+
+**The token's lifetime, its renewal, a restart and a resume** (FM23 step 5; Q2, Q3 and Q4 approved
+2026-11-29 by operator, relayed by fm-mgr).
+
+- _Lifetime._ The token lives the session's lifetime, which differs by where the session runs
+  (approved 2026-11-29 by operator, relayed by fm-mgr).
+  - A session placed on an executor (a dispatch, a dispatch recovered after a restart, a resume): the
+    token's `exp` is the placement's hard deadline, the placement time plus the deployment's maximum
+    session lifetime (`platform.max_session_lifetime_secs`, `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by
+    default; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), D5). It is the
+    deadline the `ExecuteAgent` carries as `session_deadline_unix` and past which the reaper ends the
+    session, so the session never outlives its token.
+  - A session the hub launches on its own executor: the token lives as long as the session's capability
+    token (`AH_SESSION_TOKEN`, 30 days by default), counted from each launch or relaunch, as before
+    step 5. Such a session has no placement deadline, and nothing ends it at the maximum session
+    lifetime (the reaper's deadline covers session-instance leases and placements only), so a token
+    bounded by that lifetime would expire under a Manager session that is still running.
+- _Renewal._ The token is minted again at the session's renewal points, the same ones as before: every
+  launch and relaunch of a local session, every dispatch of a placed session (a dispatch recovered after
+  a hub restart included), and every resume (below). There is no channel into a running process's
+  environment (`AH_SESSION_TOKEN` has none either), so nothing is pushed to a running session; a placed
+  session needs none, since its token expires with it. A live refresh into a running local Manager
+  process is a follow-up
+  ([issue](../issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org)).
+- _Restart._ The installer is stored with the Manager session's durable record: when the hub launches a
+  Manager session it writes the installer it resolved into `manager_session_installers` (one row per
+  session, first writer wins; on hosted PostgreSQL a request-signed tenant relation,
+  [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)), and whenever it mints the session's token it
+  reads the installer from there before the in-memory record, which stays as a cache (an installer found
+  only in memory is written back then). So a hub restarted with nothing in memory still mints the token
+  of a Manager session it recovers. Only an owner is ever recorded, as before: the row is written from
+  the installer the conversation routes recorded, never from a member.
+- _Resume._ The continuation of a Manager session (`POST /sessions/{id}/continuations/launch` of an
+  archived session whose execution contract was admitted for the launch caller `manager`) is sent a
+  fresh token in its `ResumeAgent` request, exactly as a dispatch is: the request's `credential_env`
+  holds `AH_JWT` and `AH_API_BASE_URL`, the durable command carries only the single-use
+  `credential_reference` of a sealed grant, the placement's stored request never holds them, and the
+  executor redeems the reference and gives the variables to the resumed agent. The token names the
+  resumed Manager session (the source), whose contract makes it a Manager's (the
+  continuation itself has no execution contract), its `sub` is that session's installer, and it expires
+  at the continuation's lifetime. _Approved 2026-12-01 by ZK (which session a resumed Manager's token
+  names)._ A continuation of any other session, and a native resume, gets none.
+  The two fields are a versioned addition to `ResumeAgent`: an executor redeems them from
+  `sessions.resume` version 1.1.0 on ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)), and the hub
+  sends them only to an executor that advertises `^1.1`; an executor that advertises 1.0.0 is sent the
+  request it always decoded, without them, and the resumed Manager session runs without a credential
+  (logged). An executor accepts a request without them from an older hub.
 
 **Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
 any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
@@ -3466,10 +3514,26 @@ descriptions, and the one optional way to relate options, `requires`
    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
 4. **Citations**: the URLs of the online sources that informed the options without
    settling them, each with what it showed.
-5. **`reframes`**: the original item, its session and its request. The server stamps it
-   from the item the scheduler spawned the fork for, and refuses a `reframes` that names any
-   other item, so a fork links only the item it was given and routes nothing to another
-   session.
+5. **`reframes`**: the original item, its session and its request, sent by the Manager
+   itself. The server checks only that the named item is waiting in the caller's
+   organization's inbox; a `reframes` naming no such item is `400`.
+
+   _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+   routes)._
+   - **A Manager token has the full feedback routes,** as any session token has: create,
+     content upload, list, read, delete, withdraw and record an exploration
+     (§ The consent boundary).
+
+   _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+   - **The reframed question is the Manager's own wait.** It is created on the original
+     item's task, so it shows beside the original, and raised as the Manager's session: the
+     server sets `sessionId` to the Manager session the credential names, and refuses (`403`)
+     a request whose `sessionId` names any other session, since the answer to a request is
+     routed to its session.
+
+   - **An item of another server is not reframed.** Its session's task is on its owning
+     server, so the Manager has no task there to create the request on (§ The evaluation
+     scheduler, "Sessions on other servers").
 
 **Ownership.** While a reframed question is open, the Manager **owns** the original item.
 Ownership is not a claim: the claim keeps its rules (§ Its claim) and is released when the

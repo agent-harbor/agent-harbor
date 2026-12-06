@@ -65,6 +65,7 @@ use ah_recorder::{
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use ah_scenario_format::agent_question::question_agent_from_software;
+use ah_server::producer_account_handoff::{PendingHandoff, ProducerAccountHandoff};
 use anyhow::{Context, Result};
 
 /// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
@@ -504,13 +505,20 @@ fn traffic_source_event_from_wire(
 /// An older nested recorder reading a newer enclosing recorder's socket would
 /// still be sent the frame, which it cannot decode; that pairing is not
 /// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+///
+/// The same endpoints are declared, the same way, for the capture's
+/// `RateLimitAbsorbedReason` frames
+/// ([`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`]):
+/// `ExpectedEventsClient` folds the reason into the absorbed episode it
+/// precedes, which this recorder writes as the hold and its reason
+/// (Session-Analytics M7 D2).
 fn usage_timing_declaration(
     socket: Option<&str>,
     sink: Option<&Path>,
     nested: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if nested {
-        return None;
+        return Vec::new();
     }
     let endpoints: Vec<PathBuf> = socket
         .map(PathBuf::from)
@@ -518,13 +526,19 @@ fn usage_timing_declaration(
         .chain(sink.map(Path::to_path_buf))
         .collect();
     if endpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let declared = env::join_paths(&endpoints).ok()?;
-    Some((
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-        declared.to_string_lossy().into_owned(),
-    ))
+    let Ok(declared) = env::join_paths(&endpoints) else {
+        return Vec::new();
+    };
+    let declared = declared.to_string_lossy().into_owned();
+    [
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
+        ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), declared.clone()))
+    .collect()
 }
 
 /// What the recorder declares to the capture it records
@@ -535,7 +549,18 @@ mod usage_timing_declaration_tests {
 
     #[test]
     fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
+        let declared = |value: &str| {
+            vec![
+                (
+                    ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+                    value.to_string(),
+                ),
+                (
+                    ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
+                    value.to_string(),
+                ),
+            ]
+        };
         let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
             .expect("a path list")
             .to_string_lossy()
@@ -546,18 +571,18 @@ mod usage_timing_declaration_tests {
                 Some(Path::new("/run/notify/sink.sock")),
                 false,
             ),
-            Some((name.clone(), both))
+            declared(&both)
         );
         assert_eq!(
             usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            Some((name, "/run/notify/sink.sock".to_string()))
+            declared("/run/notify/sink.sock")
         );
-        assert_eq!(usage_timing_declaration(None, None, false), None);
+        assert_eq!(usage_timing_declaration(None, None, false), Vec::new());
         // A recorder nested in an enclosing capture reads that capture's
         // socket, which the enclosing recorder declared or not.
         assert_eq!(
             usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
-            None
+            Vec::new()
         );
     }
 }
@@ -925,10 +950,19 @@ async fn forward_captured_request(
         // An overload the capture absorbed: the prevented halt the foreground
         // recorder records too (`specs/Prevented-Halts-Metric.md`), counted
         // in `ah.anti_halting.recoveries`.
-        Ok(Request::RateLimitAbsorbed(data)) => (
-            session_event_from_rate_limit_absorbed(&data),
-            "an absorbed provider overload",
-        ),
+        Ok(Request::RateLimitAbsorbed(data)) => {
+            // The hold, then its reason when the capture sent one
+            // (Session-Analytics M7 D2).
+            for event in session_events_from_rate_limit_absorbed(&data) {
+                let tag = ah_recorder::format::session_event_kind_tag(&event);
+                if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await
+                {
+                    warn!(%error, "Failed to record an absorbed provider overload");
+                    return ControlFlow::Break(());
+                }
+            }
+            return ControlFlow::Continue(());
+        }
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
         Ok(_) => return ControlFlow::Continue(()),
@@ -1460,196 +1494,7 @@ fn native_session_entry_kind(entry: &ah_agents::SessionEntryType) -> &'static st
 }
 
 #[cfg(test)]
-mod native_event_projection_tests {
-    use super::{
-        agent_software_to_watcher_agent_type, fusion_feed_from_session_file_event,
-        should_forward_native_event_to_api,
-    };
-    use ah_agents::{SessionEntryType, SessionFileEvent};
-    use ah_core::observed_events::AgentType;
-    use ah_domain_types::AgentSoftware;
-    use ah_rest_api_contract::SessionEvent;
-    use std::collections::{HashMap, HashSet};
-    use std::io::Write as _;
-
-    #[test]
-    fn antigravity_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "antigravity-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::AntiGravity);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::AntiGravity),
-            "AntiGravity bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn copilot_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "copilot-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Copilot);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Copilot),
-            "Copilot bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test output reports the full-log path.
-    fn gemini_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "gemini-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Gemini);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Gemini),
-            "Gemini bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        println!("test log: {}", log_path.display());
-        Ok(())
-    }
-
-    #[test]
-    fn qwen_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "qwen-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Qwen);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Qwen),
-            "Qwen bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rest_projection_stays_bounded_while_ahr_fusion_retains_native_payload() -> anyhow::Result<()>
-    {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "bounded-rest-full-ahr-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut log = std::fs::File::create(&log_path)?;
-        let hidden_tail = "NATIVE_PAYLOAD_AFTER_REST_BOUND";
-        let content = format!(
-            "{}{}",
-            "x".repeat(ah_agents::NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 1),
-            hidden_tail
-        );
-        let tool_result = SessionFileEvent::new(
-            "tool-result".to_owned(),
-            SessionEntryType::ToolResult {
-                tool_id: "read:call-1".to_owned(),
-                content: content.clone(),
-                is_error: false,
-            },
-            0,
-            AgentType::Codex,
-        );
-
-        let (fusion_event, _, _, _) =
-            fusion_feed_from_session_file_event(&tool_result, &mut HashMap::new())
-                .expect("tool result must enter AHR fusion");
-        let api_event = ah_agents::native_session_file_event_to_api_event(&tool_result)
-            .expect("tool result must enter the REST projection");
-        let SessionEvent::ToolResult(fusion_result) = fusion_event else {
-            anyhow::bail!(
-                "AHR projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let SessionEvent::ToolResult(api_result) = api_event else {
-            anyhow::bail!(
-                "REST projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let fusion_output = String::from_utf8(fusion_result.tool_output)?;
-        let api_output = String::from_utf8(api_result.tool_output)?;
-
-        let user = |id: &str| {
-            SessionFileEvent::new(
-                id.to_owned(),
-                SessionEntryType::UserMessage {
-                    content: "replayed prompt".to_owned(),
-                },
-                0,
-                AgentType::Codex,
-            )
-        };
-        let mut seen = HashSet::new();
-        let first_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-1"), &mut seen);
-        let duplicate_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-2"), &mut seen);
-        writeln!(
-            log,
-            "fusion_chars={} api_chars={} first_user={} duplicate_user={}",
-            fusion_output.chars().count(),
-            api_output.chars().count(),
-            first_user,
-            duplicate_user
-        )?;
-
-        anyhow::ensure!(
-            fusion_output.contains(hidden_tail),
-            "AHR fusion lost the complete native payload; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            api_output.contains("truncated native session tool output")
-                && !api_output.contains(hidden_tail),
-            "REST projection exceeded its historical bound; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            first_user && !duplicate_user,
-            "Codex replayed-user de-duplication regressed; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-}
+mod native_event_projection_tests;
 
 /// Feed one watcher-parsed session-file event into the recorder's
 /// [`EventFusionBuffer`] (via [`RecordingSession::feed_session_event`]), so the
@@ -3282,19 +3127,40 @@ fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCall
     at_ns / 1_000_000_000
 }
 
-/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
-/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
-/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
-/// "Rate-limit absorbed").
-fn session_event_from_rate_limit_absorbed(
+/// The AHR events of one request whose provider overload the proxy absorbed
+/// (`specs/Halt-Discovery.md` § "Provider overload absorption";
+/// `specs/Prevented-Halts-Metric.md`, "Rate-limit absorbed"): the
+/// `ProxyRateLimitAbsorbed` prevented-halt event, then the
+/// `ProxyRateLimitAbsorbedReason` that says whether the held answer was a
+/// rate limit or an overload (Session-Analytics M7 D2). The reason is left
+/// out when the capture did not send one (an older proxy, or an unknown
+/// code): the metric then counts the hold as the rate limit it proves.
+fn session_events_from_rate_limit_absorbed(
     data: &ah_core::expected_events_client::RateLimitAbsorbedData,
-) -> SessionEvent {
-    SessionEvent::proxy_rate_limit_absorbed(
-        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
-        data.attempts,
-        data.cumulative_wait_ms,
-        data.received_at_ns / 1_000_000_000,
-    )
+) -> Vec<SessionEvent> {
+    use ah_core::expected_events_client::hold_reasons;
+    let upstream_request_id = String::from_utf8_lossy(&data.upstream_request_id).into_owned();
+    let timestamp = data.received_at_ns / 1_000_000_000;
+    let reason = match data.reason {
+        hold_reasons::RATE_LIMIT => Some(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+        hold_reasons::OVERLOAD => Some(ah_rest_api_contract::ProxyHoldReason::Overload),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => SessionEvent::proxy_rate_limit_absorbed_pair(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            reason,
+            timestamp,
+        ),
+        None => vec![SessionEvent::proxy_rate_limit_absorbed(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            timestamp,
+        )],
+    }
 }
 
 /// The AHR spend event of one spend signal
@@ -4179,6 +4045,9 @@ fn transcript_usage_record(
 
 #[cfg(test)]
 mod request_capture_record_tests;
+
+#[cfg(test)]
+mod prevented_halts_leaves_tests;
 
 #[cfg(test)]
 mod state_feed_withdraw_tests;
@@ -5746,15 +5615,21 @@ impl PassthroughSessionEventForwarder {
             }
             let session_id = session_id.to_owned();
             let emitted = Arc::clone(&emitted);
+            let mut account_handoff = ProducerAccountHandoff::from_environment(&session_id);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    send_daemon_session_event_best_effort(
-                        &mut client,
-                        event,
-                        &emitted,
-                        "queued passthrough event",
-                    )
-                    .await;
+                    let pending = account_handoff.refresh(&event).await;
+                    for (event, handoff) in PendingHandoff::in_order(pending, event) {
+                        let what = match handoff {
+                            Some(_) => "account handoff",
+                            None => "queued passthrough event",
+                        };
+                        send_daemon_session_event_best_effort(&mut client, event, &emitted, what)
+                            .await;
+                        if let Some(handoff) = handoff {
+                            account_handoff.numbered(handoff);
+                        }
+                    }
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -6276,6 +6151,10 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 /// number the stream has spent, including those of events still queued behind
 /// one that is stalled on a slow daemon (`specs/Live-Upgrades.md` § Stop and
 /// resume, step 5).
+///
+/// [`Self::send`] never waits for the daemon; at an account-handoff refresh
+/// point (never a terminal byte) it waits at most `ROW_READ_TIMEOUT` for one
+/// read of the session's row ([`ah_server::producer_account_handoff`]).
 struct DaemonEventForwarder {
     tx: tokio::sync::mpsc::Sender<(u64, SessionEvent)>,
     worker: tokio::task::JoinHandle<()>,
@@ -6289,6 +6168,9 @@ struct DaemonEventForwarder {
     /// first.
     accepted: Arc<std::sync::atomic::AtomicU64>,
     settled: Arc<std::sync::atomic::AtomicU64>,
+    /// The session's account handoff, numbered into this stream (boxed: the
+    /// forwarder travels by value).
+    account_handoff: Box<ProducerAccountHandoff>,
 }
 
 impl DaemonEventForwarder {
@@ -6300,6 +6182,9 @@ impl DaemonEventForwarder {
         if let Some(last_emitted) = continue_from {
             client.continue_from(last_emitted);
         }
+        let account_handoff = Box::new(ProducerAccountHandoff::from_environment(
+            client.session_id(),
+        ));
         let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
             client.last_assigned_seq(),
         ));
@@ -6333,6 +6218,7 @@ impl DaemonEventForwarder {
             emitted,
             accepted,
             settled,
+            account_handoff,
         }
     }
 
@@ -6355,7 +6241,22 @@ impl DaemonEventForwarder {
         Arc::clone(&self.emitted)
     }
 
+    /// Number `event` and queue it, with the account handoff when it changed.
     fn send(&mut self, event: SessionEvent) {
+        let pending = self.account_handoff.refresh_blocking(&event);
+        for (event, handoff) in PendingHandoff::in_order(pending, event) {
+            // A handoff dropped for backpressure is not counted as written.
+            if self.queue(event) {
+                if let Some(handoff) = handoff {
+                    self.account_handoff.numbered(handoff);
+                }
+            }
+        }
+    }
+
+    /// Number `event` and queue it for the worker; `false` when the queue was
+    /// full and it was dropped (its number stays spent).
+    fn queue(&mut self, event: SessionEvent) -> bool {
         let seq = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if self.tx.try_send((seq, event)).is_err() {
             self.dropped += 1;
@@ -6365,8 +6266,10 @@ impl DaemonEventForwarder {
                     "Daemon live projection backpressure; events remain in AHR"
                 );
             }
+            false
         } else {
             self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 
@@ -6546,7 +6449,16 @@ mod prevented_halts_publication_tests {
         let first = rx.try_recv().expect("the source event");
         assert!(matches!(first, SessionEvent::AntiHaltingResumeConfirmed(_)));
         let second = rx.try_recv().expect("its publication");
-        assert_eq!(second, SessionEvent::prevented_halts(1, 10));
+        assert_eq!(
+            second,
+            SessionEvent::prevented_halts(
+                vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                    "stall.interactive",
+                    1
+                )],
+                10
+            )
+        );
     }
 }
 
@@ -12289,8 +12201,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             let _ = llm_request_event_tx.send(usage);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
-                            let _ = llm_request_event_tx
-                                .send(session_event_from_rate_limit_absorbed(&data));
+                            for event in session_events_from_rate_limit_absorbed(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)

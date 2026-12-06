@@ -1,0 +1,61 @@
+#+TITLE: The specs' fleet.balance.* and fleet.capacity.* configuration keys cannot be written, because fleet is the [[fleet]] array of tables
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ b5eaf244ac
+  :area: crates/config-core/src/schema.rs, specs/Fleet-Capacity.md, specs/Fleet-Balance
+  :END:
+
+* Observed
+
+  The Fleet Capacity and Fleet Balance specs name 84 distinct configuration
+  keys under =fleet.capacity.*= and =fleet.balance.*=, for example
+  =fleet.capacity.window=, =fleet.balance.horizon=,
+  =fleet.balance.operator.target-response= and =fleet.balance.away.*=.
+
+  None of them can be written in a configuration file. The config root
+  (=crates/config-core/src/schema.rs=, =SchemaRoot=, around line 325)
+  declares =fleet= as =Vec<ah_config_types::server::Fleet>=, which is the
+  =[[fleet]]= array of tables of =specs/Configuration.md= ("Fleets define a
+  combination of local testing strategies and remote servers"). TOML cannot
+  make one key both an array of tables and a table. =SchemaRoot= also
+  rejects unknown fields, so a =[fleet.balance]= table is refused.
+
+  None of the keys is wired into the config system today. The balance model
+  runs on the defaults of =ah_fleet_balance::BalanceConfig=.
+
+* Expected
+
+  Every key a spec names under a configuration section can be written in
+  that section (=specs/Configuration.md=).
+
+  For the burn prior, agent-upgrades decided on 2026-11-27: a top-level
+  =[fleet-balance]= section with kebab-case keys (=burn-prior.five-hour=,
+  =burn-prior.weekly=), set in the host configuration. The other
+  =fleet.balance.*= keys move to =[fleet-balance]= as they are wired, and
+  =[[fleet]]= is not changed (=specs/Fleet-Balance/Balance-Model.md= §
+  Inference supply I). That decision does not yet cover:
+  - renaming the =fleet.balance.*= keys in the specs that name them;
+  - a home for =fleet.capacity.*=.
+
+* Evidence
+
+  - =crates/config-core/src/schema.rs=: the =fleet= field of =SchemaRoot=.
+  - =specs/Configuration.md=: the =[[fleet]]= example.
+  - =grep -rhoE "fleet\.(capacity|balance)\.[a-z0-9.-]+" specs | sort -u= gives 84 keys.
+
+* Suggested direction
+
+  Add =[fleet-capacity]= beside =[fleet-balance]=, and rewrite the keys in
+  Fleet-Capacity.md, Fleet-Observability.md, CLI/fleet.md,
+  Trigger-Bindings.md and the Fleet-Balance specs in one documentation
+  change, mapping =fleet.balance.x= to =[fleet-balance] x= and
+  =fleet.capacity.x= to =[fleet-capacity] x=. Wire each key when its
+  feature is built.
+
+* Related
+
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= (FBAL-M2, the burn prior).
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= FM8 (=[fleet.capacity]=).

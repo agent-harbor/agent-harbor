@@ -5376,12 +5376,17 @@ A feedback request flows through four stages:
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
-  - ☐ `reframes` _(set by the server, never by the caller)_: on a request a
-    Manager's event fork creates while it evaluates an inbox item,
-    `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
-    sends `reframes` naming any other item is refused with `400`
-    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+  - `reframes` _(optional)_: on a request a Manager creates to reframe an
+    inbox item, `{inboxItemId, sessionId, requestId?}` naming that item. The
+    caller sends it; the server checks only that the named item is waiting in
+    the caller's organization's inbox, and refuses one that is not with `400`.
+    Reads carry it as stored. A Manager's request is raised as the Manager's
+    own session (`sessionId`); one that names another session is refused with
+    `403`. A Manager token has every feedback route, as any session token has
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+    _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+    _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes,
+    full feedback routes)._
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded
@@ -6895,6 +6900,43 @@ of:
 
 `message` is the human-readable text the log carries.
 
+##### Adopt a Seeded Baseline
+
+- `POST /api/v1/manager/baseline`
+
+The local daemon's Manager adopts a baseline conversation S that
+`ah manager tui` seeded, and forks it at events
+([Manager-Agent.md → The seed script](../Manager-Agent.md#the-seed-script);
+[CLI/manager.md](../CLI/manager.md)).
+
+Request:
+
+```json
+{
+  "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+  "stateDir": "<ah state>/manager-seed/4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f/feed",
+  "workspaceRoot": "/home/op/m/manager",
+  "launchConfig": { "workdir": "/home/op/dotfiles", "env": { "PATH": "/usr/bin" } }
+}
+```
+
+Response `200 OK`: `{"adopted": "<S>", "replaced": "<the previously adopted S>" | null}`.
+
+The route admits only a human UI credential (a GUI token or the WebUI
+cookie) of an owner or admin of the server's own organization, since the
+launch configuration chooses what the Manager's forks run. It refuses:
+
+- `403 Forbidden`: another role, another organization, or an agent's session
+  token;
+- `409 Conflict`: the server runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` is
+  unset), or its Manager is for another workspace than `workspaceRoot`;
+- `409 Conflict`: S's seed failed: the seed state the proxy keeps in
+  `stateDir` says so, or cannot be read. S was never handed off, so no fork
+  of it is made. _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
+- `400 Bad Request`: S is not a UUID, `stateDir` is not an absolute
+  directory on this host, or `launchConfig` is unusable, names no `workdir`,
+  or pins an executor.
+
 ##### List Channels
 
 - `GET /api/v1/manager/channels`
@@ -7484,16 +7526,22 @@ the Manager session is configured with (B39: the Manager follows the configured 
 profile like any session).
 
 A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` holds it and
-`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
-session's capability token, and each launch or relaunch of the session mints a new one (no live
-refresh: the running process's environment is fixed). The token is never part of a session's
+`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime (FM23 step 5,
+approved 2026-11-29 by operator, relayed by fm-mgr) depends on where the session runs: for a session
+placed on an executor it expires at the placement's hard deadline (the placement time plus the
+deployment's maximum session lifetime); for a session the server launches on its own executor it lives
+as long as the session's capability token (30 days by default) from the launch. Each launch, relaunch, dispatch or resume of the session mints a new one (no live
+refresh: the running process's environment is fixed). Its `sub`, the installer, is stored with the
+session (`manager_session_installers`), so a restarted server still mints it. A resumed Manager
+session receives the pair in its `ResumeAgent` the way a dispatch does (sealed behind the command's
+credential reference), only from an executor whose `sessions.resume` is 1.1.0 or later. The token is never part of a session's
 stored launch record, an event, an API answer or a log line. A Manager session placed on an
 organization's executor (FM23 step 4b, approved 2026-11-28 by operator, relayed by fm-mgr) gets
 the same two variables from the hub, minted at each dispatch and carried in the `ExecuteAgent`
 request's `credential_env`: the placement's stored request never holds them, and the durable command
 carries only its single-use credential reference (the token sealed in the command's credential grant
 until the executor redeems it). There `AH_API_BASE_URL` is the deployment's canonical origin
-(`platform.canonical_origin`), the origin executors reach the hub by (approval: pending). On a real-hosted server the platform
+(`platform.canonical_origin`), the origin executors reach the hub by (approved 2026-11-29 by operator, relayed by fm-mgr). On a real-hosted server the platform
 router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
 middleware, answers `403` `a Manager token may not call the platform routes` to a token that
 carries the claim.
@@ -10047,6 +10095,47 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Prevented-Halt Leaf Names
+
+The names of the prevented-halt leaves, for a surface that cannot link Rust
+([Prevented-Halts-Metric.md § Leaf counters and their names](../Prevented-Halts-Metric.md#leaf-counters-and-their-names)).
+A session's published level (`SessionEvent::PreventedHalts`) carries leaf keys
+and counts only; the WebUI's halts popup
+([Session-Viewer-Status-Bar.md § Halts popup](../Session-Viewer-Status-Bar.md#halts-popup))
+and its analytics view join them to this table by key and show no name it
+does not hold. The server generates the answer from the one table in code,
+`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and their notes),
+and adds nothing to it.
+
+- `GET /api/v1/analytics/prevented-halt-leaves` → `200`
+  `PreventedHaltLeafTable`, the same for every caller (it names causes and
+  carries no session's data), under the analytics routes' authentication:
+
+  ```json
+  {
+    "leaves": [
+      { "key": "proxy.rate_limit", "name": "Rate limit waited out", "group": "proxy" },
+      { "key": "safety.prompt", "name": "Safety prompt answered", "group": "safety" }
+    ],
+    "groups": [
+      { "key": "proxy", "name": "LLM provider" },
+      {
+        "key": "stall",
+        "name": "Stuck commands",
+        "note": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      }
+    ]
+  }
+  ```
+
+  (abridged: `leaves` holds every leaf of the table, in its order, which is
+  the order a surface lists leaves in; `groups` every group, in the spec's
+  order.) A leaf's `group` is the `<source>` part of its key; a leaf whose
+  `group` names no entry of `groups` (`safety`, a source with one leaf) is
+  never headed. `note` is absent for a group the spec gives no note. A
+  publication key the table does not hold (one a newer host counts) is listed
+  under its key.
 
 #### OpenTelemetry Export Health
 

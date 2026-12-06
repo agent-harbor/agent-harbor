@@ -314,6 +314,13 @@ pub fn session_event_to_notification(
         ApiSessionEvent::SessionAwaitingInputKind(evt) => {
             agent_chunk(&format!("[awaiting input] {:?}", evt.kind))
         }
+        ApiSessionEvent::ProxyRateLimitAbsorbedReason(evt) => agent_chunk(&format!(
+            "[proxy rate-limit absorbed] reason {:?}",
+            evt.reason
+        )),
+        ApiSessionEvent::SessionResumedKind(evt) => {
+            agent_chunk(&format!("[session resumed] ended wait {:?}", evt.kind))
+        }
         ApiSessionEvent::SessionActivityObservation(evt) => agent_chunk(&format!(
             "[{}] {}",
             bytes_to_string(&evt.name),
@@ -932,11 +939,12 @@ pub fn task_event_to_notification(
         // The session host's published prevented-halts count (PHM-AREQ1),
         // forwarded as the level it is so an ACP peer's own display layer can
         // show it without counting anything either.
-        CoreSessionEvent::PreventedHalts { count, ts } => (
+        CoreSessionEvent::PreventedHalts { count, leaves, ts } => (
             agent_chunk(&format!("[prevented_halts] {count}")),
             json!({
                 "type": "prevented_halts",
                 "count": count,
+                "leaves": leaves,
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
@@ -1380,6 +1388,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::PreventedHalts(evt) => json!({
             "type": "prevented_halts",
             "count": evt.count,
+            "leaves": evt.leaves,
             "timestamp": evt.timestamp,
         }),
         // Never served (Agent Session Supervision §3.3): its content (PIDs,
@@ -1554,6 +1563,17 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionAwaitingInputKind(evt) => json!({
             "type": "session_awaiting_input_kind",
             "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxyRateLimitAbsorbedReason(evt) => json!({
+            "type": "proxy_rate_limit_absorbed_reason",
+            "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
+            "reason": evt.reason,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionResumedKind(evt) => json!({
+            "type": "session_resumed_kind",
             "kind": evt.kind,
             "timestamp": evt.timestamp,
         }),

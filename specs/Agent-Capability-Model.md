@@ -305,6 +305,11 @@ facet of the agent, not of a mode.
     switch, or none). Which native tool names spell each neutral tool is
     the launcher's per-agent tool mapping, not the facet's
     ([Subagents.md § Neutral tool names](Shared-Agent-Configuration/Subagents.md#neutral-tool-names)).
+    For scoped rules it is the rule file kind (`RuleFile`: folded into the
+    instructions, a Claude Code rule, a Copilot instructions file, a Cursor
+    `.mdc`, an Amp included file, a Grok Build rule, an Antigravity rule),
+    which fixes the frontmatter that carries each `apply` value
+    ([Instructions-and-Rules.md § Rules](Shared-Agent-Configuration/Instructions-and-Rules.md#rules)).
     The launcher (`ah-agents`) renders the form and owns the locations it is
     written to under the three delivery rules; it never decides whether a
     value is delivered or in which form. An `unsupported` entry may name the
@@ -313,9 +318,12 @@ facet of the agent, not of a mode.
   - `features`: for a concept with sub-features, each one's support (a command
     template's `arguments`, `positional`, `shell` and `file` placeholders, its
     per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
-    `max-turns`, `skills` and `mcp-servers`, a hook's events, a sandbox's
-    `network` field); a
-    feature the entry does not list is `unverified`;
+    `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
+    instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
+    a sandbox's `network` field); a feature the entry does not list is
+    `unverified`. A `partial` `instructions` entry with no `native_form`
+    delivers only through its fallbacks (the Cursor CLI, Muse, MiniMax Code:
+    the first user turn);
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema
@@ -361,7 +369,8 @@ facet of the agent, not of a mode.
   its first number (`normalize_agent_version`).
 - **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
   beside `screen_facts.rs`, holds the `commands` entries;
-  `config_facet_records.rs` beside it holds every other key's), each citing
+  `config_facet/session_settings.rs` the session settings SAC-M7 measured;
+  `config_facet_records.rs` beside it every other key's), each citing
   the measurement or document it rests on. Every launcher agent (every agent
   but the generic ACP bridge and the cloud adapters) has an entry for every
   key of the schema:
@@ -394,6 +403,28 @@ facet of the agent, not of a mode.
     launcher (the launcher sets the agent process's environment);
     `model-tiers` is `unverified` everywhere (a tier becomes a command's or
     subagent's `model` and has no form of its own).
+  - The session settings SAC-M7 delivers (SAC-M7, measured 2026-12-04 and
+    2026-12-05; approval: pending): `effort`, `agents.<agent>.effort`,
+    `agents.<agent>.model`, `env`, `context.ignore`,
+    `context.respect-gitignore`, `telemetry`, `auto-memory`,
+    `commit-attribution`, `ui.theme`, `ui.notifications` and
+    `ui.status-line` (`model-tiers` is SAC-M4's). These entries carry the
+    **Session** form
+    (`NativeForm::Session(SessionForm)`), not `Native`: the flags, variables
+    or settings keys a value is written to, and the native value of each
+    shared value (an effort level per level, a theme name per theme, a
+    boolean's writes for `true` and for `false`, `Some(&[])` for a value that
+    holds with no setting, none for a value the agent cannot express). The
+    translator renders that form; `NativeForm::at` names its first target.
+    They come from
+    [Session-Settings-Measurements.md](../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md)
+    (from each measured version) and, for Qwen Code, Goose and ZCode, from
+    Session-Settings.md's documentation facts (`Any`), and they replace the
+    seeded entries of those agent and key pairs, so each pair has one
+    entry; the GUI launchers and every pair SAC-M7 does not record keep
+    their seeded entry. Beside them the facet holds `MODEL_EFFORT_LEVELS`
+    (the per-model levels the effort clamp reads, Codex 0.167.1's catalog)
+    and `ACP_LAUNCH_FLAGS` (the flags an agent's ACP stdio command takes).
   - `skills` and `mcp-servers`: the Extensions translator's facets of SAC-M0,
     moved here from `extra_translation_capability`, each scoped from the
     version that table was verified on.

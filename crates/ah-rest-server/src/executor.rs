@@ -1157,6 +1157,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -3161,7 +3163,8 @@ impl TaskExecutor {
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
         let mut env = Vec::new();
-        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref());
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref())
+            .await;
         Ok(env)
     }
 
@@ -3173,9 +3176,12 @@ impl TaskExecutor {
     /// cannot be given them (no URL a session reaches the server by, no
     /// signing key, no installer) goes without and logs why; the credential
     /// itself is never logged. The credential lives as long as the session's
-    /// capability token and is minted anew by every launch, relaunch
-    /// included.
-    fn push_manager_credential_env(
+    /// capability token from this launch (FM23 step 5, Q4,
+    /// [`crate::manager_consent::ManagerCredentials::for_session_tokens`])
+    /// and is minted anew by every launch, relaunch included: the launch is
+    /// the session's renewal point. Its `sub` is the installer stored with the
+    /// session's durable record, so a restarted server still names it.
+    async fn push_manager_credential_env(
         &self,
         env_vars: &mut Vec<(String, String)>,
         session_id: &str,
@@ -3199,7 +3205,12 @@ impl TaskExecutor {
                 && key != crate::manager_consent::API_BASE_URL_ENV
         });
         let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
-        match credentials.environment(session_id, org_id, principal) {
+        // The installer stored with the session is read through the database
+        // admission writes with (the request login on a hosted server).
+        match credentials
+            .environment(self.admission_database(), session_id, org_id, principal)
+            .await
+        {
             Ok(entries) => {
                 // The session and organization only: the credential is a
                 // secret and is never logged, nor is its payload.
@@ -5090,7 +5101,8 @@ impl TaskExecutor {
             session_id,
             session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
             launch_context.contract.as_ref(),
-        );
+        )
+        .await;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -7325,7 +7337,8 @@ impl TaskExecutor {
                 .as_deref()
                 .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
             launch_context.contract.as_ref(),
-        );
+        )
+        .await;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -10671,6 +10684,9 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            // Folded into the episode it precedes by the
+                            // client; never returned (Session-Analytics M7 D2).
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

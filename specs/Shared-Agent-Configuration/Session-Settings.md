@@ -74,10 +74,15 @@ each level maps to the same name unless noted:
 - Codex: `model_reasoning_effort` (its `ultra` tier is not reachable).
 - Copilot: `--reasoning-effort` (`--effort` is an undocumented alias).
 - Grok: `--reasoning-effort` or `[models] default_reasoning_effort`.
-- Muse: `--reasoning-effort` (its gated `ultra` tier is not reachable).
+- Muse: `--reasoning-effort` or the `reasoning_effort` setting (its gated
+  `ultra` tier is not reachable). Agent Harbor passes
+  `-c reasoning_effort="<level>"`, which every Muse launch mode (TUI, `exec`,
+  `serve`) takes.
 - Antigravity: `--effort` (no settings key).
 - Kimi: `[thinking] effort`.
-- OpenCode: `--variant`, or `agent.<name>.variant`.
+- OpenCode: `--variant` (`opencode run` only), or `agent.<name>.variant`.
+  Agent Harbor writes `agent.build.variant` (the default agent) in the
+  session's OpenCode configuration file.
 - Cursor: the `effort=` model parameter (`--model 'id[effort=high]'`); its
   values come from the server per model, so it is `unverified`.
 - MiniMax: `defaultModelThinking.effort`; `unverified` (checked only after
@@ -93,7 +98,22 @@ each level maps to the same name unless noted:
 Where an agent accepts only the levels the selected model advertises (Codex,
 Copilot, Grok, Kimi, OpenCode), a level the model lacks is clamped to the
 nearest lower level it has, and the launch report shows the result as
-`partial(effort <asked> → <delivered>)`.
+`partial(effort <asked> → <delivered>)`. A level the agent itself lacks is
+clamped the same way. The selected model is the
+launch's own (`--model`, a `default-agents` entry's `model`), else
+`agents.<agent>.model`. The model's levels come from the configuration facet,
+which records Codex 0.167.1's built-in catalog (`gpt-5.5` stops at `xhigh`;
+`gpt-5.6-luna`, `gpt-6-luna` and `codex-auto-review` stop at `max`; the
+others reach `ultra`, which no shared level asks for). For a model whose
+levels are not recorded, or when no model is named, the level is passed as
+asked and the report says the agent decides.
+
+`agents.<agent>.effort` replaces `effort` for that agent, and the report shows
+the shared value `ignored` ("overridden by …"); a per-agent value for another
+agent is `ignored` ("for <agent> only"). `agents.<agent>.model` is passed as
+the launcher's own model option when the launch names no model, and is
+`ignored` when it names one; Amp has no model option (its mode chooses the
+model), so it is `unsupported` there.
 
 ## Session environment
 
@@ -106,6 +126,23 @@ per variable, and each variable a repository or workspace layer sets needs
 consent ([README § Security](README.md#security)). A name that a launcher sets itself (the proxy
 and credential variables) is refused with an error naming the launcher.
 
+The refused names are listed once, in `ah_config_types::agent_config::launcher_env`,
+each with the launcher that sets it: the LLM proxy endpoints and every
+credential variable a launcher writes (`ANTHROPIC_BASE_URL`,
+`ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, `GEMINI_API_KEY`, …, a superset of the
+launchers' credential table), each agent's home and configuration variables
+(`CODEX_HOME`, `GROK_HOME`, `COPILOT_HOME`, `HOME`, the `XDG_*` directories),
+the network proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+`NO_PROXY`, in both cases), the variables session-settings delivery itself
+sets (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, `OPENCODE_CONFIG`,
+`OPENCODE_TUI_CONFIG`), and every `AH_`/`_AH_` variable. Names are compared
+ignoring ASCII case, because Windows environment names are case-insensitive
+(`anthropic_base_url` is `ANTHROPIC_BASE_URL` there). The refusal is a
+validation fault of the layer, so the layer's `[agent-config]` section is
+dropped and the launch report names the variable and the launcher. The
+session-settings emitter refuses such a name again (`unsupported`, naming the
+launcher), so a resolution that did not pass validation still cannot set it.
+
 ## Context exclusion
 
 | Key                                      | Type                               | Meaning                                                    |
@@ -116,13 +153,22 @@ and credential variables) is refused with an error naming the launcher.
 `ignore` is delivered in one of three ways:
 
 - **A session-private ignore file**, where the agent reads one from a
-  configurable path: Gemini `context.fileFiltering.customIgnoreFilePaths`,
-  Qwen `customIgnoreFiles`.
+  configurable path: Gemini `context.fileFiltering.customIgnoreFilePaths`
+  (the file holds the patterns verbatim and is listed in the session's Gemini
+  system settings), Qwen `customIgnoreFiles`.
 - **`deny` `read(...)` permission rules**, where the agent has them: Claude
-  Code, Copilot, Cursor, Grok, OpenCode `permission.read`, and Amp
-  `amp.permissions` with `action: "reject"`. Antigravity accepts a
-  `permissions.deny` key but checks the rule text only after login, so it is
-  `unverified`.
+  Code `permissions.deny` `Read(...)`, Grok `--deny Read(...)`, OpenCode
+  `permission.read` (`{"<glob>": "deny"}`), and Amp `amp.permissions` with
+  `action: "reject"` (Amp matches the absolute path its Read tool is given,
+  so an anchored pattern becomes `<workspace>/<pattern>`; measured
+  2026-12-05 with `amp permissions test`). Antigravity accepts a `permissions.deny` key but checks
+  the rule text only after login, and no path-scoped read rule of Copilot
+  1.0.105 was observed accepted, so both are `unverified`. A pattern becomes
+  a rule's glob as follows: a leading `/` anchors it at the workspace root
+  (`./…` in a `Read(...)` rule, the bare path in a glob), a trailing `/` covers
+  the directory's contents (`…/**`), an unanchored single-segment pattern is
+  `**/<pattern>` in OpenCode's and Amp's globs, and a negated pattern (`!…`)
+  has no deny form and is reported `unsupported`.
 - **A project-root ignore file by delivery rule 3**: `.cursorignore`, which
   the Cursor CLI and GUI both read, and `.crushignore` for Crush. Crush has no
   path-scoped deny rule.
@@ -130,6 +176,13 @@ and credential variables) is refused with an error naming the launcher.
 Agents with none of these report it `unsupported`: Codex, Kimi, Muse, MiniMax,
 Goose and ZCode. It is a hint that keeps content out of the model's context,
 not a confinement; confinement is the sandbox's `blacklist-paths`.
+
+`respect-gitignore` (measured 2026-12-04): Gemini
+`context.fileFiltering.respectGitIgnore`; Grok `[tools] respect_gitignore`;
+`partial(file picker only)` Claude Code and Copilot `respectGitignore`;
+`partial` Cursor CLI, which always reads `.gitignore` (`true` holds with no
+setting, `false` has no form). Other agents have no record and report it
+`unverified`.
 
 ## Agent behaviour switches
 
@@ -151,7 +204,8 @@ Qwen, Goose and ZCode entries are documentation facts, not measured:
       only exports OpenTelemetry to the user's own collector and is left
       alone.
     - Crush: `options.disable_metrics = true`, or env `CRUSH_DISABLE_METRICS`.
-    - Grok: `[features] telemetry = "off"`, or env `GROK_TELEMETRY_ENABLED`.
+    - Grok: `[features] telemetry = "off"`, or env
+      `GROK_TELEMETRY_ENABLED=false`, which Agent Harbor sets.
     - Kimi: `telemetry = false`, or env `KIMI_DISABLE_TELEMETRY`.
     - Muse: `telemetry.enabled = false`.
     - Qwen: `telemetry`.
@@ -169,18 +223,26 @@ Qwen, Goose and ZCode entries are documentation facts, not measured:
     - Codex: `features.memories = false`.
     - Gemini: `experimental.autoMemory = false`.
     - Copilot: `memory: false`.
-    - Grok: `[memory] enabled = false`, or env `GROK_MEMORY=0`.
+    - Grok: `[memory] enabled = false`, or env `GROK_MEMORY=0` (`1` for
+      `true`), which Agent Harbor sets.
     - Qwen: `memory.enableManagedAutoMemory`.
     - ZCode: `features.memory`.
   - `unverified`: MiniMax `memory.enabled` and `beta.autoMemory`.
   - `unsupported`: Kimi, Muse (it has memory tools but no switch),
     Antigravity, Cursor, OpenCode, Amp, Crush.
 - **`commit-attribution = none`**:
-  - Supported: - Claude Code: `attribution: {commit: "", pr: ""}`. The older
-    `includeCoAuthoredBy` is deprecated. - Copilot: `includeCoAuthoredBy: false`. - Cursor: `attribution: {attributeCommitsToAgent: false,
-attributePRsToAgent: false}`. - Amp: `amp.git.commit.coauthor.enabled` and
-    `amp.git.commit.ampThread.enabled` set to `false`. - Crush: `options.attribution.trailer_style = "none"` and
-    `generated_with = false`.
+  - Supported:
+    - Claude Code: `attribution: {commit: "", pr: ""}`. The older
+      `includeCoAuthoredBy` is deprecated.
+    - Copilot: `includeCoAuthoredBy: false`.
+    - Cursor: `attribution.attributeCommitsToAgent` and
+      `attribution.attributePRsToAgent` set to `false`.
+    - Amp: `amp.git.commit.coauthor.enabled` and
+      `amp.git.commit.ampThread.enabled` set to `false`, or env
+      `AMP_DISABLE_AMP_COAUTHOR_TRAILER=1` and
+      `AMP_DISABLE_AMP_THREAD_TRAILER=1`, which Agent Harbor sets.
+    - Crush: `options.attribution.trailer_style = "none"` and
+      `generated_with = false`.
   - `unsupported(account-controlled)`: Codex. It adds a co-author trailer
     under the ChatGPT workspace's `commit_attribution_enabled` claim and has
     no local switch.
@@ -338,29 +400,44 @@ Native forms, measured 2026-12-04
 ([Session-Settings-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md#secondary-model-default-context-exclusion-terminal-presentation)):
 
 - **Theme**:
-  - Claude Code: `theme`.
-  - Codex: `tui.theme`.
-  - Gemini: `ui.theme`.
-  - Grok: `[ui] theme`.
-  - Muse: `tui.terminal_background`.
+  - Claude Code: `theme` (`auto`, `dark`, `light`).
+  - Gemini: `ui.theme` `Default` (dark) or `Default Light`, with
+    `ui.autoThemeSwitching` `true` for `auto` and `false` otherwise
+    (measured 2026-12-05 in the 0.68.0 source).
+  - Grok: `[ui] theme`, or env `GROK_THEME` (`auto`, `dark`, `light`), which
+    Agent Harbor sets (measured 2026-12-05).
+  - Muse: `tui.terminal_background` (`auto`, `dark`, `light`; measured
+    2026-12-05 with `muse exec --provider echo -c`).
   - Kimi: `theme` in `tui.toml`.
-  - OpenCode: `theme` in `tui.json`.
-  - MiniMax: a `<name>/light` or `<name>/dark` theme id.
-  - `partial`: Copilot `theme`, which has no `dark` or `light` value.
+  - `partial`:
+    - Copilot `theme`, which has no `dark` or `light` value (`auto` →
+      `default`).
+    - OpenCode `theme` in `tui.json`: only `auto` has a form (the `system`
+      theme); its other themes are named, with no generic dark or light one.
+  - `unverified`:
+    - Codex `tui.theme` names a syntax-highlighting theme and accepts any
+      string, so which names stand for dark, light or auto is not
+      established.
+    - MiniMax: only theme ids `<name>/light` and `<name>/dark` are in the
+      bundle, and values are checked after login.
   - `unsupported`: Cursor, Crush, Antigravity, Amp.
 - **Notifications**:
+  - Claude Code: `preferredNotifChannel`, `notifications_disabled` for
+    `false` and `auto` for `true` (in the 2.1.322 settings schema, measured
+    2026-12-05).
   - Codex: `tui.notifications`.
   - Gemini: `general.enableNotifications`.
   - Copilot: `notifications` and `beep`.
   - Cursor: `notifications`.
   - Crush: `options.notifications = "disabled"`.
   - Antigravity: `notifications`.
-  - Amp: `--no-notifications`.
+  - Amp: `--notifications` and `--no-notifications`.
   - Kimi: `[notifications] enabled` in `tui.toml`.
   - OpenCode: `attention.notifications` in `tui.json`.
-  - `unverified`: Claude Code `preferredNotifChannel`, Grok
-    `[ui.notifications] method`, MiniMax `tui.notifications`.
-  - `unsupported`: Muse, which has no off switch.
+  - `unverified`: Grok `[ui.notifications] method`, MiniMax
+    `tui.notifications`.
+  - `partial`: Muse, which has no off switch (`true` holds with no setting,
+    `false` has no form).
 - **Status line**:
   - Claude Code, Copilot and Cursor: `statusLine {type: "command", command}`.
   - Grok: `[ui.status_line] type = "command"`, `command`.
@@ -402,3 +479,77 @@ screen_mode`; MiniMax `tuiMode`; Kimi `tui_mode`; Antigravity
 
 OpenCode and Kimi keep these keys in a TUI file separate from their main
 configuration. The launcher writes that file too.
+
+## Delivery of session settings
+
+**The launch mode never changes a setting's value.** Each key alone decides
+its value in every launch mode (interactive, headless, ACP): `auto-memory`
+alone decides the agent's memory, `subagent-delegation` alone its subagents,
+`telemetry` alone its telemetry, headless or not. A key that is unset leaves
+the agent's own default; no launcher sets a value of its own for a launch
+mode. Grok Build's headless launches pass neither `--no-memory` nor
+`--no-subagents`: `auto-memory` reaches Grok as `GROK_MEMORY` (`0` or `1`)
+in every mode, and only `subagent-delegation = false` (SAC-M11) will pass
+`--no-subagents`. A launch mode can only limit which form a value can take,
+as an ACP stdio launch does below.
+
+Each value goes where the README's delivery rules allow, in this order:
+
+- **Launch arguments and variables** (rule 1): flags (`--effort`,
+  `--reasoning-effort`, `--mode`, `--deny`, `--disable-client-telemetry`,
+  `--notifications`), configuration overrides (Codex and Muse `-c`), process
+  variables (`DISABLE_TELEMETRY`, `GROK_MEMORY`, `GROK_THEME`, the Amp
+  trailer switches, `agent-config.env`), and inline settings documents:
+  Claude Code's `--settings <json>`, which the Claude launcher merges into
+  the one `--settings` it passes (its own keys win; a configured status line
+  becomes the one its cache-reporting status line runs), and Antigravity's
+  `--settings <json>`.
+- **Session-private files named by a variable** (rule 1), in the session
+  directory and removed at teardown: Gemini's system settings
+  (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, whose scope overrides the user and
+  workspace settings) and the ignore file they list, OpenCode's configuration
+  (`OPENCODE_CONFIG`, merged over the global one) and TUI configuration
+  (`OPENCODE_TUI_CONFIG`). Such a file is not delivered when the launch
+  environment already sets its variable, or, for Gemini, when the host has
+  system settings or system defaults of its own, because delivery would
+  replace them; the values are then `unsupported` with that reason.
+- **A session file named by a flag, over the agent's own** (rule 1): Amp's
+  `--settings-file` replaces its default `~/.config/amp/settings.json`, so the
+  session file holds that file's contents (read from the agent's home,
+  managed or the user's, never written) with the session's values over them;
+  a settings file that is not a plain JSON object is not replaced and the
+  values are `unsupported`.
+- **A project-root file** (rule 3): Cursor CLI's `.cursorignore`.
+- **A settings file of the managed home, merged key by key** (rule 2): Copilot
+  `~/.copilot/config.json`, Grok `$GROK_HOME/config.toml` and Qwen
+  `~/.qwen/settings.json`, which their launchers rewrite at every launch, and
+  Cursor CLI `~/.cursor/cli-config.json`, which the agent writes its own state
+  to. In an Agent Harbor-managed home (`--home-isolation isolated`) the file
+  is Agent Harbor's to merge into. Before the agent starts, delivery records
+  each session key's value in the file (or its absence). The session's
+  values then reach the file through the launcher's own rewrite (Copilot,
+  Grok, Qwen), where they win over the launcher's keys (Copilot's `theme`,
+  Qwen's `telemetry.enabled`), or through delivery itself (Cursor CLI).
+  At teardown exactly those keys are put back, or removed, and every
+  other key stays, whoever wrote it: Copilot's login, the launcher's own
+  keys, and the state Cursor CLI wrote during the session. A launcher key
+  the session replaced comes back with the next launch's rewrite. In the
+  user's own home these files are never written, so the values are
+  `unsupported`, with a reason naming the managed home; none of these
+  values has a flag or variable form in the measured versions. ZCode's
+  settings location was not measured (ZCode is never run), so its values
+  stay `unsupported` with that reason. The file must lie inside the managed
+  home with no `..` component and no symbolic link on its way; this is checked
+  when the merge is planned, again before delivery writes and again before
+  teardown writes. The agent runs in that home and could replace the file with
+  a link to one outside it, which teardown, running outside the agent's
+  sandbox, would otherwise rewrite: teardown then leaves it alone and logs a
+  warning.
+
+An **ACP stdio launch** (an `acp_binary` or `acp_stdio_command` launch) runs
+the agent's ACP command, whose command line takes fewer flags. The facet
+records the flags each agent's ACP command takes (Grok Build's `grok agent`:
+`--reasoning-effort`, and no `--deny`; measured 2026-12-05); every other flag,
+and every document a flag carries, is reported `unsupported` for that launch
+with the reason, while variables and session files are delivered as usual.
+An agent with no recorded ACP flags takes none.

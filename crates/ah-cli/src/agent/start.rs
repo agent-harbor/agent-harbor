@@ -4789,6 +4789,9 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // The same declaration for the capture's absorbed-hold reason frames
+    // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
+    "AH_NOTIFICATION_HOLD_REASON",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)
@@ -5587,11 +5590,12 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token (no daemon session) has nothing to
-    /// narrow. Any failure stops the launch: starting the agent un-narrowed
-    /// would let its browser reach a network its sandbox does not.
+    /// A launch without a session token or listener has nothing to narrow
+    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
+    /// Any failure stops the launch: starting the agent un-narrowed would
+    /// let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {

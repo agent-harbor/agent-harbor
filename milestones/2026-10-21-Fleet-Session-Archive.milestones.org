@@ -5917,6 +5917,12 @@ the archived resume).
   =native_len= and =sha256=. The fleet's hourly import is paused by
   operator decision (dotfiles 2c148ba) until hub hff17 is verified, so the
   backfill resumes only after that.
+  — 2026-12-06 (status): the dry run reports a deferred-finalize session as
+  action =growing= with =finalize_deferred: true=, never =would-upload=
+  (f3265662c9e2; §3 "Bulk import"); its detail is absent (nothing to do),
+  =changed= (new frames would upload) or =finalize= (quiet, a run would
+  finalize). The reconciliation counts it as held, not missing. m4's dry
+  run of 2026-12-05 (=ah= 0.6.21) predates the class.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -5996,10 +6002,16 @@ of claude-code, codex and zcode on m4):
 - *Claude Code, 1:* a metadata-only transcript (=mode=, =permission-mode=,
   =session-owner=, two =system= =local_command=, =cost-state=) that would
   be =empty= but for =session-owner=, a record type of Claude Code
-  2.1.300+ not in the reader's vocabulary. Adding it changes the frames of
-  every session that holds one, so it waits for an operator decision on the
-  converter version:
-  =issues/2026-12-06-claude-code-2-1-300-session-owner-records-are-not-understood-so-a-metadata-only-transcript-is-unconvertible.org=.
+  2.1.300+ not in the reader's vocabulary. Fixed without a converter-version
+  bump (operator decision 2026-12-06: the reason stored with a raw record is
+  diagnostic, §3 "=converter_version="); the transcript is now =empty=.
+  Tests =session_owner_records_are_session_metadata= and
+  =a_session_with_nothing_to_import_is_excluded_as_empty=;
+  =issues/2026-12-06-claude-code-2-1-300-session-owner-records-are-not-understood-so-a-metadata-only-transcript-is-unconvertible.org=
+  is resolved.
+
+  So none of m4's five =unconvertible= is left once a host runs an =ah=
+  carrying these fixes.
 
 eli-gpu-laptop is the operator's laptop and may stay offline (operator,
 2026-12-05): its census is recorded as not taken, and its sessions stay

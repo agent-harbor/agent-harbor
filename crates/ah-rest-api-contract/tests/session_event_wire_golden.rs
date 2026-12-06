@@ -751,8 +751,14 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
         ),
         (
             "PreventedHalts",
+            // Not in the fixture (no fleet pin shipped it), so its sample
+            // follows the current layout: the nested leaves filled in.
             SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
                 count: 1022,
+                leaves: vec![SessionPreventedHaltLeafCount {
+                    leaf: b"leaf".to_vec(),
+                    count: 1022,
+                }],
                 timestamp: 1023,
             }),
         ),
@@ -792,6 +798,21 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 exit_status: Some(1027),
                 last_output: vec![b"line 3".to_vec()],
                 ts: 1028,
+            }),
+        ),
+        (
+            "ProxyRateLimitAbsorbedReason",
+            SessionEvent::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+                upstream_request_id: b"upstream_request_id".to_vec(),
+                reason: ProxyHoldReason::Overload,
+                timestamp: 1029,
+            }),
+        ),
+        (
+            "SessionResumedKind",
+            SessionEvent::SessionResumedKind(SessionResumedKindEvent {
+                kind: AwaitingInputKind::Unknown,
+                timestamp: 1030,
             }),
         ),
     ]

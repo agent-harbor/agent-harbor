@@ -29,6 +29,7 @@ pub mod duration;
 pub mod execution_profiles;
 pub mod experimental;
 pub mod extensions;
+pub mod fleet_balance;
 pub mod fleetctl;
 pub mod history;
 pub mod host_section;

@@ -1425,10 +1425,10 @@ durable audit trail; the database row is the index.
    Comment: Looks good, ship it.
 ```
 
-☐ **A reframed question** is a request a Manager's event fork creates while it evaluates
-an inbox item. The server stamps it with `reframes` (`inboxItemId`, `sessionId`,
-`requestId`), naming that item, and refuses a `reframes` naming any other
-([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
+**A reframed question** is a request a Manager creates for an inbox item. It carries
+`reframes` (`inboxItemId`, `sessionId`, `requestId`), which the Manager sends and the server
+checks names an item waiting in the organization's inbox; it is raised as the Manager's own
+session ([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
 
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render
