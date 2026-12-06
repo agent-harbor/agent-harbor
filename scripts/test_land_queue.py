@@ -3584,5 +3584,16 @@ class RealGateTests(Harness, unittest.TestCase):
         self.assertIn("the incoming change touches no lint input -> nothing to lint", output)
 
 
+class CertainlyUndeliveredTest(unittest.TestCase):
+    def test_an_origin_busy_refusal_certainly_delivered_nothing(self) -> None:
+        """G1 f4: the session's machine refused the prompt as busy, so the notice is unreachable, not failed."""
+
+        said = ("Error: the prompt was not sent to session s1: origin busy (the machine running it is "
+                "delivering as many relayed prompts as it takes); retry in 5 s")
+        self.assertTrue(lq._certainly_undelivered(said))
+        self.assertTrue(lq._certainly_undelivered('Error: Too Many Requests: {"code":"origin_busy"} (HTTP 429)'))
+        self.assertFalse(lq._certainly_undelivered(
+            "Error: the prompt was not delivered to session s1: delivery_uncertain; delivery state pending"))
+
 if __name__ == "__main__":
     unittest.main()

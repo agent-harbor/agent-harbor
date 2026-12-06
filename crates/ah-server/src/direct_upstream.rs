@@ -373,6 +373,15 @@ pub struct DirectUpstreamConfig {
     /// at a slow hub's 24 s per request. A capped session goes on in the
     /// next pass, which then starts without waiting for the poll.
     pub upload_batches_per_pass: usize,
+    /// The longest a prompt relayed down the reverse stream waits for its
+    /// delivery before its answer goes back (G1 f4): past it, the server is
+    /// told the prompt is still being delivered (`delivery_uncertain`,
+    /// `originQueued`), and the delivery goes on. Under the server's own
+    /// 30 s wait for an answer, with room to spare.
+    pub relayed_prompt_answer_budget: Duration,
+    /// The most relayed prompts this daemon delivers at once (G1 f4); one
+    /// more is refused `429 origin_busy` with nothing started.
+    pub relayed_prompts_max_in_flight: usize,
     /// How many times a session the server lost is registered again.
     pub max_reregistrations: u32,
     /// The longest one request to a server may take.
@@ -405,6 +414,8 @@ impl Default for DirectUpstreamConfig {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
             upload_batches_per_pass: 4,
+            relayed_prompt_answer_budget: Duration::from_secs(10),
+            relayed_prompts_max_in_flight: 64,
             max_reregistrations: 3,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
@@ -636,6 +647,9 @@ struct Inner {
     /// accepted the session's registration yet: the first accepted one logs
     /// the wait (`upstream_session_owed_registered`).
     owed_at: Mutex<HashMap<(String, String), Instant>>,
+    /// The prompts relayed down the reverse streams still being delivered
+    /// (G1 f4).
+    relayed_prompts: Arc<RelayedPrompts>,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -753,6 +767,10 @@ impl DirectUpstream {
         local: Arc<dyn LocalSessions>,
         config: DirectUpstreamConfig,
     ) -> Self {
+        let relayed_prompts = Arc::new(RelayedPrompts::new(
+            config.relayed_prompt_answer_budget,
+            config.relayed_prompts_max_in_flight,
+        ));
         let this = Self {
             inner: Arc::new(Inner {
                 pool,
@@ -764,6 +782,7 @@ impl DirectUpstream {
                 wakes: std::sync::atomic::AtomicU64::new(0),
                 owed: std::sync::atomic::AtomicU64::new(0),
                 owed_at: Mutex::new(HashMap::new()),
+                relayed_prompts,
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -892,6 +911,11 @@ impl DirectUpstream {
     /// ([`Self::session_started`], [`Self::sessions_owed_at_start`]).
     pub fn sessions_owed(&self) -> u64 {
         self.inner.owed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many relayed prompts are being delivered now (G1 f4).
+    pub fn relayed_prompts_in_flight(&self) -> usize {
+        self.inner.relayed_prompts.len()
     }
 
     /// The session's recording grew.
@@ -2742,6 +2766,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
             &server,
         );
+        let relayed_prompts = inner.relayed_prompts.clone();
         drop(inner);
         // This stream's hold on its hub for this daemon, and whether it found
         // another entry already holding it.
@@ -2794,6 +2819,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 server: &server,
                 same_server: &same_server,
                 recordings_dir: &recordings_dir,
+                relayed_prompts: &relayed_prompts,
             };
             handle_request(request, &stream, &local, &inputs);
         };
@@ -2847,6 +2873,7 @@ struct StreamContext<'a> {
     server: &'a str,
     same_server: &'a [String],
     recordings_dir: &'a Path,
+    relayed_prompts: &'a Arc<RelayedPrompts>,
 }
 
 /// The catalog names that name the same server as `server` (the same
@@ -3021,19 +3048,41 @@ fn handle_request(
         DaemonChannelRequest::Prompt {
             id,
             session_id,
-            request,
+            mut request,
+            sent_at_ms,
         } => {
+            // The server always names the operation; one that predates that
+            // gets an id from its request, so its answer can name it too.
+            let operation_id =
+                request.operation_id.get_or_insert_with(|| format!("relay-{id}")).clone();
+            // When it arrived, beside when the server sent it (G1 f4): the
+            // reverse stream's carry time, the two hosts' clock skew included.
+            let received_at_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            info!(
+                event = "upstream_relayed_prompt_arrived",
+                server = %stream.server,
+                request_id = %id,
+                operation_id = %operation_id,
+                session_id = %session_id,
+                sent_at_ms = ?sent_at_ms,
+                received_at_ms,
+                carry_ms_including_clock_skew =
+                    ?sent_at_ms.map(|sent| received_at_ms as i64 - sent as i64),
+                "a prompt relayed by the server arrived"
+            );
             // A delivery, not a read: not run as a relayed read, which only
             // shortens inspection waits. Only a session this machine sends to
             // this server, as for `sessionDeleted`: a server may write only to
             // what it was given, or any server in this machine's catalog could
             // drive any of its sessions.
             let local = local.clone();
+            let prompts = stream.relayed_prompts.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "prompt", async move {
-                prompt_for_server(sent_there, async move {
-                    local.prompt(&session_id, request).await
-                })
+                prompt_for_server(
+                    sent_there,
+                    relay_prompt(prompts, local, session_id, operation_id, request),
+                )
                 .await
             });
         }
@@ -3175,6 +3224,171 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
+/// The prompts relayed down the reverse streams that are still being
+/// delivered (G1 f4), by operation id, and the bounds on them.
+pub(crate) struct RelayedPrompts {
+    in_flight: Mutex<HashSet<String>>,
+    budget: Duration,
+    max_in_flight: usize,
+}
+
+/// How [`RelayedPrompts::admit`] took a relayed prompt.
+enum RelayAdmission {
+    /// Deliver it; the guard ends its entry however the delivery ends.
+    Deliver(InFlightPrompt),
+    /// The same operation is still being delivered: no second delivery.
+    AlreadyInFlight,
+    /// At [`RelayedPrompts::max_in_flight`]: nothing is started.
+    Busy,
+}
+
+/// An operation's entry in [`RelayedPrompts`], removed when this drops: on
+/// the delivery's success, its error, a panic and a cancellation alike.
+struct InFlightPrompt {
+    prompts: Arc<RelayedPrompts>,
+    operation_id: String,
+}
+
+impl Drop for InFlightPrompt {
+    fn drop(&mut self) {
+        lock(&self.prompts.in_flight).remove(&self.operation_id);
+    }
+}
+
+impl RelayedPrompts {
+    fn new(budget: Duration, max_in_flight: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(HashSet::new()),
+            budget,
+            max_in_flight,
+        }
+    }
+
+    fn admit(self: &Arc<Self>, operation_id: &str) -> RelayAdmission {
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.contains(operation_id) {
+            return RelayAdmission::AlreadyInFlight;
+        }
+        if in_flight.len() >= self.max_in_flight {
+            return RelayAdmission::Busy;
+        }
+        in_flight.insert(operation_id.to_string());
+        RelayAdmission::Deliver(InFlightPrompt {
+            prompts: self.clone(),
+            operation_id: operation_id.to_string(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        lock(&self.in_flight).len()
+    }
+}
+
+/// How long a refused relayed prompt's sender waits before it retries
+/// ([`RelayAdmission::Busy`]).
+const RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS: u64 = 5;
+
+/// Deliver a relayed prompt, answering within the answer budget (G1 f4).
+///
+/// The delivery runs as a task of its own: the local delivery path (its
+/// admission, its journal, the wait for an earlier ordered input, a resume)
+/// took longer than the server's 30 s wait on a busy machine, and the
+/// server reported no answer though the prompt went on to be delivered. Past
+/// the budget the answer says the delivery is under way (`delivery_uncertain`,
+/// `originQueued`), and a retry with the same operation id gets the settled
+/// outcome from the journal. While the operation is still being delivered
+/// here, a retry gets the same answer without a second delivery. A daemon
+/// stopped before the delivery settles leaves what the journal holds: a
+/// prompt not yet in it is delivered by the next retry; one in it is
+/// delivered when its session's consumer registers or by the next retry; one
+/// in flight stays uncertain until an operator reconciles it.
+async fn relay_prompt(
+    prompts: Arc<RelayedPrompts>,
+    local: Arc<dyn LocalSessions>,
+    session_id: String,
+    operation_id: String,
+    request: SessionPromptRequest,
+) -> DaemonDiffAnswer {
+    let entry = match prompts.admit(&operation_id) {
+        RelayAdmission::Deliver(entry) => entry,
+        RelayAdmission::AlreadyInFlight => {
+            return still_delivering(&session_id, &operation_id, prompts.budget);
+        }
+        RelayAdmission::Busy => {
+            warn!(
+                event = "upstream_relayed_prompt_busy",
+                operation_id = %operation_id,
+                session_id = %session_id,
+                in_flight = prompts.len(),
+                "a relayed prompt was refused: as many are being delivered as this daemon takes"
+            );
+            return DaemonDiffAnswer {
+                status: 429,
+                body: serde_json::json!({
+                    "code": "origin_busy",
+                    "message": "the machine running this session is delivering as many relayed \
+                                prompts as it takes; nothing was sent, retry",
+                    "retryAfterSeconds": RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS,
+                    "operationId": operation_id,
+                }),
+            };
+        }
+    };
+    let started = Instant::now();
+    let budget = prompts.budget;
+    let (task_session, task_operation) = (session_id.clone(), operation_id.clone());
+    let mut delivery = tokio::spawn(async move {
+        let _entry = entry;
+        let answer = local.prompt(&task_session, request).await;
+        let elapsed = started.elapsed();
+        info!(
+            event = "upstream_relayed_prompt_settled",
+            operation_id = %task_operation,
+            session_id = %task_session,
+            status = answer.status,
+            accepted = ?answer.body.get("accepted").and_then(serde_json::Value::as_bool),
+            elapsed_ms = elapsed.as_millis() as u64,
+            over_budget = elapsed > budget,
+            "a relayed prompt's delivery settled"
+        );
+        answer
+    });
+    match tokio::time::timeout(budget, &mut delivery).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(err)) => DaemonDiffAnswer {
+            status: 500,
+            body: serde_json::json!({
+                "code": "origin_delivery_failed",
+                "message": format!("the delivery ended without an answer: {err}"),
+                "operationId": operation_id,
+            }),
+        },
+        // The delivery goes on: dropping the handle does not cancel it.
+        Err(_) => still_delivering(&session_id, &operation_id, budget),
+    }
+}
+
+/// The answer for a relayed prompt still being delivered here (G1 f4): not
+/// accepted yet, the delivery uncertain, and the operation to ask about.
+fn still_delivering(session_id: &str, operation_id: &str, budget: Duration) -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::json!({
+            "sessionId": session_id,
+            "accepted": false,
+            "operationId": operation_id,
+            "deliveryState": "pending",
+            "stopReason": "delivery_uncertain",
+            "stopDetail": format!(
+                "the machine running this session is still delivering it (its answer budget is \
+                 {} s); retry with this operationId for the outcome",
+                budget.as_secs()
+            ),
+            "originQueued": true,
+        }),
+    }
+}
+
 async fn prompt_for_server(
     sent_there: bool,
     deliver: impl std::future::Future<Output = DaemonDiffAnswer>,
