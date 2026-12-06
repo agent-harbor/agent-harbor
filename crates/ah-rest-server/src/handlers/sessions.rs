@@ -12177,6 +12177,7 @@ fn session_prompt_delivery_response(
         current_chars: None,
         over_limit_by: None,
         remaining_chars: None,
+        origin_queued: false,
     }
 }
 
@@ -12339,6 +12340,35 @@ async fn admit_prompt(
 /// carries an operation id, so a `503` names the operation a retry must
 /// repeat; after `origin_no_answer` the prompt may or may not have been
 /// delivered, and the origin's journal answers that retry.
+/// How the origin answered a relayed prompt, for
+/// `ah_hub_direct_prompt_relays_total{outcome}` (G1 f4).
+fn direct_prompt_relay_outcome(
+    status: axum::http::StatusCode,
+    body: &serde_json::Value,
+) -> &'static str {
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        return "busy";
+    }
+    if !status.is_success() || !body.is_object() {
+        return if status.is_success() {
+            "error"
+        } else {
+            "refused"
+        };
+    }
+    if body["accepted"].as_bool() == Some(true) {
+        "answered"
+    } else if body["originQueued"].as_bool() == Some(true) {
+        "queued"
+    } else {
+        "refused"
+    }
+}
+
+fn count_direct_prompt_relay(outcome: &'static str) {
+    ah_hub_metrics::hub().direct_prompt_relays_total.with(&[outcome]).inc();
+}
+
 async fn relay_direct_session_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -12362,6 +12392,7 @@ async fn relay_direct_session_prompt(
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
+            count_direct_prompt_relay("error");
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -12375,6 +12406,7 @@ async fn relay_direct_session_prompt(
     };
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    count_direct_prompt_relay(direct_prompt_relay_outcome(status, &answer.body));
     if status.is_success() {
         // Passed through as the origin sent it, so fields this server does
         // not know survive. An answer that is not a JSON object cannot be a
@@ -12468,6 +12500,7 @@ async fn deliver_admitted_prompt(
             current_chars: Some(0),
             over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
             remaining_chars: Some(0),
+            origin_queued: false,
         }));
     }
     if !is_stable_retry {
@@ -12487,6 +12520,7 @@ async fn deliver_admitted_prompt(
                 current_chars: Some(current_context),
                 over_limit_by: Some(over_by),
                 remaining_chars: Some(remaining),
+                origin_queued: false,
             }));
         }
     }

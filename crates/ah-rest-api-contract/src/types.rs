@@ -3024,6 +3024,17 @@ pub struct SessionPromptResponse {
     pub over_limit_by: Option<usize>,
     #[serde(rename = "remainingChars", skip_serializing_if = "Option::is_none")]
     pub remaining_chars: Option<usize>,
+    /// The prompt's origin, the machine running the session, is still
+    /// delivering it: its answer budget ran out before the delivery settled
+    /// (G1 f4). Comes with `accepted: false`, `stopReason:
+    /// "delivery_uncertain"` and the `operationId`; a retry with that
+    /// operation id returns the settled outcome. Absent (false) otherwise.
+    #[serde(
+        rename = "originQueued",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub origin_queued: bool,
 }
 
 /// Evidence-backed operator decision for an ambiguous durable prompt send.
