@@ -3371,8 +3371,11 @@ answer or log it.
 - Hub carrier: the hub holds a bounded queue of asks per capture session; the
   proxy's long poll (`GET /api/v1/llm-proxy/context-requests`, at most 30 s)
   takes them and answers on `POST /api/v1/llm-proxy/context-requests/{id}`.
-  Identical asks of one session are joined into one. An ask waits 60 s, and a
-  hub that has seen no poll from a proxy for 45 s answers `503` at once.
+  Identical asks of one session are joined into one. An ask waits 60 s. A
+  proxy is polling while one of its long polls waits, and for 45 s after its
+  last poll ended (on its own or because the proxy went away); a hub with no
+  proxy polling answers `503` at once. The 45 s is the hub's
+  `context_poller_fresh` setting, which tests shorten.
 - Limits: 4 outstanding asks per owner and 256 per organisation answer `429`;
   `refresh` is honoured once a minute per session, inside which the holder
   serves its cached answer.

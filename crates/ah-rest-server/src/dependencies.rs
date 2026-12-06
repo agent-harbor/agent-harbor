@@ -6251,6 +6251,9 @@ impl DefaultServerDependencies {
                         as crate::service_credential_status::SharedServiceCredentialFacts)
                 });
         }
+        let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+            config.context_poller_fresh,
+        ));
         let state = AppState {
             db,
             background_db,
@@ -6312,7 +6315,7 @@ impl DefaultServerDependencies {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks,
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),

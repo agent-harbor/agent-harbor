@@ -332,7 +332,9 @@ impl RestHarness {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks: Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+                config.context_poller_fresh,
+            )),
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
