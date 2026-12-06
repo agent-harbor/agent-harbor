@@ -1,0 +1,45 @@
+#+TITLE: A parked or budget-retired session's relaunch keeps the old execution's gates and handed-over commands
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor agents @ 6ca33f129b, reading crates/ah-rest-server/src/inbox.rs (WaitFold::apply_gate, ends_launcher_execution) and crates/ah-rest-server/src/executor.rs (park_task, retire_agent_process, launch_resumed_task); found by the review of the inbox's interactive_command items (S7)
+  :area: specs/Sandboxing/Sudo-Broker.md § Approval transport ("A request lives as long as its launcher"); specs/REST-Service/API.md § Inbox (`interactive_command`); crates/ah-rest-server/src/inbox.rs
+  :END:
+
+* Observed
+
+  The inbox takes a launcher's parked sudo and egress requests
+  (=security_approval=) and the commands its agent handed to a person
+  (=interactive_command=) out when the launcher's execution ends: on a final
+  status, or a later execution's start (=queued=, =provisioning=). A pause and
+  its resume (=paused=, =resuming=) keep them, because the SIGSTOP pause
+  resumes the same execution.
+
+  Two paths end the execution without either signal:
+
+  - =park_task= kills the agent and leaves the session =paused=; its wake-up
+    goes =resuming= and =launch_resumed_task= starts a new launcher.
+  - A budget pause that retires the agent (=retire_agent_process=) leaves it
+    =paused_by_budget=, and the approval's resume relaunches it the same way.
+
+  The old execution's requests stay listed into the new one, and a decision
+  on one finds no broker that parked it. A handed-over command closes only if
+  the old manager's teardown recorded =command_returned killed=, which a
+  killed process does not.
+
+* Cause
+
+  The session's statuses do not tell a resume of the same execution from a
+  relaunch: both pause paths end in =paused= and both wake through
+  =resuming=.
+
+* What must be built
+
+  1. A signal for an execution's start that the fold can read: the new
+     launcher's recorder (or the executor) records one when it starts, and
+     the fold takes the old execution's gates and commands out on it.
+  2. A test: a parked session's wake-up, and a retiring budget pause's
+     resume, take the old execution's items out; a SIGSTOP pause and resume
+     keep them.

@@ -562,3 +562,90 @@ async fn a_decision_on_a_parked_request_goes_down_to_the_recorder() {
         "nothing more went down"
     );
 }
+
+/// A command the agent handed to a person is an `interactive_command` item,
+/// with its `command` block and the id `<session id>@<hand-over ts>`, beside
+/// the session's own wait, until the command returns
+/// (`specs/REST-Service/API.md` § Inbox, `interactive_command`).
+#[tokio::test]
+async fn a_command_handed_to_a_person_is_an_item_until_it_returns() {
+    let server = Server::start().await;
+    let session = server.running_session().await;
+    server
+        .append(
+            &session,
+            SessionEvent::agent_question(
+                "q-1",
+                SessionAgentQuestionKind::FreeForm,
+                "Which registry?",
+                &[],
+                // Well before the hand-over, so its own wait never holds
+                // the command's millisecond.
+                now_ms() - 5_000,
+            ),
+        )
+        .await;
+    let handed_at = now_ms();
+    server
+        .append(
+            &session,
+            SessionEvent::command_handed_to_person(
+                &session,
+                ah_rest_api_contract::HandedOverCommandFields {
+                    id: "cmd-1",
+                    command_line: "npm login",
+                    classification: "interactive",
+                    reason: "it asks for a one-time password",
+                    last_output: &["Username:".to_string()],
+                },
+                handed_at,
+            ),
+        )
+        .await;
+    let items = server
+        .items_until("lists the command", |items| {
+            kinds_of(items, &session).contains(&"interactive_command".to_string())
+        })
+        .await;
+    let item = items
+        .iter()
+        .find(|item| {
+            item["session"]["id"] == session.as_str() && item["kind"] == "interactive_command"
+        })
+        .expect("the command");
+    assert_eq!(item["id"], format!("{session}@{handed_at}"));
+    assert_eq!(
+        item["command"],
+        serde_json::json!({
+            "id": "cmd-1",
+            "commandLine": "npm login",
+            "classification": "interactive",
+            "reason": "it asks for a one-time password",
+            "lastOutput": ["Username:"],
+            "pty": format!("/api/v1/sessions/{session}/commands/cmd-1/pty"),
+        })
+    );
+    assert!(
+        kinds_of(&items, &session).contains(&"blocked_question".to_string()),
+        "the session's own wait stays"
+    );
+
+    server
+        .append(
+            &session,
+            SessionEvent::command_returned(
+                "cmd-1",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack,
+                None,
+                &[],
+                now_ms(),
+            ),
+        )
+        .await;
+    let items = server
+        .items_until("drops the returned command", |items| {
+            !kinds_of(items, &session).contains(&"interactive_command".to_string())
+        })
+        .await;
+    assert!(kinds_of(&items, &session).contains(&"blocked_question".to_string()));
+}
