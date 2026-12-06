@@ -23,7 +23,7 @@ fn toml_to_json(t: toml::Value) -> J {
 /// The configuration schema as JSON, built once per process: the document
 /// [`compiled_schema`] validates with, and the one [`crate::cli_value`] reads a
 /// key's value types from.
-pub(crate) fn schema_json() -> &'static J {
+pub fn schema_json() -> &'static J {
     use std::sync::OnceLock;
 
     static SCHEMA: OnceLock<J> = OnceLock::new();

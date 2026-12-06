@@ -3712,7 +3712,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // user is logged in, an auto-spawned daemon enables session persistence and
     // workspace proxying automatically even when `--remote-server` was not
     // passed on the CLI).
-    let loaded_config = match crate::config::load_config(None, None, None) {
+    let loaded_config = match daemon_configuration() {
         Ok(cfg) => {
             heal_stale_autostart_registration(&cfg);
             Some(cfg)
@@ -3871,7 +3871,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // The declarations (`[servers.<name>] enroll = true`,
                     // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
                     // poke after a configuration change applies the change.
-                    match crate::config::load_config(None, None, None) {
+                    match daemon_configuration() {
                         Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
@@ -5109,6 +5109,18 @@ fn resolve_operations_worker_orchestrators_blocking()
         }
     }
     orchestrators
+}
+
+/// The configuration the daemon reads its own settings from: the autostart
+/// self-heal (`daemon.autostart`), fleet reconciliation
+/// (`daemon.accept-remote-tasks`, the `[servers.<name>]` declarations) and the
+/// remote-server resolution. The host's configuration
+/// ([`crate::config::load_host_config`]), never the configuration of the
+/// directory the daemon was started in (`specs/Configuration.md` § "Key
+/// scopes": the daemon applies the same host values whatever workspace it
+/// serves).
+pub(crate) fn daemon_configuration() -> anyhow::Result<crate::config::ConfigResult> {
+    crate::config::load_host_config()
 }
 
 /// Rewrite a stale login registration in place, once, at daemon start.
