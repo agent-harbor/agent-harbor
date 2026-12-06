@@ -30646,6 +30646,10 @@
             ],
             "description": "Stable journal identity for an attempted delivery. Absent when no\noperation was created (for example, context-limit rejection)."
           },
+          "originQueued": {
+            "type": "boolean",
+            "description": "The prompt's origin, the machine running the session, is still\ndelivering it: its answer budget ran out before the delivery settled\n(G1 f4). Comes with `accepted: false`, `stopReason:\n\"delivery_uncertain\"` and the `operationId`; a retry with that\noperation id returns the settled outcome. Absent (false) otherwise."
+          },
           "overLimitBy": {
             "type": [
               "integer",

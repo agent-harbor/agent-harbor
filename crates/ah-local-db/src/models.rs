@@ -2436,6 +2436,17 @@ impl SessionStore {
         conn: &mut sqlx::AnyConnection,
         record: &SessionRecord,
     ) -> crate::Result<()> {
+        // The exposure record never shrinks (`specs/Credentials-Management.md`,
+        // "History exposure, in general"): an upsert that carries a binding
+        // replaces the affinity columns (see the CASEs below), so what it
+        // writes is its affinity merged into the row's, read under the row's
+        // write lock (taken first: a transaction that will write must write
+        // first, `specs/State-Persistence.md`, "Concurrency and Locking").
+        // A row that does not exist yet is written as given.
+        self.lock_session_row(&mut *conn, &record.id).await?;
+        let affinity = self
+            .affinity_merged_with_row_on(&mut *conn, &record.id, &record.account_affinity())
+            .await?;
         // The task handler and its polymorphic SessionStore can persist the same
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
@@ -2498,7 +2509,9 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own. SDS7: and never once the
+                -- carries a binding of its own, and then by its affinity
+                -- merged into the row's (bound above), so the exposure record
+                -- never shrinks and the allow-lists never widen. SDS7: and never once the
                 -- session has a data-source governing set; from then on only
                 -- record_account_affinity and record_account_switch, which
                 -- check the binding against that set under the row lock, may
@@ -2567,19 +2580,19 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .bind(&record.associated_account)
-            .bind(&record.associated_provider)
-            .bind(encode_json_list(&record.account_lineage)?)
+            .bind(&affinity.associated_account)
+            .bind(&affinity.associated_provider)
+            .bind(encode_json_list(&affinity.account_lineage)?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_providers.as_deref(),
+                affinity.effective_allowed_providers.as_deref(),
             )?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_accounts.as_deref(),
+                affinity.effective_allowed_accounts.as_deref(),
             )?)
-            .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(record.priority.as_str())
             .bind(record.origin_front_end.as_str())
-            .bind(encode_json_list(&record.governing_data_sources)?)
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -3355,10 +3368,13 @@ impl SessionStore {
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
     ///
-    /// SDS7: the data-source governing set only grows. The sources already on
-    /// the row are kept (the caller's affinity may have been read before a
-    /// data-source read added one), and the binding being written must satisfy
-    /// every one of them; otherwise nothing is written and the call fails with
+    /// The exposure record only grows (`specs/Credentials-Management.md`,
+    /// "History exposure, in general"): the affinity is merged into the
+    /// row's ([`Self::affinity_merged_with_row_on`]), so the repositories and
+    /// data sources already on the row are kept and the allow-lists only
+    /// narrow, whatever the caller's affinity was read from. SDS7: the binding
+    /// being written must satisfy every data source in the merged governing
+    /// set; otherwise nothing is written and the call fails with
     /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
@@ -3367,14 +3383,7 @@ impl SessionStore {
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let mut merged = affinity.clone();
-        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
-            for governance in existing.governing_data_sources {
-                if !merged.governing_data_sources.contains(&governance) {
-                    merged.governing_data_sources.push(governance);
-                }
-            }
-        }
+        let merged = self.affinity_merged_with_row_on(tx.as_mut(), session_id, affinity).await?;
         refuse_binding_outside_governing_sources(&merged, None)?;
         let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
         tx.commit().await?;
@@ -3401,6 +3410,29 @@ impl SessionStore {
             .fetch_optional(&mut *conn)
             .await?;
         row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// `incoming` merged into the affinity the session's row holds, read on
+    /// `conn` (inside a transaction that already holds the row's lock): the
+    /// one place every whole-affinity write ([`Self::record_account_affinity`]
+    /// and the upsert in [`Self::insert_on`]) applies
+    /// `specs/Credentials-Management.md`, "History exposure, in general" —
+    /// the exposure record grows and never shrinks
+    /// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`]: exposed
+    /// repositories and governing data sources are unioned, the allow-lists
+    /// only narrow). The binding is `incoming`'s. `incoming` as given when the
+    /// session has no row yet.
+    async fn affinity_merged_with_row_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        incoming: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<ah_domain_types::SessionAccountAffinity> {
+        let mut merged = incoming.clone();
+        if let Some(stored) = self.affinity_on(conn, session_id).await? {
+            merged.keep_exposure_of(&stored);
+        }
+        Ok(merged)
     }
 
     /// SDS7: add a data source to the session's governing set when its content
@@ -9165,6 +9197,10 @@ mod tests {
             ("already-cancelled", "cancelled", "interrupted", None),
         ] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the end published below, as every real session
+            // is: an end before the start is never written (the store writes
+            // the start instead, `specs/Auto-Daemonization.md` § Adoption).
+            set_started_at(db.pool(), id, "2026-11-11T00:00:00Z").await;
             store.update_status(id, row, None).await.unwrap();
             let written =
                 store.publish_terminal_status_returning(id, published, ended).await.unwrap();

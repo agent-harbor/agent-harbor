@@ -28,6 +28,7 @@
 //! for the scope table CKS-M1 introduces.
 
 pub mod defaults;
+pub mod launcher_env;
 pub mod resolve;
 pub mod schema;
 pub mod validate;

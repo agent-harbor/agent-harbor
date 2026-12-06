@@ -1677,13 +1677,24 @@ So the daemon acknowledges what it wrote:
 3. The producer keeps every frame it wrote until an acknowledgement
    covers it, and after a reconnect sends the kept frames again, first,
    with a registration that claims the last acknowledged number. It
-   keeps at most 64 MiB of encoded frames; past that it gives the oldest
-   up, says so, and claims past them.
-4. A producer that hears no acknowledgement within 2 s of registering
-   is talking to an older daemon: for that connection, a frame flushed
-   into the socket counts as delivered, the behaviour before
-   acknowledgements. A producer that predates acknowledgements never
-   sends the request and receives nothing.
+   keeps at most 64 MiB of encoded frames, written or still queued;
+   past that it gives the oldest up, counts them (written and not
+   acknowledged, or never written), says so, and claims past them. A
+   slow daemon delays delivery; only the bound loses events, and every
+   loss is counted.
+4. No frame counts as delivered without an acknowledgement, however
+   long the daemon takes to answer. A daemon too busy to answer within
+   seconds cannot be told from one that predates acknowledgements, and
+   counting a flushed frame as delivered after 2 s of silence lost every
+   event such a daemon read and never wrote (hub-perf, 2026-12-06: a
+   recorder claimed 58.3M events whose recording held 19.1M). Against a
+   daemon that never answers, the kept frames are given up only by the
+   bound. Closing, the producer waits for acknowledgements within its
+   close budget only on a connection that has answered or is within 2 s
+   of registering; a connection silent for longer is closed with its
+   frames written and unconfirmed, and the count of them is logged. A
+   producer that predates acknowledgements never sends the request and
+   receives nothing.
 
 **At least once.** With acknowledgements, an event reaches
 `events.ahr` at least once. An event written and not yet acknowledged

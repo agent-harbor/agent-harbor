@@ -586,6 +586,7 @@ async fn recorder_daemon_backpressure_never_blocks_the_producer() {
         emitted: Default::default(),
         accepted: Default::default(),
         settled: Default::default(),
+        account_handoff: Box::new(super::ProducerAccountHandoff::disabled("backpressure")),
     };
     for _ in 0..100 {
         client.send(SessionEvent::status(SessionStatus::Running, 1));
@@ -630,3 +631,8 @@ async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
         other => panic!("unexpected event variants: {other:?}"),
     }
 }
+
+// The full recorder's projection numbers the session's account handoff
+// (FM2 Spec Changes records 20 and 22); its test lives in a file of its
+// own to keep this one under the repository's large-file limit.
+mod account_handoff;
