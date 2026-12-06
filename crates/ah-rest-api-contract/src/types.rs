@@ -6647,6 +6647,34 @@ pub struct SessionResumedEvent {
     pub timestamp: u64,
 }
 
+/// What wait the delivery behind a [`SessionResumedEvent`] ended
+/// (Session-Analytics M7 D2), carried by [`SessionEvent::SessionResumedKind`]:
+/// `QuestionPending` when it answered a question the session was blocked on,
+/// `TurnEnded` when it continued the session after the agent ended its turn.
+/// The prevented-halts metric counts a Manager continuation of the first kind
+/// as `manager.answer` and of the second as `manager.continue`
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+///
+/// [`SessionResumedEvent`] shipped without it and keeps its SSZ layout
+/// (`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule 2),
+/// so the kind travels as its own variant that refines the resume with the
+/// same `timestamp`. Producers emit it right after that event
+/// ([`SessionEvent::session_resumed_pair`]); a peer that predates it drops it
+/// and still sees the resume, and a resume without one is counted as the
+/// continuation it proves (`manager.continue`).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionResumedKindEvent {
+    /// The kind of wait the resuming delivery ended. Readers decide on this
+    /// field.
+    pub kind: AwaitingInputKind,
+    /// Unix timestamp: the refined `SessionResumed`'s, which is how a reader
+    /// matches the two.
+    pub timestamp: u64,
+}
+
 /// Session event: the session's user-set priority changed
 /// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
 ///
@@ -6912,6 +6940,65 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     #[serde(rename = "cumulativeWaitMs")]
     pub cumulative_wait_ms: u64,
     /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// What answer the proxy held when it absorbed a throttle
+/// ([`SessionProxyRateLimitAbsorbedReasonEvent`]): the two causes the
+/// prevented-halts leaves `proxy.rate_limit` and `proxy.overload` tell apart
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ProxyHoldReason {
+    /// A `429` or another answer in which the provider said the caller is
+    /// sending too much: a rate limit.
+    RateLimit,
+    /// A capacity or overload answer: a `529` or `503`, Anthropic's
+    /// `overloaded_error`, OpenAI's `server_is_overloaded`.
+    Overload,
+}
+
+/// What the held answer of a [`SessionProxyRateLimitAbsorbedEvent`] was
+/// (Session-Analytics M7 D2), carried by
+/// [`SessionEvent::ProxyRateLimitAbsorbedReason`].
+///
+/// [`SessionProxyRateLimitAbsorbedEvent`] shipped without it and keeps its SSZ
+/// layout (`specs/Session-Events.md` § Wire compatibility of the SSZ union,
+/// rule 2), so the reason travels as its own variant that refines the
+/// absorbed hold with the same `upstream_request_id`. Producers emit it right
+/// after that event ([`SessionEvent::proxy_rate_limit_absorbed_pair`]); a peer
+/// that predates it drops it and still sees the hold, and a reader of a
+/// recording made before it counts the hold as a rate limit, the cause the
+/// event alone proves.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyRateLimitAbsorbedReasonEvent {
+    /// The `upstream_request_id` of the absorbed hold this refines. UTF-8
+    /// encoded.
+    #[serde(
+        rename = "upstreamRequestId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub upstream_request_id: Vec<u8>,
+    /// What the held answer was.
+    pub reason: ProxyHoldReason,
+    /// Unix timestamp: the refined event's.
     pub timestamp: u64,
 }
 
@@ -7255,10 +7342,84 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPreventedHaltsEvent {
-    /// Deduplicated prevented-halt episodes attributed to the session so far.
+    /// Deduplicated prevented-halt episodes attributed to the session so far:
+    /// the sum of the `leaves` counts.
     pub count: u64,
+    /// The non-zero leaves the episodes are counted in
+    /// (`specs/Prevented-Halts-Metric.md` § "Publication of the leaves"), in
+    /// the order of the leaf table (`ah_analytics::prevented_halts::leaf::LEAVES`,
+    /// the spec's § "Leaf counters and their names"), which is the order a
+    /// surface lists them in. Each key appears at most once.
+    ///
+    /// `PreventedHalts` shipped in no fleet pin before this field, so the
+    /// field is part of the variant's first shipped layout rather than a
+    /// refinement (`specs/Session-Events.md` § Wire compatibility of the SSZ
+    /// union, rule 2). In JSON it is optional on read: a publication written
+    /// without it decodes with no leaves, and a reader that predates it
+    /// ignores it and keeps the count.
+    #[serde(default)]
+    pub leaves: Vec<SessionPreventedHaltLeafCount>,
     /// Unix timestamp of the event whose fold produced this count.
     pub timestamp: u64,
+}
+
+/// One leaf of a [`SessionPreventedHaltsEvent`]: a leaf key and the episodes
+/// counted in it (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their
+/// names").
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPreventedHaltLeafCount {
+    /// The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`), as
+    /// the leaf table in `ah_analytics::prevented_halts::leaf` holds it.
+    /// UTF-8 encoded for SSZ; a JSON string.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "proxy.rate_limit"))]
+    pub leaf: Vec<u8>,
+    /// Episodes counted in the leaf; never zero in a publication.
+    pub count: u64,
+}
+
+impl SessionPreventedHaltLeafCount {
+    /// The leaf `leaf` with `count` episodes.
+    pub fn new(leaf: impl Into<String>, count: u64) -> Self {
+        Self {
+            leaf: leaf.into().into_bytes(),
+            count,
+        }
+    }
+
+    /// The leaf key as text.
+    pub fn leaf_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.leaf)
+    }
+}
+
+impl From<&SessionPreventedHaltLeafCount> for ah_domain_types::PreventedHaltLeafCount {
+    fn from(leaf: &SessionPreventedHaltLeafCount) -> Self {
+        Self {
+            leaf: leaf.leaf_str().into_owned(),
+            count: leaf.count,
+        }
+    }
+}
+
+impl From<&ah_domain_types::PreventedHaltLeafCount> for SessionPreventedHaltLeafCount {
+    fn from(leaf: &ah_domain_types::PreventedHaltLeafCount) -> Self {
+        Self::new(leaf.leaf.clone(), leaf.count)
+    }
 }
 
 /// The SSE event type of the frames that carry a session's timeline events,
@@ -8551,6 +8712,19 @@ pub enum SessionEvent {
     /// `CommandHandedToPerson` of the same command opened. Appended after
     /// `CommandHandedToPerson` so every earlier SSZ union index is unchanged.
     CommandReturned(SessionCommandReturnedEvent),
+    /// What the held answer of the preceding `ProxyRateLimitAbsorbed` with
+    /// the same `upstream_request_id` was: a rate limit or an overload
+    /// (Session-Analytics M7 D2). Appended after `CommandReturned` so every
+    /// earlier SSZ union index is unchanged; a reader that does not know it
+    /// drops it and keeps the hold.
+    ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent),
+    /// What wait the delivery behind the preceding `SessionResumed` with the
+    /// same `timestamp` ended: a question the session was blocked on, or the
+    /// agent's turn end (Session-Analytics M7 D2). Appended after
+    /// `ProxyRateLimitAbsorbedReason` so every earlier SSZ union index is
+    /// unchanged; a reader that does not know it drops it and keeps the
+    /// resume.
+    SessionResumedKind(SessionResumedKindEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -9078,6 +9252,8 @@ impl SessionEvent {
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::CommandHandedToPerson(event) => event.ts,
             SessionEvent::CommandReturned(event) => event.ts,
+            SessionEvent::ProxyRateLimitAbsorbedReason(event) => event.timestamp,
+            SessionEvent::SessionResumedKind(event) => event.timestamp,
         }
     }
 
@@ -9903,6 +10079,26 @@ impl SessionEvent {
         })
     }
 
+    /// Create the `SessionResumedKind` refinement: the delivery behind the
+    /// `SessionResumed` stamped `timestamp` ended a wait of `kind`. Emit it
+    /// right after that resume.
+    pub fn session_resumed_kind(kind: AwaitingInputKind, timestamp: u64) -> Self {
+        Self::SessionResumedKind(SessionResumedKindEvent { kind, timestamp })
+    }
+
+    /// The events a resume whose delivery ended a wait of `kind` records, in
+    /// order: `resumed` (a `SessionResumed` every peer understands), then the
+    /// kind that refines it, stamped with the resume's own timestamp
+    /// (`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule
+    /// 3). `resumed` is returned alone when it is not a `SessionResumed`.
+    pub fn session_resumed_pair(resumed: Self, kind: AwaitingInputKind) -> Vec<Self> {
+        let refinement = match &resumed {
+            Self::SessionResumed(event) => Some(Self::session_resumed_kind(kind, event.timestamp)),
+            _ => None,
+        };
+        std::iter::once(resumed).chain(refinement).collect()
+    }
+
     /// Create a participant roster-transition event from a [`Participant`] and a
     /// [`ParticipantTransition`] (Multi-Participant-Sessions M0).
     pub fn participant(
@@ -9989,11 +10185,55 @@ impl SessionEvent {
         })
     }
 
-    /// The publication of a session's prevented-halts count
-    /// ([`SessionPreventedHaltsEvent`]). Built only by the session's host, out
-    /// of `ah_analytics::SessionPreventedHalts`; never by a display layer.
-    pub fn prevented_halts(count: u64, timestamp: u64) -> Self {
-        Self::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })
+    /// Create the `ProxyRateLimitAbsorbedReason` refinement: the held answer
+    /// of the absorbed hold of `upstream_request_id` was `reason`. Emit it
+    /// right after that hold's `ProxyRateLimitAbsorbed`.
+    pub fn proxy_rate_limit_absorbed_reason(
+        upstream_request_id: impl Into<String>,
+        reason: ProxyHoldReason,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+            upstream_request_id: upstream_request_id.into().into_bytes(),
+            reason,
+            timestamp,
+        })
+    }
+
+    /// The events an absorbed hold whose held answer was `reason` records, in
+    /// order: the `ProxyRateLimitAbsorbed` every peer understands, then the
+    /// reason that refines it (`specs/Session-Events.md` § Wire compatibility
+    /// of the SSZ union, rule 3). Producers that know the reason emit both, in
+    /// this order.
+    pub fn proxy_rate_limit_absorbed_pair(
+        upstream_request_id: impl Into<String>,
+        attempts: u32,
+        cumulative_wait_ms: u64,
+        reason: ProxyHoldReason,
+        timestamp: u64,
+    ) -> Vec<Self> {
+        let upstream_request_id = upstream_request_id.into();
+        vec![
+            Self::proxy_rate_limit_absorbed(
+                upstream_request_id.clone(),
+                attempts,
+                cumulative_wait_ms,
+                timestamp,
+            ),
+            Self::proxy_rate_limit_absorbed_reason(upstream_request_id, reason, timestamp),
+        ]
+    }
+
+    /// The publication of a session's prevented-halts level
+    /// ([`SessionPreventedHaltsEvent`]): `leaves`, in the leaf table's order,
+    /// and their sum as the count. Built only by the session's host, out of
+    /// `ah_analytics::SessionPreventedHalts`; never by a display layer.
+    pub fn prevented_halts(leaves: Vec<SessionPreventedHaltLeafCount>, timestamp: u64) -> Self {
+        Self::PreventedHalts(SessionPreventedHaltsEvent {
+            count: leaves.iter().map(|leaf| leaf.count).sum(),
+            leaves,
+            timestamp,
+        })
     }
 
     /// Create a `DispatcherRestarted` objective event (the loop driver respawned
@@ -16965,6 +17205,65 @@ pub struct AnalyticsRollup {
     /// Aggregated snapshots + disk footprint across the scope.
     #[serde(default)]
     pub snapshot_footprint: SessionSnapshotFootprint,
+}
+
+/// Response for `GET /api/v1/analytics/prevented-halt-leaves`: the names of
+/// the prevented-halt leaves (`specs/Prevented-Halts-Metric.md` § "Leaf
+/// counters and their names"), for a surface that cannot link Rust.
+///
+/// The server builds it from the one table in code,
+/// `ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and the
+/// "Stuck commands" note), so the WebUI shows the same names as the TUI and
+/// spells none itself. The published level
+/// ([`SessionPreventedHaltsEvent`]) stays keys and counts; a surface joins
+/// its `leaves` to this table by key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafTable {
+    /// Every leaf, in the table's order: the order a surface lists the
+    /// non-zero leaves in.
+    pub leaves: Vec<PreventedHaltLeafName>,
+    /// The groups of very strongly related leaves (the leaves of one source),
+    /// in the spec's order. A leaf whose `group` names no entry here is never
+    /// headed (the `safety` source has a single leaf and no group).
+    pub groups: Vec<PreventedHaltLeafGroup>,
+}
+
+/// One leaf of a [`PreventedHaltLeafTable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafName {
+    /// The stable key, `<source>.<cause>`, as the publication carries it.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall.deadlock"))]
+    pub key: String,
+    /// The one user-facing name.
+    #[cfg_attr(feature = "utoipa", schema(example = "Command deadlocked"))]
+    pub name: String,
+    /// The `<source>` part of the key: the key of the leaf's group in
+    /// [`PreventedHaltLeafTable::groups`], when that source has one.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall"))]
+    pub group: String,
+}
+
+/// One group of a [`PreventedHaltLeafTable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafGroup {
+    /// The source part of the member leaves' keys.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall"))]
+    pub key: String,
+    /// The group's user-facing name: a surface heads the group's leaves with
+    /// it when two or more of them are non-zero.
+    #[cfg_attr(feature = "utoipa", schema(example = "Stuck commands"))]
+    pub name: String,
+    /// What Agent Harbor did, shown whenever one of the group's leaves is
+    /// non-zero (under the heading, or right under the one non-zero leaf);
+    /// absent for a group the spec gives no note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Request body for `POST /api/v1/sessions/{id}/moments`.

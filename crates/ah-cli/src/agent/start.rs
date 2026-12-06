@@ -4782,6 +4782,9 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // The same declaration for the capture's absorbed-hold reason frames
+    // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
+    "AH_NOTIFICATION_HOLD_REASON",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)

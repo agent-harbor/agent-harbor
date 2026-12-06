@@ -678,6 +678,8 @@ struct StatusPopupSources<'a> {
     usage: &'a crate::view_model::context_breakdown::SessionUsage,
     widgets: &'a mut crate::status_widgets::StatusWidgetHost,
     versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The published prevented-halt leaves the halts popup lists.
+    halts_leaves: &'a [ah_domain_types::PreventedHaltLeafCount],
     /// The inbox list's rows while it is open.
     inbox: Option<&'a [crate::live_keys::InboxListItem]>,
 }
@@ -704,7 +706,10 @@ fn draw_status_popup(
                 anchor,
                 sources.usage,
                 sources.widgets,
-                sources.versions,
+                crate::view::status_popup::PopupModels {
+                    versions: sources.versions,
+                    halts_leaves: sources.halts_leaves,
+                },
                 theme,
             );
         }
@@ -1191,7 +1196,25 @@ impl SwitchableSession {
             }
             PopupAction::ConfirmLink => self.answer_link_confirmation(true),
             PopupAction::CancelLink => self.answer_link_confirmation(false),
+            PopupAction::OpenAnalytics => {
+                self.close_status_popup();
+                self.native.activate_analytics_deeplink();
+            }
         }
+    }
+
+    /// Whether the halts popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Halts popup).
+    pub fn halts_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Halts)
+    }
+
+    /// Open the halts popup over either view (SVSB-AREQ19): a click on the
+    /// halts indicator. Its `Open analytics` row, and its `Enter`, close it
+    /// and emit the Session Analytics deep-link
+    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    pub fn open_halts_popup(&mut self) {
+        self.status_popup = Some(crate::view::halts_popup::halts_popup());
     }
 
     /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
@@ -2056,8 +2079,9 @@ impl SwitchableSession {
         // the Activity model adopted it above, and the native viewer — which
         // consumes no session events of its own, only PTY bytes and setters —
         // is told here. Neither counts anything (PHM-AREQ1).
-        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+        if let ah_core::SessionEvent::PreventedHalts { count, leaves, .. } = event {
             self.native.set_halts_prevented(*count as usize);
+            self.native.set_halts_leaves(leaves.clone());
         }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.
@@ -2265,6 +2289,14 @@ impl SwitchableSession {
         let account_switch_layout = &mut self.account_switch_layout;
         let usage = self.activity.session_usage();
         let versions = Some(&self.versions);
+        // The halts popup lists the published leaves the active view's
+        // halts indicator counts (both views hold the same publication,
+        // [`Self::feed_session_event`]); copied before the Native branch
+        // borrows that view mutably (at most one entry per leaf).
+        let halts_leaves = match active {
+            ActiveUi::Activity => self.activity.footer_indicators().halts_leaves,
+            ActiveUi::Native => self.native.halts_leaves.clone(),
+        };
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -2310,6 +2342,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2360,6 +2393,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2879,6 +2913,10 @@ impl SwitchableSession {
                         self.open_account_popup();
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenHaltsPopup {
+                        self.open_halts_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
@@ -2990,6 +3028,12 @@ impl SwitchableSession {
                         // (SVSB-AREQ7).
                         SessionViewerMouseAction::OpenAccountPopup => {
                             self.open_account_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The halts indicator opens the halts popup
+                        // (SVSB-AREQ19).
+                        SessionViewerMouseAction::OpenHaltsPopup => {
+                            self.open_halts_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // The leader-mode row's version item ends leader

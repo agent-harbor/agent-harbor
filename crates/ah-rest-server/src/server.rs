@@ -2572,6 +2572,13 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // Session-Analytics M7 — the prevented-halt leaf names for a
+            // surface that cannot link Rust (specs/Prevented-Halts-Metric.md
+            // § "Leaf counters and their names").
+            .route(
+                "/analytics/prevented-halt-leaves",
+                get(handlers::analytics::get_prevented_halt_leaves),
+            )
             // OpenTelemetry export health (OpenTelemetry-Observability-Export
             // M5): the host's exporter status and the canary self-test, both
             // host-administrator only. See handlers/telemetry_otel.rs.
