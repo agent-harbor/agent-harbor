@@ -248,6 +248,7 @@ fn image_task(workspace: &Path, starting_point: &str, connector: &str) -> Create
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

@@ -2862,6 +2862,20 @@ pub struct CreateTaskRequest {
     )]
     pub allowed_tools: Option<Vec<String>>,
 
+    /// What completes this task's sessions (`specs/Task-Completion-Criteria.md`):
+    /// files that must exist in the workspace and a validator command that
+    /// judges them. Evaluated each time the agent hands control back; a met
+    /// verdict publishes `completed`, a not-met one is sent to the agent as a
+    /// `completion.unmet` notification and the agent continues. `None`: the
+    /// sessions settle as they always did. Validated by
+    /// [`crate::CompletionCriteria::validate`].
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
+
     /// The priority of the sessions this task creates
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     ///
@@ -13408,6 +13422,16 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// What completes this session, as [`CreateTaskRequest::completion_criteria`]
+    /// (`specs/Task-Completion-Criteria.md`). An interactive session is
+    /// evaluated at each turn end and told through its notification channel
+    /// when the criteria are not met.
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
     /// The front-end that creates the session (`cli`, `webui`, `tui`,
     /// `manager`, an extension's front-end id), recorded as its origin
     /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the

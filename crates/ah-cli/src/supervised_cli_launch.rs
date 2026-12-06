@@ -97,7 +97,7 @@ fn rest_working_copy(mode: ah_fs_snapshots::WorkingCopyMode) -> Result<&'static 
 ///
 /// Every option is compared with its default, except those the request
 /// carries (`--model`, `--cwd`, `--working-copy`, `--no-sandbox`,
-/// `--supervised`) and `acp`, which the launcher sets itself for an empty
+/// `--supervised`, `--completion-criteria`) and `acp`, which the launcher sets itself for an empty
 /// start. Comparing every other field, rather than listing the ones to
 /// refuse, keeps an option added later from being dropped silently: a dropped
 /// `--allowed-tools`, `--read-only-workspace` or `--secret-shield` would
@@ -116,6 +116,7 @@ fn uncarried_option(
     let mut asked = common.clone();
     asked.model.clone_from(&defaults.model);
     asked.supervised = defaults.supervised;
+    asked.completion_criteria.clone_from(&defaults.completion_criteria);
     asked.cwd.clone_from(&defaults.cwd);
     asked.working_copy = defaults.working_copy;
     asked.sandbox_selection.no_sandbox = defaults.sandbox_selection.no_sandbox;
@@ -245,6 +246,14 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     task.sandbox = task_sandbox;
+    // The daemon's executor evaluates the criteria (TCC-AREQ1); read and
+    // validated here, so a malformed file starts nothing.
+    task.completion_criteria = launch
+        .common
+        .completion_criteria
+        .as_deref()
+        .map(crate::task::read_completion_criteria_file)
+        .transpose()?;
     let request = ah_core::supervised_launch_wire::SupervisedLaunchRequest { task };
     let control_command_id = ah_server::supervised_launch::new_control_command_id();
 

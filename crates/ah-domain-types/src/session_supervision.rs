@@ -348,17 +348,24 @@ impl CompletionProof {
     }
 }
 
-/// Authorized non-completion way to close an obligation.
+/// An authorized actor's decision that closes an obligation (SS-2 items 2
+/// and 3), independently of any completion proof the agent integration can
+/// produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalActionKind {
     Cancel,
     Abandon,
     Delete,
+    /// The session is complete: the task creator's decision, made in advance
+    /// by the completion criteria it declared and exercised when they are met
+    /// (`specs/Task-Completion-Criteria.md` TCC-AREQ6). The only kind whose
+    /// session is published `completed`.
+    Complete,
 }
 
 impl TerminalActionKind {
-    pub const ALL: [Self; 3] = [Self::Cancel, Self::Abandon, Self::Delete];
+    pub const ALL: [Self; 4] = [Self::Cancel, Self::Abandon, Self::Delete, Self::Complete];
 }
 
 /// Auditable terminal decision plus the fencing confirmation it relies on.
