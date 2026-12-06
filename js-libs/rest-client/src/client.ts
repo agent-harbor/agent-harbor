@@ -285,6 +285,7 @@ import type {
   ReclaimSessionFsSnapshotsResponse,
   AnalyticsQuery,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
   PlatformAnalyticsPayload,
   PromptFeedPayload,
   SessionPromptResponse,
@@ -5324,6 +5325,19 @@ export class ApiClient {
       params.set('id', query.id);
     }
     return this.request(`/analytics?${params.toString()}`);
+  }
+
+  /**
+   * Fetches the prevented-halt leaves' names, their groups and the groups'
+   * notes, as the server generates them from the one table in code
+   * (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+   * A session's published level carries leaf keys and counts only; this table
+   * names them.
+   *
+   * Backs `GET /api/v1/analytics/prevented-halt-leaves` (Session-Analytics M7).
+   */
+  async getPreventedHaltLeaves(): Promise<PreventedHaltLeafTable> {
+    return this.request('/analytics/prevented-halt-leaves');
   }
 
   /**

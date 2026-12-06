@@ -43,8 +43,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::state::AppState;
 use crate::voice_engine::EngineBrief;
 use crate::voice_rings::{
-    Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse, RingStartRefusal,
-    Surface,
+    CallOrigin, Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse,
+    RingStartRefusal, Surface,
 };
 
 /// How often the ring stream says it is alive between frames.
@@ -139,6 +139,55 @@ fn brief(value: Option<String>) -> Result<Option<String>, Refusal> {
             "`brief` is longer than {MAX_BRIEF} bytes"
         ))),
         other => Ok(other),
+    }
+}
+
+/// `origin` as a create body names it (API.md): `{ "conversation": "<id>" }`
+/// or `{ "session": "<id>" }`. Both fields are optional here so that every
+/// malformed origin (neither, both, an unknown field) reaches
+/// [`origin_checked`] and is refused there with the same `422`, rather than
+/// as a JSON rejection whose status depends on how serde classifies it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginBody {
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// The origin a call names (API.md `origin`), exactly one of its two fields,
+/// its id trimmed: an origin conversation must be one of the caller's, since
+/// its confirmed verdict is posted there. A session origin is taken as named.
+fn origin_checked(
+    state: &AppState,
+    tenant: &TenantContext,
+    origin: Option<OriginBody>,
+) -> Result<Option<CallOrigin>, Refusal> {
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    let origin = match (origin.conversation, origin.session) {
+        (Some(id), None) => CallOrigin::Conversation(id),
+        (None, Some(id)) => CallOrigin::Session(id),
+        _ => {
+            return Err(unprocessable(
+                "`origin` names exactly one of `conversation` or `session`",
+            ));
+        }
+    };
+    match origin {
+        CallOrigin::Conversation(id) => {
+            let id = required_line("origin.conversation", Some(id))?;
+            if !state.config.manager_conversations.exists(Some(&tenant_key(tenant)), &id) {
+                return Err(unprocessable(format!("no conversation `{id}`")));
+            }
+            Ok(Some(CallOrigin::Conversation(id)))
+        }
+        CallOrigin::Session(id) => Ok(Some(CallOrigin::Session(required_line(
+            "origin.session",
+            Some(id),
+        )?))),
     }
 }
 
@@ -240,6 +289,9 @@ pub struct CallRequestCreate {
     #[serde(default)]
     pub questions: Vec<String>,
     pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
 }
 
 /// `POST /api/v1/manager/call-requests`: a call request, which rings.
@@ -253,8 +305,13 @@ pub async fn create_call_request(
         Ok(talker) => talker,
         Err(refusal) => return refusal.into_response(),
     };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
+        Err(refusal) => return refusal.into_response(),
+    };
     let draft = (|| {
         Ok::<_, Refusal>(RingDraft {
+            origin,
             kind: RingKind::CallRequest,
             title: required_line("title", body.title)?,
             situation: required_line("situation", body.situation)?,
@@ -293,6 +350,9 @@ pub struct UrgentCallCreate {
     #[serde(default)]
     pub questions: Vec<String>,
     pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
 }
 
 /// `POST /api/v1/manager/urgent-calls`: an urgent call, which rings.
@@ -304,6 +364,10 @@ pub async fn create_urgent_call(
     let questions = body.questions.clone();
     let talker = match talker_brief(body.summary.clone(), body.identifiers.clone()) {
         Ok(talker) => talker,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
         Err(refusal) => return refusal.into_response(),
     };
     let draft = (|| {
@@ -319,6 +383,7 @@ pub async fn create_urgent_call(
             return Err(unprocessable("`urgency` must be `high` or `critical`"));
         }
         Ok::<_, Refusal>(RingDraft {
+            origin,
             kind: RingKind::UrgentCall,
             title: required_line("title", body.title)?,
             situation: required_line("situation", body.situation)?,

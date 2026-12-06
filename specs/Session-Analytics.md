@@ -289,7 +289,8 @@ feedback API.
   anti-halting resume-confirmed) — there is no separate event type; the metric is a projection
   with per-source dedup (see [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md)).
 - **Cadence.** Event-driven.
-- **Unit.** Count (optionally broken down by source `kind`).
+- **Unit.** Count, broken down by leaf (the `leaf=<key>` dimension; the keys and names are
+  [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md) § "Leaf counters and their names").
 - **Rollup.** Per session (the displayed indicator); summed to project and global.
 
 ### Snapshots & disk footprint per session

@@ -254,6 +254,16 @@ pub struct SessionFileInspectAhrArgs {
     /// Maximum number of events to print with --events.
     #[arg(long)]
     pub limit: Option<usize>,
+    /// List the prevented-halt episodes the recorded session counted (time,
+    /// leaf key and name, source event, dedup key), then the per-leaf totals
+    /// (`specs/Prevented-Halts-Metric.md` § "The developer tool"). It runs the
+    /// prevented-halts fold itself, so the totals equal what the session
+    /// published.
+    #[arg(
+        long = "prevented-halts",
+        conflicts_with_all = ["events", "raw_records", "limit"]
+    )]
+    pub prevented_halts: bool,
 }
 
 #[derive(
@@ -861,7 +871,18 @@ impl SessionFileConvertArgs {
 
 impl SessionFileInspectAhrArgs {
     async fn run(self, json: bool) -> Result<()> {
-        if self.raw_records {
+        if self.prevented_halts {
+            require_ahr_block_header(&self.path)?;
+            let events = read_ahr_events(&self.path)?;
+            let report = PreventedHaltsReport::from_episodes(
+                &ah_tui::replay::recording_prevented_halt_episodes(&events),
+            );
+            if json {
+                print_json(&report)
+            } else {
+                write_stdout(format_prevented_halts_report(&report))
+            }
+        } else if self.raw_records {
             let records = read_ahr_records(&self.path)?;
             let iter = records.iter().enumerate().take(self.limit.unwrap_or(usize::MAX));
             if json {
@@ -1871,6 +1892,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
@@ -1886,7 +1909,12 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // The derived prevented-halts level (PHM-AREQ1), not a timeline item.
-        | SessionEvent::PreventedHalts(_) => None,
+        | SessionEvent::PreventedHalts(_)
+        // A command handed to a person and its return (ICH1 D0) are a wait
+        // on a person, like the approval and login requests above; an
+        // observed-session import has no kind for them.
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_) => None,
     }
 }
 
@@ -3588,6 +3616,169 @@ fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
         out.push_str(&format!("  {item}\n"));
     }
     out
+}
+
+/// What `ah session-file inspect-ahr --prevented-halts --json` prints: the
+/// prevented-halt episodes a recording's session counted and the per-leaf
+/// totals (`specs/Prevented-Halts-Metric.md` § "The developer tool"; the
+/// schema is documented in `specs/CLI/session.md` § "ah session-file").
+///
+/// The output is deterministic: fields serialize in declaration order,
+/// `episodes` are in the order the fold first counted them (recorded order),
+/// and `leaves` in the order of the leaf table, exactly as the session's
+/// publication lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltsReport {
+    /// The recorded session's id (its last `session_metadata` event), or
+    /// `null` when the recording names none.
+    pub session_id: Option<String>,
+    /// The number of counted episodes: the published `count`.
+    pub count: u64,
+    /// Every counted episode, each in its final leaf.
+    pub episodes: Vec<PreventedHaltEpisodeRow>,
+    /// The published per-leaf totals, non-zero leaves only.
+    pub leaves: Vec<PreventedHaltLeafTotal>,
+}
+
+/// One counted episode in a [`PreventedHaltsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltEpisodeRow {
+    /// The `timestamp` of the source event the episode was counted from.
+    pub timestamp: u64,
+    /// The leaf key the episode ends in (after any later refinement).
+    pub leaf: String,
+    /// The leaf's user-facing name, from the leaf table.
+    pub name: String,
+    /// The Counted-Events row the episode was selected by
+    /// (`ah_analytics::prevented_halts::source`).
+    pub source: String,
+    /// The episode's dedup key after the session id, one string per
+    /// component.
+    pub dedup_key: Vec<String>,
+}
+
+/// One leaf's total in a [`PreventedHaltsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltLeafTotal {
+    /// The leaf key.
+    pub leaf: String,
+    /// The leaf's user-facing name, from the leaf table.
+    pub name: String,
+    /// The episodes counted in the leaf.
+    pub count: u64,
+}
+
+impl PreventedHaltsReport {
+    /// The report of `found`: its episodes as listed, and the totals and
+    /// count of its publication, which is the level the session's host
+    /// publishes for the same history.
+    fn from_episodes(found: &ah_analytics::PreventedHaltEpisodes) -> Self {
+        let (count, leaves) = match &found.publication {
+            SessionEvent::PreventedHalts(level) => (
+                level.count,
+                level
+                    .leaves
+                    .iter()
+                    .map(|entry| {
+                        let leaf = String::from_utf8_lossy(&entry.leaf).into_owned();
+                        PreventedHaltLeafTotal {
+                            name: prevented_halt_leaf_name(&leaf),
+                            leaf,
+                            count: entry.count,
+                        }
+                    })
+                    .collect(),
+            ),
+            // `episodes_of_history` always publishes the level; anything else
+            // would be a defect there, and reporting no totals keeps it
+            // visible next to the episode list rather than hiding it.
+            _ => (0, Vec::new()),
+        };
+        Self {
+            session_id: Some(found.session_id.clone()).filter(|id| !id.is_empty()),
+            count,
+            episodes: found
+                .episodes
+                .iter()
+                .map(|episode| PreventedHaltEpisodeRow {
+                    timestamp: episode.timestamp,
+                    leaf: episode.leaf.key.to_string(),
+                    name: episode.leaf.name.to_string(),
+                    source: episode.source.to_string(),
+                    dedup_key: episode.dedup_key_parts().into_iter().map(str::to_string).collect(),
+                })
+                .collect(),
+            leaves,
+        }
+    }
+}
+
+/// The user-facing name of the leaf `key`, from the one leaf table; the key
+/// itself for a key the table does not hold (which the fold never produces).
+fn prevented_halt_leaf_name(key: &str) -> String {
+    ah_analytics::prevented_halts::leaf::name_of(key).unwrap_or(key).to_string()
+}
+
+/// The text form of [`PreventedHaltsReport`]: the total, one line per
+/// episode, then the per-leaf totals written `<count> × <name> (<key>)`.
+fn format_prevented_halts_report(report: &PreventedHaltsReport) -> String {
+    let mut out = format!("Prevented halts: {}", report.count);
+    match &report.session_id {
+        Some(id) => out.push_str(&format!(" (session {id})\n")),
+        None => out.push_str(" (the recording names no session)\n"),
+    }
+    if report.episodes.is_empty() {
+        out.push_str("\nEpisodes: none\n");
+    } else {
+        out.push_str("\nEpisodes:\n");
+        for episode in &report.episodes {
+            out.push_str(&format!(
+                "  t={}  {}  {}  source={}  dedup={}\n",
+                episode.timestamp,
+                episode.leaf,
+                episode.name,
+                episode.source,
+                episode.dedup_key.join(","),
+            ));
+        }
+    }
+    if report.leaves.is_empty() {
+        out.push_str("\nTotals: none\n");
+    } else {
+        out.push_str("\nTotals:\n");
+        for total in &report.leaves {
+            out.push_str(&format!(
+                "  {} × {} ({})\n",
+                total.count, total.name, total.leaf
+            ));
+        }
+    }
+    out
+}
+
+/// Refuse a file too short to hold one AHR block header (a 0-byte file
+/// among them): it is not an AHR recording.
+///
+/// The AHR reader treats an end of file where a block header should start
+/// as the end of the recording, so on its own it reads such a file as an
+/// empty recording. That is right for the plain `inspect-ahr` summary, which
+/// reports what the file holds, but `--prevented-halts` would then report
+/// "0 prevented halts" for a file that holds no session at all
+/// (`specs/CLI/session.md` § "ah session-file"). A missing file is left to
+/// the reader, whose error already names it.
+fn require_ahr_block_header(path: &Path) -> Result<()> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let header = ah_recorder::format::BLOCK_HEADER_SIZE as u64;
+    if metadata.is_file() && metadata.len() < header {
+        bail!(
+            "{} is not an AHR recording: it is {} bytes long, shorter than one AHR block header ({header} bytes)",
+            path.display(),
+            metadata.len()
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {

@@ -26,9 +26,12 @@
 //!
 //! ## Feasibility gate (honest, never a silent drop)
 //!
-//! Before materializing, [`translate`] consults the version-aware capability
-//! facets ([`AgentSoftware::extra_translation_capability`]) for the target
-//! `(agent, version)`. A piece the agent cannot host — or one the translator
+//! Before materializing, [`translate`] consults the capability facets of the
+//! target agent ([`extension_piece_support`]): a skill's and an MCP server's
+//! come from the Agent Capability Model's configuration facet (keys `skills`
+//! and `mcp-servers`, `specs/Agent-Capability-Model.md` § Configuration
+//! Facet), the only source of that support (SAC-AREQ5); a plugin's from
+//! [`AgentSoftware::extra_translation_capability`]. A piece the agent cannot host — or one the translator
 //! has not *verified* it can host — is surfaced as an
 //! [`UnsupportedPiece`] naming the agent, version, and piece, per the
 //! Agent-Capability-Model honest-unknown discipline. It is never silently
@@ -141,6 +144,44 @@ pub enum ExtensionPieceKind {
     Mcp,
     /// A plugin / extension.
     Plugin,
+}
+
+/// Whether `agent` hosts an Extension's `piece`.
+///
+/// A skill's and an MCP server's support, and the native surface it lands on,
+/// are read from the configuration facet of the Agent Capability Model under
+/// `skills` and `mcp-servers` (the keys an `agent-config` skill and MCP server
+/// share with the Extension pieces). The Extensions translator is handed no
+/// installed agent version (its callers pass the version the agent's
+/// Extensions facet was verified on, [`AgentSoftware::extra_translation_capability`]),
+/// so the facet is read at that verified version. A plugin is not a Shared
+/// Agent Configuration concept (Agent Harbor owns plugins through
+/// Extensions), so its support stays in `extra_translation_capability`.
+pub fn extension_piece_support(
+    agent: AgentSoftware,
+    piece: ExtensionPieceKind,
+) -> ExtensionPieceSupport {
+    use ah_scenario_format::agent_question::config_facet::{ConfigSupport, config_facet};
+    use ah_scenario_format::agent_question::config_facet_records::{MCP_SERVERS, SKILLS};
+
+    let caps = agent.extra_translation_capability();
+    let key = match piece {
+        ExtensionPieceKind::Skill => SKILLS,
+        ExtensionPieceKind::Mcp => MCP_SERVERS,
+        ExtensionPieceKind::Plugin => return caps.plugins,
+    };
+    let facet = config_facet(agent, Some(caps.verified_version), key);
+    match facet.support {
+        ConfigSupport::Supported | ConfigSupport::Partial(_) => match facet.native_form {
+            Some(form) => ExtensionPieceSupport::Supported {
+                native_surface: form.at().unwrap_or("the agent's native form"),
+            },
+            // A delivering record with no form names no surface to write.
+            None => ExtensionPieceSupport::Unverified,
+        },
+        ConfigSupport::Unsupported(_) => ExtensionPieceSupport::Unsupported,
+        ConfigSupport::Unverified(_) => ExtensionPieceSupport::Unverified,
+    }
 }
 
 impl ExtensionPieceKind {
@@ -337,7 +378,9 @@ pub fn translate_with_options(
     version: &str,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<TranslationOutcome, TranslationError> {
-    let caps = agent.extra_translation_capability();
+    let skills_support = extension_piece_support(agent, ExtensionPieceKind::Skill);
+    let mcp_support = extension_piece_support(agent, ExtensionPieceKind::Mcp);
+    let plugins_support = extension_piece_support(agent, ExtensionPieceKind::Plugin);
     let mut outcome = TranslationOutcome {
         agent,
         version: version.to_string(),
@@ -378,7 +421,7 @@ pub fn translate_with_options(
         // --- Skills -------------------------------------------------------
         for skill in &manifest.skills {
             let skill_name = derive_skill_name(&skill.path, source.dir, &extra_name)?;
-            match caps.skills {
+            match skills_support {
                 ExtensionPieceSupport::Supported { .. } => {
                     let content = read_skill_payload(source.dir, &skill.path, &extra_name)?;
                     let content = interp(&content)?;
@@ -400,7 +443,7 @@ pub fn translate_with_options(
 
         // --- MCP servers --------------------------------------------------
         for server in &manifest.mcp_servers {
-            match caps.mcp {
+            match mcp_support {
                 ExtensionPieceSupport::Supported { .. } => {
                     let server = interpolate_mcp_server(server, &interp)?;
                     let config = to_mcp_server_config(&server);
@@ -423,7 +466,7 @@ pub fn translate_with_options(
 
         // --- Plugins ------------------------------------------------------
         for plugin in &manifest.plugins {
-            match caps.plugins {
+            match plugins_support {
                 ExtensionPieceSupport::Supported { .. } => {
                     outcome.plugins.push(plan_plugin(agent, plugin, &extra_name));
                 }
@@ -451,27 +494,30 @@ pub fn translate_with_options(
         // carries no concrete piece of that kind (e.g. `requires.mcp = true`
         // with the servers declared elsewhere): a bare demand the agent cannot
         // meet is still surfaced, never silently ignored.
-        if manifest.requires.skills && manifest.skills.is_empty() && !caps.skills.is_supported() {
+        if manifest.requires.skills && manifest.skills.is_empty() && !skills_support.is_supported()
+        {
             outcome.unsupported.push(unsupported(
                 agent,
                 version,
                 ExtensionPieceKind::Skill,
                 "",
                 &extra_name,
-                caps.skills,
+                skills_support,
             ));
         }
-        if manifest.requires.mcp && manifest.mcp_servers.is_empty() && !caps.mcp.is_supported() {
+        if manifest.requires.mcp && manifest.mcp_servers.is_empty() && !mcp_support.is_supported() {
             outcome.unsupported.push(unsupported(
                 agent,
                 version,
                 ExtensionPieceKind::Mcp,
                 "",
                 &extra_name,
-                caps.mcp,
+                mcp_support,
             ));
         }
-        if manifest.requires.plugins && manifest.plugins.is_empty() && !caps.plugins.is_supported()
+        if manifest.requires.plugins
+            && manifest.plugins.is_empty()
+            && !plugins_support.is_supported()
         {
             outcome.unsupported.push(unsupported(
                 agent,
@@ -479,7 +525,7 @@ pub fn translate_with_options(
                 ExtensionPieceKind::Plugin,
                 "",
                 &extra_name,
-                caps.plugins,
+                plugins_support,
             ));
         }
     }

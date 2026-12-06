@@ -16,6 +16,7 @@ import {
   changesRecordedNavIntent,
   formatHaltsPreventedLabel,
   formatChangesRecordedLabel,
+  readPreventedHaltsLeaves,
   readPreventedHaltsPublication,
 } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 
@@ -122,6 +123,62 @@ describe('test_webui_task_details_health_chips_store', () => {
       stream.push({ type: 'session_resumed', deliverer: 'manager', timestamp: 20 });
       stream.push({ type: 'prevented_halts', count: 2, timestamp: 20 });
       expect(label(stream)).toBe('2 halts prevented');
+    });
+  });
+
+  // The halts popup's rows come from the leaves a publication carries
+  // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19): only well-formed
+  // entries with a positive count may become rows.
+  describe('the published prevented-halt leaves', () => {
+    it('reads nothing from an event that is not a publication', () => {
+      expect(readPreventedHaltsLeaves({ type: 'thought', leaves: [] })).toBeUndefined();
+      expect(readPreventedHaltsLeaves({ type: 'prevented_halts' })).toBeUndefined();
+      expect(readPreventedHaltsLeaves(null)).toBeUndefined();
+    });
+
+    it('reads no leaves from a publication written before the leaves', () => {
+      expect(readPreventedHaltsLeaves({ type: 'prevented_halts', count: 2 })).toEqual([]);
+      expect(
+        readPreventedHaltsLeaves({ type: 'prevented_halts', count: 2, leaves: 'stall.network' }),
+      ).toEqual([]);
+    });
+
+    it('drops malformed entries and keeps the rest in order', () => {
+      expect(
+        readPreventedHaltsLeaves({
+          type: 'prevented_halts',
+          count: 3,
+          leaves: [
+            null,
+            'stall.network',
+            { leaf: 'stall.deadlock', count: 2 },
+            { leaf: 7, count: 1 },
+            { leaf: 'proxy.rate_limit', count: '1' },
+            { leaf: 'proxy.overload' },
+            { count: 1 },
+            { leaf: 'manager.answer', count: Number.NaN },
+            { leaf: 'manager.continue', count: Number.POSITIVE_INFINITY },
+            { leaf: 'safety.prompt', count: 1 },
+          ],
+        }),
+      ).toEqual([
+        { leaf: 'stall.deadlock', count: 2 },
+        { leaf: 'safety.prompt', count: 1 },
+      ]);
+    });
+
+    it('drops zero and negative counts', () => {
+      expect(
+        readPreventedHaltsLeaves({
+          type: 'prevented_halts',
+          count: 1,
+          leaves: [
+            { leaf: 'stall.network', count: 0 },
+            { leaf: 'stall.deadlock', count: -1 },
+            { leaf: 'proxy.rotation', count: 1 },
+          ],
+        }),
+      ).toEqual([{ leaf: 'proxy.rotation', count: 1 }]);
     });
   });
 

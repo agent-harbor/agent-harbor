@@ -400,9 +400,13 @@ Precedence order for **ordinary preferences** (highest to lowest):
 13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
-    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
-    Never a file; every configured layer overrides it and may pin over it, and
-    `ah config <key> --explain` reports it as the `built-in` layer.
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions))
+    and the model tiers that ship in ah-lib
+    (`agent-config.model-tiers`, from `ah-lib://agent-config/model-tiers.toml`,
+    which may set nothing else; [Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+    Both are read through the ah-lib overlay chain the trusted layers select.
+    Never a configuration file; every configured layer overrides it and may pin
+    over it, and `ah config <key> --explain` reports it as the `built-in` layer.
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -4871,10 +4875,11 @@ toggle; with any of them the proxy shields in `strict` mode even when `mode` is
 `off`, and a launch whose LLM traffic would not pass through the proxy is refused.
 Every launch path derives the patterns from the session's own Extension selection
 and hands them to the session's proxy: the local launch and a task the REST server
-launches itself do so; as of 2026-11-30 a task an image starting point hands off,
-a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
-Extension set refuse such connectors instead, until their hand-off delivers the
-selection
+launches itself do so, including (since 2026-12-04) one an image starting point hands
+to a remote REST access point, which delivers the selection; a task an image starting
+point may run in a delegated cloud VM, a launch on a remote executor
+(`--sandbox-type devcontainer` or `vm`) and a role's Extension set refuse such
+connectors instead, until their hand-off delivers the selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the

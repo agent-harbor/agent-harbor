@@ -546,14 +546,17 @@ credential is transmitted — approval alone authorizes the daemon run.
   - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` — resolves a
     pending approval; the body carries a `SudoDecision`
     (`{"action":"allow"}` / `{"action":"deny"}` /
-    `{"action":"allow-persist","scope":"session|user"}` / `deny-persist`) plus an
+    `{"action":"allow-persist","scope":"session|user|project|organization"}` / `deny-persist`) plus an
     OPTIONAL transient `credential` for the fallback backend. The credential is
     moved out-of-band straight into the broker outcome and is never persisted,
     logged, or audited. With a privileged root daemon, no credential is sent —
     approval alone authorizes the daemon run.
     Both endpoints are tenant-scoped (the caller must own the session). When no
-    broker is armed for the session, the list endpoint returns an empty list and
-    the decision endpoint returns `404`.
+    broker is armed for the session, the list endpoint returns an empty list.
+    The decision endpoint returns `404` for a request that is not parked
+    (unknown, already decided, or its session's execution ended), `503` when
+    the session's recorder cannot be reached, and `200` once the decision is
+    handed on toward the broker.
 - All new fields are optional and default to "sudo disabled", preserving
   current behavior (no `[sudo]` config ⇒ no env/PATH/prompt change and no
   approval endpoints active for the session).
@@ -657,10 +660,11 @@ requests take the same path
   parked (decided elsewhere, expired) answers `404`.
 - **A request lives as long as its launcher.** When the launcher's execution
   ends (the session stops, is interrupted or ends) or a later execution
-  starts (`queued`, `provisioning`, `resuming`), its broker and every request
-  it parked are gone, and every server takes their items out without a
-  decision. A `session_resumed` event within the execution (an answered
-  question, an approved budget pause) leaves them.
+  starts (`queued`, `provisioning`), its broker and every request it parked
+  are gone, and every server takes their items out without a decision. A
+  pause and its resume (`paused`, `resuming`) keep the execution, and so does
+  a `session_resumed` event within it (an answered question): they leave
+  them.
 - **Inside one process.** The TUI decider decides in the launcher's process. A
   broker that runs in the server's own process (an in-process launch, tests)
   is reached through the server's `SudoApprovalBridge` directly.
