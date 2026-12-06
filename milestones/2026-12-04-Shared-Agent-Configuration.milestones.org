@@ -541,43 +541,43 @@ capture or the agent's recorded session, never only on the written file).
   summary: The mapping is defined in =crates/ah-agents/src/agent_config/tools.rs= (names and parser stay with the validator) and gives native names or an explicit unsupported (unnamed, absent), permission keys, MCP spellings, the reverse mapping and read-only switches; the examples use the measured names. "Never wider" is a section: the request is tools less disallowed-tools less read-only's three; per form kind (allow and deny lists, allow list, permission allow list, read-only switch, none) what is narrowed and what is refused; Cursor's =readonly= removes edit, write, shell and MCP, so a read-only subagent becomes =readonly= (partial) and a read+search one is unsupported; unrecorded fields are dropped as partial losses; tiers resolve through =model-tiers= and are reported. The Native forms table is rewritten from the 2026-12-05 measurements with a Facet column: supported Claude Code 2.1.322, Gemini 0.68.0, OpenCode 1.19.5, Cursor CLI 2026.11.10 (from source); partial Codex 0.167.1 (=multi_agent_v2=; was "tools → partial unless absent", now a restricted subagent is unsupported); unsupported Grok 1.0.77 (was a supported-looking =--agents= row), Amp, Goose, ZCode, MiniMax; unverified Qwen, Copilot, Antigravity, Muse.
   why: Cursor's =readonly= keeps the web, todo, skill and subagent tools (installed source), Codex's "partial" row contradicted never-wider, Grok does not offer =--agents= definitions to the model, and the forms (OpenCode =permission= allow list, Claude's single =--agents= argument) were settled by measurement.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Subagents.md
   sections: Never wider (the optional fields; =model=); Native forms
   summary: (2026-12-06 fix pass) The optional fields follow the facet: supported written, partial written with its loss, any other dropped with a =partial= loss, and none written in a spelling the agent ignores or refuses (Gemini's schema refuses unknown keys and its =mcp_servers= takes inline definitions; Claude's =mcpServers= names have no effect; a server's tools reach a subagent through =tools=). Tiers: the shipped defaults are the lowest layer of =model-tiers=, commands share the resolver, and a shipped default is reported only when used. Native forms: Claude Code =maxTurns= and =skills= supported, =mcpServers= dropped from its form (unsupported); Gemini =max_turns= supported, no skills field, =mcp-servers= unsupported, =mcpServers= dropped from its form; OpenCode gains =steps= (partial, soft limit) and has no skills or MCP field; Codex's three fields unverified (no subagent tool in the launch); Cursor has none of them (its parser also reads a =tools= field, not measured); the closing note says a command's =subagent= runs in its subagent in Claude Code and OpenCode.
   why: the 2026-12-06 measurements of =max-turns=, =skills= and =mcp-servers=, and the end-to-end model tiers and command subagents below.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Session-Settings.md
   sections: Model and reasoning effort (new paragraph "Model tiers")
   summary: One resolver for commands and subagents; an unmapped tier is a =partial= loss; the defaults ship in =ah-lib://agent-config/model-tiers.toml= (only =agent-config.model-tiers= allowed), merged as the built-in defaults layer so every configured value overrides them; the shipped values (Claude Code =haiku/sonnet/opus=, Gemini CLI =gemini-3.1-flash-lite/gemini-3.5-flash/gemini-2.5-pro=) and the agents left out and why; the report lists a shipped value only when used.
   why: the spec said "Defaults ship in ah-lib" without saying where, how they layer, or what they are; SAC-M4 ships them.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Configuration.md
   sections: Configuration Layers and Precedence (layer 14, Built-in defaults)
   summary: The built-in defaults layer holds the built-in Extensions' default enablement and the model tiers from =ah-lib://agent-config/model-tiers.toml= (which may set nothing else), both read through the ah-lib overlay chain the trusted layers select.
   why: the layer said "today the default enablement of each built-in Extension"; it now carries the shipped model tiers, the one existing mechanism for built-in defaults.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation; Key Integration Tests
   summary: Lists the SAC-M4 modules (=tools.rs=, =subagents.rs=, =model_tiers.rs=, the shipped =model-tiers.toml= and its check and loader, =DeliveryPlanner::pass_arguments=, the facet's =subagents= records and form and the commands' =subagent= feature) and the SAC-M4 tests; the remaining translator work is SAC-M3, SAC-M5..M7.
   why: SAC-M4 is implemented.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet
   summary: =native_form= for subagents is the definition kind and its tool-restriction kind; the per-agent tool names are the launcher's mapping, not the facet's. =features= lists a command's =subagent= and a subagent's =tools=, =model=, =effort=, =max-turns=, =skills=, =mcp-servers=. Records lists the =subagents= records (supported, partial, unsupported, unverified), each with =max-turns=, =skills= and =mcp-servers=, and the commands records' =subagent= feature (Claude Code and OpenCode supported, Gemini CLI unsupported). On the rebase onto SAC-M10 (2026-12-06, reviewer): Records says the =subagents= records are SAC-M4's and replace the ones SAC-M10 seeded from Subagents.md's table, and SAC-M10's "every other key" bullet no longer names Subagents.md.
   why: SAC-AREQ5 puts support and form in the facet; Subagents.md puts the tool mapping in =ah-agents=. Two record sets for one key would make the lookup ambiguous, and the measured ones supersede the table-seeded ones.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Commands.md
   sections: Template language (Model and subagent); Native forms (Claude Code and OpenCode rows; the facet paragraph)
   summary: A =model= naming a tier resolves through the resolver subagents use, an unmapped tier being a =partial= loss. =subagent= is carried where the facet records it: Claude Code =context: fork= + =agent: <subagent>= (both needed), OpenCode =agent: <subagent>= + =subtask: true=, measured 2026-12-06; elsewhere a =partial= loss with the facet's reason (Gemini's command file has only =prompt= and =description=). The two rows list the new frontmatter keys; the facet records the =subagent= field.
   why: the old text said the =subagent= loss lasts until SAC-M4 and that command tiers were not resolved; both are now delivered.
   commits: feat(ah-agents): SAC-M4 subagents and the neutral tool vocabulary
-  approval: pending
+  approval: _Approved 2026-12-06 by ZK (SAC-M4 spec changes)._
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
