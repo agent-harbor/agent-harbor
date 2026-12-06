@@ -26,6 +26,18 @@
 //! and the prompt attach to; it closes for one of
 //! [`EpisodeCloseReason`]'s stop conditions.
 //!
+//! The schedule is the tracker's too, as pure rules over timestamps the
+//! caller passes in, so the recorder's driver owns the clock and the tests
+//! own the rules ([`interval_for`], [`ResumePhase`]). An open episode waits
+//! for its next wake ([`OverloadResumeTracker::next_wake`]); a due wake asks
+//! for a provider probe ([`OverloadResumeTracker::wake_at`]); the probe's
+//! answer types the prompt, waits again or, at the `max_attempts`-th wake,
+//! closes the episode ([`OverloadResumeTracker::probe_result_at`],
+//! [`OverloadResumeTracker::prompt_sent_at`]); the resumed turn's answer
+//! closes the episode and its end without one re-arms the schedule, or
+//! closes the episode when no attempt is left
+//! ([`OverloadResumeTracker::observe_at`]).
+//!
 //! [`OverloadResumeConfig`] is `[anti_halting.overload_resume]` as the
 //! recorder uses it (`specs/Halt-Discovery.md` § "Resuming after an overload
 //! the proxy could not absorb" → Configuration). The launcher reads and
@@ -37,9 +49,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_rest_api_contract::{
-    AwaitingInputKind, OVERLOAD_HOLD_PHASE_ENDED, OVERLOAD_HOLD_PHASE_HANDED_OFF,
+    AwaitingInputKind, OVERLOAD_HOLD_OUTCOME_ANSWERED, OVERLOAD_HOLD_PHASE_ENDED,
+    OVERLOAD_HOLD_PHASE_FAILED, OVERLOAD_HOLD_PHASE_HANDED_OFF,
     OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF, OVERLOAD_RESUME_STATE_CLOSED,
-    OVERLOAD_RESUME_STATE_OPENED, SessionEvent,
+    OVERLOAD_RESUME_STATE_OPENED, OVERLOAD_RESUME_STATE_WAKE, SessionEvent,
 };
 
 /// `[anti_halting.overload_resume] max_attempts`'s default: the spec's "very
@@ -110,7 +123,9 @@ pub enum EpisodeCloseReason {
     HumanInput,
     /// The session ended.
     SessionEnded,
-    /// `max_attempts` wakes passed without a resume.
+    /// The episode took `max_attempts` wakes and the last did not resume
+    /// the session: its probe did not find the provider answering, or the
+    /// turn its prompt resumed ended without an answer.
     AttemptsExhausted,
 }
 
@@ -135,6 +150,127 @@ pub enum EpisodeState {
     Closed(EpisodeCloseReason),
 }
 
+/// The wait before scheduled wake `attempt` (from 1) of an episode:
+/// `first_interval`, doubling after each attempt, capped at `max_interval`
+/// (`specs/Halt-Discovery.md` § "Resuming after an overload the proxy could
+/// not absorb" → Schedule). Saturating: an attempt far past the cap, or an
+/// interval too long to double, is `max_interval`. Attempt `0` is treated as
+/// the first.
+#[must_use]
+pub fn interval_for(config: &OverloadResumeConfig, attempt: u32) -> Duration {
+    let cap = config.max_interval;
+    let mut interval = config.first_interval.min(cap);
+    // Doubling 64 times takes any non-zero `first_interval` past every
+    // representable cap, so the loop is bounded however large `attempt` is.
+    for _ in 0..attempt.saturating_sub(1).min(64) {
+        if interval >= cap {
+            break;
+        }
+        interval = interval.checked_mul(2).unwrap_or(cap).min(cap);
+    }
+    interval
+}
+
+/// `now_ms + interval`, in ms since the Unix epoch, saturating.
+fn after(now_ms: u64, interval: Duration) -> u64 {
+    now_ms.saturating_add(u64::try_from(interval.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Where an open episode's resume schedule is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePhase {
+    /// Waiting for scheduled wake `attempt` (from 1), due at `wake_at_ms`
+    /// (ms since the Unix epoch).
+    Waiting {
+        /// The wake this wait leads to.
+        attempt: u32,
+        /// When it is due.
+        wake_at_ms: u64,
+    },
+    /// Wake `attempt` asked the proxy to probe the provider and waits for
+    /// the answer to probe `probe_id`.
+    Probing {
+        /// The wake that sent the probe.
+        attempt: u32,
+        /// The probe, so a late answer to an earlier one is not taken for
+        /// this one.
+        probe_id: u64,
+    },
+    /// Wake `attempt`'s probe found the provider answering, and the prompt
+    /// is typed: due (`sent_at_ms` `None`) or typed at `sent_at_ms`. The
+    /// episode waits for the resumed turn: its answer closes the episode
+    /// ([`EpisodeCloseReason::LlmTrafficSucceeded`]), its end without one
+    /// re-arms the schedule.
+    Prompted {
+        /// The wake whose probe recovered.
+        attempt: u32,
+        /// When the prompt was typed.
+        sent_at_ms: Option<u64>,
+    },
+}
+
+/// What the provider probe of a wake found
+/// (`specs/Halt-Discovery.md` → "Probe before prompting").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The provider answered: the session can be resumed.
+    Recovered,
+    /// The provider is still overloaded.
+    Overloaded,
+    /// The probe failed for another reason (an authentication error, a
+    /// transport failure): nothing says the provider recovered.
+    Failed,
+    /// No answer came from the proxy in time (an older proxy that does not
+    /// know the probe, or one that is gone).
+    Unanswered,
+    /// The proxy has no such held sequence (it ended, or the proxy
+    /// restarted), so it has nothing to probe with.
+    NoSequence,
+}
+
+impl ProbeOutcome {
+    /// The spelling the AHR event uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recovered => "recovered",
+            Self::Overloaded => "overloaded",
+            Self::Failed => "failed",
+            Self::Unanswered => "unanswered",
+            Self::NoSequence => "no_sequence",
+        }
+    }
+}
+
+/// What a due wake asks for ([`OverloadResumeTracker::wake_at`]): ask the
+/// proxy to probe the provider, as wake `attempt`, naming `probe_id`; then
+/// report the answer with [`OverloadResumeTracker::probe_result_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeProbe {
+    /// The wake, from 1.
+    pub attempt: u32,
+    /// The probe's id, unique in the recording.
+    pub probe_id: u64,
+    /// The held sequence the probe is for.
+    pub sequence_id: String,
+}
+
+/// What to do after a probe's answer
+/// ([`OverloadResumeTracker::probe_result_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeDecision {
+    /// Type the prompt into the session now, then report it with
+    /// [`OverloadResumeTracker::prompt_sent_at`].
+    TypePrompt,
+    /// Send nothing; wait for the next wake ([`OverloadResumeTracker::next_wake`]).
+    WaitAgain,
+    /// Send nothing: this was the episode's `max_attempts`-th wake, and its
+    /// probe did not find the provider answering, so the episode closed
+    /// ([`EpisodeCloseReason::AttemptsExhausted`]). Write the event after
+    /// the wake's. Boxed: a session event is far larger than the other
+    /// decisions.
+    Exhausted(Box<SessionEvent>),
+}
+
 /// One overload-resume episode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverloadResumeEpisode {
@@ -152,6 +288,11 @@ pub struct OverloadResumeEpisode {
     pub opened_at_ms: u64,
     /// Open or closed.
     pub state: EpisodeState,
+    /// Scheduled wakes taken so far: each is one attempt, `max_attempts`
+    /// bounds them.
+    pub attempts: u32,
+    /// Where the resume schedule is; meaningful while the episode is open.
+    pub phase: ResumePhase,
 }
 
 /// The last hand-off of a held sequence, waiting for the turn to end.
@@ -177,6 +318,8 @@ pub struct OverloadResumeTracker {
     episode: Option<OverloadResumeEpisode>,
     /// Episodes opened so far, for their ids.
     opened: u32,
+    /// Probes sent so far in this recording, for their ids.
+    probes: u64,
 }
 
 impl OverloadResumeTracker {
@@ -195,14 +338,28 @@ impl OverloadResumeTracker {
     }
 
     /// Observe one event the recorder wrote, at `now_ms`, and return the
-    /// event to write after it, if it opened an episode.
+    /// event to write after it, if it opened or closed an episode.
     ///
     /// - A `ProxyOverloadHold` hand-off arms the trigger.
-    /// - The sequence's end (an answer reached the agent) disarms it.
+    /// - A `failed` notice (another error answered the held turn) disarms
+    ///   it: a turn that error ended was not stopped by the overload. It
+    ///   leaves an open episode open, since it says nothing about whether
+    ///   the provider recovered (the manager's design, anti-halting-mgr,
+    ///   2026-12-05); the next wake's probe decides, and the proxy keeps the
+    ///   sequence open, so the resumed turn's answer still ends it.
+    /// - The sequence's end (an answer reached the agent) disarms it too. An
+    ///   `answered` end of the open episode's sequence is the agent's LLM
+    ///   traffic succeeding again: it closes the episode
+    ///   ([`EpisodeCloseReason::LlmTrafficSucceeded`]), also when it arrives
+    ///   just after the episode opened, before any wake.
     /// - A `TurnEnded` wait with the trigger armed opens an episode, unless
     ///   one is already open: that stop is the open episode's. Either way the
     ///   trigger is spent, so one stop opens at most one episode however
-    ///   many sources report the turn's end.
+    ///   many sources report the turn's end. A `TurnEnded` after the
+    ///   episode's prompt was typed is the resumed turn ending without an
+    ///   answer: the schedule re-arms at the next attempt's interval, or,
+    ///   when the episode has taken its `max_attempts` wakes, the episode
+    ///   closes ([`EpisodeCloseReason::AttemptsExhausted`]).
     ///
     /// Under `max_attempts = 0` nothing arms and nothing opens: the feature
     /// is off ([`OverloadResumeConfig::enabled`]).
@@ -218,18 +375,54 @@ impl OverloadResumeTracker {
                         handoffs: hold.handoffs,
                         held_ms: hold.held_ms,
                     });
+                    None
+                } else if hold.phase == OVERLOAD_HOLD_PHASE_FAILED.as_bytes() {
+                    self.pending = None;
+                    None
                 } else if hold.phase == OVERLOAD_HOLD_PHASE_ENDED.as_bytes() {
                     self.pending = None;
+                    let ends_the_episode = hold.outcome
+                        == OVERLOAD_HOLD_OUTCOME_ANSWERED.as_bytes()
+                        && self.open_episode().is_some_and(|episode| {
+                            episode.sequence_id.as_bytes() == hold.sequence_id
+                        });
+                    if ends_the_episode {
+                        self.close_at(EpisodeCloseReason::LlmTrafficSucceeded, now_ms)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                None
             }
             SessionEvent::SessionAwaitingInputKind(wait)
                 if wait.kind == AwaitingInputKind::TurnEnded =>
             {
-                let pending = self.pending.take()?;
-                if self.open_episode().is_some() {
+                let pending = self.pending.take();
+                let max_attempts = self.config.max_attempts;
+                // The field, not `open_episode_mut`, so `self.config` stays
+                // readable.
+                if let Some(episode) =
+                    self.episode.as_mut().filter(|episode| episode.state == EpisodeState::Open)
+                {
+                    if let ResumePhase::Prompted {
+                        sent_at_ms: Some(_),
+                        ..
+                    } = episode.phase
+                    {
+                        if episode.attempts >= max_attempts {
+                            // The resumed turn was the last attempt's.
+                            return self.close_at(EpisodeCloseReason::AttemptsExhausted, now_ms);
+                        }
+                        let attempt = episode.attempts.saturating_add(1);
+                        episode.phase = ResumePhase::Waiting {
+                            attempt,
+                            wake_at_ms: after(now_ms, interval_for(&self.config, attempt)),
+                        };
+                    }
                     return None;
                 }
+                let pending = pending?;
                 self.opened = self.opened.saturating_add(1);
                 let episode = OverloadResumeEpisode {
                     id: format!("{}#{}", pending.sequence_id, self.opened),
@@ -238,6 +431,11 @@ impl OverloadResumeTracker {
                     held_ms: pending.held_ms,
                     opened_at_ms: now_ms,
                     state: EpisodeState::Open,
+                    attempts: 0,
+                    phase: ResumePhase::Waiting {
+                        attempt: 1,
+                        wake_at_ms: after(now_ms, interval_for(&self.config, 1)),
+                    },
                 };
                 let opened = episode_event(
                     &episode,
@@ -257,18 +455,160 @@ impl OverloadResumeTracker {
         self.episode.as_ref().filter(|episode| episode.state == EpisodeState::Open)
     }
 
-    /// Close the open episode for `reason` at `now_ms`, returning the event
-    /// to write; `None` when no episode is open.
-    pub fn close_at(&mut self, reason: EpisodeCloseReason, now_ms: u64) -> Option<SessionEvent> {
+    fn open_episode_mut(&mut self) -> Option<&mut OverloadResumeEpisode> {
+        self.episode.as_mut().filter(|episode| episode.state == EpisodeState::Open)
+    }
+
+    /// When the open episode's next wake is due (ms since the Unix epoch):
+    /// `None` when no episode is open or it is not waiting (a probe or the
+    /// resumed turn is in flight).
+    pub fn next_wake(&self) -> Option<u64> {
+        match self.open_episode()?.phase {
+            ResumePhase::Waiting { wake_at_ms, .. } => Some(wake_at_ms),
+            ResumePhase::Probing { .. } | ResumePhase::Prompted { .. } => None,
+        }
+    }
+
+    /// The scheduled wake that is due at `now_ms`.
+    ///
+    /// Every wake is one attempt: it asks for a provider probe
+    /// ([`WakeProbe`]). An episode never waits for a wake past
+    /// `max_attempts`: the last attempt's outcome closes it
+    /// ([`Self::probe_result_at`], [`Self::observe_at`]). `None` when no
+    /// episode is open, it is not waiting, or the wake is not due yet.
+    pub fn wake_at(&mut self, now_ms: u64) -> Option<WakeProbe> {
+        // The field, not `open_episode_mut`, so `self.probes` stays writable.
         let episode =
             self.episode.as_mut().filter(|episode| episode.state == EpisodeState::Open)?;
+        let ResumePhase::Waiting {
+            attempt,
+            wake_at_ms,
+        } = episode.phase
+        else {
+            return None;
+        };
+        if now_ms < wake_at_ms {
+            return None;
+        }
+        episode.attempts = episode.attempts.saturating_add(1);
+        self.probes = self.probes.saturating_add(1);
+        episode.phase = ResumePhase::Probing {
+            attempt,
+            probe_id: self.probes,
+        };
+        Some(WakeProbe {
+            attempt,
+            probe_id: self.probes,
+            sequence_id: episode.sequence_id.clone(),
+        })
+    }
+
+    /// The answer to probe `probe_id`, at `now_ms`: the wake's AHR event
+    /// and what to do.
+    ///
+    /// Only a [`ProbeOutcome::Recovered`] probe types the prompt. Any other
+    /// outcome, including a probe that failed or went unanswered, sends no
+    /// prompt and waits for the next wake, doubling the interval (fail
+    /// closed: a prompt into a provider that still fails re-sends the
+    /// conversation for nothing; the manager's design,
+    /// anti-halting-mgr, 2026-12-05). At the episode's `max_attempts`-th
+    /// wake there is no next one: such an outcome closes the episode at once
+    /// ([`ProbeDecision::Exhausted`]), after exactly `max_attempts` wakes.
+    /// `None` when the answer is not for the probe in flight: a late one, or
+    /// one for an episode that closed meanwhile.
+    pub fn probe_result_at(
+        &mut self,
+        probe_id: u64,
+        outcome: ProbeOutcome,
+        now_ms: u64,
+    ) -> Option<(SessionEvent, ProbeDecision)> {
+        let config = self.config.clone();
+        let episode = self.open_episode_mut()?;
+        let ResumePhase::Probing {
+            attempt,
+            probe_id: in_flight,
+        } = episode.phase
+        else {
+            return None;
+        };
+        if in_flight != probe_id {
+            return None;
+        }
+        let recovered = outcome == ProbeOutcome::Recovered;
+        let exhausted = !recovered && episode.attempts >= config.max_attempts;
+        if recovered {
+            episode.phase = ResumePhase::Prompted {
+                attempt,
+                sent_at_ms: None,
+            };
+        } else if !exhausted {
+            let next = attempt.saturating_add(1);
+            episode.phase = ResumePhase::Waiting {
+                attempt: next,
+                wake_at_ms: after(now_ms, interval_for(&config, next)),
+            };
+        }
+        let mut event = episode_event(episode, OVERLOAD_RESUME_STATE_WAKE, "", now_ms);
+        if let SessionEvent::OverloadResume(wake) = &mut event {
+            wake.attempt = attempt;
+            wake.probe = outcome.as_str().as_bytes().to_vec();
+            wake.prompted = recovered;
+        }
+        let decision = if recovered {
+            ProbeDecision::TypePrompt
+        } else if exhausted {
+            // The wake's event first, then the close; `close_at` finds the
+            // episode open, so it always writes one.
+            match self.close_at(EpisodeCloseReason::AttemptsExhausted, now_ms) {
+                Some(closed) => ProbeDecision::Exhausted(Box::new(closed)),
+                None => ProbeDecision::WaitAgain,
+            }
+        } else {
+            ProbeDecision::WaitAgain
+        };
+        Some((event, decision))
+    }
+
+    /// The prompt a [`ProbeDecision::TypePrompt`] asked for was typed at
+    /// `now_ms`. From now on the resumed turn's end re-arms the schedule.
+    /// `false` when no episode waits for a prompt (it closed meanwhile).
+    pub fn prompt_sent_at(&mut self, now_ms: u64) -> bool {
+        let Some(episode) = self.open_episode_mut() else {
+            return false;
+        };
+        match &mut episode.phase {
+            ResumePhase::Prompted { sent_at_ms, .. } if sent_at_ms.is_none() => {
+                *sent_at_ms = Some(now_ms);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A human typed into the session at `now_ms`: close the open episode
+    /// ([`EpisodeCloseReason::HumanInput`]) in whatever phase it is, so a
+    /// probe in flight types nothing when it answers. `None` when no
+    /// episode is open.
+    pub fn close_for_human_input(&mut self, now_ms: u64) -> Option<SessionEvent> {
+        self.close_at(EpisodeCloseReason::HumanInput, now_ms)
+    }
+
+    /// Close the open episode for `reason` at `now_ms`, returning the event
+    /// to write; `None` when no episode is open, so closing twice writes
+    /// one event.
+    pub fn close_at(&mut self, reason: EpisodeCloseReason, now_ms: u64) -> Option<SessionEvent> {
+        let episode = self.open_episode_mut()?;
         episode.state = EpisodeState::Closed(reason);
-        Some(episode_event(
+        let mut event = episode_event(
             episode,
             OVERLOAD_RESUME_STATE_CLOSED,
             reason.as_str(),
             now_ms,
-        ))
+        );
+        if let SessionEvent::OverloadResume(closed) = &mut event {
+            closed.attempts = episode.attempts;
+        }
+        Some(event)
     }
 }
 
@@ -326,7 +666,9 @@ mod tests {
     //! No mocks.
 
     use super::*;
-    use ah_rest_api_contract::{SessionOverloadResumeEvent, SessionProxyOverloadHoldEvent};
+    use ah_rest_api_contract::{
+        OVERLOAD_HOLD_PHASE_FAILED, SessionOverloadResumeEvent, SessionProxyOverloadHoldEvent,
+    };
 
     fn hold(sequence: &str, phase: &str, handoffs: u32, held_ms: u64) -> SessionEvent {
         SessionEvent::ProxyOverloadHold(SessionProxyOverloadHoldEvent {
@@ -526,5 +868,379 @@ mod tests {
             tracker.observe_at(&turn_ended(), 3).is_some(),
             "the trigger stayed armed"
         );
+    }
+
+    /// The schedule's configuration for the tests below: 0.5 s doubling to
+    /// a 2 s cap, `max_attempts` wakes.
+    fn scaled(max_attempts: u32) -> OverloadResumeConfig {
+        OverloadResumeConfig {
+            max_attempts,
+            first_interval: Duration::from_millis(500),
+            max_interval: Duration::from_secs(2),
+            ..OverloadResumeConfig::default()
+        }
+    }
+
+    /// A tracker under `config` with an episode for sequence `seq` opened
+    /// at `at_ms`.
+    fn opened_at(config: OverloadResumeConfig, at_ms: u64) -> OverloadResumeTracker {
+        let mut tracker = OverloadResumeTracker::new(config);
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), at_ms);
+        opened(tracker.observe_at(&turn_ended(), at_ms));
+        tracker
+    }
+
+    fn ended(sequence: &str, outcome: &str) -> SessionEvent {
+        let mut event = hold(sequence, OVERLOAD_HOLD_PHASE_ENDED, 1, 60);
+        if let SessionEvent::ProxyOverloadHold(hold) = &mut event {
+            hold.outcome = outcome.as_bytes().to_vec();
+        }
+        event
+    }
+
+    fn resume_event(event: Option<SessionEvent>) -> SessionOverloadResumeEvent {
+        match event {
+            Some(SessionEvent::OverloadResume(event)) => event,
+            other => panic!("expected an OverloadResume event, got {other:?}"),
+        }
+    }
+
+    /// Take the due wake as a probe; its attempt and id.
+    fn probe(tracker: &mut OverloadResumeTracker, now_ms: u64) -> (u32, u64) {
+        match tracker.wake_at(now_ms) {
+            Some(WakeProbe {
+                attempt,
+                probe_id,
+                sequence_id,
+            }) => {
+                assert_eq!(sequence_id, "seq", "the probe names the episode's sequence");
+                (attempt, probe_id)
+            }
+            other => panic!("expected a probe at {now_ms}, got {other:?}"),
+        }
+    }
+
+    /// The wait doubles from `first_interval` after each attempt and stays
+    /// at `max_interval` (`specs/Halt-Discovery.md` → Schedule): 0.5, 1, 2,
+    /// 2, 2, 2 s for a 0.5 s start and a 2 s cap, saturating far past it.
+    /// The tracker schedules each wake that long after the previous probe's
+    /// answer.
+    #[test]
+    fn the_schedule_doubles_from_first_interval_to_max_interval() {
+        let config = scaled(1000);
+        let intervals: Vec<u128> =
+            (1..=6).map(|attempt| interval_for(&config, attempt).as_millis()).collect();
+        assert_eq!(intervals, vec![500, 1000, 2000, 2000, 2000, 2000]);
+        assert_eq!(interval_for(&config, u32::MAX), Duration::from_secs(2));
+        assert_eq!(
+            interval_for(&config, 0),
+            Duration::from_millis(500),
+            "as the first"
+        );
+        let unbounded = OverloadResumeConfig {
+            first_interval: Duration::from_secs(1),
+            max_interval: Duration::MAX,
+            ..config.clone()
+        };
+        assert_eq!(interval_for(&unbounded, 4), Duration::from_secs(8));
+        assert!(
+            interval_for(&unbounded, u32::MAX) > Duration::from_secs(1 << 60),
+            "saturates instead of overflowing"
+        );
+        let defaults = OverloadResumeConfig::default();
+        assert_eq!(
+            (1..=5)
+                .map(|attempt| interval_for(&defaults, attempt).as_secs())
+                .collect::<Vec<_>>(),
+            vec![120, 240, 480, 900, 900],
+            "2 min doubling to the 15 min cap"
+        );
+
+        let mut tracker = opened_at(config, 10_000);
+        let mut now = 10_000;
+        let mut gaps = Vec::new();
+        for expected_attempt in 1..=6 {
+            let due = tracker.next_wake().expect("waiting for a wake");
+            assert_eq!(tracker.wake_at(due - 1), None, "not before it is due");
+            gaps.push(due - now);
+            let (attempt, probe_id) = probe(&mut tracker, due);
+            assert_eq!(attempt, expected_attempt);
+            assert_eq!(tracker.next_wake(), None, "no wake while probing");
+            now = due + 7;
+            let (_, decision) = tracker
+                .probe_result_at(probe_id, ProbeOutcome::Overloaded, now)
+                .expect("the probe in flight");
+            assert_eq!(decision, ProbeDecision::WaitAgain);
+        }
+        assert_eq!(gaps, vec![500, 1000, 2000, 2000, 2000, 2000]);
+    }
+
+    /// `max_attempts` bounds the wakes: exactly that many probe, and the
+    /// episode closes as `attempts_exhausted`, naming the attempts, as soon
+    /// as the last one's probe does not find the provider answering — not
+    /// one interval later at a further wake. A probe that failed, went
+    /// unanswered or found no sequence counts as an attempt like an
+    /// overloaded one.
+    #[test]
+    fn exactly_max_attempts_wakes_then_the_episode_closes() {
+        let mut tracker = opened_at(scaled(3), 0);
+        let outcomes = [
+            ProbeOutcome::Overloaded,
+            ProbeOutcome::Unanswered,
+            ProbeOutcome::NoSequence,
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let due = tracker.next_wake().expect("waiting for a wake");
+            let (attempt, probe_id) = probe(&mut tracker, due);
+            assert_eq!(attempt, u32::try_from(index).unwrap() + 1);
+            let (wake, decision) = tracker
+                .probe_result_at(probe_id, outcome, due + 3)
+                .expect("the probe in flight");
+            let wake = resume_event(Some(wake));
+            assert_eq!(wake.state, OVERLOAD_RESUME_STATE_WAKE.as_bytes());
+            assert_eq!((wake.attempt, wake.prompted), (attempt, false));
+            if attempt < 3 {
+                assert_eq!(decision, ProbeDecision::WaitAgain, "{outcome:?}");
+                continue;
+            }
+            let ProbeDecision::Exhausted(closed) = decision else {
+                panic!("the last attempt's {outcome:?} probe closes the episode, got {decision:?}");
+            };
+            let closed = resume_event(Some(*closed));
+            assert_eq!(closed.state, OVERLOAD_RESUME_STATE_CLOSED.as_bytes());
+            assert_eq!(closed.reason, b"attempts_exhausted");
+            assert_eq!(closed.attempts, 3);
+            assert_eq!(closed.timestamp, due + 3, "at the last probe's answer");
+        }
+        assert!(tracker.open_episode().is_none());
+        assert_eq!(tracker.next_wake(), None, "no fourth wake");
+        assert_eq!(tracker.wake_at(u64::MAX), None, "nothing after the close");
+    }
+
+    /// Under `max_attempts = 1` the one wake's probe decides: any outcome
+    /// but `recovered` closes the episode at once (a `failed` probe too).
+    /// A `recovered` one types the prompt; the resumed turn's answer then
+    /// closes it as `llm_traffic_succeeded`, and its end without one closes
+    /// it as `attempts_exhausted` at that turn end, since no attempt is
+    /// left to schedule.
+    #[test]
+    fn the_last_attempt_closes_on_any_outcome_but_recovered() {
+        for outcome in [
+            ProbeOutcome::Overloaded,
+            ProbeOutcome::Failed,
+            ProbeOutcome::Unanswered,
+            ProbeOutcome::NoSequence,
+        ] {
+            let mut tracker = opened_at(scaled(1), 0);
+            let (_, probe_id) = probe(&mut tracker, 500);
+            let (_, decision) = tracker.probe_result_at(probe_id, outcome, 501).unwrap();
+            assert!(
+                matches!(decision, ProbeDecision::Exhausted(_)),
+                "{outcome:?}: {decision:?}"
+            );
+            assert!(tracker.open_episode().is_none(), "{outcome:?}");
+        }
+
+        let mut tracker = opened_at(scaled(1), 0);
+        let (_, probe_id) = probe(&mut tracker, 500);
+        let (_, decision) =
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 501).unwrap();
+        assert_eq!(decision, ProbeDecision::TypePrompt);
+        assert!(tracker.prompt_sent_at(600));
+        let closed = resume_event(tracker.observe_at(&turn_ended(), 2_000));
+        assert_eq!(
+            (closed.reason.as_slice(), closed.attempts, closed.timestamp),
+            (&b"attempts_exhausted"[..], 1, 2_000),
+            "the resumed turn ended without an answer and no attempt is left"
+        );
+        assert_eq!(tracker.next_wake(), None);
+
+        let mut tracker = opened_at(scaled(1), 0);
+        let (_, probe_id) = probe(&mut tracker, 500);
+        tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 501);
+        assert!(tracker.prompt_sent_at(600));
+        let closed = resume_event(tracker.observe_at(&ended("seq", "answered"), 900));
+        assert_eq!(closed.reason, b"llm_traffic_succeeded");
+    }
+
+    /// A `failed` notice (another error answered the held turn) disarms the
+    /// trigger, so the turn that then ends opens nothing: the overload did
+    /// not stop it. It leaves an open episode open (the manager's design,
+    /// anti-halting-mgr, 2026-12-05), and since the proxy keeps the
+    /// sequence open, the resumed turn's answer still ends that sequence
+    /// and closes the episode.
+    #[test]
+    fn a_failed_notice_disarms_the_trigger_and_leaves_the_episode_open() {
+        let mut tracker = OverloadResumeTracker::new(scaled(1000));
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1);
+        assert_eq!(
+            tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_FAILED, 1, 60), 2),
+            None
+        );
+        assert_eq!(
+            tracker.observe_at(&turn_ended(), 3),
+            None,
+            "a turn a failure ended is not resumed as an overload's"
+        );
+        assert!(tracker.open_episode().is_none());
+
+        let mut tracker = opened_at(scaled(1000), 0);
+        assert_eq!(
+            tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_FAILED, 1, 60), 10),
+            None
+        );
+        assert!(
+            tracker.open_episode().is_some(),
+            "the failure leaves it open"
+        );
+        let (_, probe_id) = probe(&mut tracker, 500);
+        tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 501);
+        assert!(tracker.prompt_sent_at(600));
+        let closed = resume_event(tracker.observe_at(&ended("seq", "answered"), 900));
+        assert_eq!(closed.reason, b"llm_traffic_succeeded");
+    }
+
+    /// Only a `recovered` probe types the prompt. A probe that found the
+    /// provider overloaded, failed, went unanswered or found no sequence
+    /// counts as the wake's attempt and sends nothing (fail closed). Each
+    /// wake writes one `wake` event naming its attempt, the probe's outcome
+    /// and whether it prompted.
+    #[test]
+    fn only_a_recovered_probe_types_the_prompt() {
+        let mut tracker = opened_at(scaled(1000), 0);
+        let outcomes = [
+            ProbeOutcome::Overloaded,
+            ProbeOutcome::Failed,
+            ProbeOutcome::Unanswered,
+            ProbeOutcome::NoSequence,
+            ProbeOutcome::Recovered,
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let due = tracker.next_wake().expect("waiting for a wake");
+            let (attempt, probe_id) = probe(&mut tracker, due);
+            let (event, decision) = tracker
+                .probe_result_at(probe_id, outcome, due + 1)
+                .expect("the probe in flight");
+            let wake = resume_event(Some(event));
+            assert_eq!(wake.state, OVERLOAD_RESUME_STATE_WAKE.as_bytes());
+            assert_eq!(wake.episode_id, b"seq#1");
+            assert_eq!(wake.attempt, u32::try_from(index).unwrap() + 1);
+            assert_eq!(wake.attempt, attempt);
+            assert_eq!(wake.probe, outcome.as_str().as_bytes());
+            let recovered = outcome == ProbeOutcome::Recovered;
+            assert_eq!(wake.prompted, recovered, "{outcome:?}");
+            assert_eq!(
+                decision,
+                if recovered {
+                    ProbeDecision::TypePrompt
+                } else {
+                    ProbeDecision::WaitAgain
+                },
+                "{outcome:?}"
+            );
+            assert_eq!(
+                tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, due + 2),
+                None,
+                "a probe is answered once"
+            );
+        }
+        assert_eq!(tracker.open_episode().map(|e| e.attempts), Some(5));
+        assert_eq!(tracker.next_wake(), None, "waiting for the resumed turn");
+    }
+
+    /// The resumed turn ending without an answer re-arms the schedule at the
+    /// next attempt's interval; a turn end before the prompt was typed does
+    /// not.
+    #[test]
+    fn a_turn_end_after_the_prompt_rearms_the_schedule() {
+        let mut tracker = opened_at(scaled(1000), 0);
+        let (_, probe_id) = probe(&mut tracker, 500);
+        let (_, decision) =
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 510).unwrap();
+        assert_eq!(decision, ProbeDecision::TypePrompt);
+        assert_eq!(tracker.observe_at(&turn_ended(), 520), None);
+        assert_eq!(tracker.next_wake(), None, "the prompt is not typed yet");
+        assert!(tracker.prompt_sent_at(1_010));
+        assert!(!tracker.prompt_sent_at(1_011), "typed once");
+        assert_eq!(tracker.next_wake(), None, "the resumed turn runs");
+        assert_eq!(tracker.observe_at(&turn_ended(), 3_000), None);
+        assert_eq!(
+            tracker.next_wake(),
+            Some(4_000),
+            "attempt 2 waits 1 s from the turn's end"
+        );
+        let (attempt, _) = probe(&mut tracker, 4_000);
+        assert_eq!(attempt, 2);
+    }
+
+    /// An `answered` end of the episode's sequence is its LLM traffic
+    /// succeeding: it closes the episode, also when it arrives just after
+    /// the episode opened (the race between the proxy's notice and the
+    /// turn's end). Another sequence's end does not, and nor does a
+    /// `failed` notice, which leaves the episode open for the next probe
+    /// (the manager's design, anti-halting-mgr, 2026-12-05).
+    #[test]
+    fn an_answer_ending_the_sequence_closes_the_episode() {
+        let mut tracker = opened_at(scaled(1000), 100);
+        let closed = resume_event(tracker.observe_at(&ended("seq", "answered"), 101));
+        assert_eq!(closed.state, OVERLOAD_RESUME_STATE_CLOSED.as_bytes());
+        assert_eq!(closed.reason, b"llm_traffic_succeeded");
+        assert_eq!(
+            (closed.episode_id.as_slice(), closed.attempts),
+            (&b"seq#1"[..], 0)
+        );
+        assert!(tracker.open_episode().is_none());
+
+        let mut tracker = opened_at(scaled(1000), 0);
+        assert_eq!(tracker.observe_at(&ended("other", "answered"), 1), None);
+        assert_eq!(
+            tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_FAILED, 1, 60), 2),
+            None
+        );
+        assert!(tracker.open_episode().is_some(), "still open");
+        let (_, probe_id) = probe(&mut tracker, 500);
+        tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 501);
+        assert!(tracker.prompt_sent_at(1_000));
+        let closed = resume_event(tracker.observe_at(&ended("seq", "answered"), 2_000));
+        assert_eq!(
+            (closed.reason.as_slice(), closed.attempts),
+            (&b"llm_traffic_succeeded"[..], 1),
+            "the resumed turn's answer closes it"
+        );
+    }
+
+    /// Closing is idempotent: a closed episode writes no second close for
+    /// any reason, and later events neither close nor wake it.
+    #[test]
+    fn closing_is_idempotent() {
+        let mut tracker = opened_at(scaled(1000), 0);
+        let closed = resume_event(tracker.close_at(EpisodeCloseReason::SessionEnded, 5));
+        assert_eq!(closed.reason, b"session_ended");
+        assert_eq!(tracker.close_at(EpisodeCloseReason::SessionEnded, 6), None);
+        assert_eq!(tracker.close_for_human_input(7), None);
+        assert_eq!(tracker.observe_at(&ended("seq", "answered"), 8), None);
+        assert_eq!(tracker.wake_at(u64::MAX), None);
+        assert_eq!(tracker.next_wake(), None);
+    }
+
+    /// A human who types while a probe is in flight closes the episode as
+    /// `human_input`; the probe's answer then types nothing.
+    #[test]
+    fn a_human_closes_the_episode_while_probing() {
+        let mut tracker = opened_at(scaled(1000), 0);
+        let (_, probe_id) = probe(&mut tracker, 500);
+        let closed = resume_event(tracker.close_for_human_input(600));
+        assert_eq!(closed.state, OVERLOAD_RESUME_STATE_CLOSED.as_bytes());
+        assert_eq!(
+            (closed.reason.as_slice(), closed.attempts),
+            (&b"human_input"[..], 1)
+        );
+        assert_eq!(
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 700),
+            None,
+            "no prompt after the human"
+        );
+        assert!(!tracker.prompt_sent_at(800));
+        assert_eq!(tracker.next_wake(), None);
     }
 }

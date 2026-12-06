@@ -3314,14 +3314,12 @@ fn session_event_from_overload_hold(
         overload_hold_phases::HANDED_OFF => {
             (ah_rest_api_contract::OVERLOAD_HOLD_PHASE_HANDED_OFF, "")
         }
+        overload_hold_phases::FAILED => (ah_rest_api_contract::OVERLOAD_HOLD_PHASE_FAILED, ""),
         overload_hold_phases::ENDED => (
             ah_rest_api_contract::OVERLOAD_HOLD_PHASE_ENDED,
             match data.outcome {
                 overload_hold_outcomes::ANSWERED => {
                     ah_rest_api_contract::OVERLOAD_HOLD_OUTCOME_ANSWERED
-                }
-                overload_hold_outcomes::FAILED => {
-                    ah_rest_api_contract::OVERLOAD_HOLD_OUTCOME_FAILED
                 }
                 _ => "unknown",
             },
@@ -22595,6 +22593,71 @@ mod deep_research_event_tests {
                 "{missing:?}"
             );
         }
+    }
+}
+
+/// The recorder's mapping of the proxy's held-sequence notices to the AHR
+/// `ProxyOverloadHold` event (HD-AREQ6): each phase keeps its spelling, an
+/// `ended` notice carries its `answered` outcome, and a `failed` notice (an
+/// error that answered a request of a sequence that goes on) has no
+/// outcome. A phase or an outcome a newer proxy adds is written as
+/// `unknown`.
+#[cfg(test)]
+mod overload_hold_mapping_tests {
+    use super::*;
+    use ah_core::expected_events_client::{
+        OverloadHoldData, overload_hold_outcomes, overload_hold_phases,
+    };
+
+    fn mapped(phase: u8, outcome: u8) -> (String, String) {
+        let data = OverloadHoldData {
+            sequence_id: b"seq".to_vec(),
+            phase,
+            outcome,
+            transport: 0,
+            handoffs: 1,
+            sequence_started_at_ns: 1_000_000_000,
+            sent_at_ns: 3_000_000_000,
+            ..OverloadHoldData::default()
+        };
+        match session_event_from_overload_hold(&data) {
+            SessionEvent::ProxyOverloadHold(event) => {
+                assert_eq!(event.sequence_id, b"seq");
+                assert_eq!(event.held_ms, 2_000);
+                (
+                    String::from_utf8(event.phase).expect("UTF-8"),
+                    String::from_utf8(event.outcome).expect("UTF-8"),
+                )
+            }
+            other => panic!("expected a ProxyOverloadHold event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_notice_phase_maps_to_its_ahr_phase() {
+        let pair = |phase: &str, outcome: &str| (phase.to_string(), outcome.to_string());
+        assert_eq!(
+            mapped(overload_hold_phases::HANDED_OFF, 0),
+            pair("handed_off", "")
+        );
+        assert_eq!(mapped(overload_hold_phases::FAILED, 0), pair("failed", ""));
+        assert_eq!(
+            mapped(
+                overload_hold_phases::ENDED,
+                overload_hold_outcomes::ANSWERED
+            ),
+            pair("ended", "answered")
+        );
+        assert_eq!(
+            mapped(overload_hold_phases::ENDED, 7),
+            pair("ended", "unknown"),
+            "an outcome a newer proxy adds"
+        );
+        assert_eq!(
+            mapped(9, 0),
+            pair("unknown", ""),
+            "a phase a newer proxy adds"
+        );
     }
 }
 

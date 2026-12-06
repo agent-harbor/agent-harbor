@@ -785,6 +785,10 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 handoffs: 1031,
                 held_ms: 1032,
                 timestamp: 1033,
+                attempt: 1034,
+                probe: b"probe".to_vec(),
+                prompted: true,
+                attempts: 1035,
             }),
         ),
     ]

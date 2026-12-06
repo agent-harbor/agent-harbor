@@ -2091,6 +2091,14 @@ pub struct ErrorData {
     /// arrives before any output). Other formats ignore it.
     #[serde(default)]
     pub in_stream: bool,
+    /// Keep answering with this error for this many milliseconds after the
+    /// step first matched a request, instead of advancing past it at once:
+    /// every request in that window gets the error, and the first request
+    /// after it gets the following step. Models a provider that stays
+    /// overloaded until a set time, however often the client (or a proxy in
+    /// front of it) retries. Omitted or `0`: the error answers one request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_for_ms: Option<u64>,
 }
 
 /// Object-based user input entry with relative time offset.

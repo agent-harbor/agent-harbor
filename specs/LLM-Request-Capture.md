@@ -2473,7 +2473,17 @@ compaction delivers each record once, live.
   `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
   sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
   (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
-  any other value `subagent`); then a compaction body (the agents' summarization
+  any other value `subagent`), then the `thread_source` of Codex's
+  `x-codex-turn-metadata` (a JSON object Codex sends on every Responses
+  request and WebSocket handshake; `ThreadSource` in its
+  `codex-rs/protocol/src/protocol.rs`): `subagent` is `subagent`, `user` and
+  `automation` (a thread Codex's own analytics count as a user's) decide
+  nothing, and any other value is `auxiliary` (`guardian_review`,
+  `memory_consolidation`, the TUI's title call — `system` on 0.154.0,
+  `thread_title` on 0.167.1, which sends no `x-openai-subagent` — its recap
+  `system`, `tui_side_chat`, `ambient_suggestions`, `thread_sample`, or a
+  source a later Codex adds, which it marks as not the user's conversation);
+  then a compaction body (the agents' summarization
   prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
   which it sends on every sub-agent request, as `subagent`; then the
   **side-call catalogue** (below); otherwise `main`. A tool-less request is

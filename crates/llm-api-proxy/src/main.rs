@@ -10086,11 +10086,18 @@ fn openai_responses_method_router(
     .get(
         move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
             let request_headers = extract_session_headers_for_proxy(&headers);
+            let role_headers = responses_websocket_role_headers(&headers);
             let event_tx = event_tx.clone();
             let proxy = proxy.clone();
             async move {
                 ws.on_upgrade(move |socket| {
-                    handle_openai_responses_websocket(proxy, socket, request_headers, event_tx)
+                    handle_openai_responses_websocket(
+                        proxy,
+                        socket,
+                        request_headers,
+                        role_headers,
+                        event_tx,
+                    )
                 })
             }
         },
@@ -10285,6 +10292,27 @@ fn rewriting_overload_delivery(
     }
 }
 
+/// The handshake headers of a Responses WebSocket that say whose turns the
+/// socket carries (HD-AREQ6): the agent's own word on the role, which holds
+/// for every turn of the socket, for the held overload sequence
+/// (`llm_api_proxy::overload_sequence::takes_part`).
+///
+/// They are kept apart from the headers the handler acts on
+/// ([`extract_session_headers_for_proxy`]), which go upstream with each turn.
+fn responses_websocket_role_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            ah_llm_cost::live_usage::ROLE_HEADERS
+                .iter()
+                .any(|kept| name.as_str().eq_ignore_ascii_case(kept))
+        })
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect()
+}
+
 /// Handle WebSocket connections on `/v1/responses`.
 ///
 /// Newer versions of the Codex agent (v0.118+) use WebSocket instead of HTTP POST
@@ -10294,6 +10322,7 @@ async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
+    role_headers: Vec<(String, String)>,
     event_tx: EventSender,
 ) {
     use axum::extract::ws::Message;
@@ -10302,12 +10331,6 @@ async fn handle_openai_responses_websocket(
     // when the session keeps its LLM traffic in its AHR file, and watched for
     // silence when the session watches for it.
     let monitors = proxy.read().await.exchange_monitors().clone();
-    // HD-AREQ6: whose turns this socket carries (the upgrade's role
-    // headers hold for every turn), for the held overload sequence.
-    let role_headers: Vec<(String, String)> = upgrade_headers
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
     let mut socket = CapturingWebSocket {
         socket,
         monitors: (!monitors.is_empty()).then_some(monitors).zip(event_tx.clone()),
@@ -13011,10 +13034,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -13102,10 +13132,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -15008,6 +15045,57 @@ timeline:
         assert!(
             relay(Some(&spec)).is_err(),
             "--manager-feed conflicts with --remote-proxy"
+        );
+    }
+
+    /// HD-AREQ6: the request-rewriting proxy's Responses WebSocket keeps,
+    /// for the held overload sequence, the handshake headers that say whose
+    /// turns the socket carries: Codex's `x-openai-subagent` and its
+    /// `x-codex-turn-metadata` (whose `thread_source` is the only mark of
+    /// its TUI's title thread), and no credential. A title thread's socket
+    /// then does not take part in the main conversation's sequence.
+    #[test]
+    fn responses_websocket_keeps_the_role_headers_of_its_handshake() {
+        use axum::http::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex-tui/0.167.1 (NixOS 26.5.0; x86_64)"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-turn-metadata"),
+            HeaderValue::from_static(r#"{"request_kind":"turn","thread_source":"thread_title"}"#),
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer sk-not-kept"),
+        );
+        let kept = responses_websocket_role_headers(&headers);
+        assert!(
+            kept.iter().all(|(name, _)| name != "authorization"),
+            "no credential: {kept:?}"
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&kept),
+            "the title thread's socket is not the main conversation's: {kept:?}"
+        );
+        headers.remove("x-codex-turn-metadata");
+        headers.insert(
+            HeaderName::from_static("x-openai-subagent"),
+            HeaderValue::from_static("review"),
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "a review sub-agent's socket"
+        );
+        headers.remove("x-openai-subagent");
+        assert!(
+            llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "an unmarked socket is the main conversation's"
         );
     }
 

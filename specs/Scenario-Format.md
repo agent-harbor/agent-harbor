@@ -442,6 +442,15 @@ longer supported.
     the failure arrives before any output. Other clients get the HTTP error.
     Over the Responses WebSocket an HTTP-status error is sent as the wrapped
     `{"type": "error", "status": …, "error": {…}}` event.
+  - `repeatForMs`: Optional milliseconds (default: none). Without it the error
+    answers one request and the next request gets the following step. With
+    it the step keeps answering every request with the same error until
+    `repeatForMs` after the step first matched one, and the first request
+    after that gets the following step: a provider that stays overloaded
+    until a set time, however often the client, or a proxy retrying in front
+    of it, asks. The requests answered inside the window do not count toward
+    the mock's runaway-session bound (three requests per timeline event plus
+    ten). `0` is the same as omitting it.
 - `usage`: What this turn COST, as a **directive** to the mocked provider rather
   than an assertion about what the agent reports. The `LlmMockServer` emits
   exactly these numbers in the `usage` block of the response it serves, in

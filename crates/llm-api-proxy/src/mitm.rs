@@ -573,29 +573,26 @@ impl UsageHeaders {
     /// record reads.
     pub fn keep(request: &[(String, String)], response: &[(String, String)]) -> Self {
         use ah_llm_cost::live_usage::{
-            ANTHROPIC_BETA_HEADER, CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER,
-            CLAUDE_REQUEST_CLASS_HEADER, CODEX_SUBAGENT_HEADER,
+            ANTHROPIC_BETA_HEADER, CLAUDE_CODE_APP_HEADER, ROLE_HEADERS,
         };
         let request = request
             .iter()
             .filter(|(name, _)| {
-                [
-                    CLAUDE_REQUEST_CLASS_HEADER,
-                    CLAUDE_AGENT_ID_HEADER,
-                    CODEX_SUBAGENT_HEADER,
-                    // Which agent sent it: the side-call catalogue matches a
-                    // request's side calls by its agent and version
-                    // (`classify_request_role`, LRC-AREQ1).
-                    "user-agent",
-                    CLAUDE_CODE_APP_HEADER,
-                    // A request's ask for the 1M window
-                    // (`ah_llm_cost::occupancy::effective_context_window`) and
-                    // the beta set the context breakdown reports (M4). Not a
-                    // credential.
-                    ANTHROPIC_BETA_HEADER,
-                ]
-                .iter()
-                .any(|kept| name.eq_ignore_ascii_case(kept))
+                // The headers the role is decided by (the agents' own word,
+                // Codex's turn metadata, and the user agent the side-call
+                // catalogue matches by; `classify_request_role`, LRC-AREQ1),
+                // then the rest a usage record reads.
+                ROLE_HEADERS
+                    .iter()
+                    .chain(&[
+                        CLAUDE_CODE_APP_HEADER,
+                        // A request's ask for the 1M window
+                        // (`ah_llm_cost::occupancy::effective_context_window`)
+                        // and the beta set the context breakdown reports (M4).
+                        // Not a credential.
+                        ANTHROPIC_BETA_HEADER,
+                    ])
+                    .any(|kept| name.eq_ignore_ascii_case(kept))
             })
             .cloned()
             .collect();
@@ -11861,6 +11858,48 @@ mod tests {
             windows,
             serde_json::json!({"anthropic-ratelimit-unified-5h-utilization": "0.4"})
         );
+    }
+
+    /// HD-AREQ6 and LRC-AREQ1: Codex's TUI title call is marked only by the
+    /// `thread_source` of its `x-codex-turn-metadata` (`system` on 0.154.0,
+    /// `thread_title` on 0.167.1). The MITM keeps that header with the
+    /// usage headers, so the call's usage record and the held overload
+    /// sequence both see it as a side call; the main turn stays `main`.
+    #[test]
+    fn codex_turn_metadata_reaches_the_role_decision() {
+        let title = vec![
+            ("authorization".to_string(), "Bearer not-kept".to_string()),
+            (
+                "user-agent".to_string(),
+                "codex-tui/0.154.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.154.0)"
+                    .to_string(),
+            ),
+            (
+                "x-codex-turn-metadata".to_string(),
+                r#"{"session_id":"01a24a75-7908-7c83-99ca-90fd5a2a5119","request_kind":"turn","thread_source":"system"}"#
+                    .to_string(),
+            ),
+        ];
+        let kept = UsageHeaders::keep(&title, &[]);
+        assert!(
+            kept.request.iter().all(|(name, _)| name != "authorization"),
+            "no credential is kept: {kept:?}"
+        );
+        assert!(
+            !crate::overload_sequence::takes_part(&kept.request),
+            "the title call does not take part in the held sequence: {kept:?}"
+        );
+        let capture = MitmCapture {
+            usage_headers: kept,
+            ..test_capture()
+        };
+        let call = llm_api_call_data(&capture, br#"{"model":"gpt-5.1-codex","input":[]}"#, b"");
+        assert_eq!(call.usage_facts.role, b"auxiliary");
+        let mut main = title.clone();
+        main[2].1 = r#"{"request_kind":"turn","thread_source":"user"}"#.to_string();
+        assert!(crate::overload_sequence::takes_part(
+            &UsageHeaders::keep(&main, &[]).request
+        ));
     }
 
     /// EP16: the MITM routes Codex's remote compaction endpoint like any

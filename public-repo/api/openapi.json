@@ -28812,6 +28812,18 @@
           "timestamp"
         ],
         "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A wake: which scheduled wake of the episode this is, from 1. `0`\notherwise.",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A close: the scheduled wakes the episode took. `0` otherwise.",
+            "minimum": 0
+          },
           "episodeId": {
             "type": "array",
             "items": {
@@ -28833,6 +28845,19 @@
             "description": "How long the sequence had held the turn at its last hand-off, ms.",
             "minimum": 0
           },
+          "probe": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A wake: what the provider probe found (`recovered`, `overloaded`,\n`failed`, `unanswered` or `no_sequence`). Empty otherwise. UTF-8."
+          },
+          "prompted": {
+            "type": "boolean",
+            "description": "A wake: whether the probe's outcome has the recorder type the resume\nprompt next (only a `recovered` probe). The event is written before\nthe prompt is typed: it records the decision, not the keystrokes.\n`false` otherwise."
+          },
           "reason": {
             "type": "array",
             "items": {
@@ -28840,7 +28865,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`). UTF-8."
+            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`); empty for a [`OVERLOAD_RESUME_STATE_WAKE`].\nUTF-8."
           },
           "sequenceId": {
             "type": "array",
@@ -28858,7 +28883,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "[`OVERLOAD_RESUME_STATE_OPENED`] or [`OVERLOAD_RESUME_STATE_CLOSED`].\nUTF-8."
+            "description": "[`OVERLOAD_RESUME_STATE_OPENED`], [`OVERLOAD_RESUME_STATE_WAKE`] or\n[`OVERLOAD_RESUME_STATE_CLOSED`]. UTF-8."
           },
           "timestamp": {
             "type": "integer",
@@ -29290,7 +29315,7 @@
       },
       "SessionProxyOverloadHoldEvent": {
         "type": "object",
-        "description": "A held provider-overload sequence of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy could\nnot absorb\").\n\nA sequence is the overload hold of one agent turn across every request\nthe agent sends for it: it begins with the first overload of a request\nthe proxy hands back to the agent (each re-send then opens a fresh proxy\nbudget) and ends when an answer that is not a hand-off reaches the agent.\nOne `handed_off` event is recorded per delivered hand-off, and one\n`ended` event when the sequence ends; both carry how long the sequence\nhas held the turn so far (`heldMs`). A hand-off is not a prevented halt:\nthe overload reached the agent.",
+        "description": "A held provider-overload sequence of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy could\nnot absorb\").\n\nA sequence is the overload hold of one agent turn across every request\nthe agent sends for it: it begins with the first overload of a request\nthe proxy hands back to the agent (each re-send then opens a fresh proxy\nbudget) and ends when a successful answer reaches the agent. One\n`handed_off` event is recorded per delivered hand-off, one `failed` event\nper other error answering a request of the sequence (which goes on), and\none `ended` event when the sequence ends; each carries how long the\nsequence has held the turn so far (`heldMs`). A hand-off is not a prevented halt:\nthe overload reached the agent.",
         "required": [
           "sequenceId",
           "phase",
@@ -29329,7 +29354,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`] or\n[`OVERLOAD_HOLD_OUTCOME_FAILED`]; empty for `handed_off`. UTF-8."
+            "description": "For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`]; empty for\n`handed_off` and `failed`. UTF-8."
           },
           "phase": {
             "type": "array",
@@ -29338,7 +29363,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "[`OVERLOAD_HOLD_PHASE_HANDED_OFF`] or [`OVERLOAD_HOLD_PHASE_ENDED`].\nUTF-8."
+            "description": "[`OVERLOAD_HOLD_PHASE_HANDED_OFF`], [`OVERLOAD_HOLD_PHASE_FAILED`] or\n[`OVERLOAD_HOLD_PHASE_ENDED`]. UTF-8."
           },
           "retryAfterSecs": {
             "type": "integer",

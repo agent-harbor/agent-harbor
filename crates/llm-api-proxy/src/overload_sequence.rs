@@ -13,10 +13,14 @@
 //! minutes at the default policy against Codex's 30 re-sends. A **sequence**
 //! is that whole hold: it opens with the first overload of a request the
 //! proxy hands back, carries on through the agent's re-sends, and ends when
-//! an answer that is not a hand-off reaches the agent.
+//! a successful answer reaches the agent. Another error answering one of the
+//! requests does not end it: the agent's turn may have ended on it, but the
+//! session has not had an answer since the overload, and when the recorder
+//! resumes the turn, that resumed turn's answer is what ends the sequence
+//! and closes the recorder's episode.
 //!
-//! The proxy publishes each delivered hand-off and the end of the sequence on
-//! its notification socket ([`OverloadHoldData`]). The recorder writes both
+//! The proxy publishes each delivered hand-off, each such failure and the
+//! end of the sequence on its notification socket ([`OverloadHoldData`]). The recorder writes both
 //! to the session's AHR file, so the length of a held turn is visible there,
 //! and opens an overload-resume episode when the agent's turn ends after a
 //! hand-off with no answer since. Nothing here is a prevented halt: the
@@ -29,9 +33,9 @@
 //! A sequence is the hold of the session's **main conversation**: the turn
 //! whose end the recorder reads. The agent's own word on a request's role
 //! ([`takes_part`]) keeps a sub-agent's or a side call's traffic out of it,
-//! so a sub-agent that answers while the main turn is handed back does not
-//! end the main turn's sequence (and disarm the recorder's trigger), and a
-//! sub-agent's hand-off does not open one.
+//! so a sub-agent or side call that answers while the main turn is handed
+//! back does not end the main turn's sequence (and disarm the recorder's
+//! trigger), and its hand-off does not open one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -83,7 +87,8 @@ pub enum Delivered {
     RewrittenAfterOutput,
     /// A successful answer: an open sequence ends `answered`.
     Answered,
-    /// Any other error: an open sequence ends `failed`.
+    /// Any other error: an open sequence is told of it (a `failed` notice)
+    /// and goes on, until an answer ends it.
     Failed,
 }
 
@@ -98,11 +103,13 @@ struct Sequence {
 /// Whether a request with `request_headers` takes part in its session's held
 /// sequence: a turn of the main conversation or its compaction, by the role
 /// `ah_llm_cost::live_usage::classify_request_role` reads from the agent's
-/// own headers (Codex's `x-openai-subagent`). A sub-agent's request and an
-/// auxiliary side call (Codex's `memory_consolidation`, `guardian`) do not:
-/// they run beside the main turn, and their answers say nothing about it.
-/// The side-call catalogue, which reads the request body, is not consulted:
-/// Codex marks its side calls in that header, and a request it does not
+/// own headers (Codex's `x-openai-subagent`, and the `thread_source` of its
+/// `x-codex-turn-metadata`, the only mark of its TUI's title call). A
+/// sub-agent's request and an auxiliary side call (Codex's
+/// `memory_consolidation`, `guardian`, its title call) do not: they run
+/// beside the main turn, and their answers say nothing about it. The
+/// side-call catalogue, which reads the request body, is not consulted:
+/// Codex marks its side calls in those headers, and a request it does not
 /// mark is taken as the main conversation's.
 pub fn takes_part(request_headers: &[(String, String)]) -> bool {
     use ah_llm_cost::live_usage::{RequestRole, classify_request_role};
@@ -127,9 +134,10 @@ impl OverloadHoldSequences {
     /// Record what reached the agent for one Responses inference request of
     /// `session`, sent with `request_headers`, over `transport` (one of
     /// [`crate::notification_socket::overload_hold_transports`]), and return
-    /// the notice to publish: one per hand-off, and one when an open
-    /// sequence ends. `None` when the delivery changes no sequence, which a
-    /// request that does not [take part](takes_part) never does.
+    /// the notice to publish: one per hand-off, one per other error while a
+    /// sequence is open (which leaves it open), and one when an answer ends
+    /// it. `None` when there is nothing to tell: no sequence is open for an
+    /// answer or an error, or the request does not [take part](takes_part).
     pub fn delivered(
         &self,
         session: &str,
@@ -145,10 +153,10 @@ impl OverloadHoldSequences {
         // A poisoned lock still holds consistent data: every update below is
         // a single insert or remove.
         let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ended = |sequence: Sequence, outcome: u8| OverloadHoldData {
+        let notice = |sequence: &Sequence, phase: u8, outcome: u8| OverloadHoldData {
             session_id: session.as_bytes().to_vec(),
-            sequence_id: sequence.id.into_bytes(),
-            phase: overload_hold_phases::ENDED,
+            sequence_id: sequence.id.clone().into_bytes(),
+            phase,
             outcome,
             transport,
             handoffs: sequence.handoffs,
@@ -180,12 +188,17 @@ impl OverloadHoldSequences {
                 })
             }
             Delivered::RewrittenAfterOutput => None,
-            Delivered::Answered => open
-                .remove(session)
-                .map(|sequence| ended(sequence, overload_hold_outcomes::ANSWERED)),
+            Delivered::Answered => open.remove(session).map(|sequence| {
+                notice(
+                    &sequence,
+                    overload_hold_phases::ENDED,
+                    overload_hold_outcomes::ANSWERED,
+                )
+            }),
+            // The sequence stays open: only an answer ends it.
             Delivered::Failed => open
-                .remove(session)
-                .map(|sequence| ended(sequence, overload_hold_outcomes::FAILED)),
+                .get(session)
+                .map(|sequence| notice(sequence, overload_hold_phases::FAILED, 0)),
         }
     }
 
@@ -382,18 +395,22 @@ mod tests {
         assert_eq!(ended.sequence_id, main.sequence_id);
     }
 
-    /// Another error ends the sequence `failed`, and sessions are apart.
+    /// Another error answering the held turn does not end the sequence: the
+    /// proxy publishes it as a `failed` notice naming the sequence, and the
+    /// sequence stays open, so the next answer of the main conversation (a
+    /// resumed turn's) ends it `answered` and a later hand-off counts in it
+    /// (`specs/Halt-Discovery.md` → "What cancels it"). Sessions are apart.
     #[test]
-    fn a_failure_ends_the_sequence_and_sessions_are_apart() {
+    fn a_failure_leaves_the_sequence_open_and_sessions_are_apart() {
         let sequences = OverloadHoldSequences::default();
-        let now = UNIX_EPOCH + Duration::from_secs(2_000);
+        let t0 = UNIX_EPOCH + Duration::from_secs(2_000);
         let a = sequences
             .delivered(
                 "a",
                 &[],
                 transports::REWRITING_HTTP,
-                handoff(2, Some(now)),
-                now,
+                handoff(2, Some(t0)),
+                t0,
             )
             .expect("a");
         let b = sequences
@@ -401,20 +418,159 @@ mod tests {
                 "b",
                 &[],
                 transports::REWRITING_HTTP,
-                handoff(2, Some(now)),
-                now,
+                handoff(2, Some(t0)),
+                t0,
             )
             .expect("b");
         assert_ne!(a.sequence_id, b.sequence_id);
         let failed = sequences
-            .delivered("a", &[], transports::REWRITING_HTTP, Delivered::Failed, now)
-            .expect("a ends");
-        assert_eq!(failed.outcome, overload_hold_outcomes::FAILED);
+            .delivered(
+                "a",
+                &[],
+                transports::REWRITING_HTTP,
+                Delivered::Failed,
+                t0 + Duration::from_secs(1),
+            )
+            .expect("the failure is published");
+        assert_eq!(failed.phase, overload_hold_phases::FAILED);
         assert_eq!(failed.sequence_id, a.sequence_id);
-        let b_again = sequences
-            .delivered("b", &[], transports::REWRITING_HTTP, handoff(2, None), now)
-            .expect("b goes on");
-        assert_eq!(b_again.sequence_id, b.sequence_id);
-        assert_eq!(b_again.handoffs, 2);
+        assert_eq!(failed.handoffs, 1);
+        assert_eq!(failed.held_ms(), 1_000);
+        let again = sequences
+            .delivered(
+                "a",
+                &[],
+                transports::REWRITING_HTTP,
+                handoff(1, None),
+                t0 + Duration::from_secs(5),
+            )
+            .expect("a later hand-off");
+        assert_eq!(
+            (again.sequence_id.as_slice(), again.handoffs),
+            (a.sequence_id.as_slice(), 2),
+            "the failure did not end the sequence"
+        );
+        let ended = sequences
+            .delivered(
+                "a",
+                &[],
+                transports::REWRITING_HTTP,
+                Delivered::Answered,
+                t0 + Duration::from_secs(9),
+            )
+            .expect("the answer ends it");
+        assert_eq!(ended.phase, overload_hold_phases::ENDED);
+        assert_eq!(ended.outcome, overload_hold_outcomes::ANSWERED);
+        assert_eq!(ended.sequence_id, a.sequence_id);
+        assert_eq!(ended.held_ms(), 9_000, "held since the first overload");
+        assert_eq!(
+            sequences.delivered(
+                "a",
+                &[],
+                transports::REWRITING_HTTP,
+                Delivered::Failed,
+                t0 + Duration::from_secs(10)
+            ),
+            None,
+            "a failure with no open sequence publishes nothing"
+        );
+        // A failure straight after the hand-off, then the answer alone: the
+        // answer still ends the sequence the failure left open.
+        let failed_b = sequences
+            .delivered("b", &[], transports::REWRITING_HTTP, Delivered::Failed, t0)
+            .expect("b fails");
+        assert_eq!(failed_b.sequence_id, b.sequence_id);
+        let ended_b = sequences
+            .delivered(
+                "b",
+                &[],
+                transports::REWRITING_HTTP,
+                Delivered::Answered,
+                t0,
+            )
+            .expect("b's answer ends it");
+        assert_eq!(ended_b.sequence_id, b.sequence_id);
+        assert_eq!(ended_b.phase, overload_hold_phases::ENDED);
+    }
+
+    /// Codex's TUI title call is a thread of its own, marked only by the
+    /// `thread_source` of its `x-codex-turn-metadata` header (`system` on
+    /// 0.154.0, `thread_title` on 0.167.1; the values as captured from each
+    /// version's TUI on gpu-server-002, 2026-12-06). Its answer, which comes
+    /// while the main turn is handed back, does not end the main turn's
+    /// sequence, and its hand-off opens none. The main turn's requests, with
+    /// `thread_source` `user`, take part.
+    #[test]
+    fn a_codex_title_call_marked_only_in_its_turn_metadata_does_not_take_part() {
+        let metadata = |user_agent: &str, value: &str| {
+            vec![
+                ("user-agent".to_string(), user_agent.to_string()),
+                ("x-codex-turn-metadata".to_string(), value.to_string()),
+            ]
+        };
+        const UA_0154: &str =
+            "codex-tui/0.154.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.154.0)";
+        const UA_0167: &str =
+            "codex-tui/0.167.1 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.167.1)";
+        let title_0154 = metadata(
+            UA_0154,
+            r#"{"installation_id":"0b85cb47-42be-4c41-827e-d84c5eefb252","session_id":"01a24a75-7908-7c83-99ca-90fd5a2a5119","thread_id":"01a24a75-7908-7c83-99ca-90fd5a2a5119","agent_name":"/root","turn_id":"01a24a75-7944-71b0-8382-db43f99f8eea","window_id":"01a24a75-7908-7c83-99ca-90fd5a2a5119:0","window_number":0,"context_window_id":"01a24a75-7908-7c83-99ca-910b56203ff3","request_kind":"turn","root_turn_id":"01a24a75-7944-71b0-8382-db43f99f8eea","thread_source":"system","sandbox":"seccomp","sandbox_mode":"read-only","auto_review_enabled":false,"node_repl_auto_review_required":false,"node_repl_disabled":false,"turn_started_at_unix_ms":1796545542472}"#,
+        );
+        let title_0167 = metadata(
+            UA_0167,
+            r#"{"installation_id":"b94b53df-dada-44d2-bc0a-0cabc33ef364","session_id":"01a24a75-f60c-74a2-9a79-c48bd21cb14e","thread_id":"01a24a75-f60c-74a2-9a79-c48bd21cb14e","agent_name":"/root","turn_id":"01a24a75-f63f-7380-b275-ddce50f4fd74","window_id":"01a24a75-f60c-74a2-9a79-c48bd21cb14e:0","window_number":0,"context_window_id":"01a24a75-f616-7d20-af5e-bd7b7a9d9ddf","request_kind":"turn","history_initialization":"new","root_turn_id":"01a24a75-f63f-7380-b275-ddce50f4fd74","thread_source":"thread_title","sandbox":"seccomp","sandbox_mode":"read-only","auto_review_enabled":false,"node_repl_auto_review_required":false,"node_repl_disabled":false,"turn_started_at_unix_ms":1796545574465,"analytics_enabled":true,"model":"gpt-5.1-codex"}"#,
+        );
+        let main_0154 = metadata(
+            UA_0154,
+            r#"{"installation_id":"0b85cb47-42be-4c41-827e-d84c5eefb252","session_id":"01a24a75-76fb-7571-bd1e-76205e31833c","thread_id":"01a24a75-76fb-7571-bd1e-76205e31833c","agent_name":"/root","turn_id":"01a24a75-77fc-7b01-b1b9-2b063aaa8db3","window_id":"01a24a75-76fb-7571-bd1e-76205e31833c:0","window_number":0,"context_window_id":"01a24a75-76fb-7571-bd1e-7633de37992f","request_kind":"turn","root_turn_id":"01a24a75-77fc-7b01-b1b9-2b063aaa8db3","thread_source":"user","sandbox":"none","sandbox_mode":"danger-full-access","auto_review_enabled":false,"node_repl_auto_review_required":false,"node_repl_disabled":false,"turn_started_at_unix_ms":1796545542157}"#,
+        );
+        let main_0167 = metadata(
+            UA_0167,
+            r#"{"installation_id":"b94b53df-dada-44d2-bc0a-0cabc33ef364","session_id":"01a24a75-f3e9-75e0-b5da-52241d43dc87","thread_id":"01a24a75-f3e9-75e0-b5da-52241d43dc87","agent_name":"/root","turn_id":"01a24a75-f507-7973-8f19-92c29f3aeb9c","window_id":"01a24a75-f3e9-75e0-b5da-52241d43dc87:0","window_number":0,"context_window_id":"01a24a75-f424-7772-975f-278a89b22f64","request_kind":"turn","history_initialization":"new","root_turn_id":"01a24a75-f507-7973-8f19-92c29f3aeb9c","thread_source":"user","turn_trigger":"user","sandbox":"none","sandbox_mode":"danger-full-access","auto_review_enabled":false,"node_repl_auto_review_required":false,"node_repl_disabled":false,"turn_started_at_unix_ms":1796545574171,"analytics_enabled":true,"model":"gpt-5.1-codex"}"#,
+        );
+        let now = UNIX_EPOCH + Duration::from_secs(4_000);
+        for (version, main, title) in [
+            ("0.154.0", &main_0154, &title_0154),
+            ("0.167.1", &main_0167, &title_0167),
+        ] {
+            assert!(takes_part(main), "{version}: the main turn takes part");
+            assert!(!takes_part(title), "{version}: the title call does not");
+            let sequences = OverloadHoldSequences::default();
+            assert_eq!(
+                sequences.delivered(
+                    "s",
+                    title,
+                    transports::REWRITING_HTTP,
+                    handoff(1, None),
+                    now
+                ),
+                None,
+                "{version}: the title call's hand-off opens no sequence"
+            );
+            let opened = sequences
+                .delivered("s", main, transports::REWRITING_HTTP, handoff(1, None), now)
+                .expect("the main turn's hand-off");
+            assert_eq!(
+                sequences.delivered(
+                    "s",
+                    title,
+                    transports::REWRITING_HTTP,
+                    Delivered::Answered,
+                    now
+                ),
+                None,
+                "{version}: the title call's answer does not end the main turn's sequence"
+            );
+            let ended = sequences
+                .delivered(
+                    "s",
+                    main,
+                    transports::REWRITING_HTTP,
+                    Delivered::Answered,
+                    now,
+                )
+                .expect("the main turn's answer ends it");
+            assert_eq!(ended.sequence_id, opened.sequence_id, "{version}");
+        }
     }
 }

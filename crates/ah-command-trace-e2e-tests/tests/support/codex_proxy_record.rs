@@ -163,6 +163,52 @@ fn codex_exec_args(codex: &Path, provider_config: &[String], prompt: &str) -> Ve
     args
 }
 
+/// Codex's interactive TUI with `prompt` submitted at start, without
+/// approvals or a sandbox. The working directory's trust and the disabled
+/// update check are in its `config.toml` ([`interactive_codex_config`]).
+fn codex_tui_args(codex: &Path, provider_config: &[String], prompt: &str) -> Vec<String> {
+    let mut args = vec![codex.display().to_string()];
+    args.extend(provider_config.iter().cloned());
+    args.extend(
+        [
+            "-c",
+            "model=gpt-5.1-codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ]
+        .map(str::to_string),
+    );
+    args.push(prompt.to_string());
+    args
+}
+
+/// The interactive TUI's `config.toml`: [`HERMETIC_CODEX_CONFIG`], no
+/// start-up update check (it reaches the network and may show a dialog),
+/// and `work` trusted, so the TUI opens at its composer and submits the
+/// prompt instead of asking whether to trust the folder. Codex shows that
+/// question for a `-c projects."<work>".trust_level="trusted"` override
+/// (measured on 0.154.0), so the trust is in the file.
+fn interactive_codex_config(work: &Path) -> String {
+    format!(
+        "check_for_update_on_startup = false\n\n{HERMETIC_CODEX_CONFIG}\n\
+         [projects.{work:?}]\ntrust_level = \"trusted\"\n",
+        work = work.display().to_string()
+    )
+}
+
+/// [`codex_exec_args`] or [`codex_tui_args`], as `options` asks.
+fn codex_args(
+    codex: &Path,
+    provider_config: &[String],
+    prompt: &str,
+    options: &CodexRecordOptions,
+) -> Vec<String> {
+    if options.interactive {
+        codex_tui_args(codex, provider_config, prompt)
+    } else {
+        codex_exec_args(codex, provider_config, prompt)
+    }
+}
+
 /// Environment a host shell may carry that would steer Codex or its HTTP
 /// stack away from the path under test.
 const SCRUBBED_ENV: &[&str] = &[
@@ -226,6 +272,16 @@ pub(crate) struct CodexRecordOptions {
     /// run's directory and passed as `ah --config`, the highest file layer
     /// (`[anti_halting.overload_resume]`, …). `None` passes none.
     pub(crate) ah_config: Option<String>,
+    /// Run Codex's interactive TUI instead of `codex exec`: the prompt is
+    /// its positional argument, submitted at start, and the TUI stays open
+    /// at its composer after the turn, as a person's session does. Codex is
+    /// logged in with the run's key (`auth.json`), trusts the working
+    /// directory and runs without approvals, so no dialog stands between
+    /// the start and the first turn. The recorder serves a session socket
+    /// ([`InteractiveSession::session_socket`]). Only
+    /// [`record_codex_interactive`] runs such a session, because it never
+    /// ends by itself.
+    pub(crate) interactive: bool,
 }
 
 /// What a run left behind. The directory is kept until the caller removes it
@@ -341,6 +397,207 @@ pub(crate) async fn record_codex_through_proxy_with(
     run: CodexRecordRun,
     options: CodexRecordOptions,
 ) -> CodexRecordOutcome {
+    assert!(
+        !options.interactive,
+        "an interactive Codex never exits by itself: use record_codex_interactive"
+    );
+    let mut launched = launch(run, options).await;
+    let output = tokio::time::timeout(RECORD_TIMEOUT, launched.cmd.output())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "recorded Codex run timed out; logs in {}",
+                launched.dir.display()
+            )
+        })
+        .expect("run ah agent record");
+    launched.finish(output).await
+}
+
+/// A running interactive recording, as [`record_codex_interactive`] hands
+/// it to the caller's driver.
+pub(crate) struct InteractiveSession {
+    /// The run's directory (logs, the AHR file, the mock's request log).
+    pub(crate) dir: PathBuf,
+    /// The AHR file the recorder is writing.
+    pub(crate) ahr: PathBuf,
+    /// The scenario mock's request log.
+    pub(crate) request_log: PathBuf,
+    /// The recorder's session socket: `TaskManagerMessage::InjectInput`
+    /// frames sent to it are written to Codex's terminal, as a follower's
+    /// keystrokes are.
+    pub(crate) session_socket: PathBuf,
+    /// The recorder's stdout: in `--headless` mode, the agent's terminal
+    /// output mirrored.
+    pub(crate) screen_log: PathBuf,
+}
+
+impl InteractiveSession {
+    /// The session events recorded so far, or `None` while the AHR file
+    /// cannot be read yet (the recorder writes it as the session runs).
+    pub(crate) fn events_so_far(&self) -> Option<Vec<ah_rest_api_contract::types::SessionEvent>> {
+        let replay = ah_recorder::replay_ahr_file(&self.ahr).ok()?;
+        Some(
+            replay
+                .events
+                .into_iter()
+                .filter_map(|event| match event {
+                    ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                        serde_json::from_slice(&payload).ok()
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Send `frames` to the recorder's session socket and wait for it to
+    /// acknowledge them (`ah_core::session_control`).
+    pub(crate) async fn send(
+        &self,
+        frames: &[ah_core::task_manager_wire::TaskManagerMessage],
+    ) -> ah_core::session_control::SessionControlOutcome {
+        let mut stream = tokio::net::UnixStream::connect(&self.session_socket)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "connect to the session socket {}: {error}",
+                    self.session_socket.display()
+                )
+            });
+        ah_core::session_control::send_acknowledged(
+            &mut stream,
+            frames,
+            ah_core::session_control::SESSION_CONTROL_ACK_TIMEOUT,
+        )
+        .await
+        .expect("write to the session socket")
+    }
+}
+
+/// Record Codex's interactive TUI ([`CodexRecordOptions::interactive`])
+/// through `run.path`, run `drive` while it is open, then end the recording
+/// with `SIGTERM`, as a person closing the session's terminal ends it.
+///
+/// `drive` returns when the scenario it plays out is done; it is bounded by
+/// [`RECORD_TIMEOUT`] like a non-interactive run, and the recorder's exit
+/// after the `SIGTERM` by 30 s.
+pub(crate) async fn record_codex_interactive<F>(
+    run: CodexRecordRun,
+    options: CodexRecordOptions,
+    drive: F,
+) -> CodexRecordOutcome
+where
+    F: FnOnce(
+        InteractiveSession,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+{
+    let options = CodexRecordOptions {
+        interactive: true,
+        ..options
+    };
+    let mut launched = launch(run, options).await;
+    let screen_log = launched.dir.join("screen.log");
+    let screen = std::fs::File::create(&screen_log).expect("create the screen log");
+    launched
+        .cmd
+        .stdin(Stdio::null())
+        .stdout(screen.try_clone().expect("clone the screen log"))
+        .stderr(screen);
+    let mut recorder = launched.cmd.spawn().expect("spawn ah agent record");
+    let session = InteractiveSession {
+        dir: launched.dir.clone(),
+        ahr: launched.ahr.clone(),
+        request_log: launched.request_log.clone(),
+        session_socket: launched.session_socket.clone(),
+        screen_log,
+    };
+    let driven = tokio::time::timeout(RECORD_TIMEOUT, drive(session)).await;
+    if let Some(pid) = recorder.id() {
+        // The recorder this function spawned, still ours: it has not been
+        // reaped, so the pid cannot have been reused. `libc` rather than
+        // `nix`, which this crate depends on only on Linux.
+        let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let status = tokio::time::timeout(Duration::from_secs(30), recorder.wait()).await;
+    let status = match status {
+        Ok(status) => status.expect("wait for ah agent record"),
+        Err(_) => {
+            let _ = recorder.kill().await;
+            panic!(
+                "ah agent record did not exit within 30 s of SIGTERM; logs in {}",
+                launched.dir.display()
+            );
+        }
+    };
+    if driven.is_err() {
+        panic!(
+            "the interactive Codex scenario did not finish within {RECORD_TIMEOUT:?}; logs in {}",
+            launched.dir.display()
+        );
+    }
+    launched
+        .finish(Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+        .await
+}
+
+/// A recording set up and ready to start: the mock and the proxy are
+/// running, `cmd` is the `ah agent record` command line.
+struct Launched {
+    cmd: Command,
+    mock: tokio::process::Child,
+    forwarding_proxy: Option<tokio::process::Child>,
+    dir: PathBuf,
+    log_path: PathBuf,
+    codex_home: PathBuf,
+    ahr: PathBuf,
+    request_log: PathBuf,
+    session_id: String,
+    session_socket: PathBuf,
+    path: ProxyPath,
+    /// Holds the notification and session sockets' directory until the run
+    /// ends.
+    _socket_dir: tempfile::TempDir,
+}
+
+impl Launched {
+    /// Stop the mock and the proxy, check hermeticity, and describe the run.
+    async fn finish(mut self, output: Output) -> CodexRecordOutcome {
+        write_command_log(&self.log_path, &output);
+        if let Some(mut forwarding_proxy) = self.forwarding_proxy.take() {
+            let _ = forwarding_proxy.kill().await;
+        }
+        let _ = self.mock.kill().await;
+        assert_curated_plugins_sync_never_ran(&self.codex_home);
+
+        let context = format!(
+            "path={}; logs in {} (record log {} bytes)",
+            self.path.label(),
+            self.dir.display(),
+            crate::capture_ahr::file_size(&self.log_path)
+        );
+        CodexRecordOutcome {
+            dir: self.dir,
+            ahr: self.ahr,
+            request_log: self.request_log,
+            session_id: self.session_id,
+            output,
+            context,
+        }
+    }
+}
+
+/// Start the scenario mock and the proxy for `run` and build the recorder's
+/// command line.
+async fn launch(run: CodexRecordRun, options: CodexRecordOptions) -> Launched {
     let codex = codex_bin().expect("codex binary (checked by the caller)");
     let ah = ah_path();
     let proxy = llm_api_proxy_path();
@@ -360,12 +617,26 @@ pub(crate) async fn record_codex_through_proxy_with(
     for (name, content) in &run.work_files {
         std::fs::write(work.join(name), content).expect("write work file");
     }
+    if options.interactive {
+        std::fs::write(
+            codex_home.join("config.toml"),
+            interactive_codex_config(&work),
+        )
+        .expect("write the interactive CODEX_HOME config");
+        // The TUI starts at a login screen without a stored login, even with
+        // `OPENAI_API_KEY` set; an API-key login is the run's key.
+        std::fs::write(
+            codex_home.join("auth.json"),
+            serde_json::json!({"auth_mode": "apikey", "OPENAI_API_KEY": run.api_key}).to_string(),
+        )
+        .expect("write Codex's auth.json");
+    }
 
     let scenario_file = dir.join("scenario.yaml");
     std::fs::write(&scenario_file, &run.scenario_yaml).expect("write scenario");
     let request_log = dir.join("upstream-requests.jsonl");
     let mock_log = dir.join("scenario-mock.log");
-    let mut mock = spawn_logged(
+    let mock = spawn_logged(
         &proxy,
         &[
             "test-server".to_string(),
@@ -393,6 +664,7 @@ pub(crate) async fn record_codex_through_proxy_with(
     // A Unix socket path is limited to ~104 bytes: keep it short.
     let socket_dir = tempfile::Builder::new().prefix("hd-").tempdir_in("/tmp").expect("socket dir");
     let socket = socket_dir.path().join("n.sock");
+    let session_socket = socket_dir.path().join("s.sock");
     let session_id = format!("{}-{}", run.name, run.path.label());
 
     let mut forwarding_proxy = None;
@@ -447,7 +719,7 @@ pub(crate) async fn record_codex_through_proxy_with(
                 prepared.status().is_success(),
                 "prepare-session: {prepared:?}"
             );
-            codex_exec_args(
+            codex_args(
                 &codex,
                 &provider_config(
                     &format!("http://127.0.0.1:{proxy_port}/v1"),
@@ -455,6 +727,7 @@ pub(crate) async fn record_codex_through_proxy_with(
                     &options.provider_fields,
                 ),
                 &run.prompt,
+                &options,
             )
         }
         ProxyPath::MitmHttp | ProxyPath::MitmWebSocket => {
@@ -484,6 +757,11 @@ pub(crate) async fn record_codex_through_proxy_with(
                 socket.display().to_string(),
             ];
             args.extend(run.proxy_args.iter().cloned());
+            if options.interactive {
+                // The TUI refuses to start without a terminal ("stdout is
+                // not a terminal"): give it the recorder's PTY.
+                args.push("--inherit-child-stdio".to_string());
+            }
             for assignment in [
                 "HTTPS_PROXY=http://{mitm_addr}",
                 "HTTP_PROXY=http://{mitm_addr}",
@@ -505,7 +783,7 @@ pub(crate) async fn record_codex_through_proxy_with(
             } else {
                 provider_config("https://api.openai.com/v1", true, &options.provider_fields)
             };
-            args.extend(codex_exec_args(&codex, &provider, &run.prompt));
+            args.extend(codex_args(&codex, &provider, &run.prompt, &options));
             args
         }
     };
@@ -538,6 +816,14 @@ pub(crate) async fn record_codex_through_proxy_with(
         .arg(&ahr)
         .arg("--notification-socket")
         .arg(&socket)
+        .args(if options.interactive {
+            vec![
+                "--session-socket".to_string(),
+                session_socket.display().to_string(),
+            ]
+        } else {
+            Vec::new()
+        })
         .args(if options.watch_codex_session {
             vec![
                 "--agent-software".to_string(),
@@ -577,29 +863,18 @@ pub(crate) async fn record_codex_through_proxy_with(
     cmd.env("_AH_TEST_HOME", dir.join(".test-home"))
         .env("AH_HOME", dir.join(".test-ah-state"));
 
-    let output = tokio::time::timeout(RECORD_TIMEOUT, cmd.output())
-        .await
-        .unwrap_or_else(|_| panic!("recorded Codex run timed out; logs in {}", dir.display()))
-        .expect("run ah agent record");
-    write_command_log(&log_path, &output);
-    if let Some(mut forwarding_proxy) = forwarding_proxy {
-        let _ = forwarding_proxy.kill().await;
-    }
-    let _ = mock.kill().await;
-    assert_curated_plugins_sync_never_ran(&codex_home);
-
-    let context = format!(
-        "path={}; logs in {} (record log {} bytes)",
-        run.path.label(),
-        dir.display(),
-        crate::capture_ahr::file_size(&log_path)
-    );
-    CodexRecordOutcome {
+    Launched {
+        cmd,
+        mock,
+        forwarding_proxy,
         dir: dir_buf,
+        log_path,
+        codex_home,
         ahr,
         request_log,
         session_id,
-        output,
-        context,
+        session_socket,
+        path: run.path,
+        _socket_dir: socket_dir,
     }
 }

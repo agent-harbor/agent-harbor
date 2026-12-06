@@ -11,7 +11,9 @@
 //! re-sends and the provider answers, the sequence ends `answered` and the
 //! turn's end opens nothing. With `[anti_halting.overload_resume]
 //! max_attempts = 0` in the recorder's configuration, the stopped turn opens
-//! nothing either.
+//! nothing either. With Codex's interactive TUI, whose title call is
+//! answered while the main turn is handed back, the stopped turn still opens
+//! one episode, and the title call's answer does not close it.
 //!
 //! This is the **Trigger** of `specs/Halt-Discovery.md` § "The recorder
 //! resumes the session" (HD-AREQ6), proven through every layer: proxy →
@@ -158,6 +160,7 @@ async fn record_configured(
             ],
             linger_after_codex: Some(Duration::from_secs(4)),
             ah_config: ah_config.map(str::to_string),
+            ..CodexRecordOptions::default()
         },
     )
     .await
@@ -295,6 +298,119 @@ async fn assert_disabled_resume_opens_no_episode(path: ProxyPath) {
     run.cleanup();
 }
 
+/// The proxy's overload policy for the interactive cells: one 10 ms retry,
+/// then the hand-off (the next backoff, 20 ms, would end past the 25 ms
+/// budget, which counts from the first overload). The main turn's request
+/// therefore takes the timeline's two overloads within a few tens of
+/// milliseconds, before Codex's title call (sent 100 ms or more after it,
+/// measured on 0.154.0 and 0.167.1) reaches the mock and takes the answer.
+const TUI_PROXY_POLICY: [&str; 4] = [
+    "--overload-retry-budget-ms",
+    "25",
+    "--overload-initial-backoff-ms",
+    "10",
+];
+
+/// Codex's interactive TUI sends a title call beside the session's first
+/// turn: a thread of its own, marked only by the `thread_source` of its
+/// `x-codex-turn-metadata` header (`system` on 0.154.0, `thread_title` on
+/// 0.167.1), with no `x-openai-subagent`. Here the main turn is handed
+/// back and ends, while the title call is answered. The title call is not
+/// the main conversation, so its answer neither disarms the trigger nor
+/// ends the held sequence: the turn's end opens one episode, and a few
+/// seconds later it is still open and the sequence has not ended
+/// (`specs/Halt-Discovery.md` → "What the proxy publishes").
+async fn assert_title_call_answer_leaves_the_tui_episode_open(path: ProxyPath) {
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<SessionEvent>>));
+    let slot = snapshot.clone();
+    let run = record_codex_interactive(
+        CodexRecordRun {
+            path,
+            name: "hd-resume-tui".to_string(),
+            scenario_yaml: format!(
+                "name: \"overload-resume-tui\"\ntimeline:{}{}",
+                OVERLOAD.repeat(2),
+                PONG.repeat(3)
+            ),
+            proxy_args: TUI_PROXY_POLICY.map(str::to_string).to_vec(),
+            prompt: "say pong".to_string(),
+            api_key: SESSION_KEY.to_string(),
+            work_files: Vec::new(),
+        },
+        CodexRecordOptions {
+            watch_codex_session: true,
+            provider_fields: vec![
+                "request_max_retries = 0".to_string(),
+                "stream_max_retries = 0".to_string(),
+            ],
+            ..CodexRecordOptions::default()
+        },
+        move |session| {
+            Box::pin(async move {
+                // Wait for the turn's end, then for the title call's answer
+                // and any notice it causes to land, and read the record.
+                let deadline = std::time::Instant::now() + Duration::from_secs(90);
+                while std::time::Instant::now() < deadline {
+                    let ended = session
+                        .events_so_far()
+                        .is_some_and(|events| recorded(&events).turn_ends >= 1);
+                    if ended {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                *slot.lock().expect("snapshot slot") = session.events_so_far();
+            })
+        },
+    )
+    .await;
+    let context = &run.context;
+    let events =
+        snapshot.lock().expect("snapshot slot").take().unwrap_or_else(|| {
+            panic!("the AHR file could not be read during the session; {context}")
+        });
+    let recorded = recorded(&events);
+    let answered = count_upstream_requests(&run.request_log);
+    assert!(
+        answered >= 3,
+        "the mock answered the main turn's two overloads and the title call ({answered} answers); {context}"
+    );
+    assert!(
+        recorded.turn_ends >= 1,
+        "the recorder saw Codex's turn end: {recorded:?}; {context}"
+    );
+    let handed: Vec<_> = recorded.holds.iter().filter(|hold| hold.1 == "handed_off").collect();
+    assert!(
+        !handed.is_empty() && handed.iter().all(|hold| hold.0 == handed[0].0),
+        "the main turn's hand-off is one held sequence: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.holds.iter().all(|hold| hold.1 == "handed_off"),
+        "the title call's answer did not end the main turn's sequence: {recorded:?}; {context}"
+    );
+    assert_eq!(
+        recorded
+            .episodes
+            .iter()
+            .map(|(id, state, reason, sequence)| (
+                id.as_str(),
+                state.as_str(),
+                reason.as_str(),
+                sequence.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            format!("{}#1", handed[0].0).as_str(),
+            "opened",
+            "turn_ended_after_handoff",
+            handed[0].0.as_str()
+        )],
+        "one episode opened for the stop, still open seconds later: {recorded:?}; {context}"
+    );
+    run.cleanup();
+}
+
 macro_rules! per_path {
     ($check:ident: $($name:ident => $path:expr),+ $(,)?) => {
         $(
@@ -329,4 +445,16 @@ per_path!(assert_answer_after_handoff_opens_no_episode:
 // that the configuration reaches it.
 per_path!(assert_disabled_resume_opens_no_episode:
     disabled_resume_opens_no_episode_rewriting => ProxyPath::Rewriting,
+);
+// HTTP only: over the Responses WebSocket Codex answers the hand-off by
+// falling back to HTTPS and re-sending, which needs further overloads in a
+// timeline the title call shares, so which request takes which answer
+// would depend on timing. The WebSocket paths keep the handshake's
+// `x-codex-turn-metadata` for the role decision like the HTTP paths keep
+// the request's (`codex_turn_metadata_reaches_the_role_decision` in the
+// MITM, `responses_websocket_keeps_the_role_headers_of_its_handshake` in
+// the request-rewriting proxy).
+per_path!(assert_title_call_answer_leaves_the_tui_episode_open:
+    title_call_answer_leaves_the_tui_episode_open_rewriting => ProxyPath::Rewriting,
+    title_call_answer_leaves_the_tui_episode_open_mitm_http => ProxyPath::MitmHttp,
 );

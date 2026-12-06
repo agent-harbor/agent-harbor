@@ -164,8 +164,9 @@ pub enum ExpectedEventRequest {
     /// A held provider-overload sequence of the session (HD-AREQ6,
     /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
     /// could not absorb"): a hand-off the proxy delivered to the agent at
-    /// the end of its overload hold, or the answer that ended the sequence.
-    /// The recorder writes it as `SessionEvent::ProxyOverloadHold` and opens
+    /// the end of its overload hold, another error that answered a request
+    /// of the sequence (which goes on), or the answer that ended the
+    /// sequence. The recorder writes it as `SessionEvent::ProxyOverloadHold` and opens
     /// an overload-resume episode when the agent's turn ends after a
     /// hand-off. Sent only on a connection whose reader declared it reads it
     /// ([`NOTIFICATION_OVERLOAD_HOLD_ENV`]), as
@@ -194,7 +195,8 @@ pub struct OverloadHoldData {
     /// One of [`overload_hold_phases`].
     pub phase: u8,
     /// For [`overload_hold_phases::ENDED`], one of [`overload_hold_outcomes`];
-    /// 0 otherwise.
+    /// 0 otherwise (a [`overload_hold_phases::FAILED`] notice says it in its
+    /// phase).
     pub outcome: u8,
     /// One of [`overload_hold_transports`].
     pub transport: u8,
@@ -232,15 +234,21 @@ pub mod overload_hold_phases {
     /// An answer that was not a hand-off reached the agent: the sequence is
     /// over.
     pub const ENDED: u8 = 1;
+    /// An error other than the overload the proxy holds answered a request
+    /// of the sequence. The sequence is not over: it ends only with an
+    /// answer of the main conversation ([`ENDED`]), so a turn the agent
+    /// resumes after the failure still ends the same sequence.
+    pub const FAILED: u8 = 2;
 }
 
-/// [`OverloadHoldData::outcome`] values of an ended sequence.
+/// [`OverloadHoldData::outcome`] values of an ended sequence. Only an answer
+/// ends one: another error is a [`overload_hold_phases::FAILED`] notice of
+/// a sequence that goes on, so outcome `1` (the `failed` end of an earlier
+/// build) is no longer sent.
 pub mod overload_hold_outcomes {
     /// A success: a 2xx answer, or on the Responses WebSocket a
     /// `response.completed`.
     pub const ANSWERED: u8 = 0;
-    /// An error other than the overload the proxy holds.
-    pub const FAILED: u8 = 1;
 }
 
 /// [`OverloadHoldData::transport`] values: the proxy path and the transport.

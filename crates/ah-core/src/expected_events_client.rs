@@ -149,7 +149,8 @@ pub enum ExpectedEventRequest {
     SpendSignal(SpendSignalData),
     /// A held provider-overload sequence of the session (HD-AREQ6,
     /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
-    /// could not absorb"): a hand-off the proxy delivered, or the answer that
+    /// could not absorb"): a hand-off the proxy delivered, another error that
+    /// answered a request of the sequence (which goes on), or the answer that
     /// ended the sequence. The recorder writes it as
     /// `SessionEvent::ProxyOverloadHold`. Sent only to a recorder that
     /// declared it reads it ([`NOTIFICATION_OVERLOAD_HOLD_ENV`]). Appended
@@ -168,7 +169,8 @@ pub struct OverloadHoldData {
     pub sequence_id: Vec<u8>,
     /// One of [`overload_hold_phases`].
     pub phase: u8,
-    /// For an ended sequence, one of [`overload_hold_outcomes`].
+    /// For an ended sequence, one of [`overload_hold_outcomes`]; 0
+    /// otherwise.
     pub outcome: u8,
     /// The proxy path and transport (the proxy's
     /// `overload_hold_transports`): 0 rewriting HTTP, 1 rewriting WebSocket,
@@ -213,17 +215,18 @@ impl OverloadHoldData {
 pub mod overload_hold_phases {
     /// The proxy handed an overload back to the agent and delivered it.
     pub const HANDED_OFF: u8 = 0;
-    /// An answer that was not a hand-off reached the agent.
+    /// A successful answer reached the agent: the sequence is over.
     pub const ENDED: u8 = 1;
+    /// An error other than the overload answered a request of the
+    /// sequence, which goes on.
+    pub const FAILED: u8 = 2;
 }
 
 /// [`OverloadHoldData::outcome`] values; the proxy's
 /// `overload_hold_outcomes`.
 pub mod overload_hold_outcomes {
-    /// A success.
+    /// A success, the only answer that ends a sequence.
     pub const ANSWERED: u8 = 0;
-    /// An error other than the overload.
-    pub const FAILED: u8 = 1;
 }
 
 /// One spend signal ([`ExpectedEventRequest::SpendSignal`]); the layout is the
