@@ -9,6 +9,7 @@
 use super::*;
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
+use ah_domain_types::sandbox::HostView;
 use clap::Parser as _;
 use std::collections::BTreeMap;
 
@@ -280,15 +281,113 @@ fn a_handed_over_spec_is_read_not_resolved_and_conflicts_with_flags() {
     assert_eq!(refused.ids(), vec!["sandbox_value_invalid"]);
 }
 
+fn profile_config(profile: serde_json::Value) -> EffectiveConfig {
+    EffectiveConfig::new(vec![ConfigLayerView {
+        scope: ScopeRef::new("user", ConfigScopeTier::InvokingUser),
+        origin: None,
+        document: serde_json::json!({"sandbox-profiles": {"p": profile}}),
+    }])
+}
+
+/// The fields Linux `local` admits since SBP-M4 (an egress allowlist,
+/// brokered egress, a restricted host view) lower, with the Linux lowering
+/// carrying them; io.max is still refused, naming its field.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
+    for profile in [
+        serde_json::json!({"network": "allowlist", "egress-allowlist": ["example.com"]}),
+        serde_json::json!({"network": "brokered"}),
+        serde_json::json!({"host-view": "system"}),
+        serde_json::json!({"host-view": "none"}),
+    ] {
+        let resolved = resolve_with(
+            &["--sandbox-profile", "p"],
+            &BTreeMap::new(),
+            &profile_config(profile.clone()),
+        )
+        .expect("resolves");
+        let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect("admitted");
+        assert_eq!(
+            admitted.settings.allow_network,
+            Some(false),
+            "{profile}: restricted"
+        );
+        assert!(
+            admitted.linux_local.is_some(),
+            "{profile}: the Linux lowering"
+        );
+    }
+    let resolved = resolve_with(
+        &["--sandbox-profile", "p"],
+        &BTreeMap::new(),
+        &profile_config(serde_json::json!({"limits": {"io-max": "8:0 rbps=1000"}})),
+    )
+    .expect("resolves");
+    let refused =
+        admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect_err("io.max is refused");
+    assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
+    assert!(refused.to_string().contains("limits.io_max"), "{refused}");
+    // The negative control: an unrestricted network lowers to an open uplink.
+    let resolved = resolve_with(
+        &["--sandbox-profile", "p"],
+        &BTreeMap::new(),
+        &profile_config(serde_json::json!({"network": "host"})),
+    )
+    .expect("resolves");
+    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths()).expect("lowers");
+    assert_eq!(lowered.allow_network, Some(true));
+}
+
+/// A devcontainer spec with an egress allowlist is refused naming `network`
+/// (no test has measured that cell), and the same spec without it is
+/// admitted; a pids limit other than the kind's default is refused too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_devcontainer_refuses_each_unmeasured_field() {
+    for (profile, field) in [
+        (
+            serde_json::json!({"kind": "devcontainer", "network": "allowlist", "egress-allowlist": ["example.com"]}),
+            "network",
+        ),
+        (
+            serde_json::json!({"kind": "devcontainer", "limits": {"pids-max": 77}}),
+            "limits.pids_max",
+        ),
+        (
+            serde_json::json!({"kind": "vm", "host-view": "system"}),
+            "filesystem.host_view",
+        ),
+    ] {
+        let resolved = resolve_with(
+            &["--sandbox-profile", "p"],
+            &BTreeMap::new(),
+            &profile_config(profile.clone()),
+        )
+        .expect("resolves");
+        let refused = admit_sandbox(&resolved.spec, &sensitive_data_paths())
+            .expect_err("an unmeasured field is refused");
+        assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID], "{profile}");
+        assert!(refused.to_string().contains(field), "{profile}: {refused}");
+    }
+    let resolved = resolve_with(
+        &["--sandbox-profile", "p"],
+        &BTreeMap::new(),
+        &profile_config(serde_json::json!({"kind": "devcontainer"})),
+    )
+    .expect("resolves");
+    let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect("admitted");
+    assert!(
+        admitted.linux_local.is_none(),
+        "a guest has no local lowering"
+    );
+}
+
+/// macOS and Windows have no admission yet: their launch paths refuse every
+/// field they do not enforce.
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn lowering_refuses_each_field_no_launch_path_enforces() {
-    let config = |profile: serde_json::Value| {
-        EffectiveConfig::new(vec![ConfigLayerView {
-            scope: ScopeRef::new("user", ConfigScopeTier::InvokingUser),
-            origin: None,
-            document: serde_json::json!({"sandbox-profiles": {"p": profile}}),
-        }])
-    };
     for (profile, field) in [
         (
             serde_json::json!({"network": "allowlist", "egress-allowlist": ["example.com"]}),
@@ -307,7 +406,7 @@ fn lowering_refuses_each_field_no_launch_path_enforces() {
         let resolved = resolve_with(
             &["--sandbox-profile", "p"],
             &BTreeMap::new(),
-            &config(profile.clone()),
+            &profile_config(profile.clone()),
         )
         .expect("resolves");
         let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths())
@@ -319,7 +418,7 @@ fn lowering_refuses_each_field_no_launch_path_enforces() {
     let resolved = resolve_with(
         &["--sandbox-profile", "p"],
         &BTreeMap::new(),
-        &config(serde_json::json!({"network": "host"})),
+        &profile_config(serde_json::json!({"network": "host"})),
     )
     .expect("resolves");
     let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths()).expect("lowers");
@@ -356,10 +455,10 @@ fn selection_cli_args_round_trip() {
 
 /// A third-party grant session resolves `third_party_native_minimal_v1`
 /// (the policy floor pins it), and no launch path routes that profile through
-/// the grant router yet, so lowering refuses it rather than run the session
-/// in a generic sandbox. Each field the profile needs is refused on its own:
-/// with the brokered network and the empty host view taken away, the
-/// confinement itself still refuses, so no path lowers a confinement spec.
+/// the grant router yet (SBP-M10), so admission refuses it rather than run
+/// the session in a generic sandbox: with the brokered network and the empty
+/// host view taken away, the confinement itself still refuses, so no path
+/// lowers a confinement spec without the router's witness.
 #[test]
 fn a_third_party_confinement_spec_is_never_lowered() {
     let resolved = resolve(&[

@@ -10647,7 +10647,7 @@ impl AgentStartArgs {
         // posture to the coarse clamp instead of faking per-host enforcement.
         #[cfg(target_os = "linux")]
         let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
-            self.resolve_extras_egress(&extras_sandbox_posture);
+            self.resolve_extras_egress(&extras_sandbox_posture)?;
         // macOS and Windows consume the coarse "any-network" clamp: neither has
         // a per-host egress primitive (macOS SBPL `network-outbound` is
         // IP-literal with no SNI; the Windows interpose hooks in
@@ -11941,7 +11941,12 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    &self.directory_exposure.hidden,
+                    &self.sandbox_hidden_paths(&[
+                        std::slice::from_ref(&config.working_dir),
+                        &extended_mount_rw,
+                        &ipc_endpoint_dirs,
+                        &read_only_paths,
+                    ])?,
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -12277,6 +12282,8 @@ impl AgentStartArgs {
                 // Taken now, while the plan is whole: its allowlists are moved
                 // into the process config below.
                 let failure_context = sandbox_agent_execution_context(&egress_plan);
+                // The spec allowlist's address ranges (the hosts are above).
+                let spec_networks = self.spec_egress_networks(&extras_sandbox_posture)?;
 
                 let process_config = ProcessConfig {
                     command: full_cmd,
@@ -12286,7 +12293,7 @@ impl AgentStartArgs {
                     net_isolation: true, // Network isolation enabled by default
                     // Restricted sessions also use slirp, but only when an
                     // enforceable deny-by-default LLM/broker policy is present.
-                    allow_internet: egress_plan.allow_internet,
+                    allow_internet: egress_plan.allow_internet || !spec_networks.is_empty(),
                     agentharborfs_overlay: None, // AgentHarborFS bind-mount not configured for agent start
                     agentharborfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
@@ -12339,7 +12346,8 @@ impl AgentStartArgs {
                     .with_process_config(process_config)
                     .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
                     .with_host_loopback_ports(host_loopback_ports)
-                    .with_egress_port_restrictions(egress_port_restrictions);
+                    .with_egress_port_restrictions(egress_port_restrictions)
+                    .with_egress_allowlist_networks(spec_networks);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
@@ -14620,37 +14628,6 @@ impl AgentStartArgs {
                 ),
             }
         }
-    }
-
-    /// EX8b: compute the effective `allow_network` and the per-host egress
-    /// **host allowlist** for a Linux launch from the trust-tier posture.
-    ///
-    /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
-    ///   (first-party unrestricted; a hostless third-party set keeps the coarse
-    ///   clamp inside the posture).
-    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
-    ///   through. Unlike EX8, the launch does **not** pre-resolve them to static
-    ///   IPs: the in-netns filtering DNS resolver resolves them dynamically at
-    ///   session time and tracks CDN rotation on every re-resolution. Deny-by-
-    ///   default still holds — a host that never resolves is simply never
-    ///   reachable (no launch-time clamp needed).
-    #[cfg(target_os = "linux")]
-    fn resolve_extras_egress(
-        &self,
-        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
-    ) -> (bool, Vec<String>) {
-        let requested = self.sandbox_settings.effective_allow_network();
-        let effective = posture.effective_allow_network(requested);
-        if !effective || posture.egress_hosts.is_empty() {
-            return (effective, Vec::new());
-        }
-        tracing::info!(
-            target: "ah::agent::extensions",
-            hosts = ?posture.egress_hosts,
-            "EX8b: restricting session egress to the declared MCP host(s) via the \
-             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
-        );
-        (true, posture.egress_hosts.clone())
     }
 
     /// Resolve every credential target the resolved Extensions declare from the
