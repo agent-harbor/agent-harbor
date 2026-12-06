@@ -67,14 +67,15 @@
 //!   Inference supply `I`; FBAL-M2, "each missing input is reported under
 //!   `unknown` rather than guessed"). A limit window with no utilization
 //!   makes the account `unknown`; so does a stale one (not a presumed reset),
-//!   by [`OPEN_QUESTION_STALE_LIMIT_WINDOW`]. The inference
+//!   by [`STALE_LIMIT_WINDOW_RULE`]. The inference
 //!   supply is given every limit window, an unreadable one with a
 //!   utilization that is not a number, which the model counts under
 //!   `unknown` (`ah_fleet_balance::inference::account_sessions`) rather than
 //!   leave the window out and read the account as unbounded by it. A fresh
-//!   window with no reset is unreadable to the inference supply by
-//!   [`OPEN_QUESTION_LIMIT_WINDOW_WITHOUT_RESET`]; its Signal 2 verdict is
-//!   still `ok` (an observation, but never `surplus` without a reset).
+//!   window with a utilization and no reset limits the whole horizon by
+//!   [`LIMIT_WINDOW_WITHOUT_RESET_RULE`] (decided 2026-12-06), with no
+//!   perishable entry; its Signal 2 verdict is `ok` (an observation, but
+//!   never `surplus` without a reset).
 
 use ah_fleet_balance::inputs::{AccountInput, AccountSignal, AccountStatus, LimitWindow};
 use ah_rest_api_contract::AccountLimits;
@@ -157,24 +158,23 @@ impl BurnPriors {
 }
 
 /// How a stale limit window beside fresh ones counts (a presumed reset is
-/// not stale; module docs). Fleet-Capacity.md, Signal 2, gives a window with "no
-/// observation fresher than the window's staleness rule" the verdict
-/// `unknown` and an account "its most constrained window's" verdict, but does
-/// not rank `unknown` against `ok` and `surplus`. Open for the operator:
+/// not stale; module docs). Fleet-Capacity.md, Signal 2, gives a window with
+/// "no observation fresher than the window's staleness rule" the verdict
+/// `unknown` and an account "its most constrained window's" verdict, but
+/// does not rank `unknown` against `ok` and `surplus`.
 ///
-/// - [`StaleLimitWindowRule::AccountUnknown`] (implemented, the conservative
-///   reading): the account is `unknown`, as a weekly window stale at 95% may
-///   be the one that binds;
-/// - [`StaleLimitWindowRule::JudgedByFreshWindows`]: the account is judged by
-///   its fresh windows, and `unknown` only when none is fresh (FBAL-M2's
-///   first implementation).
-pub const OPEN_QUESTION_STALE_LIMIT_WINDOW: StaleLimitWindowRule =
-    StaleLimitWindowRule::AccountUnknown;
+/// **Decided 2026-12-06 (agent-upgrades):**
+/// [`StaleLimitWindowRule::AccountUnknown`]: a stale window that has not
+/// reset makes the account `unknown`, as a weekly window stale at 95% may be
+/// the one that binds. The answer not taken,
+/// [`StaleLimitWindowRule::JudgedByFreshWindows`], judged the account by its
+/// fresh windows alone.
+pub const STALE_LIMIT_WINDOW_RULE: StaleLimitWindowRule = StaleLimitWindowRule::AccountUnknown;
 
-/// The answers to [`OPEN_QUESTION_STALE_LIMIT_WINDOW`].
+/// The answers to [`STALE_LIMIT_WINDOW_RULE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaleLimitWindowRule {
-    /// A limit window that is not fresh makes the account `unknown`.
+    /// A stale limit window makes the account `unknown`.
     AccountUnknown,
     /// The account is judged by its fresh windows alone.
     JudgedByFreshWindows,
@@ -182,19 +182,19 @@ pub enum StaleLimitWindowRule {
 
 /// How the inference supply reads a fresh limit window with a utilization
 /// but no reset time. Balance-Model.md, Inference supply `I`, needs
-/// `resets_in_w` (`min(H, resets_in_w)`) and says nothing of a window without
-/// one; such a reading is also what the Claude usage API answers between two
-/// windows ("nothing used, no reset time", Account-Limits-Dashboard.md,
-/// Staleness and presumed resets). Open for the operator:
+/// `resets_in_w` (`min(H, resets_in_w)`); such a reading is what the Claude
+/// usage API answers between two windows ("nothing used, no reset time",
+/// Account-Limits-Dashboard.md, Staleness and presumed resets).
 ///
-/// - [`NoResetRule::AccountUnknown`] (implemented, the conservative reading):
-///   the window cannot be read, so the account is `unknown`;
-/// - [`NoResetRule::LimitsTheWholeHorizon`]: the window limits the whole
-///   horizon, `min(H, resets_in_w) = H`, the smallest `sessions_w` any reset
-///   could give.
-pub const OPEN_QUESTION_LIMIT_WINDOW_WITHOUT_RESET: NoResetRule = NoResetRule::AccountUnknown;
+/// **Decided 2026-12-06 (agent-upgrades):**
+/// [`NoResetRule::LimitsTheWholeHorizon`]: the window limits the whole
+/// horizon, `resets_in_w = H`, the smallest `sessions_w` any reset could
+/// give, and has no perishable entry (nothing is known to reset unused); an
+/// idle Claude account does not read as `unknown`. The answer not taken,
+/// [`NoResetRule::AccountUnknown`], counted the account as `unknown`.
+pub const LIMIT_WINDOW_WITHOUT_RESET_RULE: NoResetRule = NoResetRule::LimitsTheWholeHorizon;
 
-/// The answers to [`OPEN_QUESTION_LIMIT_WINDOW_WITHOUT_RESET`].
+/// The answers to [`LIMIT_WINDOW_WITHOUT_RESET_RULE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoResetRule {
     /// The window cannot be read: the account is `unknown`.
@@ -261,11 +261,10 @@ pub fn verdict(account: &AccountLimits, now: DateTime<Utc>) -> AccountSignal {
         return AccountSignal::Exhausted { resets_at };
     }
     // A limit window that cannot be read makes the account unknown (module
-    // docs): with no utilization always, when stale by the open question.
+    // docs): with no utilization always, when stale by [`STALE_LIMIT_WINDOW_RULE`].
     let unreadable = |w: &&AccountLimitWindow| {
         w.used_percent.is_none()
-            || (is_stale(w)
-                && OPEN_QUESTION_STALE_LIMIT_WINDOW == StaleLimitWindowRule::AccountUnknown)
+            || (is_stale(w) && STALE_LIMIT_WINDOW_RULE == StaleLimitWindowRule::AccountUnknown)
     };
     if account.windows.iter().filter(|w| is_limit_window(w)).any(|w| unreadable(&w)) {
         return AccountSignal::Unknown;
@@ -354,8 +353,9 @@ fn window_has_surplus(
 /// utilization and a reset) carries its utilization as a fraction clamped to `[0, 1]`, as the
 /// verdict clamps it. One that cannot be read carries a utilization that is
 /// not a number, which the model counts under `unknown` instead of treating
-/// the account as unbounded by the window (module docs; the two open
-/// questions decide which windows are unreadable). A window of a kind
+/// the account as unbounded by the window (module docs;
+/// [`STALE_LIMIT_WINDOW_RULE`] and [`LIMIT_WINDOW_WITHOUT_RESET_RULE`] decide
+/// which windows are unreadable). A window of a kind
 /// without a prior in `priors` is passed with a prior of 0, which the model
 /// counts the same way (`ah_fleet_balance::inference::account_sessions`).
 fn model_windows(account: &AccountLimits, priors: &BurnPriors) -> Vec<LimitWindow> {
@@ -363,9 +363,7 @@ fn model_windows(account: &AccountLimits, priors: &BurnPriors) -> Vec<LimitWindo
         .windows
         .iter()
         .filter(|w| is_limit_window(w))
-        .filter(|w| {
-            !is_stale(w) || OPEN_QUESTION_STALE_LIMIT_WINDOW == StaleLimitWindowRule::AccountUnknown
-        })
+        .filter(|w| !is_stale(w) || STALE_LIMIT_WINDOW_RULE == StaleLimitWindowRule::AccountUnknown)
         .map(|w| {
             let reset = w.reset_at_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
             // A presumed reset is read as served: presumed 0, with its past
@@ -376,8 +374,7 @@ fn model_windows(account: &AccountLimits, priors: &BurnPriors) -> Vec<LimitWindo
                 .filter(|_| !is_stale(w))
                 .filter(|_| {
                     reset.is_some()
-                        || OPEN_QUESTION_LIMIT_WINDOW_WITHOUT_RESET
-                            == NoResetRule::LimitsTheWholeHorizon
+                        || LIMIT_WINDOW_WITHOUT_RESET_RULE == NoResetRule::LimitsTheWholeHorizon
                 })
                 .map(|used| (used / 100.0).clamp(0.0, 1.0));
             LimitWindow {

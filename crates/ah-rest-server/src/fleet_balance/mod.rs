@@ -65,7 +65,8 @@ pub type LatestSnapshot = Option<Arc<FleetBalanceSnapshot>>;
 /// How long the aggregator waits after a change notice before it samples, so
 /// a burst of changes (a batch of limit observations, several sessions
 /// parking at once) costs one sample, not one per change. It is also the
-/// shortest gap between two change-driven samples: on a server that keeps
+/// shortest gap between two change-driven samples, unless the next interval
+/// sample comes sooner (a change never defers one): on a server that keeps
 /// the persisted wait state every session event but a tool call wakes the
 /// inbox's change signal (`crate::inbox::InboxTracker`), so a busy daemon
 /// samples at most this often.
@@ -123,6 +124,13 @@ struct OrgChannel {
     /// The last `GET` or subscription of the organization; its creation when
     /// a publish created it.
     last_read: Instant,
+    /// Whether the aggregator has sampled (or tried to sample) the
+    /// organization since [`Self::last_read`]. An organization is never
+    /// dropped before that: a sample slower than the idle bound (another
+    /// organization's, or a debounce) would otherwise drop an organization
+    /// asked about during it before its first snapshot, and it would never
+    /// be computed.
+    sampled_since_read: bool,
 }
 
 /// What a source and its publisher share.
@@ -165,6 +173,7 @@ impl Shared {
         if let Some(channel) = channels.get_mut(org_id) {
             if announce {
                 channel.last_read = Instant::now();
+                channel.sampled_since_read = false;
             }
             return channel.sender.clone();
         }
@@ -174,6 +183,8 @@ impl Shared {
             OrgChannel {
                 sender: sender.clone(),
                 last_read: Instant::now(),
+                // A publish samples it; a reader's channel waits for one.
+                sampled_since_read: !announce,
             },
         );
         drop(channels);
@@ -192,8 +203,17 @@ impl Shared {
         orgs
     }
 
+    /// Records that the aggregator sampled (or tried to sample) `org_id`.
+    fn mark_sampled(&self, org_id: &str) {
+        let mut channels = self.channels.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(channel) = channels.get_mut(org_id) {
+            channel.sampled_since_read = true;
+        }
+    }
+
     /// Drops the channel of every organization not in `keep` that has no
-    /// stream open on it and has not been read for `idle`: the aggregator
+    /// stream open on it, has not been read for `idle`, and has been sampled
+    /// (or tried) since it was last read: the aggregator
     /// stops sampling it, and its next `GET` or subscription announces it
     /// again. Without this the registry would only grow, and an organization
     /// asked about once would be sampled for the server's lifetime.
@@ -202,6 +222,7 @@ impl Shared {
         channels.retain(|org, channel| {
             keep.contains(org)
                 || channel.sender.receiver_count() > 0
+                || !channel.sampled_since_read
                 || channel.last_read.elapsed() < idle
         });
     }
@@ -297,6 +318,12 @@ impl FleetBalanceSource {
     /// Forgets the organizations nobody reads ([`Shared::forget_idle`]).
     pub(crate) fn forget_idle(&self, keep: &std::collections::BTreeSet<String>, idle: Duration) {
         self.shared.forget_idle(keep, idle);
+    }
+
+    /// Records that the aggregator sampled (or tried to sample) `org_id`
+    /// ([`Shared::mark_sampled`]).
+    pub(crate) fn mark_sampled(&self, org_id: &str) {
+        self.shared.mark_sampled(org_id);
     }
 
     /// Resolves when an organization is asked about for the first time.

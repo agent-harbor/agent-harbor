@@ -181,8 +181,8 @@ min(H, resets_in_w)`; each later period that starts before the horizon ends
   only if it can run for the whole horizon, so every period it crosses must
   hold it. A period with no overlap (a window resetting at the evaluation
   instant) is skipped (☐ Proposed 2026-11-30).
-  _Implementation choices of FBAL-M2 (2026-12-06), pending agent-upgrades'
-  confirmation:_
+  _Account windows in FBAL-M2. Decided 2026-12-06 by agent-upgrades (the
+  last three bullets; the first follows the Account-Limits decision):_
   - A window presumed reset (`rolled_over`: its reset has passed and no
     newer reading arrived) counts as 0% used, as the Account-Limits decision
     of 2026-11-04 reads it ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)):
@@ -191,12 +191,19 @@ min(H, resets_in_w)`; each later period that starts before the horizon ends
     in which a window limits only the time until its reset; the periods
     above arrive with FBAL-M6.)
   - A window that is stale and not presumed reset, or a fresh one with no
-    utilization, cannot be read, and the account counts as `unknown`.
-  - A fresh window with a utilization but no reset time makes the account
-    `unknown` too. The alternative is to let it limit the whole horizon.
-  - Only account-wide limit windows decide the account. `credits` and
-    `overage` windows never limit it (Account-Limits AL-INVALID-FIX), and
-    scoped windows (one model family) do not decide `ok` against `surplus`.
+    utilization, cannot be read, and the account counts as `unknown`. A
+    fresh window does not hide a stale one: a stale 95% weekly window beside
+    a fresh 5-hour one still makes the account `unknown`.
+  - A fresh window with a utilization but no reset time limits the whole
+    horizon (`resets_in_w = H`) and adds no perishable entry. The Claude
+    usage API answers this way between windows, so an idle account does not
+    read as `unknown`.
+  - Only account-wide limit windows enter the window formula and decide `ok`
+    against `surplus`; scoped windows (one model family) do not. An
+    `overage` window never limits the account (Account-Limits
+    AL-INVALID-FIX). A `credits` window (a prepaid balance) does not enter
+    the formula, but a used-up balance (`limited`) makes the account
+    `exhausted`.
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes

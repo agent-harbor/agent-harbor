@@ -191,9 +191,9 @@
      abort, as the account-limits scheduler does. Organizations nobody reads are forgotten after
      ten intervals.
    - Account verdicts follow Signal 2 (=fleet_balance/signal2.rs=). Windows that cannot be read
-     count the account as =unknown=; a presumed reset counts as 0% used. Balance-Model.md
-     records the choices; two of them await agent-upgrades' confirmation and are one-line
-     constants.
+     count the account as =unknown=; a presumed reset counts as 0% used; a fresh window with no
+     reset time limits the whole horizon. agent-upgrades decided these on 2026-12-06, and
+     Balance-Model.md records them.
    - Both routes are =account-limits= data endpoints (SDS-AREQ5): an uncredentialed caller of a
      single-user daemon gets 401, and the desktop app sends its GUI token to them.
    - Ready work comes from the workspace index; with no hosted checkout the backlog is

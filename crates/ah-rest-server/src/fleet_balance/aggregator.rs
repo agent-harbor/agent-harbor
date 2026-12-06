@@ -13,7 +13,9 @@
 //! - when an organization is asked about for the first time (its first `GET`
 //!   or stream), so a new caller waits one sample rather than one interval;
 //! - after a relevant change, debounced by
-//!   [`FleetBalanceSettings::change_debounce`]: the inbox's change signal (a
+//!   [`FleetBalanceSettings::change_debounce`], or until the next tick when
+//!   that comes sooner (a change never defers an interval sample): the
+//!   inbox's change signal (a
 //!   session started or stopped waiting) and this process's account-limit
 //!   writes (an observation batch, a sync, a refresh). The host and presence
 //!   registries publish no change notice, so executors joining and leaving
@@ -28,9 +30,11 @@
 //! registry. An organization whose executors are known only to the durable
 //! gateway leases is sampled once it is asked about. An organization that
 //! has no executor in those registries, no open stream and no `GET` for
-//! [`IDLE_INTERVALS`] sample intervals is dropped, so the set of sampled
-//! organizations does not grow for the server's lifetime; its next `GET` or
-//! stream samples it again.
+//! [`IDLE_INTERVALS`] sample intervals is dropped once it has been sampled
+//! (or tried) since it was last asked about, so the set of sampled
+//! organizations does not grow for the server's lifetime, and an organization
+//! asked about during a slow sample still gets its first one; its next `GET`
+//! or stream samples it again.
 //!
 //! A sample that panics (in a provider, the gathering or the model) is
 //! caught per organization only where panics unwind: the dev and test
@@ -123,8 +127,14 @@ async fn run(
         };
         if changed {
             // Coalesce a burst: wait, then drop the notices that arrived
-            // meanwhile, which this sample covers.
-            tokio::time::sleep(settings.change_debounce).await;
+            // meanwhile, which this sample covers. The wait never outlasts
+            // the next tick: a change may bring a sample forward, never put
+            // the interval's off (a debounce longer than the interval would
+            // otherwise skip interval samples after every change).
+            tokio::select! {
+                () = tokio::time::sleep(settings.change_debounce) => {}
+                _ = ticker.tick() => {}
+            }
             if let Some(changes) = limit_changes.as_mut() {
                 while changes.try_recv().is_ok() {}
             }
@@ -213,6 +223,9 @@ async fn sample_all(
             std::panic::AssertUnwindSafe(sample_one(state, source, settings, &org, model))
                 .catch_unwind()
                 .await;
+        // Sampled (or tried) since it was last asked about: from now on it
+        // may be dropped as idle (`FleetBalanceSource::forget_idle`).
+        source.mark_sampled(&org);
         if let Err(panic) = sampled {
             let message = panic
                 .downcast_ref::<&str>()

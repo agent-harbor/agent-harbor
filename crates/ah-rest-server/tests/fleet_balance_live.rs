@@ -46,7 +46,11 @@
 //!   a known compute and operator supply to make each resource scarce in
 //!   turn, and these seams are the only place such readings can come from
 //!   until the signals exist. [`PanicsOnce`] is the operator seam failing
-//!   with a panic, the one failure no provider can report as a reading.
+//!   with a panic, the one failure no provider can report as a reading, and
+//!   [`CountingOperator`] counts the gatherings per organization and makes
+//!   one organization's sample slow, the only way to observe which
+//!   organizations the aggregator samples without reading them (a read
+//!   would renew their last read).
 //! - **The LLM provider is `ah-cred-test-server`'s inference fixture**
 //!   ([`InferenceProvider`]), the source the plan names in place of the LLM
 //!   proxy scenario mock (whose playback emits no limit headers): tests must
@@ -1056,30 +1060,57 @@ fn test_signal2_verdicts_at_every_boundary() {
     assert_eq!(input.windows[0].used, 1.0, "{input:?}");
 }
 
+/// A fresh limit window with a utilization but no reset time (what the
+/// Claude usage API answers between two windows) limits the whole horizon,
+/// `min(H, resets_in_w) = H` (decided 2026-12-06, agent-upgrades): the
+/// verdict stays `ok`, the account is counted, not `unknown`, its sessions
+/// are that window's over the 5-hour horizon, `0.9 / (0.02 × 5) = 9`, and
+/// with no reset nothing perishes, so there is no perishable entry, though
+/// the measured burn is 0.
+#[test]
+fn test_a_window_without_a_reset_limits_the_whole_horizon() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).expect("now");
+    let account = served_account(
+        "signed_in",
+        &[("weekly", "ok", Some(10.0), None, "fresh")],
+        Some(0.0),
+        now,
+    );
+    let input = account_input(&account, now, 100, &BurnPriors::default());
+    assert_eq!(input.verdict, AccountSignal::Ok, "{input:?}");
+    assert_eq!(input.windows.len(), 1, "{input:?}");
+    assert_eq!(input.windows[0].used, 0.1, "{input:?}");
+    let snapshot = inference_of(input, now);
+    assert_eq!(snapshot.total.unknown.accounts, 0, "{:?}", snapshot.total);
+    assert_eq!(snapshot.total.inference, 9.0, "{:?}", snapshot.total);
+    assert!(
+        snapshot.perishable.is_empty(),
+        "no reset, nothing perishes: {:?}",
+        snapshot.perishable
+    );
+}
+
 /// Balance-Model.md, Inference supply `I`, and Fleet-Capacity.md, Signal 2:
 /// an account whose limit window cannot be read is counted under `unknown`
 /// and contributes no inference; it is never read as unbounded by that
 /// window. Each case is an account that a guess would otherwise count:
 /// a fresh 5-hour window (10% used, reset in an hour) beside a weekly window
-/// that is stale at 95%, beside a fresh weekly with no reset, or beside a
-/// fresh weekly whose utilization is `null`. A fresh 5-hour window alone is
-/// the vacuity guard: it is counted.
+/// that is stale at 95%, or beside a fresh weekly whose utilization is
+/// `null`. A fresh 5-hour window alone is the vacuity guard: it is counted.
+/// (A fresh window with no reset can be read: see
+/// [`test_a_window_without_a_reset_limits_the_whole_horizon`].)
 #[test]
 fn test_an_unreadable_limit_window_makes_the_account_unknown() {
     let now = DateTime::from_timestamp(1_800_000_000, 0).expect("now");
     let h = 3600;
     let five_hour = ("rolling_5h", "ok", Some(10.0), Some(h), "fresh");
-    let cases: [(&str, Vec<ServedWindow<'_>>); 3] = [
+    let cases: [(&str, Vec<ServedWindow<'_>>); 2] = [
         (
             "a stale weekly at 95%",
             vec![
                 five_hour,
                 ("weekly", "ok", Some(95.0), Some(24 * h), "stale"),
             ],
-        ),
-        (
-            "a fresh weekly with no reset",
-            vec![five_hour, ("weekly", "ok", Some(10.0), None, "fresh")],
         ),
         (
             "a fresh weekly with no utilization",
@@ -1972,6 +2003,82 @@ async fn test_an_organization_nobody_reads_is_dropped_from_sampling() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the dropped organization is sampled again when asked"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The operator signals of [`ScriptedOperator`], counting the calls per
+/// organization (each call is one gathering of that organization), and
+/// taking `delay` (on the aggregator's thread) for `slow_org`: a sample
+/// slower than the aggregator's idle bound. A test double of the operator
+/// seam (the header), here to make one organization's sample slow.
+struct CountingOperator {
+    slow_org: &'static str,
+    delay: Duration,
+    calls: Mutex<BTreeMap<String, u32>>,
+}
+
+impl CountingOperator {
+    fn calls(&self, org_id: &str) -> u32 {
+        self.calls.lock().expect("calls").get(org_id).copied().unwrap_or(0)
+    }
+}
+
+impl OperatorSignalsProvider for CountingOperator {
+    fn operator(&self, org_id: &str) -> OperatorInput {
+        *self.calls.lock().expect("calls").entry(org_id.to_string()).or_default() += 1;
+        if org_id == self.slow_org {
+            std::thread::sleep(self.delay);
+        }
+        ScriptedOperator.operator(org_id)
+    }
+}
+
+/// An organization asked about is sampled at least once, however long the
+/// aggregator takes to reach it: here another organization's sample takes
+/// 3 s, three times the idle bound (10 intervals of 100 ms), and the
+/// organization asked during it is still gathered, rather than dropped as
+/// idle before its first sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_organization_asked_during_a_slow_sample_is_still_sampled() {
+    const SLOW_ORG: &str = "00000000-0000-4000-8000-000000000001";
+    let mut config = server_config(DeploymentMode::MultiTenant);
+    config.jwt_secret = Some(TEST_JWT_SECRET.to_string());
+    let mut state = state_for(&config).await;
+    let operator = Arc::new(CountingOperator {
+        slow_org: SLOW_ORG,
+        delay: Duration::from_secs(3),
+        calls: Mutex::new(BTreeMap::new()),
+    });
+    let source = FleetBalanceSource::computed(FleetBalanceSettings {
+        config: config_with_interval(chrono::Duration::milliseconds(100)),
+        operator: operator.clone(),
+        ..FleetBalanceSettings::default()
+    });
+    state.fleet_balance = Some(source.clone());
+    // An executor keeps the slow organization sampled.
+    state.host_registry.register(
+        AvailableHost::new("host-of-slow", OperatingSystem::Linux).with_tenant_id(SLOW_ORG),
+    );
+    let _server = TestServer::start(config, state).await;
+
+    // Ask while the slow organization's first sample runs, then read nothing
+    // more: a read would renew the organization's last read.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while operator.calls(SLOW_ORG) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the slow organization is sampled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(source.current(ORG_A).is_none(), "not sampled yet");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while operator.calls(ORG_A) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the organization asked during a slow sample was never gathered"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
