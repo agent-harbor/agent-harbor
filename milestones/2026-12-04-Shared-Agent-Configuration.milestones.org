@@ -550,7 +550,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M6: Permission rules and approval mode
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M4
 :END:
 
