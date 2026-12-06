@@ -769,7 +769,8 @@ The details below were settled in implementing these requirements (M4 P3,
   which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
   A daemon stores no report of a runner it refused to adopt (§4,
   "Validating a reconnecting runner"): a runner that is not the obligation's
-  validated execution must not keep it looking alive.
+  validated execution must not keep it looking alive. _Amendment (M4
+  deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -934,8 +935,9 @@ for a runner that survives the loss of its daemon:
    Satisfaction is observed in the ledger after an adoption: the event and the
    new `daemon_boot_id` are both present, or neither is.
 
-**Validating a reconnecting runner (implementation, Linux).** A runner writes
-its manifest before its agent starts
+**Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
+deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._ A runner
+writes its manifest before its agent starts
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
 at the path its obligation records (requirement 1): its PID, start time and
 host boot, the session, and the execution epoch and execution id the

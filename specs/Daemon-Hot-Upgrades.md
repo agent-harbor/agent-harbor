@@ -647,7 +647,8 @@ process. The runner does not remove it when it exits; rehydration does. A
 daemon that restarts finds the runner through that record and validates it
 against the manifest
 ([Agent-Session-Supervision.md §4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery),
-"Validating a reconnecting runner").
+"Validating a reconnecting runner"). _Amendment (Agent Session Supervision
+M4 deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 
 The runner's reports
 ([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports))
