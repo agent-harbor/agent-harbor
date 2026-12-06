@@ -20,6 +20,7 @@ pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_config_consent;
+pub mod agent_config_launch;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
 pub mod areq_ledger_settings;
@@ -148,6 +149,7 @@ pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
 pub mod sandbox_jobs_cloud_vm;
+pub mod sandbox_selection;
 pub mod scheduled_task;
 pub mod search;
 pub mod secret_source_consent;
@@ -580,6 +582,9 @@ pub enum Commands {
     /// (operator decision, 2026-11-27).
     #[command(name = "extensions")]
     Extensions(extensions::ExtensionsArgs),
+    /// Shared Agent Configuration: what the `[agent-config]` section delivers
+    /// to an agent (`specs/CLI/agent-config.md`).
+    AgentConfig(agent_config_launch::AgentConfigArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -1156,7 +1161,9 @@ impl Cli {
             Some(Commands::Plan(_)) => {}
             Some(Commands::Exec(_)) => {}
             Some(Commands::Design(_)) => {}
-            Some(Commands::Sandbox(args)) => self.merge_subcommand_config(map, args),
+            // `ah sandbox`'s flags reach its spec through the resolver
+            // (`sandbox_selection`), not as a configuration layer.
+            Some(Commands::Sandbox(_)) => {}
             Some(Commands::ShowSandboxExecution(_)) => {}
             Some(Commands::Config { .. }) => {}
             Some(Commands::Onboard(_)) => {}
@@ -1167,6 +1174,7 @@ impl Cli {
             Some(Commands::AccountLimits(_)) => {}
             Some(Commands::Policy(_)) => {}
             Some(Commands::Extensions(_)) => {}
+            Some(Commands::AgentConfig(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}

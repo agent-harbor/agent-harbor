@@ -1720,6 +1720,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
     }
 }
 
@@ -1962,6 +1963,7 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -2749,9 +2751,8 @@ async fn legacy_session_material_exists_given(
     // behind; none of it is a session again (NI-OD6,
     // `crate::session_deletion`). Only reached when the store holds no row
     // for the id.
-    if state.config.recordings_dir.as_deref().is_some_and(|recordings_dir| {
-        crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
-    }) {
+    // A deleted session is not found again by what it left behind.
+    if crate::session_deletion::deleted_on(state, session_id) {
         return Ok(false);
     }
 
@@ -5080,6 +5081,7 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
     // SH-AREQ2: the refusal names the rule broken, never the name sent.
     if let Some(name) = request.name.as_deref() {
         ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {

@@ -157,6 +157,7 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
 pub(crate) mod unknown_sessions;
@@ -312,6 +313,9 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The approval of a tripped workspace circuit breaker's window (Spend
+/// Circuit-Breakers M7 part 2).
+pub(crate) mod workspace_breaker_approval;
 /// The escalation page of a tripped workspace circuit breaker (Spend
 /// Circuit-Breakers M7).
 pub mod workspace_breaker_escalation;

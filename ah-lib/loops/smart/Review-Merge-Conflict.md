@@ -1,7 +1,7 @@
 # Smart Review Loop — Reviewer Merge Conflict
 
 > Overridable prompt template (textual function), rendered by
-> `crates/ah-cli/src/review_loop.rs`. Static instruction body first
+> `crates/ah-cli/src/review/conflict.rs`. Static instruction body first
 > (cache-stable); injected context last, with external reviewer prose last of
 > all. Specified by `specs/Long-Horizon-Task-Execution.md` § "STEP 4" and the
 > Manager Agent's "Merge Fixes" / "Verify Integrity" steps, and by

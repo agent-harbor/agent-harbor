@@ -61,29 +61,108 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M0: Correct the per-agent specs against the survey
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on:
 :END:
 
 *** Deliverables
-- [ ] Every "out of date" item listed at the end of the three survey reports
+- [X] Every "out of date" item listed at the end of the three survey reports
   is corrected in =specs/3rd-Party-Agents/<agent>.md= (or a new section is
   added), each with the vendor documentation URL and the date checked.
-- [ ] A Qwen Code configuration section and a Kimi Code note (not a launcher
+- [X] A Qwen Code configuration section and a Kimi Code note (not a launcher
   yet) exist.
-- [ ] =supports_skills()= and the other capability facets that the survey
+- [X] =supports_skills()= and the other capability facets that the survey
   shows wrong (Gemini skills, Codex =.agents/skills=, Copilot skill paths)
   are corrected in =crates/ah-agents= with tests.
-- [ ] The ZCode launcher and its tests never run =zcode --help= or another
+- [X] The ZCode launcher and its tests never run =zcode --help= or another
   probe that opens the GUI (survey finding); a test asserts the probe command.
 
 *** Verification
 - test_name: sac_m0_capability_facets_match_survey
+  file: crates/ah-agents/tests/sac_m0_capability_facets.rs
   description: per-agent facet table for skills and MCP equals the survey's verified rows
-  status: pending
+  status: passing 2026-12-05; just test-rust-package-focused ah-agents sac_m0: 5 passed
 - test_name: sac_m0_zcode_probe_never_opens_gui
+  file: crates/ah-agents/src/zcode_probe.rs
   description: the ZCode version probe uses a command that does not start the GUI
-  status: pending
+  status: passing 2026-12-05; just test-rust-package-focused ah-agents sac_m0: 5 passed
+
+*** Implementation Details
+- Specs corrected against the survey, each correction with the vendor URL and
+  "checked 2026-12-04": =Codex.md= (file profiles since 0.134, deprecated
+  custom prompts, TOML custom agents, Starlark =rules/=, permission profiles,
+  =approval_policy=, hooks, =.agents/skills=), =OpenAI-Codex-CLI.md=
+  (=~/.codex/config.toml=, lifecycle hooks, skills), =Gemini-CLI.md= (skills,
+  subagents, policy engine, the Antigravity replacement banner, the stale
+  "no hooks" text removed), =GitHub-Copilot-CLI.md= (hooks, skill paths,
+  =COPILOT_HOME=, custom agents, =settings.json=, instruction files),
+  =Claude-Code.md= (rules, =AGENTS.md= fallback, output styles, themes,
+  workflows, the hook event list), =Cursor-CLI.md= and =Cursor.md= (hooks,
+  models, MCP, the Grok Build rename, flags, =.mdc= rules), =OpenCode.md=,
+  =Amp.md=, =Goose.md=, =Crush.md=, and the equivalent findings of the third
+  report in =AntiGravity.md=, =Grok-Build.md=, =Muse.md=, =MiniMax-Code.md=
+  and =Zai-ZCode.md=. =Qwen-Code.md= gains a Configuration section; the new
+  =Kimi-Code.md= is a note, not a launcher. =specs/Extensions.md= § Per-Agent
+  Translation records the new skill locations and facets.
+- Local measurements (safe probes only) beat survey claims where they differ:
+  Codex here is 0.167.1 (the survey host had 0.169.0); Gemini CLI 0.68.0's
+  installed package confirms =~/.gemini/skills= and =~/.agents/skills=; the
+  =zcode= on this host's =PATH= is the ZCode 3.17.2 desktop app behind a Nix
+  =makeWrapper= script whose =exec= target sits beside =resources/app.asar=,
+  exactly the layout the guard refuses (inspected by reading files; never run).
+- Capability facets (=AgentSoftware::extra_translation_capability=): Codex
+  skills moved to =.agents/skills=; Gemini, Copilot and Amp skills supported
+  at =.agents/skills=; Gemini and Amp MCP and Muse MCP supported through their
+  launchers; Goose and Antigravity skills =Unverified= (the agents read skills,
+  Agent Harbor writes none), not =Unsupported=. The translator's
+  =skills_root_for= follows. =GeminiAgent::supports_skills()= is now =true=
+  and its launcher writes =<session home>/.gemini/skills=, writing nothing on a
+  host-home launch (=no-session-private-location=).
+- ZCode: =crates/ah-agents/src/zcode_probe.rs= holds the one probe
+  (=--version=) and a file-system-only check that refuses the desktop app (an
+  =.app= bundle, an Electron =app.asar= beside the launcher, or a wrapper
+  script that =exec=s one). =ZcodeAgent::detect_version=,
+  =installed_version::version_of=, =recovery_probe= (which also refuses any
+  declared arguments other than =--version=), the session writer's
+  schema-template run, =version_matrix::probe_launch_version= and the
+  =launcher_recording= CLI discovery all go through it. A launch
+  (=prepare_launch=) does not inspect the binary yet; =Zai-ZCode.md= says so.
+- Tests: =sac_m0_capability_facets_match_survey= and
+  =sac_m0_launchers_write_skills_where_the_agent_reads_them=
+  (=crates/ah-agents/tests/sac_m0_capability_facets.rs=),
+  =sac_m0_zcode_probe_never_opens_gui= (fake desktop app and CLI with a
+  tripwire file), the two Gemini skill-install tests in =gemini.rs=, the
+  schema-template desktop-app refusal, and updated assertions in
+  =extensions_translation.rs= and =antigravity_discovery.rs=.
+- Test results (2026-12-04/05, nixos-ci-bare-003):
+  =just test-rust-package-focused ah-agents sac_m0=: 5 passed.
+  =just test-rust-package ah-agents=: 2162 run, 2162 passed, but outside an
+  agent session's environment =CLAUDECODE= was unset, so
+  =test_sandboxed_terminal_with_network_enabled= skipped as CI; the two
+  ZCode real-binary tests skip on this host because the =zcode= on =PATH= is
+  the desktop app the probe refuses. Run focused with the agent session's
+  =CLAUDECODE=, that network test fails (=wget= to 1.1.1.1 inside the
+  slirp4netns sandbox exits 1) on this branch and identically on a clean
+  =origin/agents= (=8cbe212c23=) worktree: pre-existing.
+  =spawn_injects_shim_and_redirect_env= fails only when the test inherits an
+  =ah= session's own =LD_PRELOAD= command-trace shim (it then sees no
+  =AH_CMDTRACE_PASSTHROUGH=); it fails the same way on the clean worktree and
+  passes on both trees with a RunQuota lease or a clean environment:
+  pre-existing, environmental.
+  =just test-rust-package ah-domain-types=: 433 run, 432 passed; the failing
+  =default_model_ids_have_one_source_of_truth= flags =crates/ah-llm-cost=,
+  which this milestone does not touch, fails identically on the clean
+  worktree, and is tracked by
+  =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=.
+  =acp-client-runs-scenario= (=--lib --test extensions_proxy_surface --test
+  extensions_live_launch=): 351 run, 349 passed. EX2b fails only its Claude
+  MCP cell (the Codex skill cell passes), EX4b times out its Codex and Claude
+  cells and fails OpenCode; the clean worktree fails exactly the same cells:
+  pre-existing.
+  =cargo clippy -p <crate> --all-targets -j 4 -- -D warnings= passes for
+  =ah-domain-types=, =ah-agents=, =acp-client-runs-scenario= and
+  =launcher-commands-e2e=; =prek run --files= over every changed and new
+  file passes (its first run reformatted with =cargo fmt= and =prettier=).
 
 ** SAC-M1: The =agent-config= configuration schema
 :PROPERTIES:
@@ -159,12 +238,15 @@ capture or the agent's recorded session, never only on the written file).
 
 *** Verification
 - test_name: sac_m1_commands_merge_across_layers
+  file: crates/ah-config-types/tests/agent_config_sac_m1.rs
   description: commands from user, repo and CLI layers accumulate; enabled=false removes; same name resolves by precedence with --explain naming the layer
   status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
 - test_name: sac_m1_repo_permission_allow_needs_consent
+  file: crates/ah-config-types/tests/agent_config_sac_m1.rs
   description: an allow rule or looser approval-mode from the repo layer is withheld until consented; deny/ask from it apply at once
   status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
 - test_name: sac_m1_template_validation_errors
+  file: crates/ah-config-types/tests/agent_config_sac_m1.rs
   description: unknown named placeholder, bad name, unbalanced !{ are rejected with key and layer in the message
   status: passing 2026-12-04 (just test-rust-package-focused ah-config-types: 446 passed, exit 0; reviewer mutation check: fails when the behaviour is broken)
 
@@ -190,22 +272,22 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M2: Translator framework, delivery, launch report, and commands
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M1
 :END:
 
 *** Deliverables
-- [ ] The implicit =agent-config= Extension (reserved name), the new manifest
+- [x] The implicit =agent-config= Extension (reserved name), the new manifest
   pieces =[[commands]]=, =[[instructions]]=, =[[subagents]]=, =[[hooks]]= in
   =crates/ah-extensions= (manifest still =deny_unknown_fields=), and the
   shadowing rule (configuration wins, report names the Extension).
-- [ ] Per-launcher delivery choice (the spec's three delivery rules) and per
+- [x] Per-launcher delivery choice (the spec's three delivery rules) and per
   concept capability facets, defaulting to =unverified=; delivery never touches
   a tracked or pre-existing file, and rule 3 uses =.git/info/exclude= and is
   removed at teardown.
-- [ ] The launch report: =ah <agent> --show-agent-config=, session events,
+- [x] The launch report: =ah <agent> --show-agent-config=, session events,
   =ah agent-config preview --agent <agent>=, =required = true= failing the launch.
-- [ ] Commands ([[file:../specs/Shared-Agent-Configuration/Commands.md][Commands.md]]):
+- [x] Commands ([[file:../specs/Shared-Agent-Configuration/Commands.md][Commands.md]]):
   the template translator (feature sets, Claude's 0-based positions, =$UPPER=
   for Codex, ={{args}}= for Gemini/Qwen, Jinja for Goose) and the native emitter
   for every agent row the spec lists, each row's facet set from a measurement on
@@ -213,17 +295,95 @@ capture or the agent's recorded session, never only on the written file).
 
 *** Verification
 - test_name: sac_m2_delivery_never_touches_tracked_files
+  file: crates/ah-cli/tests/agent_config_sac_m2.rs
   description: a workspace with tracked .claude/commands and .gemini/commands is byte-identical after launch and teardown
-  status: pending
+  status: passing 2026-12-05, reviewed (just test-rust-package-focused ah-cli -E 'binary(=agent_config_sac_m2) | binary(=cli_doc_flag_parity)': 7 passed, exit 0; mutation checks: fails when teardown leaves the session's info/exclude block in place, and when teardown keeps the delivered files)
 - test_name: sac_m2_command_golden_per_agent
+  file: crates/ah-agents/tests/agent_config_sac_m2.rs
   description: one configured command produces the expected native artifact for each agent (golden files)
-  status: pending
+  status: passing 2026-12-05, reviewed (just test-rust-package-focused ah-agents -E 'test(agent_config) | test(sac_m2)': 30 passed, exit 0; mutation checks: fails when Gemini's {{args}} is rendered as {{ args }}, and when a refused command's report line is dropped. The command uses only $ARGUMENTS, so the dialects' $N spellings (Claude's 0-based positions, Codex's $UPPER) are covered by the =agent_config::commands= unit tests, which fail when Claude positions become 1-based)
 - test_name: sac_m2_unsupported_feature_reported_not_dropped
+  file: crates/ah-agents/tests/agent_config_sac_m2.rs
   description: a command using $1 is reported unsupported for Gemini with the missing feature, and absent from its commands dir
-  status: pending
+  status: passing 2026-12-05, reviewed (just test-rust-package-focused ah-agents -E 'test(agent_config) | test(sac_m2)': 30 passed, exit 0; mutation check: fails when the emitter drops a refused command's report line)
 - test_name: sac_m2_required_command_fails_launch
+  file: crates/ah-cli/tests/agent_config_sac_m2.rs
   description: required=true on an undeliverable command fails the launch before the agent starts, printing the report
-  status: pending
+  status: passing 2026-12-05, reviewed (just test-rust-package-focused ah-cli -E 'binary(=agent_config_sac_m2) | binary(=cli_doc_flag_parity)': 7 passed, exit 0; mutation check: fails when a required undelivered item no longer fails the launch)
+
+*** Supplementary verification
+- =sac_m2_unwrapped_launch_tears_down_its_delivery= (ah-cli, =crates/ah-cli/tests/agent_config_sac_m2.rs=): a launch whose provider endpoint is overridden runs without the capture wrapper and still removes its rule-1 session directory and its rule-3 workspace file and =info/exclude= block when the agent exits. Regression test for the raw-=exec= teardown gap found while finishing SAC-M2; it fails when the =exec= branch ignores =ExtensionsTeardownGuard::must_outlive_agent=.
+- =sac_m2_preview_reports_without_writing= (ah-cli), =sac_m2_configuration_shadows_an_extension_command= and =sac_m2_agents_filter_is_reported_ignored= (ah-agents); the unit tests of =agent_config::{commands,delivery,report,pending}=, =ah_cli::agent_config_launch= and =ah_extensions::agent_config_pieces=; the configuration facet's own tests in =ah_scenario_format::agent_question::config_facet=.
+- Review runs of 2026-12-05 on the tree rebased onto origin/agents (all inside the dev shell, =just test-rust-package-focused <crate> -E …=): ah-scenario-format =test(config_facet) | test(screen_facts)=: 10 passed, exit 0. ah-agents =test(agent_config) | test(sac_m2)=: 30 passed, exit 0. ah-extensions =test(agent_config)=: 7 passed, exit 0. ah-cli =binary(=agent_config_sac_m2) | binary(=cli_doc_flag_parity)=: 7 passed, exit 0. ah-cli wide run (those two binaries, =extensions_launch_resolver=, =extensions_cli_subcommands=, and the lib tests matching =agent_config=, =extensions_launch= or =^agent::start=): 384 run, 382 passed, 2 failed, exit 100; the 2 failures are the =agent::start= Claude-credential tests =managed_proxy_claude_key_suppresses_ambient_aliases_in_remote_payload= and =remote_claude_environment_fallback_preserves_transportable_aliases_exactly=, which read the session's ambient =ANTHROPIC_BASE_URL= (the assertion shows it in the payload) and pass with =ANTHROPIC_BASE_URL=, =ANTHROPIC_API_KEY=, =ANTHROPIC_AUTH_TOKEN= and =ANTHROPIC_API_KEY_FILE= unset (2 passed, exit 0); on a clean origin/agents (57226f4d06) worktree they fail the same way with the variables set (2 failed, exit 100) and pass with them unset (2 passed, exit 0): a pre-existing test-hermeticity defect, not a SAC-M2 regression, and SAC-M2 does not touch that code. =cli_doc_flag_parity= passes once =ah agent-config preview= leaves its =DOCUMENTED_BUT_UNIMPLEMENTED= list (origin/agents already dropped the stale =ah session run= entry). Mutation checks were restored byte-for-byte (=cmp=). Clippy ran through the commit hook (touched packages and their dependents): passed. =crates/ah-cli/src/agent/start.rs= is 1048383 bytes, 193 under the 1 MiB hook limit, after moving the launch wiring into =agent_config_launch.rs=.
+
+*** Implementation Details
+- Pieces. =ah_extensions::agent_config_pieces= defines =CommandPiece=, =InstructionPiece=, =SubagentPiece= and =HookPiece= (snake_case, =deny_unknown_fields=), validated with SAC-M1's validators. =ExtensionManifest= gains =commands=, =instructions=, =subagents= and =hooks=, from which =affects_sessions= is derived. A hook, or a command whose template may run a shell (an inline =!{…}= or any =prompt_file=), makes the Extension privileged. =name = "agent-config"= is refused.
+- Translator. =ah_agents::agent_config= (=mod.rs=, =delivery.rs=, =report.rs=, =commands.rs=, =pending.rs=). =plan()= runs every =ConceptEmitter= in =EMITTERS= against =AgentConfigInputs= (the resolution, the Extensions' manifests and consent) and writes nothing. =AgentConfigPlan::deliver()= writes, and =DeliveredAgentConfig= tears down. Instructions, subagents, hooks, configuration-declared skills and MCP servers, permissions and session settings are reported =unsupported= by =pending.rs=, naming their milestone; an item whose =agents= list excludes the launched agent is reported =ignored=.
+- Configuration facet (SAC-AREQ5). =ah_scenario_format::agent_question::config_facet= sits beside =screen_facts.rs=, the placement the operator chose. Its records are =CONFIG_FACETS= entries keyed by =(agent, VersionScope, key)=, where =key= is relative to =agent-config.= (=commands=), so the agent-specific keys of SAC-M10 and SAC-M12 fit. Each entry holds =support= (=Supported=, =Partial(loss)=, =Unsupported(reason)=, =Unverified(reason)=), =native_form=, named =features= and =basis= (=Measured { version, record }= or =Documented { source, date }=). For commands, =native_form= is =NativeForm::Command { file: CommandFile, dialect: TemplateDialect }=, and =features= lists =arguments=, =positional=, =shell=, =file= and the per-command =model=; a feature an entry does not list is unverified. =config_facet(agent, version, key)= resolves through =resolve_version_scoped= after =normalize_agent_version=, and a pair no record covers is unverified with no form. The translator reads support, the form, the dialect and the =model= loss only from the facet. =ah-agents= keeps =command_sites(agent)= (the delivery locations) and =render()= (the bytes). =pending.rs= looks up each item under its own key. This pass moved =NativeForm=/=Dialect= and =carries_model= out of =command_form()=, which became =command_sites()=, and renamed the WIP's =config_facets.rs= to =config_facet.rs=, the name the approved spec and SAC-M10 use. Only =commands= has records; every other key and agent is SAC-M10's. The Extensions translator's =ExtensionPieceSupport= (an Extension's own skills, MCP servers and plugins) is untouched: removing it or deriving it from the facet is a SAC-M10 deliverable.
+- Delivery. Rule 1 is a session directory =$AH_HOME/agent-config/sessions/<uuid>= named by launch arguments (=AgentLaunchConfig::agent_config_args=; Claude Code's =--add-dir=). Rule 2 is the managed home, used only with =--home-isolation isolated= and a home that is not the caller's own. Rule 3 is an untracked, absent workspace path, excluded by a marker block in =git rev-parse --git-path info/exclude= and removed at teardown. Files are created with =create_new=, symlinked paths are refused, and a host home is never written (=no-session-private-location=).
+- Launch. =ah_cli::agent_config_launch= is called from the launch right after the Extensions step, through =AgentStartArgs::attach_agent_config= (which wraps =apply_agent_config= and hands its guard to the Extensions teardown guard; it lives in =agent_config_launch.rs= so =start.rs= stays under the 1 MiB file limit). It resolves with the consent store, probes the agent version (never ZCode's), asks for consent on an interactive terminal, and prints the report with =--show-agent-config=. It records =agent-config-report.json= and, when the launch has a task manager socket, sends the =ah-agent-config-report= =info= =log= session event. It fails before the agent starts on an undelivered =required= item, then delivers. The delivery guard rides the Extensions teardown guard through =hold_until_agent_exits=, which keeps the launch off the raw-=exec= path (=exec_agent_with_optional_request_capture=), so teardown runs after the agent exits. Before this, a launch without the capture wrapper (a provider endpoint override such as =ANTHROPIC_BASE_URL=) =exec=-ed the agent and left the session directory and any rule-3 file and exclude block behind. =ah agent-config preview= plans with the launch's own Extensions resolution and writes nothing.
+- Measurements (2026-12-04, nixos-ci-bare-004; every agent ran with =HOME= (and its =*_HOME=/XDG dirs) in a fresh scratch directory, with its model endpoint pointed at a local capture server and a dummy key; no real agent home or credential was read or written; the expanded text below is from the captured model request):
+  - Claude Code 2.1.322: =--plugin-dir= commands list as =agent-config:sactest=; bare =/sactest= is sent literally, =/agent-config:sactest alpha 'beta gamma'= expands ($0=alpha, $1=beta gamma, =$$= stays =$$=). =--add-dir <dir>= with =.claude/commands/sactest.md= lists bare =sactest= and =git/sacns.md= as =git:sacns=; =/sactest src/lib.rs 'error paths'= gave "file=src/lib.rs focus=error paths first=src/lib.rs". "sh=!`echo SHELLOK`" is not run (print mode and the TUI); "- out: !`echo SHELLOK`" ran; =@notes.txt= attached the file's content.
+  - Codex CLI 0.167.1: =$CODEX_HOME/prompts/sactest.md=; =codex exec "/prompts:sactest …"= sends the text literally; in the TUI (pty) "Unrecognized command '/prompts:sactest'". openai/codex =48144a7fa4= (2026-03-28, first in rust-v0.118.0) removed custom prompts.
+  - Gemini CLI 0.68.0 (=GOOGLE_GEMINI_BASE_URL=, =security.auth.selectedType = gemini-api-key=): =~/.gemini/commands/sactest.toml= with ={{args}}=, =!{echo SHELLOK}=, =@{notes.txt}=, =--yolo -p "/sactest alpha 'beta gamma'"= → "all=alpha 'beta gamma' sh=SHELLOK\n[Shell command 'echo SHELLOK' terminated by signal 0] file=<contents>"; =git/sacns.toml= → =/git:sacns one two= expands.
+  - Cursor Agent 2026.11.10-731fb78 (=--endpoint= to a capture server that fakes the API-key exchange and answers unary RPCs with empty protos; the agent stream was captured over cleartext HTTP/2): workspace =.cursor/commands/sactest.md= "$ARGUMENTS $1" → "alpha beta alpha"; =~/.cursor/commands/sacuser.md= with no placeholder → arguments appended after a blank line; =$2= of ='a b' c= → =b'= (no quote grouping); =$$=, "!`…`", =@notes.txt= literal; =commands/git/sacns.md= answers neither =/git:sacns= nor =/git/sacns=.
+  - OpenCode 1.19.5 (anthropic provider =baseURL= to the capture server): =opencode run --command sactest alpha beta gamma= → first=alpha second="beta gamma" (the last takes the rest); quotes group; "!`echo SHELLOK`" → SHELLOK; =@notes.txt= and =$$= literal; =--command git/sacns= expands, =git:sacns= is unknown; =opencode run "/sactest …"= is not parsed as a command.
+  - Amp 0.0.1794369644: =amp skill list= lists skills from the session home's =.config/amp/skills= and =.agents/skills= and the workspace's =.agents/skills=; invocation needs a logged-in Amp (=getUserInfo=), which this host lacks → unverified.
+  - Grok Build 1.0.77 (custom model in =$GROK_HOME/config.toml= to the capture server): =$GROK_HOME/commands/<n>.md= and skills expand; =$ARGUMENTS= verbatim, =$N= 0-based, split at whitespace without quote grouping, named =$file= not substituted, =$$=/shell/file literal, arguments appended without a placeholder; subdirectories not read; project =.grok/commands= only in a trusted folder; =/user:<n>= also works.
+  - Antigravity CLI 1.5.5 (through a local HTTPS proxy to =llm-api-proxy test-server --agent-type agy=): no skill loaded from any documented location (=.agents/skills=, =~/.gemini/antigravity-cli/skills=, =~/.gemini/skills= …); =/skills= says "No skills found" → unverified.
+  - Muse Code 1.4.15 (=--base-url= to =llm-api-proxy test-server --agent-type muse=): =muse exec= never expands; skills are injected whole with the arguments appended (no substitution); command directories ignored; a Claude-format plugin installed with =muse plugins install= expands =$ARGUMENTS= only, in the TUI only → unsupported for delivery.
+  - MiniMax Code 0.7.6 (custom provider to the capture server): no command directory or plugin command listed; a skill typed as =/<n>= is passed verbatim and loaded by the model's =skill= tool without substitution → unsupported.
+  - Not installed on this host (unverified): Qwen Code, GitHub Copilot CLI, Goose. ZCode was not probed (a probe may open its GUI).
+
+*** Key Source Files
+- crates/ah-scenario-format/src/agent_question/config_facet.rs - the ACM configuration facet: types, the =commands= records, =config_facet=, =normalize_agent_version=
+- crates/ah-scenario-format/src/agent_question/mod.rs - exports the facet
+- crates/ah-extensions/src/agent_config_pieces.rs - the =[[commands]]=, =[[instructions]]=, =[[subagents]]=, =[[hooks]]= manifest pieces and the reserved name
+- crates/ah-extensions/src/schema.rs - the new manifest fields
+- crates/ah-agents/src/agent_config/mod.rs - inputs, item sources, shadowing, agent filters, =ConceptEmitter=, =EMITTERS=, =plan()=
+- crates/ah-agents/src/agent_config/commands.rs - template translator, rendering of each recorded form, =command_sites=, the commands emitter
+- crates/ah-agents/src/agent_config/delivery.rs - the three delivery rules, exclusive creation, the =info/exclude= block, teardown
+- crates/ah-agents/src/agent_config/report.rs - the launch report (text and JSON), =fails_launch=
+- crates/ah-agents/src/agent_config/pending.rs - concepts without an emitter, reported per key from the facet
+- crates/ah-agents/src/traits.rs - =AgentLaunchConfig::agent_config_args= and =uses_isolated_home=
+- crates/ah-cli/src/agent_config_launch.rs - launch integration (=attach_agent_config=, =apply_agent_config=, =apply_to_launch=), the report's recording and session event, =ah agent-config preview=
+- crates/ah-cli/src/agent/start.rs - =--show-agent-config=, the call to =attach_agent_config=, and keeping a delivering launch off the raw-=exec= path
+- crates/ah-cli/src/agent/extensions_launch.rs - =ExtensionsTeardownGuard::hold_until_agent_exits= and =must_outlive_agent=
+- crates/ah-agents/tests/agent_config_sac_m2.rs, crates/ah-agents/tests/golden/agent_config/commands/ - the translator Verification tests and golden files
+- crates/ah-cli/tests/agent_config_sac_m2.rs - the launch-level Verification tests with a fake agent
+- crates/ah-cli/tests/cli_doc_flag_parity.rs - =ah agent-config preview= graduates from =DOCUMENTED_BUT_UNIMPLEMENTED=
+
+*** Spec Changes
+- spec: specs/Agent-Capability-Model.md
+  sections: Summary; Configuration Facet
+  summary: The Summary names the configuration facet beside the screen facts. In Configuration Facet, `native_form` is how a value is delivered (for commands, the command file kind and the template dialect); the launcher renders it and owns its locations but never decides delivery or form; an unsupported entry may name the form delivery cannot reach. `features` lists a command's `arguments`, `positional`, `shell`, `file` and per-command `model`, and an unlisted feature is unverified. A Lookup bullet says the version is read from the agent's own output. Records is now ⚠ partial, listing the SAC-M2 `commands` records and leaving every other key and the upkeep check to SAC-M10.
+  why: SAC-AREQ5 requires the native form in the facet. The approved section said `native_form` also covers where a value is delivered, but the locations are the launcher's (the delivery rules depend on the session's home), so this amendment narrows `native_form` to the form and states the split. The per-command model loss had been decided in the launcher, so it moved into the facet as a feature.
+  commits: 77e9f1bb32
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: One translator; Delivery: where translated artifacts go; Capability facets and the launch report; Security; Implementation; Key Integration Tests
+  summary: Shadowing between Extensions follows resolution order, and a shadowed item is reported `ignored`. Rule 1 lists Claude Code's `--add-dir` and the session directory `$AH_HOME/agent-config/sessions/<unique>`, removed whole at teardown. Rule 2: a managed home is shared by the agent's sessions, so a present file is never replaced (next rule, else `location-occupied`). Rule 3 states the marker-block exclusion and its removal, and that a non-git workspace has no rule-3 location. Files are created exclusively and symlinked paths refused (`location-unsafe`). A remote executor delivers nothing yet and reports it. The report is recorded as `agent-config-report.json`, logged, and sent as one `info` `log` session event (`ah-agent-config-report`) when the launch has a task manager socket; `withheld`/`ignored` and the reporting of concepts without an emitter are spelled out. Security: consent is asked at launch on an interactive terminal and recorded in `HookConsentStore`; a non-interactive launch reports the values `withheld`; `ah agent-config preview` asks and records nothing. Implementation lists the SAC-M2 modules and the facet; Key Integration Tests lists the SAC-M2 tests. Origin's SAC-AREQ1..5 text and its Capability facets section are kept verbatim.
+  why: the measured Claude Code `--plugin-dir` commands are namespaced while `--add-dir` keeps `/<name>`; the managed home is per agent, not per session; the session event types have no report event, so the existing log event carries it, and a direct launch has no event channel.
+  commits: 77e9f1bb32
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
+- spec: specs/Shared-Agent-Configuration/Commands.md
+  sections: Template language; Native forms; Examples
+  summary: States how each translation is exact or refused: literal `$`, text the agent would expand, Claude Code's whitespace before `!`/`@` forms, named arguments, Goose's single parameter, prompt-file resolution, the `agents` filter reported `ignored`, and the per-command `model` carried only where the facet's `model` feature is supported (else a `partial` loss with the facet's reason). The Native forms table is rewritten from the 2026-12-04 measurements with a Facet column (supported: Claude Code, Gemini CLI, Cursor CLI, OpenCode, Grok Build; unsupported: Codex from 0.118.0, Muse, MiniMax Code; unverified: the rest, with reasons). The Facet column, form, dialect, placeholders and `model` are recorded in the ACM configuration facet; the launcher renders the form and owns its locations (`render`, `command_sites`).
+  why: the measurements on the installed agents differ from the survey's table (Cursor CLI has `$ARGUMENTS` and `$N`; Codex removed custom prompts), and SAC-AREQ5 puts support and the native form in the facet.
+  commits: 77e9f1bb32
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
+- spec: specs/CLI/agent-config.md
+  sections: Status; ah agent-config preview; ah <agent> --show-agent-config
+  summary: Status is implemented, awaiting approval. `preview` gains `--home-isolation`, and its version probe skips ZCode. `--json` is `{agent, agent_version, items}` with item keys `key`, `kind`, `result`, `detail`, `native_name`, `layer` and `required`; the key spellings of configuration and Extension items are stated. The example is real `preview` output for Gemini 0.68.0: the facet's reason for the missing `positional` feature, and the `partial` shell loss of `git:summary`. The report goes to stderr, is recorded in `agent-config-report.json` and sent as the `ah-agent-config-report` log event when the launch has a task manager socket; a `required` failure's error carries the report.
+  why: interface details settled by the implementation; Codex has no custom prompts, so the example moved to Gemini.
+  commits: 77e9f1bb32
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
+- spec: specs/Extensions.md
+  sections: The superset manifest; Reserved names; Per-Agent Translation
+  summary: Documents the `[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]` pieces (fields, validation, `affects_sessions`, the privileged rule, shadowing), adds `agent-config` to the reserved names, and says these pieces are translated by `ah_agents::agent_config`.
+  why: the pieces are new manifest fields (SAC-M2 deliverable 1).
+  commits: 77e9f1bb32
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 
 ** SAC-M3: Instructions and scoped rules
 :PROPERTIES:
@@ -249,7 +409,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M4: Subagents and the neutral tool vocabulary
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -271,7 +431,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -319,7 +479,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M7: Session settings
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -383,7 +543,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M10: The configuration facet in the Agent Capability Model
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 

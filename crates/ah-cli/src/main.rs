@@ -263,6 +263,12 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The gate link a recorder handed this launcher
+    // (`specs/Sandboxing/Sudo-Broker.md` § Approval transport): connected and
+    // its address removed before anything is started, so nothing this
+    // process starts, the agent included, can take it. Still the only thread.
+    #[cfg(unix)]
+    ah_recorder::gate_link::take_at_process_start();
     // The front-end this launch was started from (FES-AREQ10), taken out of
     // the environment unless it is `manager`, so a session an agent starts
     // does not inherit `ah-lite`. Still the only thread.
@@ -409,6 +415,16 @@ fn main() -> Result<()> {
                 let _ = writeln!(std::io::stderr(), "Error: {failed}");
             }
             std::process::exit(failed.exit_status());
+        }
+        // A refused sandbox selection or resolution exits 2, naming the key,
+        // the flag or layer, and the profile (`specs/CLI/sandbox.md` § Sandbox
+        // Profile Selection).
+        if let Some(refused) =
+            error.downcast_ref::<ah_cli::sandbox_selection::SandboxSelectionRefused>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {refused}");
+            std::process::exit(ah_cli::sandbox_selection::SandboxSelectionRefused::EXIT_STATUS);
         }
         // `ah search --sessions` and `ah session show --around` end with the
         // statuses of specs/CLI/search.md § "Exit status": 3 for no hits, 2
@@ -1308,11 +1324,20 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Sandbox(ref args)) if ah_cli::sandbox_jobs::wants_daemon(args) => {
-            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+        // `--print-sandbox-spec` answers before anything is launched, the
+        // daemon route included. The spec resolves against the layers of the
+        // repository the command runs in (`--repo`, else the current one).
+        Some(Commands::Sandbox(ref args))
+            if args.selection.print_sandbox_spec || !ah_cli::sandbox_jobs::wants_daemon(args) =>
+        {
+            let effective = ah_cli::sandbox_selection::load_effective_config_with(
+                cli.repo.as_deref().map(std::path::Path::new),
+                cli.config.as_deref(),
+            )?;
+            args.clone().run(cli.fs_snapshots, &effective).await
         }
         Some(Commands::Sandbox(ref args)) => {
-            args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
         }
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
@@ -1372,6 +1397,9 @@ async fn run() -> Result<()> {
         },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
+        Some(Commands::AgentConfig(args)) => {
+            args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
+        }
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,

@@ -148,11 +148,14 @@ Domain terms are often multi-word. The corrector maintains n-gram patterns from 
 
 **4. Contextual Correction Pass**
 
-After strategies 1-3, a contextual pass may rewrite the transcript with a language model that is
+After strategies 1-3, a contextual pass may correct the transcript with a language model that is
 given the transcript, the correction candidates, and the surface's context (a call's brief, a
 review's visible changes and gaze context, the workspace identifiers). It returns `Correction`
 records like the other strategies, with `source: 'context'`, and never adds content the user did
-not say. A correction's corrected text must be a spelling of its original span: its letters and
+not say. Its output is the original transcript with each accepted record's span replaced by its
+corrected text, never free text from the model: a record whose span is not in the original or
+overlaps another record is rejected, and nothing outside the records' spans changes, so a word the
+model drops, repeats or moves is not a change the pass can make. A correction's corrected text must be a spelling of its original span: its letters and
 digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
 candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
 against strategies 1-3 are measured.
@@ -241,6 +244,7 @@ of 0.27.
 
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
+_Strategy 4's output as the original with the records applied: Proposed._
 
 ## Real-Use Data Collection
 

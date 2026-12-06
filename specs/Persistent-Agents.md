@@ -236,14 +236,12 @@ path.
 `disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
-seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server hands over no history exposure (the block below
-says it does, through the account handoff of a leadership migration); and
+seeds into a repository whose policy is disjoint from the parent's); and
 a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**A seeded parent's history exposure.** ☐ Reworked, not built in this form (FM2
+**A seeded parent's history exposure.** ✓ (FM2
 Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the REST read of record 17,
 approved 2026-12-01). This is the reading of "It inherits the parent's repository
 history".
@@ -275,12 +273,14 @@ that moves or copies a session reads the handoff from that one data package:
   ([Session Leadership Migration](Session-Leadership-Migration.md) § Migration
   Flow, steps 1 and 6).
 - A seed takes the handoff from the AHR it already imports, as of the cut. It makes
-  no other read of the parent's server and keeps no connection to the parent's
-  executor, so there is no case of a parent's server that answers the AHR download
-  and not the handoff. A parent of this machine's daemon and a parent on another
-  server hand over the same set, because they hand over the same recording. The
-  seeded row inherits the handoff's account and exposure as a migrated session's
-  continuation does, and the launch re-binds them within its own repository policy.
+  no other read of the parent's server for the handoff and keeps no connection to the
+  parent's executor, so there is no case of a parent's server that answers the AHR
+  download and not the handoff. The seed's other read of that server, the parent's
+  session view, names the parent's agent and carries none of the handoff. A parent of
+  this machine's daemon and a parent on another server hand over the same set,
+  because they hand over the same recording. The seeded row inherits the handoff's
+  account and exposure as a migrated session's continuation does, and the launch
+  re-binds them within its own repository policy.
 - What migration carries and a seed does not: the working tree (a seed runs in its
   own working directory), the execution epoch and the leases (the parent keeps
   running).
@@ -288,15 +288,17 @@ that moves or copies a session reads the handoff from that one data package:
 A branch pushed to VCS, with or without unpersisted patches, does not carry the
 exposure: it carries the tree, not the resources the transcript saw (a repository
 that was parked or removed, or whose history came from the parent's own parent, leaves
-no trace in it). The current build hands over no history exposure for a parent on
-another server: it inherits that parent's account when permitted, from
-`accountAffinity`, and nothing else of its affinity.
-
-Open for the operator: a recording written before the AHR carried the account
-handoff has none, and this text does not yet say how a seed from such a recording
-derives the parent's exposure.
+no trace in it).
 
 _Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
+_Approved 2026-12-05 by ZK (record 21: the seed's other read)._
+
+A recording that carries no account handoff, such as one written before the
+recording carried it, is no source of the exposure. A seed from it and a leadership
+migration of its session are refused, with an error that says the recording carries
+no account handoff, and the exposure is not derived from anything else (the
+parent's row in a daemon database, the account a server's session view names).
+_Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the

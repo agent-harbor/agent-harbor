@@ -50,13 +50,14 @@ function harness(bodies: unknown[]) {
 }
 
 test.describe('inbox notifications', () => {
-  test('questions, permission gates, login requests and ended turns notify', () => {
+  test('questions, permission gates, login requests, ended turns and security gates notify', () => {
     expect([...AWAITING_INPUT_KINDS].sort()).toEqual([
       'approval_request',
       'blocked_question',
       'ended_turn',
       'login_request',
       'permission_gate',
+      'security_approval',
     ]);
     const parsed = parseAwaitingInputItems({
       items: [

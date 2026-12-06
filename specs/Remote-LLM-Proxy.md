@@ -611,9 +611,59 @@ digest, credential, device id or capture session id is exported.
 | `ingest_buffer_entries`; `ingest_dropped_total{reason}` (`full_plain`, `full_transition`; the sum is every dropped observation, LSM8-D14), `ingest_rejected_total`                                                                                            | gauge; counter | serve-remote |
 | `usage_feed_dropped_total{reason}` (LRC-AREQ1 "Record numbers"; `queue_full`, `backlog_full`, `refused`, `backlog_file`, each at 0 once the usage feed exists)                                                                                                | counter        | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
+| `http_requests_total{method,route,status_class,credential_kind}`, `http_requests_in_flight{route,credential_kind}` (OBS-AREQ19)                                                                                                                               | counter; gauge | serve-remote |
+| `http_request_duration_seconds{method,route,credential_kind}` (`_bucket`, `_sum`, `_count`; OBS-AREQ19)                                                                                                                                                       | histogram      | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+#### Request accounting
+
+<a id="request-accounting"></a>
+
+Every HTTP request `serve-remote` answers, on its listener and on its
+`--admin-listen` socket, is counted, timed and attributed (OBS-AREQ19, the
+fleet-observability requirement "Every request to the hub and the LLM proxy is
+counted, timed and attributed"), in the shape of the hub's own request
+families (`ah_hub_http_*`), so one dashboard covers both services:
+
+- `http_requests_total{method,route,status_class,credential_kind}` counts a
+  request when it ends: a `CONNECT` tunnel or a credential-shim link when it
+  closes. As on the hub, it counts answered requests: one that ends with no
+  response head (the client went away) leaves the in-flight gauge only.
+- `http_request_duration_seconds{method,route,credential_kind}` is a
+  histogram of the time from the request's head to its response head, not to
+  the end of a tunnel or a stream, in the hub's buckets (1 ms to 60 s).
+- `http_requests_in_flight{route,credential_kind}` is the number of requests
+  whose response has not finished, open tunnels and shim links included.
+
+Every label value comes from a closed set, so the number of series is bounded
+whatever the traffic:
+
+- `route` is the template of what answers the request, never the target:
+  `{authority}` for every `CONNECT`, `/p/{host}/{path}` for every base-URL
+  request, `/.well-known/agent-harbor/capture-sessions/{id}/requests`, the
+  fixed well-known paths, the admin socket's `/health`, `/status` and
+  `/metrics`, and `unmatched` for anything else (a head that could not be
+  read included).
+- `method` is a standard method name, or `other`.
+- `status_class` is `1xx`, `2xx`, `3xx`, `404`, `409`, `4xx` (the other
+  client errors) or `5xx`.
+- `credential_kind` is the hub's set (`webui`, `sdk`, `recording`, `api_key`,
+  `service`, `share`, `bearer`, `none`, `other`), read from the form of the
+  credential as presented, never verified: a device token in either
+  `Proxy-Authorization` form and an admin token on the admin surface are
+  `bearer`, no credential is `none`, and a credential of another scheme, or
+  more than one, is `other`. The route tells the device relay's requests (a
+  tunnel, a base-URL request, the shim link) from the device side's (a
+  capture session). A device route reads `Proxy-Authorization` only, since
+  `Authorization` is the provider's header the proxy forwards.
+
+No label carries a device, a token or its digest, a capture session, an
+account or a provider host. The accounting is atomic counters and histograms
+on the request path, and the response status is read from the first bytes the
+listener writes, so it adds no per-request log line, no verification and no
+change to how a request is answered.
 
 The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
 `usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in

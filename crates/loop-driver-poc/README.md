@@ -184,13 +184,13 @@ loop-driver-poc \
 
 ### Sandbox Flags
 
-| Flag              | Description                                                            |
-| ----------------- | ---------------------------------------------------------------------- |
-| `--sandbox`       | Enable sandbox execution for terminal commands                         |
-| `--allow-network` | Allow internet egress via slirp4netns (default: loopback-only)         |
-| `--sandbox-mode`  | Sandbox mode: `dynamic` or `static` (default: `dynamic`)               |
-| `--mount-rw`      | Additional read-write mount path (can be specified multiple times)     |
-| `--overlay`       | Overlay mount path for copy-on-write (can be specified multiple times) |
+| Flag              | Description                                                                   |
+| ----------------- | ----------------------------------------------------------------------------- |
+| `--sandbox`       | Run the agent's terminal commands and the verification command in the sandbox |
+| `--allow-network` | Allow internet egress via slirp4netns (default: loopback-only)                |
+| `--sandbox-mode`  | Sandbox mode: `dynamic` or `static` (default: `dynamic`)                      |
+| `--mount-rw`      | Additional read-write mount path (can be specified multiple times)            |
+| `--overlay`       | Overlay mount path for copy-on-write (can be specified multiple times)        |
 
 ### Example: Sandboxed Development Task
 

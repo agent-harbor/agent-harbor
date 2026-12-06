@@ -18,8 +18,8 @@ This document specifies the xAI Grok adapter implementation.
 
 | Feature            | Supported | Tier Required | Notes                         |
 | ------------------ | --------- | ------------- | ----------------------------- |
-| `ExtendedThinking` | Yes       | Free          | Think Mode toggle             |
-| `DeepResearch`     | Yes       | Free          | DeepSearch feature            |
+| `ExtendedThinking` | Yes       | Per account   | Model menu: Expert, Heavy     |
+| `DeepResearch`     | No        | -             | No DeepSearch control         |
 | `AgentMode`        | No        | -             | Not a native feature          |
 | `WebSearch`        | Yes       | Free          | Integrated (real-time X data) |
 | `CodeExecution`    | Yes       | Premium       | Grok Studio                   |
@@ -29,29 +29,24 @@ This document specifies the xAI Grok adapter implementation.
 | `VoiceInput`       | Yes       | Free          | Voice mode button             |
 | `Artifacts`        | No        | -             | Not supported                 |
 | `Canvas`           | No        | -             | Not supported                 |
-| `ModelSelection`   | Yes       | Free          | Auto, Grok 2/3/4              |
+| `ModelSelection`   | Yes       | Free          | Auto, Fast, Expert, Heavy     |
 | `ChatHistory`      | Yes       | Free          | Requires sign-in              |
 | `ChatExport`       | No        | -             | Not directly supported        |
 | `ChatSharing`      | No        | -             | Not directly supported        |
 
 ## Unique Features
 
-### Think Mode
+### Reasoning models
 
-Grok's reasoning mode ("quasarflux"):
-
-- Toggle for extended reasoning
-- Shows step-by-step thinking process
-- Uses special "thinking tokens"
-- Smooth transition between fast/deep reasoning
-
-### DeepSearch
-
-Comprehensive web search:
-
-- Multi-source search
-- Source citations
-- Real-time X/Twitter data integration
+Grok has no reasoning toggle and no DeepSearch control: the composer, the model
+menu and the attach menu offer neither. Reasoning depth is the model chosen in
+the model menu (Auto, Fast, Expert, Heavy, Build). `set_extended_thinking` maps
+`Instant` to Fast, `Think` and `XThink` to Expert, and `DeepThink` to Heavy, or
+Expert when the account does not offer Heavy, reporting the substitution. Which models an account offers is recorded per profile
+(`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"), not
+in this table. The observed controls are in
+`electron-app/src/main/browser-automation/adapters/docs/Grok.status.md`,
+"Live UI state".
 
 ### Grok Imagine
 
@@ -117,17 +112,13 @@ const SIGN_IN_URL: &str = "https://grok.com/sign-in";
 ### Feature Selectors
 
 ```rust
-// Model selection
-const MODEL_SELECT: &str = "button[aria-label=\"Model select\"]";
+// Model selection: the button reads "Model: <name>"
+const MODEL_SELECT: &str = "button[aria-label^=\"Model:\"]";
+const MODEL_OPTION: &str = "[role=\"menuitemcheckbox\"]"; // Auto, Fast, Expert, Heavy, Build
 
-// Think Mode
-const THINK_MODE_TOGGLE: &str = "button[aria-label=\"Think mode\"]";
+// Reasoning trace of a reasoning model's answer
 const THINKING_INDICATOR: &str = "[data-testid=\"thinking-indicator\"]";
 const THINKING_CONTENT: &str = "[data-testid=\"thinking-content\"]";
-
-// DeepSearch
-const DEEPSEARCH_TOGGLE: &str = "button[aria-label=\"DeepSearch\"]";
-const SEARCH_SOURCES: &str = "[data-testid=\"search-sources\"]";
 
 // Imagine
 const IMAGINE_BUTTON: &str = "a[href=\"/imagine\"]";
@@ -270,6 +261,10 @@ async fn test_grok_streaming() {
 }
 ```
 
+**Acceptance Criteria**:
+
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
+
 ---
 
 ### M-Grok-6: Model Selection
@@ -293,20 +288,25 @@ async fn test_grok_model_selection() {
 
 ---
 
-### M-Grok-7: Think Mode
+### M-Grok-7: Reasoning Model
 
-**Dependencies**: M-Grok-5
+**Dependencies**: M-Grok-5, M-Grok-6
 
 ```rust
 #[tokio::test]
-async fn test_grok_think_mode() {
+async fn test_grok_reasoning_model() {
     let adapter = GrokAdapter::new();
     let page = launch_authenticated("grok-main").await?;
 
-    let grok = adapter.as_grok_service();
+    adapter.set_extended_thinking(&page, ThinkingLevel::DeepThink).await?;
 
-    // Enable Think Mode
-    grok.set_think_mode(&page, true).await?;
+    // The model menu shows the mapped model: Heavy, or Expert when the account
+    // does not offer Heavy
+    let label = page.locator(MODEL_SELECT).text_content().await?;
+    assert!(
+        label.contains("Heavy") || label.contains("Expert"),
+        "model menu reads {label:?}, not a reasoning model"
+    );
 
     adapter.new_chat(&page).await?;
     let stream = adapter.submit_prompt(
@@ -314,48 +314,41 @@ async fn test_grok_think_mode() {
         "Solve this step by step: What is 15% of 240?",
         &Default::default(),
     ).await?;
-
     let events: Vec<_> = stream.collect().await;
 
-    // Should have thinking events
-    let has_thinking = events.iter().any(|e| matches!(e, ChatStreamEvent::ThinkingDelta { .. }));
-    println!("Has thinking events: {}", has_thinking);
-
-    // Get thinking content
-    let thinking = grok.get_thinking_content(&page).await?;
-    println!("Thinking content: {:?}", thinking);
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Completed { .. })));
+    // collect_text: the last TextReplace followed by the TextDeltas after it
+    let answer = collect_text(&events);
+    assert!(answer.contains("36"), "answer {answer:?} lacks 36");
 }
 ```
 
+**Acceptance Criteria**:
+
+- [ ] `DeepThink` leaves the model menu on Heavy, or on Expert with the substitution reported
+- [ ] The answer completes and contains the result
+
 ---
 
-### M-Grok-8: DeepSearch
+### M-Grok-8: No Deep Research
 
-**Dependencies**: M-Grok-5
+**Dependencies**: M-Grok-0
+
+Grok offers no deep research control, so the adapter refuses it rather than
+sending an ordinary prompt.
 
 ```rust
 #[tokio::test]
-async fn test_grok_deepsearch() {
+async fn test_grok_refuses_deep_research() {
     let adapter = GrokAdapter::new();
     let page = launch_authenticated("grok-main").await?;
 
-    let grok = adapter.as_grok_service();
-
-    // Enable DeepSearch
-    grok.set_deepsearch(&page, true).await?;
-
-    adapter.new_chat(&page).await?;
-    let stream = adapter.submit_prompt(
-        &page,
-        "What are the latest news about AI in 2025?",
-        &Default::default(),
-    ).await?;
-
-    let events: Vec<_> = stream.collect().await;
-
-    // Should have citation events
-    let has_citations = events.iter().any(|e| matches!(e, ChatStreamEvent::Citation { .. }));
-    println!("Has citations: {}", has_citations);
+    assert!(!adapter.supports(ChatFeature::DeepResearch));
+    let result = adapter.start_deep_research(&page, "Latest AI news", &Default::default()).await;
+    assert!(matches!(
+        result,
+        Err(ChatError::FeatureNotSupported(ChatFeature::DeepResearch))
+    ));
 }
 ```
 
@@ -424,16 +417,6 @@ async fn test_grok_realtime_data() {
 ```rust
 #[async_trait]
 impl GrokService for GrokAdapter {
-    async fn set_think_mode(&self, page: &Page, enabled: bool) -> Result<(), ChatError> {
-        // Find and toggle Think Mode button
-        todo!()
-    }
-
-    async fn set_deepsearch(&self, page: &Page, enabled: bool) -> Result<(), ChatError> {
-        // Find and toggle DeepSearch button
-        todo!()
-    }
-
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError> {
         // Extract thinking content from response
         todo!()
@@ -489,9 +472,9 @@ M-Grok-0 (Login Verification)
     │                 │
     │                 ├──► M-Grok-5 (Streaming)
     │                 │        │
-    │                 │        ├──► M-Grok-7 (Think Mode)
+    │                 │        ├──► M-Grok-7 (Reasoning Model)
     │                 │        │
-    │                 │        └──► M-Grok-8 (DeepSearch)
+    │                 │        └──► M-Grok-8 (No Deep Research)
     │                 │
     │                 └──► M-Grok-10 (Real-Time X Data)
     │

@@ -5905,6 +5905,18 @@ the archived resume).
   routed to agent-upgrades; the Macs stay on the hub's LAN name (operator,
   2026-12-01). The hub's bulk failures under the fleet's backfill:
   =issues/2026-12-01-fleet-session-imports-fail-by-the-thousand-with-transport-errors-and-pool-timeouts-on-the-hub.org=.
+  — 2026-12-05 (status): the deferred finalize landed on =agents=
+  (01f6336c4c7e; Fleet-Session-Archive.md §3 step 5 and §4): a session
+  whose native file changed in the last 6 h is uploaded unfinalized, and
+  =ah session import --count= reports it as =growing= (finalize deferred),
+  its own class in the totals, per agent and in the table (schema still
+  =ah.session-import-count.v1=; =local= is now the sum of five classes).
+  The reconciliation counts =growing= as its own class and subtracts it
+  from the host's missing sessions; a session is =growing= only when its
+  deferred record matches the server's =acknowledged_seq=, converter,
+  =native_len= and =sha256=. The fleet's hourly import is paused by
+  operator decision (dotfiles 2c148ba) until hub hff17 is verified, so the
+  backfill resumes only after that.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run

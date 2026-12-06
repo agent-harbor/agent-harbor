@@ -116,7 +116,7 @@ the server performs the executor management.
    leader's migration-scope filesystem state is captured as a **content-addressed snapshot**
    and published to the server's snapshot store, so it is identified by its existing
    content-addressed [snapshot identity](#content-addressed-snapshot-identity-and-presence-skip)
-   and any other machine can recognize whether it already holds it. ☐ The flushed recording
+   and any other machine can recognize whether it already holds it. ✓ The flushed recording
    also carries the session's account handoff (its account and provider, effective allowed
    providers and accounts, and exposure record), so the handoff travels in the same data
    package as the history (FM2 Spec Changes record 20, approved 2026-12-04 by ZK;
@@ -180,7 +180,7 @@ the server performs the executor management.
    permitted alternate the target can materialize is bound on the session row and recorded as
    `SessionAccountSwitched(reason = "executor_migration")`. The target lease's attributes
    and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
-   `ah agent start` re-binds it from the session row. ☐ Under FM2 Spec Changes record 20
+   `ah agent start` re-binds it from the session row. ✓ Under FM2 Spec Changes record 20
    (approved 2026-12-04 by ZK), the handoff is the one the flushed recording carries (step 1), not
    one read from the session row; the session-to-account pin it names survives the move as a
    performance optimisation, and if a rotation later breaks it, the exposure record decides
@@ -188,6 +188,10 @@ the server performs the executor management.
    recording it imports, so no REST read of the handoff exists
    ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session), "A seeded parent's
    history exposure").
+   A session whose flushed recording carries no account handoff (one written before the
+   recording carried it) is refused at step 2, before anything is provisioned, with an error
+   that says the recording carries no account handoff; the handoff is not taken from the
+   session row instead (FM2 Spec Changes record 22, approved 2026-12-05 by ZK).
 
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved

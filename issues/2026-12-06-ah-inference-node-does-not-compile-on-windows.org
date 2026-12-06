@@ -1,0 +1,46 @@
+#+TITLE: ah-inference-node does not compile on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ sds3-win-keying (base 654e18217b; SDS3 Windows driver, eli-pc, 2026-12-01)
+  :area: crates/ah-inference-node (src/supervisor.rs, src/models.rs, src/engines.rs)
+  :END:
+
+* Observed
+
+  A whole-workspace clippy run on native Windows
+  (=cargo clippy --locked --workspace --exclude unified-e2e --exclude
+  cgroup-enforcement-tests --all-features -- -D warnings=, toolchain
+  1.94.0-x86_64-pc-windows-msvc) stops at =ah-inference-node=: "could not
+  compile =ah-inference-node= (lib) due to 15 previous errors". The crate
+  is written against Unix-only APIs with no platform gate:
+
+  - =tokio::process::Command::process_group= and =pre_exec= (E0599),
+    =std::os::fd= and =std::os::unix= (E0432, E0433), =File::as_raw_fd=
+    (E0599);
+  - raw =libc= calls and constants that =libc= does not define for
+    =x86_64-pc-windows-msvc=: =kill=, =fcntl=, =setpriority=, =SIGKILL=,
+    =F_GETFD=, =F_SETFD=, =FD_CLOEXEC=, =PRIO_PROCESS= (E0425).
+
+  The errors are in =src/supervisor.rs= (around lines 527 to 552),
+  =src/models.rs= (181 to 188) and =src/engines.rs= (703). The full log
+  was kept beside the driver's exported patches as
+  =whole-workspace-lint.log=.
+
+* Expected
+
+  Either the crate compiles on Windows (a Windows process-supervision
+  design: job objects, process creation flags, handle inheritance), or it is
+  explicitly unsupported there and gated out of the Windows build, so a
+  Windows whole-workspace build or lint can run to the end.
+
+* Notes
+
+  - Not mechanical, so not attempted by the driver that found it; unrelated
+    to the Windows =daemon.sqlite= keying switch it was verifying.
+  - Patch 12 of the =sds3-win-keying= series was meant to file this issue
+    but did not contain it; filed when that series was landed
+    (sds3-land@fsa-mgr, 2026-12-06).
+  - Related: =issues/2026-12-01-the-windows-build-is-not-linted-in-ci-so-clippy-regressions-pile-up-unseen.org=.

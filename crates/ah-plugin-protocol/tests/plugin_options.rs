@@ -14,6 +14,7 @@ use ah_plugin_protocol::marketplace::{HostContract, InstallError, plan_install};
 use ah_plugin_protocol::messages::{HelloParams, Message, PluginOptionsParams};
 use ah_plugin_protocol::plugin_options::{
     OptionDeclError, PLUGIN_OPTIONS_METHOD, PluginOptionType, check_option_value, declared_options,
+    repository_url_values,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -198,4 +199,36 @@ fn the_promotion_monitor_manifest_declares_valid_options() {
         PluginOptionType::Duration
     );
     assert_eq!(by_key("pr-red-quiet").default, Some(json!("6h")));
+
+    // PMON-M6: `repos` and `campaigns` take `owner/name` (and `repos` a bare
+    // name) or a GitHub URL, in one list; only the URL alternative is marked
+    // `format: repository-url`. A list mixing both is valid as a whole (the
+    // format is not asserted), so existing `owner/name` configurations keep
+    // working; the marked walk also yields the `owner/name` values (it
+    // follows every `anyOf` branch), which have no canonical form and are
+    // skipped by the core when it decides what the options name.
+    let url = "https://github.com/metacraft-labs/GuiAssert";
+    let repos = json!([url, "metacraft-labs/TermAssert", "nim-pty"]);
+    assert_eq!(
+        check_option_value(by_key("repos"), &repos),
+        Ok(repos.clone())
+    );
+    assert_eq!(
+        repository_url_values(by_key("repos"), &repos),
+        [url, "metacraft-labs/TermAssert", "nim-pty"]
+    );
+    let campaigns = json!({ "promote@promotions": [url, "metacraft-labs/TermAssert"] });
+    assert_eq!(
+        check_option_value(by_key("campaigns"), &campaigns),
+        Ok(campaigns.clone())
+    );
+    assert_eq!(
+        repository_url_values(by_key("campaigns"), &campaigns),
+        [url, "metacraft-labs/TermAssert"]
+    );
+    // Another forge's URL, or a bare name in the campaign map, is refused.
+    for bad in [json!(["https://gitlab.com/a/b"]), json!(["not a repo"])] {
+        assert!(check_option_value(by_key("repos"), &bad).is_err(), "{bad}");
+    }
+    assert!(check_option_value(by_key("campaigns"), &json!({ "s": ["GuiAssert"] })).is_err());
 }

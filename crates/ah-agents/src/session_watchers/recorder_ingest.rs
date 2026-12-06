@@ -631,7 +631,7 @@ impl NativeSessionWatchPlan {
 
     /// Let a followed file's watcher wait `fallback` for a nudge before it
     /// looks again anyway ([`TAIL_NUDGE_FALLBACK`]). Only tests use it.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     #[must_use]
     pub(crate) fn with_tail_fallback(mut self, fallback: Duration) -> Self {
         self.tail_fallback = fallback;
@@ -7271,6 +7271,13 @@ async fn run_watch_loop(
         };
     }
 
+    // A watcher that failed closed no longer follows the agent's main
+    // transcript, whatever it followed before: the recorder's state feed then
+    // stops reporting the task ledger's last counts (Session-Activity-States.md
+    // T0). Its forwarders clear the flag too, for a source they fail closed.
+    if fail_closed.load(Ordering::Relaxed) {
+        plan.main_followed.store(false, Ordering::Relaxed);
+    }
     // However discovery ended, the forwarders look at the flags now.
     attention.raise();
     for forwarder in forwarders {
@@ -7553,7 +7560,10 @@ async fn forward_events(
         // (the recorder's empty): no line read so far reaches the
         // recorder after it marks the ledger's classes known.
         if let Some(followed) = &context.main_followed {
+            // Never once the source failed closed: it is no longer followed,
+            // and the flag is cleared below as forwarding ends.
             if !followed.load(Ordering::Relaxed)
+                && !context.fail_closed.load(Ordering::Relaxed)
                 && watcher.is_caught_up()
                 && rx.is_empty()
                 && tx.capacity() == tx.max_capacity()
@@ -7610,6 +7620,13 @@ async fn forward_events(
             ),
         },
         ForwardEnd::Abandon => {
+            // A source failed closed is no longer followed (T0); one abandoned
+            // because the recorder is gone has no one left to tell.
+            if context.fail_closed.load(Ordering::Relaxed) {
+                if let Some(followed) = &context.main_followed {
+                    followed.store(false, Ordering::Relaxed);
+                }
+            }
             let _ = watcher.stop().await;
         }
     }
@@ -13304,6 +13321,112 @@ mod tests {
         for stop in [stop_resumed, stop_fresh, stop_refused] {
             stop.store(true, Ordering::Relaxed);
         }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Session-Activity-States.md T0: the plan's
+    /// [`NativeSessionWatchPlan::main_transcript_followed`] is cleared again
+    /// when the watcher fails closed after following the main transcript (here
+    /// a second launch-valid session appears that no registration names), so
+    /// the recorder's state feed stops reporting the ledger's last counts
+    /// (issue 2026-11-11, ledger-sourced sessions report no background work
+    /// their screens show). A watcher stopped at the end of the session keeps
+    /// it set: it drained the transcript.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_main_transcript_is_no_longer_followed_once_the_watcher_fails_closed() -> Result<()>
+    {
+        let log = RecorderIngestTestLog::new("main-transcript-unfollowed-on-fail-closed")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create workspace")?;
+        // One home per case: each plan holds the lease on its home and workspace.
+        let home = |name: &str| -> Result<(PathBuf, Vec<(String, String)>)> {
+            let config = temp.path().join(name);
+            let project = config.join("projects").join(
+                crate::claude_code::session_store::claude_project_slug(&workspace),
+            );
+            std::fs::create_dir_all(&project).context("create Claude project")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 Claude config path")?,
+            )]);
+            Ok((project, watcher_env))
+        };
+        let write = |path: &Path, declared: &str, content: &str| -> Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("open {}", path.display()))?;
+            file.write_all(
+                claude_user_message_with_lineage(&workspace, declared, false, None, content)
+                    .as_bytes(),
+            )
+            .with_context(|| format!("write {}", path.display()))
+        };
+        // Starts the plan's watcher with a reader that receives everything it
+        // forwards, as the recorder does, and returns its follow flag.
+        let start = |plan: NativeSessionWatchPlan,
+                     stop: Arc<AtomicBool>|
+         -> Result<Arc<AtomicBool>> {
+            let followed = plan.main_transcript_followed();
+            let mut receiver = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop)
+                .context("Claude Code has a recorder watcher")?;
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Ok(followed)
+        };
+        let becomes = |flag: Arc<AtomicBool>, wanted: bool| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while flag.load(Ordering::Relaxed) != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        let (project, watcher_env) = home("claude-fails-closed")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop))?;
+        let first = "55555555-6666-4777-8888-999999999999";
+        write(&project.join(format!("{first}.jsonl")), first, "FIRST")?;
+        let followed = becomes(Arc::clone(&flag), true).await;
+        let second = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        write(&project.join(format!("{second}.jsonl")), second, "SECOND")?;
+        let unfollowed = becomes(Arc::clone(&flag), false).await;
+        log.append(format!(
+            "failed-closed followed={followed} unfollowed={unfollowed}"
+        ))?;
+        anyhow::ensure!(
+            followed && unfollowed,
+            "a watcher that fails closed no longer follows the main transcript; {}",
+            log.failure_hint()
+        );
+
+        let (project, watcher_env) = home("claude-stopped")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop_drained = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop_drained))?;
+        let only = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+        write(&project.join(format!("{only}.jsonl")), only, "ONLY")?;
+        let followed = becomes(Arc::clone(&flag), true).await;
+        stop_drained.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let still = flag.load(Ordering::Relaxed);
+        log.append(format!("drained followed={followed} still={still}"))?;
+        anyhow::ensure!(
+            followed && still,
+            "a watcher stopped at the session's end keeps the transcript followed; {}",
+            log.failure_hint()
+        );
+
+        stop.store(true, Ordering::Relaxed);
         log.append("result=ok")?;
         Ok(())
     }

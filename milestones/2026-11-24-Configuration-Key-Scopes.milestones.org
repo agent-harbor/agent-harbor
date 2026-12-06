@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: CKS-M0: open questions 2 (environment and command line only where declared) and 3 (a fourth scope, host-narrowable) were decided 2026-12-04 (relayed by fm-mgr). Open question 1 waits on the operator's review of option C (organization-scoped values, drafted 2026-12-04, approval: pending). Nothing is built before that. Then CKS-M1 (declarations and classification of every key, enforced at load, --explain-security from the declarations, the [repository-fetcher] filter replaced), CKS-M2 (one per-task resolver in the daemon and the launched process), CKS-M3 (database layers, the REST server's TOML file, the remaining open questions).
-  :last_updated: 2026-12-04
-  :current_milestone: CKS-M0
+  :next_steps: CKS-M0: open questions 2 and 3 decided 2026-12-04, open question 1 decided 2026-12-06 as option C (organization-scoped values), all relayed by fm-mgr; CKS-M0 completed 2026-12-06. Then CKS-M1 (declarations and classification of every key, including host-narrowable and org-scoped, enforced at load, --explain-security from the declarations, the [repository-fetcher] filter replaced), CKS-M2 (one per-task resolver in the daemon and the launched process), CKS-M3 (organization-scoped values from the database layers and host files, the REST server's TOML file, the remaining open questions).
+  :last_updated: 2026-12-06
+  :current_milestone: CKS-M1
   :executive_summary: Proposed, not started. Every configuration key declares a scope: host (daemon-wide, read only from system, managed and user files), task (resolved per task from that task's workspace and repository) or invocation (the foreground ah process). One declaration feeds the loader, the daemon, the per-task resolver and ah config --explain-security, so they cannot disagree.
   :END:
 
@@ -105,7 +105,7 @@
 
 ** CKS-M0: Spec section reviewed and approved
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -117,27 +117,33 @@
     - [X] =specs/Configuration.md= § "Key scopes: daemon-wide and task-scoped keys" (☐ Planned): CKS-AREQ1 to CKS-AREQ5 restating the direction; the proposed scopes (=host=, =task=, =invocation=), the declaration, enforcement at load, per-task resolution, reporting, the default and migration rule, and the open questions.
     - [X] Cross-references: Configuration.md "[repository-fetcher] Section" and Repository-State-Fetcher.md § "Configuration" ("Where the daemon reads it") point at the new section as the replacement of amendment 27's filter (proposed).
     - [X] This plan file and the triggering issue.
-    - [ ] Operator review: open questions 2 and 3 answered (_Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._ _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._); open question 1: the operator chose neither A nor B (2026-12-04) and asked for scoping of the value itself, drafted as option C (Configuration.md § "Organization-scoped values"), approval: pending; scope names, layer sets and the reporting format _Approved 2026-12-01 by ZK (per-key configuration scopes)._ with the section text (625781a0cd).
+    - [X] Operator review: open questions 1, 2 and 3 answered (_Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._ _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._); open question 1: option C, organization-scoped values (Configuration.md § "Organization-scoped values", 478e2cb6bd, rewritten in the present tense 2026-12-06) _Approved 2026-12-06 by ZK (CKS open question 1, option C: organization-scoped values)._ History, kept here and no longer in the spec: open question 1 offered option A (database organization and team layers refused for =host= keys, RSF-M1 amendment 27's rule, an organization setting a device-wide key through the managed file its deployment tool writes) and option B (admitted on a device daemon signed in to exactly one organization); on 2026-12-04 the operator chose neither and asked "perhaps we can introduce some scoping of the configuration value itself?". Open question 2 arose because the existing rules disagreed: =daemon.idle-timeout-secs= and =llm-proxy.allow-plain-http= admitted the environment and =[repository-fetcher]= ignored it; both keys are declared to admit it, keeping their behaviour. Open question 3's cases: the account limits probe's =enabled= "may be turned off by a repository" while the scheduler is daemon-wide; =[inbox] default-priority= is per task while the daemon orders the inbox from host configuration; a workspace may want its remotes left out of =repository-fetcher.exclude=, a =host= key; the alternative to a fourth scope was declaring such keys as two keys. The =host-narrowable= details (narrowing direction from the key's lattice, the first candidates) stay approval: pending until CKS-M1 classifies the keys; scope names, layer sets and the reporting format _Approved 2026-12-01 by ZK (per-key configuration scopes)._ with the section text (625781a0cd).
 
 *** Verification
     - test_name: milestone-lint and markdown hooks on the changed files
       description: prek run --files on Configuration.md, Repository-State-Fetcher.md, this plan and the issue file passes (cspell, markdownlint, prettier, the milestone and issue linters).
-      status: pending
+      status: passed
+      note: The pre-commit hooks of f29067f2a1 (2026-12-06, home-pc), which carries the section as decided, passed on Configuration.md and this plan: cspell, Lint Markdown specs, markdownlint-cli2, prettier and Lint milestone and plan files.
 
 *** Spec Changes
     - spec: specs/Configuration.md
       sections: new section "Key scopes: daemon-wide and task-scoped keys" (before "Non-overridable pins (generalized)"); "[repository-fetcher] Section" (one proposed sentence after the daemon's scope filter)
-      summary: Every key declares one scope. host keys are read by the daemon and other host-wide processes from built-in defaults and the system, managed and user files only; the environment and command line only where a key declares it. task keys are resolved per task at its workspace and repository. invocation keys are read by the foreground ah process. One table in ah_config_types holds the declarations; config-core removes a host key from a non-admitted layer at load (reported once per layer and key, not an error), refuses pins on it, then applies pins, the ordinary merge and the policy floor; config set refuses to write it there. One per-task resolver serves the daemon and the launched process. --explain-security and --explain print each key's scope and every refused layer, and the host value for a host key. Unclassified keys default to task until CKS-M1's completeness tests; first host set listed; seven open questions. CKS-AREQ1 to CKS-AREQ5 restate the direction approved 2026-11-24 by operator (relayed by fm-mgr); the rest of the section, and so this entry, awaits approval.
+      summary: Every key declares one scope. host keys are read by the daemon and other host-wide processes from built-in defaults and the system, managed and user files only; the environment and command line only where a key declares it. task keys are resolved per task at its workspace and repository. invocation keys are read by the foreground ah process. One table in ah_config_types holds the declarations; config-core removes a host key from a non-admitted layer at load (reported once per layer and key, not an error), refuses pins on it, then applies pins, the ordinary merge and the policy floor; config set refuses to write it there. One per-task resolver serves the daemon and the launched process. --explain-security and --explain print each key's scope and every refused layer, and the host value for a host key. Unclassified keys default to task until CKS-M1's completeness tests; first host set listed; seven open questions. CKS-AREQ1 to CKS-AREQ5 restate the direction approved 2026-11-24 by operator (relayed by fm-mgr); the rest of the section was approved 2026-12-01.
       commits: 625781a0cd
-      approval: _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._
+      approval: approved 2026-12-01 by ZK (relayed by fm-mgr)
     - spec: specs/Repository-State-Fetcher.md
       sections: "Configuration" ("Where the daemon reads it" bullet)
       summary: One sentence: amendment 27's scope filter is to be replaced by the daemon-wide (host) key scope, Configuration.md § Key scopes, proposed.
       commits: 625781a0cd
-      approval: _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._
+      approval: approved 2026-12-01 by ZK (relayed by fm-mgr)
+    - spec: specs/Configuration.md
+      sections: "Key scopes": "The scopes" (open questions 2 and 3 recorded; host-narrowable), "Open questions" 1 to 3, new subsection "Organization-scoped values"
+      summary: Open question 2: a host key reads the environment or command line only where declared. Open question 3: the fourth scope host-narrowable (its details stay approval: pending until CKS-M1). Open question 1, option C: an org-scoped key holds values scoped to an organization and a team beside its unscoped value; work uses its teams, its organizations, then the unscoped value; work for no organization the unscoped value, shared security-critical work the most restrictive; a hosted server takes the organization from the signed tenant; the security report lists scoped values and takes --org. Rewritten in the present tense in f29067f2a1.
+      commits: 478e2cb6bd f29067f2a1
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
 
 *** Outstanding Tasks
-    - [ ] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them. 2 and 3 decided 2026-12-04 as proposed (relayed by fm-mgr); 1 awaits the operator's review of option C.
+    - [X] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them. 2 and 3 decided 2026-12-04 as proposed, 1 decided 2026-12-06 as option C (both relayed by fm-mgr).
 
 ** CKS-M1: Declarations, enforcement at load and reporting
    :PROPERTIES:
@@ -190,7 +196,8 @@
       approval: pending
 
 *** Outstanding Tasks
-    - [ ] Classify the keys named in open question 3 as =host-narrowable= (decided 2026-12-04) and state each one's narrowing direction.
+    - [ ] Classify the keys named in open question 3 as =host-narrowable= (decided 2026-12-04) and state each one's narrowing direction; the =host-narrowable= details of Configuration.md § "The scopes" are approval: pending until then.
+    - [ ] Declare which =host= and =host-narrowable= keys are =org-scoped= (Configuration.md § "Organization-scoped values", decided 2026-12-06); keys whose behaviour has no organization are not, and a scoped value of one is refused at load.
 
 ** CKS-M2: Per-task resolution in the daemon
    :PROPERTIES:
@@ -234,13 +241,13 @@
    :END:
 
 *** Deliverables
-    - [ ] Database organization and team layers handled for host keys as CKS-M0 decides (open question 1), on the device daemon and on a multi-organization server.
+    - [ ] Organization-scoped values (open question 1, option C, Configuration.md § "Organization-scoped values"): database organization and team layers and host-file tables hold scoped values of =org-scoped= keys; work uses its team's, then its organization's, then the unscoped value; work for no organization uses the unscoped value, and work several organizations share uses the most restrictive value of a security-critical key; a hosted server takes the organization from the signed tenant; =ah config --explain-security= lists the scoped values with their layers and =--org <id>= restricts it, shown on a hosted server only to that organization's administrators.
     - [ ] The REST server's TOML sections declared in the same table (open question 5); =ah server start= reads the keys it shares with =ah-rest-server= from host-admitted layers only, replacing the per-key rule of =llm-proxy.allow-plain-http=.
     - [ ] =ah config --explain-security --session <id>= if CKS-M0 keeps open question 7.
 
 *** Verification
     - test_name: an_org_layer_host_key_follows_the_decided_rule
-      description: An injected database org layer setting a host key on a daemon signed in to one organization and on a server serving two; the resolved value follows CKS-M0's decision in both and the report names the layer.
+      description: Injected database org layers of two organizations setting an org-scoped host key differently, plus an unscoped user-file value: a task of each organization gets its organization's value, a task with no organization and shared daemon work get the unscoped value (the most restrictive for a security-critical key), a scoped value of a key that is not org-scoped is refused, and the report names each layer.
       status: pending
     - test_name: rest_server_toml_sections_are_host_scoped
       description: Every section of the REST server's TomlConfig has a host entry in the scope table; ah server start ignores and reports a workspace file's llm-proxy.allow-plain-http.

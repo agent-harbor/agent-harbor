@@ -51,6 +51,13 @@
   0
   #+end_example
 
+  2026-12-05 (spec review r24d001, read at agents c519b35abc23, nothing
+  run): still no per-step merge in the extractors (scripts/extractors/
+  chatgpt-adapter.ts scrolls, then calls extractMessages once and returns
+  ChatMessage[]). The document now defines the merge identity (the
+  service's message ID or rendered turn index, never the rendered-element
+  index or the content hash alone), which the fix follows.
+
 * Related
 
   - issues/2026-11-30-incremental-chat-sync-treats-an-unchanged-or-unknown-
