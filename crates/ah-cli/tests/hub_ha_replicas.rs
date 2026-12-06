@@ -258,14 +258,28 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
         // Ownership follows the claiming executor: each session is owned by
         // the replica whose executor started it, whichever replica inserted
         // it (B created the last four).
-        let (a_log, b_log) = (a.tracing_log(), b.tracing_log());
         let mut claimed_across = 0;
         for (index, id) in created.iter().enumerate() {
             let started = format!("Starting task {id}: running");
-            let runner = match (a_log.contains(&started), b_log.contains(&started)) {
-                (true, false) => "a",
-                (false, true) => "b",
-                other => anyhow::bail!("{id} started on (a, b) = {other:?}; {}", log.context()),
+            // The executor writes `running` to the database before it logs
+            // this line (`ah_rest_server::executor`, the launch path), so the
+            // status check above can see a session running a moment before
+            // its replica's log says so: wait for the line, bounded.
+            let logged = eventually(Duration::from_secs(15), || async {
+                Ok(a.tracing_log().contains(&started) || b.tracing_log().contains(&started))
+            })
+            .await?;
+            let (in_a, in_b) = (
+                a.tracing_log().contains(&started),
+                b.tracing_log().contains(&started),
+            );
+            let runner = match (logged, in_a, in_b) {
+                (true, true, false) => "a",
+                (true, false, true) => "b",
+                other => anyhow::bail!(
+                    "{id} started on (logged, a, b) = {other:?}; {}",
+                    log.context()
+                ),
             };
             ensure!(
                 owner_of(&pool, id).await?.as_deref() == Some(runner),
@@ -1215,6 +1229,101 @@ async fn an_attachment_on_a_reaches_a_daemon_connected_to_b() -> Result<()> {
 
         a.stop(&mut log)?;
         b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): after a replica dies, its daemons reconnect to the survivor
+/// and their presence rows move with them. A daemon holds its stream on B;
+/// B is killed; the daemon (the test's stand-in) reopens its stream on A; the
+/// `daemon_channels` row then names A, by A's newer stream; and a request on
+/// A for that daemon is served by A's own stream, with no peer to forward to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_whose_replica_died_is_reached_through_the_survivor() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "a_daemon_whose_replica_died_is_reached_through_the_survivor",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let pool = cluster.pool().await?;
+        let device = "device-moves";
+        let (mut a, mut b, session_id, stream_on_b) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+        let on_b: (String, i64) =
+            sqlx::query("SELECT owner_node, generation FROM daemon_channels WHERE device_id = $1")
+                .bind(device)
+                .fetch_one(&pool)
+                .await
+                .map(|row| (row.get("owner_node"), row.get("generation")))?;
+        log.record(format!("row before b died: {on_b:?}"));
+
+        // B dies without closing anything; the daemon's stream to it breaks.
+        b.kill(&mut log)?;
+        drop(stream_on_b);
+
+        // The daemon reconnects through the hub's address and lands on A.
+        let mut stream_on_a = DaemonStream::open(&a, device).await?;
+        let moved = eventually(Duration::from_secs(10), || async {
+            Ok(stream_holder(&pool, device).await?.as_deref() == Some("a"))
+        })
+        .await?;
+        let on_a: (String, i64) =
+            sqlx::query("SELECT owner_node, generation FROM daemon_channels WHERE device_id = $1")
+                .bind(device)
+                .fetch_one(&pool)
+                .await
+                .map(|row| (row.get("owner_node"), row.get("generation")))?;
+        log.record(format!("row after the daemon reconnected: {on_a:?}"));
+        ensure!(
+            moved && on_a.0 == "a",
+            "the row moved to the survivor with the daemon's new stream: {on_b:?} -> {on_a:?}; {}",
+            log.context()
+        );
+
+        // A request on A is served by A's own stream of the daemon.
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream_on_a.next_request(Duration::from_secs(30)).await?;
+        ensure!(
+            request["kind"] == "diff" && request["sessionId"] == session_id.as_str(),
+            "the diff request reached the daemon through a: {request}; {}",
+            log.context()
+        );
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+        let body = json!({"type": "not_found", "detail": "answered through the survivor"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the answer is taken on a: {status}; {}",
+            log.context()
+        );
+        let (status, text) = diff.await??;
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && got == body,
+            "a's client gets the daemon's answer through the survivor: {status} {text}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
         log.record("passed");
         Ok(())
     }
