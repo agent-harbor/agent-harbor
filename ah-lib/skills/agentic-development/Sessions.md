@@ -128,7 +128,7 @@ the next one.
 | What it changed       | `ah session diff <id>`                                                             |
 | What it spawned       | `ah session children <id>`                                                         |
 | Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                      |
-| Interrupt it          | `ah session stop <id>`                                                             |
+| Stop it (resumable)   | `ah session stop <id>`; `ah session resume <id>` continues it                      |
 
 `<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
 `<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the
