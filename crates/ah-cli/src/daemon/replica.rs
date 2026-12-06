@@ -32,6 +32,141 @@ use super::hub_database::HubDatabase;
 /// endpoint they forward requests to.
 const NODE_ENDPOINT: &str = "internal";
 
+/// The variables of a replica's internal endpoint (`specs/CLI/server.md`
+/// § "ENVIRONMENT (hub replicas)", FHA-M9 G2).
+pub(crate) const INTERNAL_LISTEN_ENV: &str = "AH_INTERNAL_LISTEN";
+pub(crate) const INTERNAL_TLS_CERT_ENV: &str = "AH_INTERNAL_TLS_CERT";
+pub(crate) const INTERNAL_TLS_KEY_ENV: &str = "AH_INTERNAL_TLS_KEY";
+pub(crate) const INTERNAL_TLS_CA_ENV: &str = "AH_INTERNAL_TLS_CA";
+
+/// Where a replica serves its peers, and the mutual-TLS material it does it
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InternalEndpoint {
+    pub listen: std::net::SocketAddr,
+    pub url: String,
+    pub cert: std::path::PathBuf,
+    pub key: std::path::PathBuf,
+    pub ca: std::path::PathBuf,
+}
+
+/// The internal endpoint from the process environment: required in
+/// `db-claimed` mode (a replica that cannot forward fails in confusing ways),
+/// refused on a single node, where nothing would serve it.
+pub(crate) fn internal_endpoint_from_env(
+    mode: CoordinationMode,
+) -> Result<Option<InternalEndpoint>> {
+    // Read through the server-secret store: `AH_INTERNAL_TLS_KEY` names a
+    // key, so the server takes it out of its environment at start
+    // (`ah_proc_contain::server_secrets::take_at_server_start`) and only
+    // `server_secrets::var` still answers it.
+    internal_endpoint_from_lookup(mode, |name| ah_proc_contain::server_secrets::var(name).ok())
+}
+
+fn internal_endpoint_from_lookup(
+    mode: CoordinationMode,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<InternalEndpoint>> {
+    let names = [
+        INTERNAL_LISTEN_ENV,
+        ah_domain_types::replica_ids::INTERNAL_URL_ENV,
+        INTERNAL_TLS_CERT_ENV,
+        INTERNAL_TLS_KEY_ENV,
+        INTERNAL_TLS_CA_ENV,
+    ];
+    let value = |name: &str| lookup(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if !mode.is_multi_replica() {
+        if let Some(name) = names.iter().find(|name| value(name).is_some()) {
+            anyhow::bail!(
+                "{name} applies only to a hub replica ({}=db-claimed); unset it to start this \
+                 single node",
+                ah_local_db::coordination_mode::COORDINATION_MODE_ENV,
+            );
+        }
+        return Ok(None);
+    }
+    let missing: Vec<&str> = names.iter().copied().filter(|name| value(name).is_none()).collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "{}=db-claimed requires {}: a replica serves its peers the requests for a daemon or \
+             executor connected to it, over mutual TLS with the deployment's internal CA",
+            ah_local_db::coordination_mode::COORDINATION_MODE_ENV,
+            missing.join(", "),
+        );
+    }
+    let get = |name: &str| value(name).unwrap_or_default();
+    let listen = get(INTERNAL_LISTEN_ENV);
+    let listen = listen
+        .parse()
+        .with_context(|| format!("{INTERNAL_LISTEN_ENV}={listen} is not an address:port"))?;
+    let url = get(ah_domain_types::replica_ids::INTERNAL_URL_ENV);
+    anyhow::ensure!(
+        url.starts_with("https://"),
+        "{}={url} must be an https:// URL: peers reach it over mutual TLS",
+        ah_domain_types::replica_ids::INTERNAL_URL_ENV,
+    );
+    Ok(Some(InternalEndpoint {
+        listen,
+        url,
+        cert: get(INTERNAL_TLS_CERT_ENV).into(),
+        key: get(INTERNAL_TLS_KEY_ENV).into(),
+        ca: get(INTERNAL_TLS_CA_ENV).into(),
+    }))
+}
+
+/// Start this replica's internal endpoint (FHA-M9 G2): load its mutual-TLS
+/// material, serve the peer routes on the internal listener only, and make
+/// the REST state's daemon channels forward to, and be reachable from, the
+/// other replicas. The public listener never serves these routes.
+pub(crate) async fn start_internal_endpoint(
+    replica: &ReplicaIdentity,
+    state: ah_rest_server::state::AppState,
+) -> Result<()> {
+    let endpoint = internal_endpoint_from_env(replica.mode)?
+        .context("a hub replica needs its internal endpoint")?;
+    let read = |path: &std::path::Path| {
+        std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+    };
+    let tls = ah_rest_server::replica_forward::InternalTls::from_pem(
+        &read(&endpoint.cert)?,
+        &read(&endpoint.key)?,
+        &read(&endpoint.ca)?,
+    )?;
+    let listener = tokio::net::TcpListener::bind(endpoint.listen)
+        .await
+        .with_context(|| format!("binding {INTERNAL_LISTEN_ENV}={}", endpoint.listen))?;
+    let router = ah_rest_server::replica_forward::internal_router(state.clone());
+    let source: std::sync::Arc<dyn ah_rest_server::tls_serve::ServerTlsSource> =
+        std::sync::Arc::new(ah_rest_server::tls_serve::FixedServerTls(tls.server));
+    tokio::spawn(async move {
+        if let Err(error) = ah_rest_server::tls_serve::serve_tls(
+            listener,
+            router,
+            source,
+            true,
+            std::future::pending::<()>(),
+        )
+        .await
+        {
+            warn!(%error, "this replica's internal listener stopped");
+        }
+    });
+    let peers = ah_rest_server::replica_forward::ReplicaPeers::new(
+        replica.node_id.clone(),
+        state.db.pool().clone(),
+        tls.client,
+        replica.node_lease_ttl_secs(),
+    );
+    state.daemon_channels.install_peers(peers.clone());
+    peers.spawn_renewal(state.daemon_channels.clone(), replica.renew_interval());
+    info!(
+        listen = %endpoint.listen,
+        url = %endpoint.url,
+        "this replica serves its peers on its internal endpoint"
+    );
+    Ok(())
+}
+
 /// A single node's default node id: hostname plus PID. Never a replica's
 /// (`ah_domain_types::replica_ids`, G7).
 pub(crate) fn hostname_pid() -> String {
@@ -272,7 +407,11 @@ pub(crate) async fn claim_reconciliation_scope(
     // its sessions; a peer that adopted them while it was gone owns them
     // now, and this start leaves them alone.
     nodes
-        .register(&replica.node_id, env!("CARGO_PKG_VERSION"), NODE_ENDPOINT)
+        .register(
+            &replica.node_id,
+            env!("CARGO_PKG_VERSION"),
+            &ah_domain_types::replica_ids::node_endpoint(NODE_ENDPOINT),
+        )
         .await
         .context("registering this replica's node lease")?;
     let owners = SessionOwnerStore::new(pool);
@@ -446,8 +585,13 @@ pub(crate) fn spawn_node_lease_renewal(pool: sqlx::AnyPool, replica: &ReplicaIde
             tick.tick().await;
             // `register` rather than `heartbeat`: it also restores a row a
             // peer or an operator removed, which `heartbeat` would not.
-            if let Err(error) =
-                nodes.register(&node_id, env!("CARGO_PKG_VERSION"), NODE_ENDPOINT).await
+            if let Err(error) = nodes
+                .register(
+                    &node_id,
+                    env!("CARGO_PKG_VERSION"),
+                    &ah_domain_types::replica_ids::node_endpoint(NODE_ENDPOINT),
+                )
+                .await
             {
                 warn!(node_id = %node_id, %error, "renewing this replica's node lease failed");
             }
@@ -754,6 +898,72 @@ mod state_directory_tests {
         let refusal = claim_state_directory(dir.path(), &single, Some("hub-a"), None)
             .await
             .expect_err("adoption outside db-claimed mode");
+        assert!(format!("{refusal:#}").contains("db-claimed"), "{refusal:#}");
+    }
+}
+
+/// FHA-M9 (G2): a replica's internal endpoint is required in `db-claimed`
+/// mode and refused on a single node.
+#[cfg(test)]
+mod internal_endpoint_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    fn full() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (INTERNAL_LISTEN_ENV, "127.0.0.1:9443"),
+            (
+                ah_domain_types::replica_ids::INTERNAL_URL_ENV,
+                "https://hub-a.internal:9443",
+            ),
+            (INTERNAL_TLS_CERT_ENV, "/run/ah/internal.crt"),
+            (INTERNAL_TLS_KEY_ENV, "/run/ah/internal.key"),
+            (INTERNAL_TLS_CA_ENV, "/run/ah/internal-ca.crt"),
+        ]
+    }
+
+    /// Fails if a replica starts without its internal endpoint, or a single
+    /// node accepts one.
+    #[test]
+    fn a_replica_needs_its_internal_endpoint_and_a_single_node_refuses_it() {
+        let endpoint = internal_endpoint_from_lookup(CoordinationMode::DbClaimed, lookup(&full()))
+            .unwrap()
+            .expect("a replica's endpoint");
+        assert_eq!(endpoint.url, "https://hub-a.internal:9443");
+        assert_eq!(endpoint.listen.port(), 9443);
+
+        let mut without_ca = full();
+        without_ca.retain(|(name, _)| *name != INTERNAL_TLS_CA_ENV);
+        let refusal =
+            internal_endpoint_from_lookup(CoordinationMode::DbClaimed, lookup(&without_ca))
+                .unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains(INTERNAL_TLS_CA_ENV),
+            "{refusal:#}"
+        );
+
+        let mut plain_http = full();
+        plain_http[1].1 = "http://hub-a.internal:9443";
+        assert!(
+            internal_endpoint_from_lookup(CoordinationMode::DbClaimed, lookup(&plain_http))
+                .is_err()
+        );
+
+        assert_eq!(
+            internal_endpoint_from_lookup(CoordinationMode::SingleNode, lookup(&[])).unwrap(),
+            None
+        );
+        let refusal = internal_endpoint_from_lookup(
+            CoordinationMode::SingleNode,
+            lookup(&[(INTERNAL_LISTEN_ENV, "127.0.0.1:9443")]),
+        )
+        .unwrap_err();
         assert!(format!("{refusal:#}").contains("db-claimed"), "{refusal:#}");
     }
 }

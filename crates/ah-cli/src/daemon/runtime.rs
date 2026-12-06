@@ -1439,7 +1439,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // the start before anything reads those ids, so no part of a replica ever
     // runs under the single-node defaults. The database check follows once
     // the hub database is resolved (`resolve_replica_identity`).
-    super::replica::identity_from_env().context("resolving this hub replica's identity")?;
+    let early_identity =
+        super::replica::identity_from_env().context("resolving this hub replica's identity")?;
+    // FHA-M9 (G2): a replica's internal endpoint is required, and refused on a
+    // single node, before anything starts.
+    super::replica::internal_endpoint_from_env(early_identity.mode)
+        .context("reading this hub replica's internal endpoint")?;
     // Installed as early, for the same reason: a request may arrive at any
     // time once the coordinator sees the PID file. Never resolves for a
     // daemon that does not take in-place hand-overs.
@@ -2657,6 +2662,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // retained listener. Publish the same port through AppState so task
         // callbacks and the scheduled-task dispatcher never fall back to 0.
         state.server_port = Some(bound.port());
+        // FHA-M9 (G2): one replica of several serves its peers on an internal
+        // mutual-TLS listener and forwards requests for a daemon whose stream
+        // another replica holds. Started before the public listener accepts a
+        // daemon's stream, so every stream opened here gets its presence row.
+        if replica.mode.is_multi_replica() {
+            super::replica::start_internal_endpoint(&replica, state.clone())
+                .await
+                .context("starting this replica's internal endpoint")?;
+        }
         // SDS5: the control socket mints UI credentials into the same store
         // the REST server's data endpoints check.
         let ui_credential_minter = ui_credential_minter_for(std::sync::Arc::clone(&state.ui_auth));
@@ -3342,8 +3356,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     let node_id = replica.node_id.clone();
                     // Register the replica (DB-time heartbeat).
                     let node_store = ah_local_db::ServerNodeStore::new(&pool);
-                    if let Err(e) =
-                        node_store.register(&node_id, env!("CARGO_PKG_VERSION"), "internal").await
+                    if let Err(e) = node_store
+                        .register(
+                            &node_id,
+                            env!("CARGO_PKG_VERSION"),
+                            &ah_domain_types::replica_ids::node_endpoint("internal"),
+                        )
+                        .await
                     {
                         tracing::warn!(error = %e, "M4: server_nodes registration failed");
                     }

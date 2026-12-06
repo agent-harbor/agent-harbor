@@ -683,3 +683,382 @@ async fn two_replicas_starting_together_adopt_each_unowned_session_once() -> Res
     cluster.shutdown().await;
     outcome
 }
+
+// ---------------------------------------------------------------------------
+// FHA-M9 (G2): requests reach the daemon wherever its stream is connected.
+//
+// The test plays a machine's daemon over the hub's real HTTP API: it registers
+// a direct session and holds the reverse stream (`GET /api/v1/daemon-channel`)
+// on replica B, and answers the requests that come down it. That is the
+// daemon's real boundary, not a mock: the replicas, their PostgreSQL, the
+// presence rows and the mutual TLS between them (certificates of a CA the
+// harness generates) are all real.
+// ---------------------------------------------------------------------------
+
+/// The header a daemon names its machine with.
+const DEVICE_HEADER: &str = "X-AH-Device-Id";
+
+/// Register `session_id` as a direct session of `device` on `replica`.
+async fn register_direct_session(replica: &Replica, session_id: &str, device: &str) -> Result<()> {
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/api/v1/sessions/{session_id}/direct",
+            replica.rest_base
+        ))
+        .header(DEVICE_HEADER, device)
+        .json(&json!({"status": "running"}))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "registering the direct session on {}: {}",
+        replica.node_id,
+        response.status()
+    );
+    Ok(())
+}
+
+/// A daemon's reverse stream, held by the test.
+struct DaemonStream {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl DaemonStream {
+    async fn open(replica: &Replica, device: &str) -> Result<Self> {
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/v1/daemon-channel", replica.rest_base))
+            .header(DEVICE_HEADER, device)
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "opening the reverse stream on {}: {}",
+            replica.node_id,
+            response.status()
+        );
+        Ok(Self {
+            response,
+            buffer: String::new(),
+        })
+    }
+
+    /// The next `request` event's JSON data, within `within`.
+    async fn next_request(&mut self, within: Duration) -> Result<serde_json::Value> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            while let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let mut event = None;
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(name) = line.strip_prefix("event:") {
+                        event = Some(name.trim().to_string());
+                    } else if let Some(chunk) = line.strip_prefix("data:") {
+                        data.push_str(chunk.trim_start());
+                    }
+                }
+                if event.as_deref() == Some("request") {
+                    return Ok(serde_json::from_str(&data)?);
+                }
+            }
+            let chunk = tokio::time::timeout_at(deadline, self.response.chunk())
+                .await
+                .context("no request came down the reverse stream in time")??
+                .context("the reverse stream ended")?;
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+}
+
+/// Post `answer` to `request_id` on `replica` as `device`; the status.
+async fn post_answer(
+    replica: &Replica,
+    device: &str,
+    request_id: &str,
+    answer: &serde_json::Value,
+) -> Result<reqwest::StatusCode> {
+    Ok(reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/daemon-channel/{request_id}",
+            replica.rest_base
+        ))
+        .header(DEVICE_HEADER, device)
+        .json(answer)
+        .send()
+        .await?
+        .status())
+}
+
+/// The replica `device`'s presence row names, if it has one.
+async fn stream_holder(pool: &sqlx::AnyPool, device: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query("SELECT owner_node FROM daemon_channels WHERE device_id = $1")
+            .bind(device)
+            .fetch_optional(pool)
+            .await?
+            .map(|row| row.get::<String, _>("owner_node")),
+    )
+}
+
+/// Start replicas a and b, register a direct session of `device` and hold its
+/// stream on b, and wait until b's presence row names it.
+async fn daemon_on_b(
+    cluster: &HubCluster,
+    device: &str,
+    log: &mut TestLog,
+) -> Result<(Replica, Replica, String, DaemonStream)> {
+    let pool = cluster.pool().await?;
+    let a = cluster.start("a", log).await?;
+    let b = cluster.start("b", log).await?;
+    let session_id = format!("direct{}", uuid::Uuid::new_v4().simple());
+    register_direct_session(&b, &session_id, device).await?;
+    let stream = DaemonStream::open(&b, device).await?;
+    let recorded = eventually(Duration::from_secs(10), || async {
+        Ok(stream_holder(&pool, device).await?.as_deref() == Some("b"))
+    })
+    .await?;
+    ensure!(
+        recorded,
+        "b records the stream it holds: {:?}; {}",
+        stream_holder(&pool, device).await?,
+        log.context()
+    );
+    Ok((a, b, session_id, stream))
+}
+
+/// FHA-M9 (G2): with a daemon connected to replica B, a REST request to
+/// replica A that needs the daemon succeeds. A forwards it to B over mutual
+/// TLS; the daemon answers on A, which forwards the answer to B; A's client
+/// gets the daemon's answer. Fails with 503 origin_unreachable while A cannot
+/// reach a stream it does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_on_a_reaches_a_daemon_connected_to_b() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "a_request_on_a_reaches_a_daemon_connected_to_b")?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        log.record(format!("request down b's stream: {request}"));
+        ensure!(
+            request["kind"] == "diff" && request["sessionId"] == session_id.as_str(),
+            "the diff request reached the daemon through b: {request}; {}",
+            log.context()
+        );
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+
+        // The daemon answers on A, which does not await it. It answers with a
+        // refusal, which the hub relays status and body as they are, so A's
+        // client seeing exactly it proves the daemon's own answer reached it.
+        let body = json!({"type": "not_found", "detail": "answered by device-on-b"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the answer is taken on a: {status}; {}",
+            log.context()
+        );
+
+        let (status, text) = diff.await??;
+        log.record(format!("a answered {status}: {text}"));
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND,
+            "a's client gets the daemon's answer: {status} {text}; {}",
+            log.context()
+        );
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            got == body,
+            "a relays the daemon's body: {got}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): a daemon's answer is accepted only from the device the request
+/// was sent to. Another device of the same organization posts an answer to the
+/// request's id (on the replica that does not hold the stream, so it is
+/// forwarded): refused. The real device's answer then still reaches the
+/// request. Fails if knowing a request id were enough to answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_from_another_device_is_refused_and_the_request_gets_the_real_one() -> Result<()>
+{
+    let mut log = TestLog::create(
+        SUITE,
+        "an_answer_from_another_device_is_refused_and_the_request_gets_the_real_one",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        let diff_url = format!("{}/api/v1/sessions/{session_id}/diff", a.rest_base);
+        let diff = tokio::spawn(async move {
+            let response = reqwest::get(diff_url).await?;
+            let status = response.status();
+            let body = response.text().await?;
+            anyhow::Ok((status, body))
+        });
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        let request_id = request["id"].as_str().context("the request's id")?.to_string();
+
+        let forged = json!({"status": 404, "body": {"type": "not_found", "detail": "forged"}});
+        for replica in [&a, &b] {
+            let status = post_answer(replica, "another-device", &request_id, &forged).await?;
+            log.record(format!(
+                "another device's answer on {}: {status}",
+                replica.node_id
+            ));
+            ensure!(
+                status == reqwest::StatusCode::NOT_FOUND,
+                "another device's answer is refused on {}: {status}; {}",
+                replica.node_id,
+                log.context()
+            );
+        }
+
+        let body = json!({"type": "not_found", "detail": "the real device's answer"});
+        let status = post_answer(
+            &a,
+            device,
+            &request_id,
+            &json!({"status": 404, "body": body}),
+        )
+        .await?;
+        ensure!(
+            status.is_success(),
+            "the real answer is taken: {status}; {}",
+            log.context()
+        );
+        let (status, text) = diff.await??;
+        let got: serde_json::Value = serde_json::from_str(&text)?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && got == body,
+            "the request got the real device's answer: {status} {text}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// FHA-M9 (G2): the internal routes are reached only over mutual TLS with a
+/// certificate of the deployment's internal CA, and only on the internal
+/// listener. A client presenting a certificate of the cluster's CA is served
+/// (the request is refused on its merits: the session is no device's); one
+/// presenting a certificate of another CA, or none, is refused in the
+/// handshake; and the public listener serves no internal route at all. The
+/// certificates come from the test harness, never from the product.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_internal_routes_need_the_deployment_ca_and_are_not_on_the_public_listener()
+-> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "the_internal_routes_need_the_deployment_ca_and_are_not_on_the_public_listener",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let mut a = cluster.start("a", &mut log).await?;
+        let internal = a.internal_url.clone().context("a replica has an internal endpoint")?;
+        let route = "/internal/v1/daemon-channel/request";
+        let forward = json!({
+            "orgId": "org",
+            "deviceId": "device",
+            "request": {"kind": "diff", "id": "x", "sessionId": "no-such-session"},
+        });
+        let clients = root.join("clients");
+
+        let trusted = cluster.internal_client(true, &clients)?;
+        let response = trusted.post(format!("{internal}{route}")).json(&forward).send().await?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await?;
+        log.record(format!("trusted client: {status} {body}"));
+        ensure!(
+            status.is_success() && body["outcome"] == "refused",
+            "a peer of the deployment's CA is served: {status} {body}; {}",
+            log.context()
+        );
+
+        let foreign = cluster.internal_client(false, &clients)?;
+        let refused = foreign.post(format!("{internal}{route}")).json(&forward).send().await;
+        log.record(format!("foreign CA client: {refused:?}"));
+        ensure!(
+            refused.is_err(),
+            "a certificate of another CA is refused: {refused:?}; {}",
+            log.context()
+        );
+
+        let anonymous = reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+                cluster.internal_ca_pem(),
+            )?)?)
+            .build()?;
+        let refused = anonymous.post(format!("{internal}{route}")).json(&forward).send().await;
+        log.record(format!("client without a certificate: {refused:?}"));
+        ensure!(
+            refused.is_err(),
+            "a client without a certificate is refused: {refused:?}; {}",
+            log.context()
+        );
+
+        let public = reqwest::Client::new()
+            .post(format!("{}{route}", a.rest_base))
+            .json(&forward)
+            .send()
+            .await?;
+        let status = public.status();
+        let body = public.text().await.unwrap_or_default();
+        log.record(format!("public listener: {status} {body}"));
+        let public = status;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND && !body.contains("outcome"),
+            "the public listener serves no internal route: {public}; {}",
+            log.context()
+        );
+
+        a.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}

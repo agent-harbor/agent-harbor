@@ -239,12 +239,34 @@ fn read_checked_key(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("read the key {}", path.display()))
 }
 
+/// Where [`serve_tls`] takes the TLS configuration for each new connection.
+pub trait ServerTlsSource: Send + Sync {
+    fn current(&self) -> Arc<ServerConfig>;
+}
+
+impl ServerTlsSource for TlsDirSource {
+    fn current(&self) -> Arc<ServerConfig> {
+        TlsDirSource::current(self)
+    }
+}
+
+/// A TLS configuration that does not change while the process runs: a hub
+/// replica's internal listener (FHA-M9 G2), which requires a client
+/// certificate of the deployment's internal CA.
+pub struct FixedServerTls(pub Arc<ServerConfig>);
+
+impl ServerTlsSource for FixedServerTls {
+    fn current(&self) -> Arc<ServerConfig> {
+        self.0.clone()
+    }
+}
+
 /// Accept connections on `listener` over TLS and serve `app` on them until
 /// `shutdown` completes, then give open connections a few seconds to finish.
 pub async fn serve_tls<F>(
     listener: TcpListener,
     app: Router,
-    tls: Arc<TlsDirSource>,
+    tls: Arc<dyn ServerTlsSource>,
     tcp_nodelay: bool,
     shutdown: F,
 ) -> io::Result<()>

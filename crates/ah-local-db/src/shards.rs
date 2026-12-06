@@ -257,6 +257,28 @@ impl ServerNodeStore {
             .is_some())
     }
 
+    /// The endpoint `node_id` registered, if its node lease is live in
+    /// database time: the internal address its peers forward requests to
+    /// (FHA-M9 G2). `None` for a node that is gone, so nothing is forwarded to
+    /// a replica that cannot answer.
+    pub async fn live_endpoint(&self, node_id: &str, ttl_secs: i64) -> ShardResult<Option<String>> {
+        let live_after = db_now_plus(&self.pool, -ttl_secs.max(0)).await?;
+        let sql = portable(
+            &self.pool,
+            "SELECT endpoint FROM server_nodes WHERE node_id = ? AND heartbeat_at >= ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(node_id)
+            .bind(&live_after)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(row) => Some(row.try_get("endpoint")?),
+            None => None,
+        })
+    }
+
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
         let now = db_now(&self.pool).await?;

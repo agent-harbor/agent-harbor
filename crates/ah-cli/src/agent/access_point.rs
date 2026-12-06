@@ -3617,7 +3617,9 @@ impl AccessPointArgs {
                 .register_retrying_while_busy(
                     &node_id,
                     env!("CARGO_PKG_VERSION"),
-                    &local_addr.to_string(),
+                    // FHA-M9 (G2): on a hub replica, every registration of the
+                    // node records its internal URL, which peers forward to.
+                    &ah_domain_types::replica_ids::node_endpoint(&local_addr.to_string()),
                     ah_local_db::BusyBackoff::default(),
                 )
                 .await

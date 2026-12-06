@@ -31,6 +31,9 @@ pub const NODE_ID_ENV: &str = "AH_NODE_ID";
 pub const DEPLOYMENT_ID_ENV: &str = "AH_DEPLOYMENT_ID";
 /// The deployment id of a single-node server that names none.
 pub const DEFAULT_DEPLOYMENT_ID: &str = "ah-local";
+/// The environment variable naming the URL a replica's peers reach its
+/// internal listener at (FHA-M9 G2).
+pub const INTERNAL_URL_ENV: &str = "AH_INTERNAL_URL";
 
 /// An id `db-claimed` mode requires and the environment does not carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +129,18 @@ fn warn_missing(missing: MissingReplicaId) -> String {
          deployment or node"
     );
     String::new()
+}
+
+/// The endpoint this process records for its node in `server_nodes`: in
+/// `db-claimed` mode the internal URL its peers forward requests to (every
+/// registration of the node writes the same one, so a peer reads the right
+/// address whichever wrote last), else `single_node_default`.
+pub fn node_endpoint(single_node_default: &str) -> String {
+    let lookup = |name: &str| std::env::var(name).ok();
+    match (is_db_claimed(lookup), configured(&lookup, INTERNAL_URL_ENV)) {
+        (true, Some(url)) => url,
+        _ => single_node_default.to_string(),
+    }
 }
 
 #[cfg(test)]

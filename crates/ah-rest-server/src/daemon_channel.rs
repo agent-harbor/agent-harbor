@@ -72,7 +72,7 @@ pub const DAEMON_CLAIM_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 /// The answer timeout for one request. Panel reads get the short
 /// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
 /// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
-fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
+pub(crate) fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
     match request {
         DaemonChannelRequest::Diff { .. }
         | DaemonChannelRequest::Participants { .. }
@@ -227,9 +227,34 @@ pub enum DaemonChannelRequest {
 }
 
 impl DaemonChannelRequest {
+    /// Re-issue the request under `new_id`: a replica serving a peer's
+    /// forwarded request awaits the daemon's answer under an id of its own
+    /// (FHA-M9 G2).
+    pub fn set_id(&mut self, new_id: String) {
+        match self {
+            Self::Attach { id, .. }
+            | Self::AttachInput { id, .. }
+            | Self::AttachClose { id }
+            | Self::Diff { id, .. }
+            | Self::Logs { id, .. }
+            | Self::Participants { id, .. }
+            | Self::FsSnapshots { id, .. }
+            | Self::Files { id, .. }
+            | Self::FileMetadata { id, .. }
+            | Self::FileContent { id, .. }
+            | Self::FileDiff { id, .. }
+            | Self::SessionDeleted { id, .. }
+            | Self::Prompt { id, .. }
+            | Self::ManagerDecision { id, .. }
+            | Self::ViewerIntent { id, .. }
+            | Self::ClaimItem { id, .. }
+            | Self::ReleaseClaim { id, .. } => *id = new_id,
+        }
+    }
+
     /// The session a request is about; an attachment's input and close name
     /// only their attachment.
-    fn session_id(&self) -> Option<&str> {
+    pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::Attach { session_id, .. }
             | Self::Diff { session_id, .. }
@@ -355,11 +380,59 @@ pub fn hub_instance_id() -> &'static str {
     ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
+/// What a hub replica does for a daemon whose reverse stream is not here
+/// (`specs/Durable-Execution-State-and-HA.md` § 4, "Requests for a connection
+/// another hub replica holds"; FHA-M9 G2). Installed only on a replica of
+/// several ([`DaemonChannels::install_peers`]); a single node has none and
+/// answers such a request unreachable, as it always did.
+#[async_trait::async_trait]
+pub trait PeerChannels: Send + Sync {
+    /// This replica's node id, which every request id it issues names.
+    fn node_id(&self) -> &str;
+    /// Ask the replica holding `device_id`'s stream to serve `request` and
+    /// return the daemon's answer.
+    async fn forward_json(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        request: DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError>;
+    /// Hand a daemon's answer to `node`, the replica awaiting `request_id`.
+    /// `Ok(false)`: that replica awaits no such request from this device.
+    async fn forward_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        answer: DaemonDiffAnswer,
+    ) -> Result<bool, ChannelError>;
+    /// A stream opened here: record this replica as holding it.
+    fn stream_opened(&self, org_id: &str, device_id: &str, generation: u64);
+    /// A stream that was still the newest of its daemon here ended.
+    fn stream_closed(&self, org_id: &str, device_id: &str, generation: u64);
+}
+
 /// The registry of live reverse streams and of the requests awaiting answers.
 #[derive(Default)]
 pub struct DaemonChannels {
     inner: Mutex<Inner>,
     next_generation: AtomicU64,
+    /// Set on a hub replica of several (FHA-M9 G2).
+    peers: std::sync::OnceLock<std::sync::Arc<dyn PeerChannels>>,
+}
+
+/// The separator between a request id's random part and the hex of the node
+/// that issued it: `<32 hex>.<hex node id>`. The random part is what makes it
+/// unguessable; the node part only routes an answer, and grants nothing.
+const REQUEST_NODE_SEPARATOR: char = '.';
+
+/// The node a request id names, if it names one (an id from a replica of
+/// several does; a single node's does not).
+pub fn request_node(request_id: &str) -> Option<String> {
+    let (_, node_hex) = request_id.split_once(REQUEST_NODE_SEPARATOR)?;
+    let bytes = hex::decode(node_hex).ok()?;
+    String::from_utf8(bytes).ok().filter(|node| !node.is_empty())
 }
 
 impl std::fmt::Debug for DaemonChannels {
@@ -402,6 +475,10 @@ impl Drop for ChannelGuard {
                 .is_some_and(|slot| slot.generation == self.generation)
             {
                 inner.streams.remove(&self.origin);
+                drop(inner);
+                if let Some(peers) = channels.peers.get() {
+                    peers.stream_closed(&self.origin.0, &self.origin.1, self.generation);
+                }
             }
         }
     }
@@ -505,6 +582,23 @@ impl DaemonChannels {
             .map(|slot| slot.generation)
     }
 
+    /// Make this registry one replica's of several: requests for a daemon whose
+    /// stream is elsewhere are forwarded, and streams opened here are recorded
+    /// (FHA-M9 G2). Installed once, at start; a second call is ignored.
+    pub fn install_peers(&self, peers: std::sync::Arc<dyn PeerChannels>) {
+        let _ = self.peers.set(peers);
+    }
+
+    /// Every stream this replica holds: `(org_id, device_id, generation)`,
+    /// for renewing their presence rows.
+    pub fn live_streams(&self) -> Vec<(String, String, u64)> {
+        self.lock()
+            .streams
+            .iter()
+            .map(|((org, device), slot)| (org.clone(), device.clone(), slot.generation))
+            .collect()
+    }
+
     /// Whether `device_id` of `org_id` has a live reverse stream.
     pub fn is_connected(&self, org_id: &str, device_id: &str) -> bool {
         self.lock().streams.contains_key(&(org_id.to_string(), device_id.to_string()))
@@ -527,6 +621,9 @@ impl DaemonChannels {
                 "a newer reverse stream of this daemon replaced the older one"
             );
         }
+        if let Some(peers) = self.peers.get() {
+            peers.stream_opened(org_id, device_id, generation);
+        }
         OpenedChannel {
             requests,
             guard: ChannelGuard {
@@ -537,8 +634,67 @@ impl DaemonChannels {
         }
     }
 
-    fn new_request_id() -> String {
-        uuid::Uuid::new_v4().simple().to_string()
+    /// A fresh, unguessable request id. On a replica of several it also names
+    /// this replica, so an answer posted to a peer is forwarded here
+    /// ([`request_node`]).
+    fn new_request_id(&self) -> String {
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        match self.peers.get() {
+            Some(peers) => format!(
+                "{random}{REQUEST_NODE_SEPARATOR}{}",
+                hex::encode(peers.node_id())
+            ),
+            None => random,
+        }
+    }
+
+    /// The replica a daemon's answer to `request_id` must go to, when it is
+    /// another one than this.
+    pub fn answer_belongs_to_peer(&self, request_id: &str) -> Option<String> {
+        let peers = self.peers.get()?;
+        request_node(request_id).filter(|node| node != peers.node_id())
+    }
+
+    /// Forward a daemon's answer to the replica awaiting it ([`PeerChannels`]).
+    pub async fn forward_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        answer: DaemonDiffAnswer,
+    ) -> Result<bool, ChannelError> {
+        match self.peers.get() {
+            Some(peers) => peers.forward_answer(node, org_id, device_id, request_id, answer).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Serve a peer's forwarded request on this replica's own stream only:
+    /// the request is re-issued under an id of this replica, and it is never
+    /// forwarded again, so two replicas can never bounce a request between
+    /// them.
+    pub async fn request_json_here(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        request: DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json_inner(
+            org_id,
+            device_id,
+            |id| {
+                let mut request = request;
+                request.set_id(id);
+                request
+            },
+            false,
+        )
+        .await
+        .map_err(|(error, session_id)| {
+            log_request_failed(device_id, &session_id, &error);
+            error
+        })
     }
 
     /// Ask `device_id` for the diff of `session_id`.
@@ -813,8 +969,20 @@ impl DaemonChannels {
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, (ChannelError, String)> {
+        self.request_json_inner(org_id, device_id, build, true).await
+    }
+
+    /// [`Self::request_json_unlogged`]; with `may_forward`, a request for a
+    /// daemon whose stream is not here goes to the replica that holds it.
+    async fn request_json_inner(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        build: impl FnOnce(String) -> DaemonChannelRequest,
+        may_forward: bool,
+    ) -> Result<DaemonDiffAnswer, (ChannelError, String)> {
         let origin = (org_id.to_string(), device_id.to_string());
-        let id = Self::new_request_id();
+        let id = self.new_request_id();
         let (reply, answer) = oneshot::channel();
         self.lock().pending.insert(
             id.clone(),
@@ -826,10 +994,20 @@ impl DaemonChannels {
         let request = build(id.clone());
         let timeout = answer_timeout(&request);
         let session_id = request.session_id().unwrap_or("not reported").to_string();
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, request.clone()));
         let sent = self.send_to(&origin, request);
         if !sent {
             self.lock().pending.remove(&id);
-            return Err((ChannelError::OriginUnreachable, session_id));
+            return match forwardable {
+                Some((peers, request)) => peers
+                    .forward_json(org_id, device_id, request)
+                    .await
+                    .map_err(|error| (error, session_id)),
+                None => Err((ChannelError::OriginUnreachable, session_id)),
+            };
         }
         let outcome = tokio::time::timeout(timeout, answer).await;
         self.lock().pending.remove(&id);
@@ -864,7 +1042,7 @@ impl DaemonChannels {
         attach: AttachSessionTerminal,
     ) -> Result<DirectAttachment, AttachRefusal> {
         let origin = (org_id.to_string(), device_id.to_string());
-        let id = Self::new_request_id();
+        let id = self.new_request_id();
         let (reply, answer) = oneshot::channel();
         self.lock().pending.insert(
             id.clone(),

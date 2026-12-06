@@ -119,12 +119,110 @@ pub struct HubCluster {
     log_dir: PathBuf,
     /// Further environment of every replica ([`Self::with_env`]).
     extra_env: Vec<(String, std::ffi::OsString)>,
+    /// The deployment's internal CA the replicas' mutual TLS chains to
+    /// (FHA-M9 G2): generated for this cluster, so every forward between
+    /// replicas runs over real TLS with real certificates, never a bypass.
+    internal_ca: InternalCa,
+}
+
+/// A cluster's internal CA ([`HubCluster`]), and the PEM file every replica
+/// trusts.
+struct InternalCa {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+    pem: PathBuf,
+}
+
+impl InternalCa {
+    fn create(dir: &Path) -> Result<Self> {
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "hub replicas test internal CA");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let key = rcgen::KeyPair::generate().context("internal CA key")?;
+        let cert = params.self_signed(&key).context("self-sign the internal CA")?;
+        std::fs::create_dir_all(dir).context("create the internal CA dir")?;
+        let pem = dir.join("internal-ca.crt");
+        std::fs::write(&pem, cert.pem()).context("write the internal CA")?;
+        Ok(Self { cert, key, pem })
+    }
+
+    /// A certificate for one replica's internal listener, valid for loopback,
+    /// for serving and for forwarding (server and client auth); returns its
+    /// certificate and key files.
+    fn issue(&self, node_id: &str, dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).context("leaf params")?;
+        params.distinguished_name.push(rcgen::DnType::CommonName, node_id);
+        params.subject_alt_names.push(rcgen::SanType::IpAddress(std::net::IpAddr::from([
+            127, 0, 0, 1,
+        ])));
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = rcgen::KeyPair::generate().context("leaf key")?;
+        let cert = params.signed_by(&key, &self.cert, &self.key).context("sign the leaf")?;
+        std::fs::create_dir_all(dir).context("create the replica's TLS dir")?;
+        let (cert_path, key_path) = (dir.join("internal.crt"), dir.join("internal.key"));
+        std::fs::write(&cert_path, cert.pem()).context("write the leaf")?;
+        std::fs::write(&key_path, key.serialize_pem()).context("write the leaf key")?;
+        Ok((cert_path, key_path))
+    }
+}
+
+impl HubCluster {
+    /// A client for a replica's internal listener presenting a certificate of
+    /// this cluster's internal CA (`trusted`) or of a CA no replica trusts,
+    /// and trusting the cluster's CA for the listener's own certificate.
+    /// Certificates are made here, in the harness, never by the product.
+    /// The cluster's internal CA certificate (PEM).
+    pub fn internal_ca_pem(&self) -> &Path {
+        &self.internal_ca.pem
+    }
+
+    pub fn internal_client(&self, trusted: bool, dir: &Path) -> Result<reqwest::Client> {
+        let foreign;
+        let ca = if trusted {
+            &self.internal_ca
+        } else {
+            foreign = InternalCa::create(&dir.join("foreign-ca"))?;
+            &foreign
+        };
+        let (cert, key) = ca.issue(
+            "test-client",
+            &dir.join(if trusted { "trusted" } else { "foreign" }),
+        )?;
+        let identity = [std::fs::read(cert)?, std::fs::read(key)?].concat();
+        Ok(reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
+                &self.internal_ca.pem,
+            )?)?)
+            .identity(reqwest::Identity::from_pem(&identity)?)
+            .build()?)
+    }
+}
+
+/// A loopback port nothing listens on now. The replica binds it a moment
+/// later; another process taking it in between makes the start fail loudly.
+fn free_loopback_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).context("probe a free port")?;
+    Ok(listener.local_addr()?.port())
 }
 
 /// One running incarnation of a replica.
 pub struct Replica {
     pub node_id: String,
     pub rest_base: String,
+    /// The replica's internal endpoint (FHA-M9 G2); `None` on a single node.
+    pub internal_url: Option<String>,
     server: ChildGuard,
     tracing_log: PathBuf,
 }
@@ -142,6 +240,7 @@ impl HubCluster {
             node_lease_ttl,
             log_dir: log.path.parent().map(Path::to_path_buf).unwrap_or_default(),
             extra_env: Vec::new(),
+            internal_ca: InternalCa::create(&root.join("internal-ca"))?,
         })
     }
 
@@ -257,14 +356,34 @@ impl HubCluster {
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdio.try_clone()?))
             .stderr(Stdio::from(stdio));
+        let mut internal_url = None;
         if replica {
+            // FHA-M9 (G2): each replica's internal endpoint, with a certificate
+            // of the cluster's internal CA.
+            let (cert, key) = self.internal_ca.issue(node_id, &dir.join("internal-tls"))?;
+            let port = free_loopback_port()?;
+            internal_url = Some(format!("https://127.0.0.1:{port}"));
             cmd.env("AH_COORDINATION_MODE", "db-claimed")
                 .env("AH_NODE_ID", node_id)
-                .env("AH_DEPLOYMENT_ID", &self.deployment_id);
+                .env("AH_DEPLOYMENT_ID", &self.deployment_id)
+                .env("AH_INTERNAL_LISTEN", format!("127.0.0.1:{port}"))
+                .env("AH_INTERNAL_URL", format!("https://127.0.0.1:{port}"))
+                .env("AH_INTERNAL_TLS_CERT", cert)
+                .env("AH_INTERNAL_TLS_KEY", key)
+                .env("AH_INTERNAL_TLS_CA", &self.internal_ca.pem);
         } else {
             cmd.env_remove("AH_COORDINATION_MODE")
                 .env_remove("AH_NODE_ID")
                 .env_remove("AH_DEPLOYMENT_ID");
+            for name in [
+                "AH_INTERNAL_LISTEN",
+                "AH_INTERNAL_URL",
+                "AH_INTERNAL_TLS_CERT",
+                "AH_INTERNAL_TLS_KEY",
+                "AH_INTERNAL_TLS_CA",
+            ] {
+                cmd.env_remove(name);
+            }
         }
         let server =
             ChildGuard(Some(cmd.spawn().with_context(|| {
@@ -277,6 +396,7 @@ impl HubCluster {
         ));
         Ok(PendingReplica {
             node_id: node_id.to_string(),
+            internal_url,
             server,
             pid_file,
             tracing_log,
@@ -300,6 +420,7 @@ impl HubCluster {
 /// A replica whose process runs but is not yet known to be ready.
 pub struct PendingReplica {
     node_id: String,
+    internal_url: Option<String>,
     server: ChildGuard,
     pid_file: PathBuf,
     tracing_log: PathBuf,
@@ -311,6 +432,7 @@ impl PendingReplica {
     pub async fn ready(self, log: &mut TestLog) -> Result<Replica> {
         let Self {
             node_id,
+            internal_url,
             server,
             pid_file,
             tracing_log,
@@ -332,6 +454,7 @@ impl PendingReplica {
         Ok(Replica {
             node_id: node_id.to_string(),
             rest_base,
+            internal_url,
             server,
             tracing_log,
         })
