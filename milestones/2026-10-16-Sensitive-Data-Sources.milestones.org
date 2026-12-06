@@ -2957,13 +2957,13 @@ send the source's content anywhere over a shell or HTTP.
 
 ** SDS30: Drop the blind indices; gated at-rest conversion and key escrow
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SDS3
 :complexity: large
 :executor: nixos-ci-bare-002:sds-blind-drop@fsa-mgr
 :END:
 
-Implements SDS-AREQ13, SDS-AREQ14 and SDS-AREQ15
+Implements SDS-AREQ13, SDS-AREQ14, SDS-AREQ15 and SDS-AREQ17
 ([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
 § Authoritative Requirements; design in § "Dropping the blind indices
 (SDS30)" and § "Converting an existing database is a gated step"). Operator

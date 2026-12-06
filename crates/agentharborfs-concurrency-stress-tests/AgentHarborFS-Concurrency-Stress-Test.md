@@ -49,8 +49,7 @@ Scenario: Concurrent Read-Write
 Scenario: Concurrent In-Place Writes
   Given: Processes A and B writing distinct patterns to overlapping ranges of file F
   Given: Process C reading F in a loop
-  Then: Every byte C reads was written by a write that had begun before the read completed
-        (or is the initial content)
+  Then: Every byte C reads passes the byte rule of § Operation History
   And: After A and B complete, F equals the result of applying their writes in an
        order the history admits
 
@@ -153,6 +152,11 @@ POSIX defines:
 The generator opens one file twice in a worker, takes a lock through one handle and closes the
 other, for both kinds. The chaos phase kills workers that hold locks.
 
+The generator issues a waiting `Lock` only from a worker that holds no lock, and every lock a
+worker takes is released later in its own sequence. A waiter therefore never waits on itself or
+on another waiter. A waiting `Lock` that has gone the deadlock timeout with no conflicting lock
+held and is still not granted is a daemon deadlock.
+
 The lifecycle operations run on a coordinator worker while the other workers write. A
 `SnapshotCreate` targets a branch that has writers. A `BranchCreate` starts a branch from a
 snapshot taken during the run, and workers then write to it too. A `BranchDelete` targets a
@@ -248,10 +252,20 @@ operations that respects real time (an operation that completed before another w
 invoked comes first) gives every operation the result it returned under that operation's
 sequential contract. Operations whose intervals overlap may take effect in either order.
 
+A worker writes each invocation to a log the orchestrator owns before it makes the call,
+so a worker that is killed leaves its last invocation behind. An operation with no
+recorded completion is pending: the checker admits orders where it takes effect at some
+point after its invocation and orders where it never does, and it has no result to
+explain. Later observations decide between them.
+
 The atomic units are single calls: `rename`, `link`, `symlink`, `unlink`, `mkdir`,
 `rmdir`, `truncate`, `chmod`, and `open` with `O_CREAT | O_EXCL`. A `write` is not
-assumed atomic with respect to a concurrent `read` of the same range; the in-place write
-scenario checks only where each byte read came from. Whole-file atomicity is checked
+assumed atomic with respect to a concurrent `read` of the same range. A `read` whose
+interval overlaps a `write` to a byte it reads takes no place in the order; each of its
+bytes is checked alone. The byte must come from a write `w` that began before the read
+completed (the initial content counts as a write completed before the run), and no other
+write to that byte may have begun after `w` completed and completed before the read
+began. Every other operation is placed in the order. Whole-file atomicity is checked
 only for files published by rename. Two probes are two observations: the checker never
 combines separate calls (a `stat` of the source and a `stat` of the destination) into one
 assertion about a single instant.
@@ -293,8 +307,10 @@ struct LockState {
 }
 ```
 
-The model is updated from each completed operation in the order the history check chose,
-and the daemon's state is compared with it after each batch.
+After each batch, once every worker is idle, the checker reads the daemon's state, and that
+state is one more observation the history must explain. The checker accepts the batch when
+some admissible order gives every operation its returned result and, applied to the model,
+yields the state read. Two overlapping successful `chmod`s of one file admit either mode.
 
 ## Specific Bug Patterns to Detect
 

@@ -470,6 +470,12 @@ pub struct GateMcpTool {
     /// A template over the path captures, `query.<name>` and `body.<member>` naming the resource touched (Path B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// The digest of this tool's name and input schema as the Extension's author classified it
+    /// (`sha256:` and 64 lowercase hex digits; see `gate_mcp::tool_digest`). When the upstream's
+    /// tool list drifts, a tool whose live digest differs is held back while the others keep
+    /// working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_digest: Option<String>,
 }
 
 /// How an operation is tiered in the connector's `[connector_policy]`.
@@ -789,6 +795,14 @@ impl ExtensionManifest {
                     "gate_mcp_tools[{i}] names server '{}', which no [[mcp_servers]] entry declares",
                     tool.server
                 ));
+            }
+            if let Some(digest) = &tool.schema_digest {
+                if !crate::gate_mcp::is_tools_digest(digest) {
+                    return fail(format!(
+                        "gate_mcp_tools[{i}] ({}: {}) schema_digest '{digest}' is not `sha256:` and 64 lowercase hex digits",
+                        tool.server, tool.upstream
+                    ));
+                }
             }
             entries.push(Entry {
                 label: format!("gate_mcp_tools[{i}] ({}: {})", tool.server, tool.upstream),

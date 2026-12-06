@@ -11,7 +11,7 @@
 //! `tools/list` answers are the JSON a real server sends.
 
 use ah_extensions::Extension;
-use ah_extensions::gate_mcp::{ToolMap, tools_digest};
+use ah_extensions::gate_mcp::{Drift, DriftKind, ToolMap, tool_digest, tools_digest};
 use serde_json::json;
 
 const WRAPPED: &str = r#"
@@ -176,4 +176,151 @@ fn test_tool_map_names_the_operation_of_each_mapped_upstream_tool() {
     assert_eq!(map.operation("List_Invoices"), None);
     assert!(ToolMap::for_server(&parsed.manifest, "missing").is_empty());
     assert_eq!(map.len(), 2);
+}
+
+/// The wrapped manifest with a pin over `list` and a `schema_digest` on each mapped tool.
+fn pinned_manifest(list: &[serde_json::Value], per_tool: bool) -> ah_extensions::Extension {
+    let mut text = WRAPPED.replace(
+        "args = [\"acme\"]\n",
+        &format!(
+            "args = [\"acme\"]\ntools_digest = \"{}\"\n",
+            tools_digest(list).unwrap()
+        ),
+    );
+    if per_tool {
+        for name in ["list_invoices", "create_refund"] {
+            let entry = list.iter().find(|t| t["name"] == name).unwrap();
+            text = text.replace(
+                &format!("upstream = \"{name}\"\n"),
+                &format!(
+                    "upstream = \"{name}\"\nschema_digest = \"{}\"\n",
+                    tool_digest(entry).unwrap()
+                ),
+            );
+        }
+    }
+    Extension::from_str(&text).expect("a pinned manifest with per-tool digests is valid")
+}
+
+#[test]
+fn test_schema_digest_is_validated_and_per_tool() {
+    let schema = json!({ "type": "object" });
+    let one = tool("list_invoices", schema.clone());
+    let digest = tool_digest(&one).unwrap();
+    assert!(digest.starts_with("sha256:") && digest.len() == 71);
+    // The description is not part of it, the schema is.
+    let mut described = one.clone();
+    described["description"] = json!("other words");
+    assert_eq!(tool_digest(&described).unwrap(), digest);
+    assert_ne!(
+        tool_digest(&tool("list_invoices", json!({ "type": "string" }))).unwrap(),
+        digest
+    );
+    for bad in ["abc", "sha256:zz", &format!("sha256:{}", "A".repeat(64))] {
+        let text = WRAPPED.replace(
+            "upstream = \"list_invoices\"\n",
+            &format!("upstream = \"list_invoices\"\nschema_digest = \"{bad}\"\n"),
+        );
+        let error = refusal(&text);
+        assert!(
+            error.contains("schema_digest") && error.contains("list_invoices"),
+            "{bad}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_drift_holds_back_only_changed_and_new_tools() {
+    let schema = json!({ "type": "object", "properties": { "id": { "type": "string" } } });
+    let list = vec![
+        tool("list_invoices", schema.clone()),
+        tool("create_refund", schema.clone()),
+    ];
+    let parsed = pinned_manifest(&list, true);
+    let map = ToolMap::for_server(&parsed.manifest, "acme-upstream");
+
+    // The list as pinned: both tools work and nothing is reported.
+    let same = map.assess(&list).unwrap();
+    assert!(same.drift.is_empty());
+    assert_eq!(same.operation("list_invoices"), Some("acme.invoices.list"));
+    assert_eq!(same.operation("create_refund"), Some("acme.refunds.create"));
+
+    // The vendor changes create_refund's schema and adds delete_account: the unchanged
+    // tool keeps working; the changed and the new tool are held back and reported.
+    let drifted = vec![
+        tool("list_invoices", schema.clone()),
+        tool(
+            "create_refund",
+            json!({ "type": "object", "properties": { "amount": { "type": "number" } } }),
+        ),
+        tool("delete_account", schema.clone()),
+    ];
+    let assessed = map.assess(&drifted).unwrap();
+    assert_eq!(
+        assessed.operation("list_invoices"),
+        Some("acme.invoices.list")
+    );
+    assert_eq!(assessed.operation("create_refund"), None);
+    assert_eq!(assessed.operation("delete_account"), None);
+    assert_eq!(
+        assessed.drift,
+        vec![
+            Drift {
+                tool: "create_refund".into(),
+                kind: DriftKind::Changed
+            },
+            Drift {
+                tool: "delete_account".into(),
+                kind: DriftKind::New
+            },
+        ]
+    );
+    assert_eq!(
+        assessed.allowed_tools().collect::<Vec<_>>(),
+        ["list_invoices"]
+    );
+
+    // A description-only change is not drift, and a removed tool is not listed at all.
+    let mut described = list.clone();
+    described[0]["description"] = json!("reworded");
+    assert!(map.assess(&described).unwrap().drift.is_empty());
+    let removed = map.assess(&list[..1]).unwrap();
+    assert_eq!(removed.operation("create_refund"), None);
+    assert_eq!(
+        removed.operation("list_invoices"),
+        Some("acme.invoices.list")
+    );
+
+    // A list that is not a valid tools list is refused, not guessed at.
+    assert!(map.assess(&[json!({ "inputSchema": {} })]).is_err());
+}
+
+#[test]
+fn test_drift_without_per_tool_digests_holds_back_every_mapped_tool() {
+    let schema = json!({ "type": "object" });
+    let list = vec![
+        tool("list_invoices", schema.clone()),
+        tool("create_refund", schema.clone()),
+    ];
+    // Only the list is pinned: when it drifts nothing can vouch for a single tool.
+    let parsed = pinned_manifest(&list, false);
+    let map = ToolMap::for_server(&parsed.manifest, "acme-upstream");
+    assert!(map.assess(&list).unwrap().drift.is_empty());
+    let mut changed = list.clone();
+    changed.push(tool("extra", schema));
+    let assessed = map.assess(&changed).unwrap();
+    assert_eq!(assessed.allowed_tools().count(), 0);
+    assert_eq!(assessed.drift.len(), 3);
+
+    // With no pin and no per-tool digest a mapped tool is trusted, as before M9's drift work,
+    // and an unmapped tool is hidden but is not drift.
+    let unpinned = Extension::from_str(WRAPPED).unwrap();
+    let map = ToolMap::for_server(&unpinned.manifest, "acme-upstream");
+    let assessed = map.assess(&changed).unwrap();
+    assert_eq!(
+        assessed.operation("create_refund"),
+        Some("acme.refunds.create")
+    );
+    assert_eq!(assessed.operation("extra"), None);
+    assert!(assessed.drift.is_empty());
 }
