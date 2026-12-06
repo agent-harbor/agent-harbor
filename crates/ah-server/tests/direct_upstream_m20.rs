@@ -546,7 +546,12 @@ async fn a_refused_upload_ends_at_once() {
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(counts.registrations.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counts.appends.load(Ordering::SeqCst),
+        1,
+        "a 403 refusal was retried: {} appends, expected 1",
+        counts.appends.load(Ordering::SeqCst)
+    );
     upstream.shutdown();
     pool.shutdown();
 }
