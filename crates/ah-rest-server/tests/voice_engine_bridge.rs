@@ -29,6 +29,13 @@
 //!   text or an edited one, tells the engine once, and a second confirm is a
 //!   no-op; discarding keeps its text; a decided verdict cannot be decided the
 //!   other way. Each change reaches the call's event stream.
+//! - **A confirmed verdict goes back to the call's origin** (`specs/Voice-
+//!   Channel.md` § The Prepared Call; API.md `origin`): a call request or
+//!   urgent call may name the conversation or session that raises it; on the
+//!   user's confirm the hub posts the verdict, as confirmed, into an origin
+//!   conversation as a Manager turn, once. A discarded verdict is not
+//!   relayed. An origin conversation that does not exist, or an origin that
+//!   names neither or both, is refused when the call is placed.
 //!
 //! # Mocks
 //!
@@ -366,19 +373,19 @@ impl Hub {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
-    /// An urgent call answered on `surface`, its media attached and the engine
-    /// told `answer`; the media socket is returned so it stays open.
-    async fn answered_call(
+    /// The urgent call `ring` answered on `surface`, its media attached and the
+    /// engine told `answer`; the media socket is returned so it stays open.
+    async fn answered_ring(
         &self,
         engine: &EngineLog,
         surface: &str,
+        ring: &str,
     ) -> (
         String,
         tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     ) {
-        let ring = self.urgent_call().await;
         engine
             .wait_for("prepare", |items| {
                 items
@@ -386,7 +393,7 @@ impl Hub {
                     .any(|item| matches!(item, Received::Text(v) if of_type(v, "prepare")))
             })
             .await;
-        let call = self.answer(&ring, surface).await;
+        let call = self.answer(ring, surface).await;
         let (media, _) = tokio_tungstenite::connect_async(
             self.ws_url(&format!("/voice/calls/{call}/media?surface={surface}")),
         )
@@ -409,24 +416,38 @@ impl Hub {
     }
 
     async fn urgent_call(&self) -> String {
+        let (status, body) = self.post("/manager/urgent-calls", urgent_call_body()).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["callId"].as_str().expect("ring id").to_string()
+    }
+
+    /// A Manager conversation started by the operator: its id.
+    async fn conversation(&self) -> String {
         let (status, body) = self
             .post(
-                "/manager/urgent-calls",
-                json!({
-                    "title": "A force-push to dev",
-                    "reason": "irreversible_soon",
-                    "urgency": "critical",
-                    "whyNow": "It starts in ten minutes.",
-                    "situation": "A session is about to force-push dev.",
-                    "questions": ["Stop it?"],
-                    "brief": "# Call brief: A force-push to dev\n",
-                    "summary": "A force-push to dev in ten minutes; stop it?",
-                    "identifiers": ["dev", "force-push", " "],
-                }),
+                "/manager/conversations",
+                json!({ "message": "Should the force-push to dev go ahead?" }),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        body["callId"].as_str().expect("ring id").to_string()
+        body["id"].as_str().expect("conversation id").to_string()
+    }
+
+    /// The conversation's Manager turns that carry `text`.
+    async fn manager_turns_with(&self, conversation: &str, text: &str) -> Vec<Value> {
+        let (status, body) =
+            self.get(&format!("/manager/conversations/{conversation}/turns")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"]
+            .as_array()
+            .expect("turns")
+            .iter()
+            .filter(|turn| {
+                turn["author"] == "manager"
+                    && turn["text"].as_str().is_some_and(|t| t.contains(text))
+            })
+            .cloned()
+            .collect()
     }
 
     async fn answer(&self, ring: &str, surface: &str) -> String {
@@ -439,6 +460,21 @@ impl Hub {
         assert_eq!(status, StatusCode::OK, "{body}");
         body["callId"].as_str().expect("call id").to_string()
     }
+}
+
+/// The body of the urgent call the tests place.
+fn urgent_call_body() -> Value {
+    json!({
+        "title": "A force-push to dev",
+        "reason": "irreversible_soon",
+        "urgency": "critical",
+        "whyNow": "It starts in ten minutes.",
+        "situation": "A session is about to force-push dev.",
+        "questions": ["Stop it?"],
+        "brief": "# Call brief: A force-push to dev\n",
+        "summary": "A force-push to dev in ten minutes; stop it?",
+        "identifiers": ["dev", "force-push", " "],
+    })
 }
 
 #[tokio::test]
@@ -801,7 +837,18 @@ async fn a_hung_up_call_with_its_verdict(
     hub: &Hub,
     engine: &EngineLog,
 ) -> (String, Frames, impl Sized) {
-    let (call, media) = hub.answered_call(engine, "phone").await;
+    let ring = hub.urgent_call().await;
+    a_hung_up_ring_with_its_verdict(hub, engine, &ring).await
+}
+
+/// The urgent call `ring`, answered and hung up, with its written verdict, as
+/// [`a_hung_up_call_with_its_verdict`].
+async fn a_hung_up_ring_with_its_verdict(
+    hub: &Hub,
+    engine: &EngineLog,
+    ring: &str,
+) -> (String, Frames, impl Sized) {
+    let (call, media) = hub.answered_ring(engine, "phone", ring).await;
     let mut events =
         Frames::open(&hub.client, hub.url(&format!("/voice/calls/{call}/events"))).await;
     let (status, body) = hub.post(&format!("/voice/calls/{call}/hangup"), json!({})).await;
@@ -972,4 +1019,137 @@ async fn vcp_1e_an_unknown_call_or_verdict_is_not_found() {
         status.is_client_error(),
         "an action other than confirm or discard is refused: {status}"
     );
+}
+
+/// Places the tests' urgent call with `origin`: the response.
+async fn urgent_call_from(hub: &Hub, origin: Value) -> (StatusCode, Value) {
+    let mut body = urgent_call_body();
+    body["origin"] = origin;
+    hub.post("/manager/urgent-calls", body).await
+}
+
+#[tokio::test]
+async fn vcp_1e_a_confirmed_verdict_is_posted_to_its_origin_conversation() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let conversation = hub.conversation().await;
+    let (status, body) = urgent_call_from(&hub, json!({ "conversation": conversation })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let ring = body["callId"].as_str().expect("ring id").to_string();
+    let (call, _events, _media) = a_hung_up_ring_with_its_verdict(&hub, &engine, &ring).await;
+    assert!(
+        hub.manager_turns_with(&conversation, "Hold the branch").await.is_empty(),
+        "nothing is relayed before the user confirms"
+    );
+
+    // Confirmed with an edit: the edited verdict is posted once, as a Manager turn.
+    let edited = "# Verdict\n\nHold the branch until Monday.\n";
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm", "text": edited }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let turns = hub.manager_turns_with(&conversation, "Hold the branch until Monday.").await;
+    assert_eq!(
+        turns.len(),
+        1,
+        "the confirmed verdict is posted to its origin: {turns:?}"
+    );
+    let text = turns[0]["text"].as_str().expect("text");
+    assert!(
+        text.contains("A force-push to dev"),
+        "the turn names the call: {text}"
+    );
+    assert!(
+        text.contains("confirmed"),
+        "the turn says the user confirmed it: {text}"
+    );
+
+    // A second confirm is a no-op: nothing is posted again.
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        hub.manager_turns_with(&conversation, "Hold the branch").await.len(),
+        1,
+        "confirming twice relays once"
+    );
+}
+
+#[tokio::test]
+async fn vcp_1e_a_discarded_verdict_is_not_posted_to_its_origin() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let conversation = hub.conversation().await;
+    let (status, body) = urgent_call_from(&hub, json!({ "conversation": conversation })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let ring = body["callId"].as_str().expect("ring id").to_string();
+    let (call, _events, _media) = a_hung_up_ring_with_its_verdict(&hub, &engine, &ring).await;
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "discard" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        hub.manager_turns_with(&conversation, "Hold the branch").await.is_empty(),
+        "a discarded verdict relays nothing"
+    );
+}
+
+#[tokio::test]
+async fn vcp_1e_a_call_names_one_origin_that_exists() {
+    let (engine_addr, _engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    for origin in [
+        json!({ "conversation": "conv_no_such_conversation" }),
+        json!({ "conversation": " " }),
+        json!({}),
+        json!({ "conversation": "a", "session": "b" }),
+    ] {
+        let (status, body) = urgent_call_from(&hub, origin.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "origin {origin} is refused: {body}"
+        );
+    }
+    let (status, body) = hub
+        .post(
+            "/manager/call-requests",
+            json!({
+                "title": "A force-push to dev",
+                "situation": "A session is about to force-push dev.",
+                "origin": { "conversation": "conv_no_such_conversation" },
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a call request's origin too: {body}"
+    );
+    // A session origin, and a conversation that exists, are taken.
+    let (status, body) = urgent_call_from(&hub, json!({ "session": "01JSESSION" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let conversation = hub.conversation().await;
+    let (status, body) = hub
+        .post(
+            "/manager/call-requests",
+            json!({
+                "title": "A force-push to dev",
+                "situation": "A session is about to force-push dev.",
+                "origin": { "conversation": conversation },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

@@ -60,3 +60,10 @@
   The fix starts with SC-WM-21 as described in step 3. It has not been run:
   by reading, =admit= at =0d0a59c40a14= has no carry term, so it should
   return =Admitted= for worked example 6.
+
+  2026-12-05, re-checked at =agents= =903a495b8a87= by an independent reader
+  of a spec-review finding on the same section (it held as stated): the
+  spec text and its =_Status:_ 🚧 not implemented= are unchanged, and
+  =git grep -n -i -E 'carry|carried|successor|next_window' 903a495b8a87 -- crates/ah-credentials/src/=
+  finds no carry term in =admission.rs= (its only hit there, line 631, is a
+  doc comment on reading content). Still not run.

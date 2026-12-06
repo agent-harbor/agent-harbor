@@ -2048,9 +2048,8 @@ async fn get_budget_issues_a_bounded_number_of_event_log_reads() -> anyhow::Resu
 /// mutex belonging to loop-state, and `spawnSession` took no lock at all.
 ///
 /// M27 gives admission its own per-task lock, so within one daemon the answer is
-/// exactly one. The bound that remains is stated at `admission_lock`: across
-/// PROCESSES an in-process mutex does not span, and the over-admission is one
-/// reservation per racing process.
+/// exactly one. M9 puts the lock in the database on PostgreSQL, so across
+/// server processes too; `spend_admission_across_servers.rs` races two servers.
 #[tokio::test]
 async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;

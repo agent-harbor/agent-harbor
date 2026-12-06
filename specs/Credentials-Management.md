@@ -1602,10 +1602,13 @@ operator can tune a single provider without disturbing the others. The current d
 "subject to change" — they should be revised once we have operational data on which signals are
 dominant in practice for each provider.
 
-`Auto` falls back to most-recently-used when every candidate is hard-excluded (everything in
-back-off / past expiry / at the concurrency cap), surfaced via
-`SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
-happy" from "policy gave up and we picked the least-bad option".
+When the scored selection places nothing, `Auto` falls back to the most-recently-used account
+among those it may still bind: below its concurrency bound and not refused by admission
+([§ Five-hour admission](#mas-admission), "Every binding path"), so an account in back-off or past
+`telemetry.expires_at` can be chosen and an account at its bound never is. The choice is surfaced
+via `SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
+happy" from "policy gave up and we picked the least-bad option". With no such account the launch
+ends as "When no account passes" in [§ Five-hour admission](#mas-admission) says.
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
@@ -1824,8 +1827,9 @@ recommendation.
 
 ### Model Access and Reserve Planning (requirements approved 2026-11-14, design 🚧 proposed)
 
-_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission), which is implemented (its own
-status names the sites). Nothing else here changes the shipped `SelectionStrategy::Auto` until the
+_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission) and
+[Weekly-window admission](#mas-weekly-admission), which are implemented in one gate library at the
+sites that Five-hour admission's status names. Nothing else here changes the shipped `SelectionStrategy::Auto` until the
 operator approves it. It extends the capacity planner of
 [Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
 which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
@@ -2255,7 +2259,9 @@ made no inference request yet is the manager's proposal, not the operator's word
     (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
     answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
     A session that has made no inference request counts for 30 minutes after it was issued
-    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    (proposed). The time survives a proxy restart with the session: the proxy keeps it in a file of
+    its own beside the session's record, so a proxy rolled back to a version that does not know it
+    still loads the record (a missing or unreadable file counts as no inference yet). The continuing affinity of an
     AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
     unchanged.
   - _Rationale_: a session waiting for its user is not load on the account, and a session that
@@ -3339,9 +3345,12 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     so an increment it shares with a described class is `mixed`, not drain.
     `[weights]` derives a prior for a class without a row; it does not weight the measurement.
   - _Background drain._ The drain rate is the median $\Delta u / \Delta t$ over
-    increments with no served traffic (at least 3 are needed). An increment whose drain
-    is at least half its movement, or with no movement, is excluded and counted; the
-    rest have the drain subtracted before the fit.
+    increments with no served traffic (at least 3 are needed). An increment of the fit
+    with no movement is not dropped: it is joined to the increments after it until the
+    reading moves, so each increment the fit reads spans a movement of the reading and
+    the dollars served since the last one (a span a reset ends with no movement is left
+    out and counted). An increment whose drain is at least half its movement is excluded
+    and counted; the rest have the drain subtracted before the fit.
   - _Spread._ The spread is the standard error of the median: $1.2533\,\sigma_\beta /
     \sqrt{n}$ with $\sigma_\beta$ the IQR divided by 1.349, in USD. The log-scale
     $\sigma_m$ is the spread divided by $\hat K$, floored at 0.01 so that identical
@@ -3435,8 +3444,8 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     fit's own tests cover only windows that never restart. A
     reviewed change that records a 5-hour pool's weights states the pool's movement per window.
     The report states whether a pool's readings were whole percent. _Background drain_ above,
-    which drops increments with no movement or dominated by drain, is the rule of the measurement
-    of $K$, not of this fit.
+    which joins increments with no movement and drops those a drain dominates, is the rule of the
+    measurement of $K$, not of this fit.
   - _Mix rescale, minimum data._ A pool is fitted only with at least 2 accounts that each have at
     least 5 served increments (an account with fewer is left out and counted), at least 30 served
     increments in all, and uncached input served; otherwise it is refused as a whole, and none of
@@ -3610,9 +3619,11 @@ forecast of zero protects nothing: a model the operator needs but that has no hi
 only by an explicit `min-hold` or `pin-hold` ([Operator controls](#mas-controls)).
 
 **Retention.** Hourly buckets for 90 days, then dropped; no per-request rows are kept for the
-planner. The stored row is `(org_id, model_id, hour_ms, units, requests, origin)`: a count, never
-content, keyed by model and not by account, so a viewer of a model's forecast learns nothing about
-one account. Calibration of $\hat L$ reads the per-account served units from the session history
+planner. The stored row is `(org_id, model_id, class_id, hour_ms, units, requests, origin)`: a count,
+never content, keyed by model and policy class and not by account, so a viewer of a model's forecast
+learns nothing about one account. `class_id` is the opaque id of the requesting session's policy
+class ([Policy classes](#mas-placement)): each class's floor is forecast from its own rows, and a
+model's forecast is the sum over its classes. Calibration of $\hat L$ reads the per-account served units from the session history
 and the limit store, not from these buckets.
 
 <a id="mas-reserve"></a>
@@ -3770,8 +3781,14 @@ that time and space are negligible, and the first answer is good enough to gate 
    predicted as a distribution, used as an upper quantile, updated as the session runs, and
    trusted mostly in aggregate over a campaign.
 
-Units are the capacity units of [Per-model demand forecast](#mas-forecast), converted to the
-account's 5-hour window by the same calibration $\hat C_5$ ([admission](#mas-admission)).
+Units are the capacity units of [Per-model demand forecast](#mas-forecast). A burn or a total
+reaches each gate in the unit of the window that gate tests: the 5-hour window's for
+[Five-hour admission](#mas-admission), the weekly row's for
+[Weekly-window admission](#mas-weekly-admission). A value in capacity units (rungs 1 to 3, a live
+session's observed rate, a `burn_hint`) is converted by that window's calibration from served units
+to its unit, per `(account, model class, mode)` ([C4](#mas-research)). A window with no such
+calibration, such as a percent-only window read in points, takes the rung-4 default computed over
+that window, which is in its unit, and never an unconverted value.
 
 **Interface.** The estimator sits behind a trait so the model can change without touching the
 callers; the rest of this section is one implementation of it.
@@ -3953,6 +3970,12 @@ fast and too tight when they wait on tests). Admission is therefore a hard filte
 exclusions and the scores (`MAS-INV1`). `five_hour_risk` stays as a soft ordering among admitted
 accounts.
 
+**Every window of 24 hours or less is tested.** The gate runs once for each such window of the
+account (`OD-5`), with that window's quantities in the inputs below; the candidate is admitted only
+when it passes every one of them, and the window with the largest load is the binding one, whose
+load and reset the decision reports. Independent quotas (a 5-hour and a daily window) are each
+tested, never only the shortest.
+
 **Inputs for account $a$** (all in the account's units): $\hat C_5$, the capacity of its 5-hour
 window (`limit_value`; for a window that reports only `used_percent`, 100, so one percentage
 point is one unit, unless a calibration from served units against `used_percent` as in
@@ -4001,13 +4024,16 @@ $$E_i = \min\big(b_i\, T,\ \max(0,\ S_i - s_i)\big)$$
 (for the candidate $s = 0$ and $b, S$ its upper quantiles, 0.9 by default). The first term assumes
 the session runs to the reset, the second caps it by its total.
 
-_On summing upper quantiles._ The gate adds the per-session 0.9 projections. For independent
-sessions with finite means this overstates the 0.9 quantile of their sum, and the overstatement
-grows with the number of sessions (the campaign example of [the estimator](#mas-burn) is 24% high
-at 20 sessions); for sessions that move together it is exact, not conservative; and for very heavy
-tails (shape near 1) it can understate. The margin $\mu$ absorbs part of this, and experiment X4
-measures the sum against an aggregate quantile of the live set before the sum becomes the shipped
-rule.
+_On summing upper quantiles._ The gate adds the per-session 0.9 projections. The sum is not a bound
+on the 0.9 quantile of the total in either direction. For many independent sessions with light
+tails it overstates it, and the overstatement grows with the number of sessions (the campaign
+example of [the estimator](#mas-burn) is 24% high at 20 sessions); for sessions that move together
+it is exact, not conservative; and a session whose spend has a rare large outcome above its own 0.9
+quantile can make it understate, bounded tails included (two independent sessions that spend 1 unit
+with probability 0.91 and 100 otherwise each have a 0.9 projection of 1, and their total exceeds 2
+in 17% of windows). The breach rate of `MAS-AREQ2` therefore comes from no per-session quantile: the
+margin $\mu$ and the quantile are calibrated against $\beta$ by experiment X4, which also measures
+the sum against an aggregate quantile of the live set, before the sum becomes the shipped rule.
 
 **The test.** With $\mu$ the safety margin (default 0.15), the **gate load** of the account is
 
@@ -4545,12 +4571,20 @@ fall back to their last plan and then to the current `Auto` as under Staleness.
   sums both, so the two sites never plan the same account separately.
 
 **Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2). A
-_policy class_ is a distinct `allowed-accounts` set seen in the last 7 days, kept as an opaque class
-id, not repository names; a session with no restriction is in the full-pool class. The classes
+_policy class_ is a distinct set of accounts a session may bind (its `allowed-accounts` set, restricted
+to the accounts of its agent), seen in the last 7 days and kept as an opaque class id, not repository
+names; a session with no restriction is in its agent's full-pool class. The classes
 share accounts, so they are planned **jointly**: one computation places every class's floor, each
 class's holds only on accounts that class permits, and an account that several classes share
-carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what
-the account can hold, as in § Shared windows). The `reserve_plan` rows are keyed by class
+carries the sum of their holds on it. The placement funds every floor whenever some placement can:
+at each checkpoint it is a flow from each class's floor to the accounts the class permits, bounded
+by what each account can hold (in shares of a shared window, as in § Shared windows), solved for
+the largest total placed; among the placements that reach it, the one that holds on the latest
+resets is taken (the order of § Where the floor is held as the cost, its ties, then class id), so
+the result does not depend on the order in which classes are listed. A flexible class's hold
+therefore moves to another account it permits before a restricted class's floor is cut. Only what
+no placement can fund is a shortfall: those holds are scaled down in proportion to value, and
+`reserve_infeasible` names the classes cut and the saturated accounts they permit. The `reserve_plan` rows are keyed by class
 (`class_id`), so the plan says which class each hold protects. **Every selector honours every
 class's holds:** in rule 2 of [Integration](#mas-integration), $h_a$ is the sum of all classes'
 holds on the account, and a hold on model $M$ is drawn only by an $M$-pinned slot of the class it
@@ -5006,11 +5040,13 @@ days))`, and `O` the time from the target to the reset. While the account still 
   boost alone gives the reset order. `τ` is a time constant. Its default is half a day (`N` 2 days,
   `B` 2500), chosen by the operator on 2026-11-17 because in the `X14` grid it meets measures (b),
   (c) and (d) of `MAS-AREQ7` and misses (a); it is revisited when a better solution lands.
-- **Dominant, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined spread of every
-  other score term over the admitted candidates (`weekly_pressure`, `new_window_bonus`,
-  `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`), so an overdue
-  account with unspent quota outranks every account that is not overdue, and exceeds any
-  other overdue account's boost only by being later in the same ordering. It is finite: `exp` is
+- **Dominant once grown, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined
+  spread `S` of every other score term over the admitted candidates (`weekly_pressure`,
+  `new_window_bonus`, `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`),
+  so the boost can outweigh all of them, and does once it exceeds `S`: from
+  `o* = τ * ln(1 + (S / B) * (exp(O / τ) - 1))` past the target on. Before `o*` the boost is a soft
+  term the others can outweigh (with the defaults and `O` = 5 days, an account 0.01 days overdue has
+  a boost of about 0.002). `B` sets the ceiling; `τ` sets how soon the boost dominates. It is finite: `exp` is
   evaluated on `o <= O`, so the boost never exceeds `B` (`MAS-INV10`). This replaces the draft of
   `OD-26` (an overdue boost of 20 that saturates in 24 hours) by the operator's amendment of
   2026-11-14: exponential growth and a scale that dominates the other terms. The `OD-26` row
@@ -5032,9 +5068,10 @@ days))`, and `O` the time from the target to the reset. While the account still 
   when there is no telemetry (`MAS-INV4`), except for an account with no binding window, which
   takes the configured cap (`OD-40`; [Availability](#mas-admission)). This design writes no
   ceiling number.
-- **The admission window is the binding window.** Admission tests an account against the window
-  that binds it: the 5-hour window by default, another window of 24 hours or less where the
-  provider has one (`OD-5`). An account that has **no 5-hour limit** (a provider with none, and
+- **The admission window is the binding window.** Admission tests an account against every
+  window that can bind it: each window of 24 hours or less the provider reports (the 5-hour
+  window, a daily or per-minute one; `OD-5`), as [Five-hour admission](#mas-admission) says. An
+  account that has **no 5-hour limit** (a provider with none, and
   some Claude Code plan accounts) has no 5-hour window to test: admission does not invent one, and
   the account's binding window is the weekly one, as `AL48-SEL` already reads it
   ([AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)). Such an
@@ -5052,7 +5089,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
 | `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
-| `MAS-INV31` | **Which window gates an account is derived from its readings.** For each decision the admission window of a candidate is the 5-hour window when its 5-hour limit state is `present`, the weekly window when it is `absent`, and as before AL48 when it is `unknown`, except that an `absent` or `unknown` account that reports no window of 24 hours or less (read or not; an `unknown` one with a weekly reading) is gated on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                  | AREQ9, INV29, INV4, AL48-SEL            |
+| `MAS-INV31` | **Which gate tests an account is derived from its readings.** At each decision a candidate is tested as [Weekly-window admission](#mas-weekly-admission) derives it: by the 5-hour gate over every window of 24 hours or less, or, for an `absent` or `unknown` account that reports no such window (read or not; an `unknown` one with a weekly reading), by the weekly gate on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                                                                | AREQ9, INV29, INV4, AL48-SEL            |
 | `MAS-INV32` | **Weekly admission only admits or refuses inside stage 2.** It never adds a candidate that an earlier stage excluded (`MAS-INV2`), never lifts a refusal of a later stage, is never overridden by the expiry boost (`MAS-INV28`), and applies the outcome of `OD-25` when it refuses every candidate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | AREQ9, INV2, INV28, CON3                |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
@@ -5088,8 +5125,11 @@ limit when it has no usable `rolling_5h` reading (the replay fits no 5-hour rate
 it no `rolling_5h` row): its derived 5-hour state is then `unknown` with no window of 24 hours or
 less, which the weekly gate decides exactly as an `absent` one (`MAS-INV31`). The fail-safe cap is
 the agent's one configured `max-concurrent-per-account` (`OD-40`), so the 5-hour-limited accounts
-of the replay take it too. Measure (b) counts every new session bound to such an account, and a
-session still live when the series ends counts as ended before the limit; measure (c) is checked
+of the replay take it too. Measure (b) counts every new session bound to such an account that ended, or was
+interrupted at a weekly limit, within the series. A session still live when the series ends is
+censored: it is left out of (b) and counted, and the report gives (b) twice, with the censored
+sessions counted as ending before the limit and as interrupted, as its upper and lower bounds; the
+measure passes on the lower bound. Measure (c) is checked
 against the rule computed independently of the library from each candidate's reading. The live evidence comes first: which accounts report no
 5-hour window, since when, and how their live session count exceeds the configured cap of 25 (the
 proxy's Prometheus keeps 15 days).
@@ -5107,11 +5147,12 @@ account without stalling it"; for an account with no 5-hour limit the window tha
 weekly one, and the same question is asked of it, with a horizon of days instead of hours.
 
 - **Which window gates, derived.** For each candidate and at each decision the gating window is read
-  from its readings. `present`: the 5-hour window, exactly as before; a `present` account with no
-  `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
+  from its readings. `present`: every window of 24 hours or less it reports (the 5-hour one and any
+  daily or per-minute one), by the 5-hour gate of [Five-hour admission](#mas-admission); a
+  `present` account with no `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
   5-hour gate is `Unavailable { NoReading }` and the shipped cap of 2 applies). `absent` or `unknown`
   that reports a window of 24 hours or less, read or not (for `absent`, one other than the superseded
-  `rolling_5h` row; the telemetry carries none today): that window, by the 5-hour gate of
+  `rolling_5h` row): each such window, by the 5-hour gate of
   [Five-hour admission](#mas-admission) (`OD-5`; as before AL48 for `unknown`); a reported window
   that is unread makes that gate `Unavailable`, at the shipped cap, as the interim rule held it.
   `absent` with no such window, and `unknown` with no such window (no `rolling_5h` row) but a weekly
@@ -5135,7 +5176,8 @@ weekly one, and the same question is asked of it, with a horizon of days instead
 - **The rule.** Let `Ĉ_w` be the weekly capacity in the unit of the weekly row (a percent-only row
   has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve at
   this moment (`OD-37`: `R = R(T_r)`, which tapers to 0 before the reset), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
-  `b_i` its expected consumption per hour from the session-burn estimator ladder (rungs 1 to 4, the
+  `b_i` its expected consumption per hour, in the weekly row's unit
+  ([estimator units](#mas-burn)), from the session-burn estimator ladder (rungs 1 to 4, the
   rung-4 default always present once the agent is known) at the quantile of the 5-hour gate's burn
   (`X4`) and `d_i` its expected remaining duration (`OD-39`). The candidate is admitted when
   `Ĉ_w * rf - R >= Σ_live b_i * min(d_i, T_r) + b_c * min(d_c, T_r)`: the quota that the sessions are
@@ -5927,8 +5969,8 @@ _Added 2026-10-25 for banked reset credits (decided by the operator 2026-11-14 a
 - Default `mode = "off"` rather than `advise`. _Decided 2026-11-14 (OD-16): enforce at once._
 - The 5-hour limit as a hard filter with a reasoned fail-open (operator's direction), against a
   large score weight; and a fixed concurrency ceiling while the gate is available. _Decided 2026-11-14 (OD-10): no fixed ceiling; the configured cap is only a fail-safe._
-- Summing the per-session 0.9 burn quantiles in the gate (conservative) against an aggregate
-  quantile of the live set.
+- Summing the per-session 0.9 burn quantiles in the gate (a bound in neither direction,
+  [§ Five-hour admission](#mas-admission)) against an aggregate quantile of the live set.
 - Hashed description words as estimator features, which widen "metadata only" to hashed counts
   of operator-typed text, against project-level features only. _Decided 2026-11-14 (OD-6): allowed, as configured._
 - Anchoring the depletion deadline to the latest reset event, and relaxing the horizon to the
@@ -6001,7 +6043,7 @@ their numbers stay hypotheses of the [register](#mas-register) until the experim
 | OD-12 | Strict class order in the queue                                                                                                                                                                           | Approved by the operator 2026-11-14: with **backfill allowed across classes** (operator choice). Superseded reason: the recommended strict class order. A request of a lower class may start while a request of a higher class is blocked; the bounded-bypass guard stays: after 10 bypasses the blocked request reserves the account with the earliest eta.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Rationale of the original recommendation: Predictable and testable; backfill hides starvation                                                                                                                              | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: One queue by age: simpler, but mandatory work can wait behind discretionary work                                                                                                                            |
 | OD-13 | Subtract margin, budget shares, or one admission owner                                                                                                                                                    | Approved by the operator 2026-11-14: as recommended: one admission owner serializing the openings where one exists (the planner owner); else subtract $(n_{\text{sel}}-1)\hat E_{0.9}$ at visible sites and use $1/n_{\text{sel}}$ shares at invisible ones.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | The owner removes the over-admission race; the other two are conservative                                                                                                                                                  | Margin or shares only: more idle headroom, no coordination                                                                                                                                                                                                                                                      |
 | OD-14 | Hold placement                                                                                                                                                                                            | Approved by the operator 2026-11-14: as recommended: a floor on the account with the latest weekly reset first (it is the account `MAS-AREQ7` drains last, so the two do not conflict), then a pool-level floor with per-account placement.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | The cost argument above; a hold on a late-reset account idles the least                                                                                                                                                    | Spread: more accounts idle, simpler to explain                                                                                                                                                                                                                                                                  |
-| OD-15 | Demand estimator                                                                                                                                                                                          | Approved by the operator 2026-11-14: as recommended: lognormal quantile with a backtested $\sigma$, summing per-session 0.9 quantiles in the gate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Conservative; the empirical quantile is the comparator of X4                                                                                                                                                               | Empirical quantile: needs data the fleet lacks at start                                                                                                                                                                                                                                                         |
+| OD-15 | Demand estimator                                                                                                                                                                                          | Approved by the operator 2026-11-14: as recommended: lognormal quantile with a backtested $\sigma$, summing per-session 0.9 quantiles in the gate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Works from the start; the sum bounds the total in neither direction ([§ Five-hour admission](#mas-admission)), so X4 calibrates $\mu$ against $\beta$, with the empirical quantile as its comparator                       | Empirical quantile: needs data the fleet lacks at start                                                                                                                                                                                                                                                         |
 | OD-16 | Default mode                                                                                                                                                                                              | Amended and approved by the operator 2026-11-14: **enforce at once** for the 5-hour gate (`five-hour-gate`), the reserve planner (`mode`) and entitlement; no `off` and `advise` ladder. Exceptions: Codex entitlement stays `advise` until probed (OD-4), and reset claims follow OD-32. Superseded reason: the recommended `off`, then `advise` for one release, then `enforce` per provider, meant to let the operator check decisions first; the operator prefers results now.                                                                                                                                                                                                                                                                                                                                                                                                   | Rationale of the original recommendation: Nothing changes until shown; per-provider is the safer route (research)                                                                                                          | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: `advise` or `enforce` at once: sooner value, with unvalidated holds visible or applied                                                                                                                      |
 | OD-17 | Approve the `model` hint (and `launch_class`, `deferral_age_ms`, `burn_hint`) in the capture-session opening                                                                                              | Approved by the operator 2026-11-14: all four optional fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`), sent only to a proxy host that advertises them; the `burn_hint` clamp stays one fifth of the proxy's own 0.9 burn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | The proxy rejects unknown fields today; the clamp bounds a forged device ([question 14](#data-contract-questions-for-account-limits))                                                                                      | No hint: the proxy plans without the model, and holds can be placed on the wrong model                                                                                                                                                                                                                          |
 | OD-18 | Planner owner                                                                                                                                                                                             | Amended and approved by the operator 2026-11-14: the planner owner is the hub: a fleet always has one, because sessions reach each other through it. An operator-named `planner-owner` remains for a deployment without a hub; never elected. Hub redundancy is specified only for the hosted server's team-sharded active-active topology ([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)); nothing says how the planner owner, the limit store and admission behave across the replicas of a fleet hub (the operator: active-active or leader-follower). Until that design exists, the planner owner is the single active hub (issue `2026-11-14-hub-redundancy-for-the-planner-owner-limit-store-and-admission`). Superseded reason: the recommended default of an empty `planner-owner` made each site plan alone.                                       | Rationale of the original recommendation: One owner means one plan per term; empty is the fail-closed shape                                                                                                                | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: Elected owner: needs a consensus design not specified here                                                                                                                                                  |
@@ -6332,8 +6374,8 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 > as milestone AL52 under the rule [AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
 > and the conditions agreed with the credential-acquisition campaign. Points 1, 2, 4 (the
 > `ah accounts rotate` picker; the `auto` launch path reads the same `score_account`) and 5 are
-> implemented as AL48-SEL; point 3 (the multi-slot preference and the cap) waits for rows 2 and 3
-> of the AL48-SEL decision table, and point 6 (pacing) is not adopted by selection. See
+> implemented as AL48-SEL; of point 3, the cap is row 3 of the AL48-SEL decision table (`OD-40`,
+> implemented) and the multi-slot preference waits for row 2, and point 6 (pacing) is not adopted by selection. See
 > [As implemented (AL52)](#al48-sel-as-implemented-al52).
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
@@ -6391,11 +6433,10 @@ stored rows, or read the served object
 
 ### AL48-SEL: account selection reads an absent 5-hour limit (account-limits AL52)
 
-> **Status:** ⚠ Implemented except the proposed rows (AL52, 2026-11-05): clauses 1 to 5 are in
-> code for `score_account`, the held-limit rule and `ah accounts rotate`; rows 2 and 3 of the
-> decision table await the operator and keep today's behaviour; the clause-4 admission bullet
-> and the entitlement leg of clause 3 wait for code that does not exist yet (see
-> [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
+> **Status:** ⚠ Implemented except row 2 (AL52): clauses 1 to 5 are in
+> code for `score_account`, the held-limit rule, `ah accounts rotate` and the admission stage;
+> row 2 of the decision table awaits the operator; the entitlement leg of clause 3 waits for the
+> code of rule 0 (see [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
 > campaign
 > ([2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)),
 > decided by the operator on 2026-11-04. The rule below is the decision; the
@@ -6430,8 +6471,8 @@ taken ahead of, the decisions OD-5 (admission on the binding window of 24 hours 
    - the superseded row is no held limit (`AccountLimits::limited_until` and the exhausted-window
      rule leave it out); a held weekly window still excludes the account;
    - the [Five-hour admission](#mas-admission) stage (stage 2 of `MAS-INV1`) tests no 5-hour window
-     for it, which it does not have: it tests its weekly window instead
-     ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
+     for it, which it does not have: it tests its other windows of 24 hours or less, or its weekly
+     window when it reports none ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
    - `weekly_pressure`, `new_window_bonus` and the reserve planner's weekly inputs are unchanged,
      and are the account's only limit terms;
    - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports
@@ -6483,8 +6524,8 @@ Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among the
   nothing and a held weekly window still does. `weekly_pressure` and `new_window_bonus` are
   unchanged. The proxy's reset fallback (`exhausted_window`) and `AccountLimits::usage_window` (the
   cost report, the highest-limit strategy, `ah credentials verify --json`) are not selection
-  stages and are unchanged. The five-hour admission stage has no code, so no admission code
-  changed.
+  stages and are unchanged. The admission stage (`gating_window` in
+  `crates/ah-credentials/src/admission.rs`) gates an `absent` account on its weekly window.
 - **`ah accounts rotate` (clause 4).** `pick_claude_account` reports `PickReadings::of` (the
   5-hour share through `five_hour_window`, and the state), and applies the same held-limit rule as
   `select_assignments`: while any scored candidate is free, a held one is listed under `excluded`;
@@ -6494,8 +6535,10 @@ Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among the
   `fiveHourLimit` (`present` / `unknown`) for every other account.
 - **Present and unknown (clause 5, row 1).** Unchanged: a property test over 256 cases compares
   the scores, held-until times and assignments with the state left at its default.
-- **Rows 2 and 3.** Not approved; not built. No multi-slot preference, and the per-account cap
-  stays `PolicyWeights::max_concurrent_per_account` (2) for every account.
+- **Row 2.** Not built: no multi-slot preference.
+- **Row 3 (`OD-40`).** An account with no window of 24 hours or less takes the configured cap
+  while its weekly gate decides, and the smaller of it and 2 while the gate is `Unavailable`
+  (`concurrency_bound` in `crates/ah-credentials/src/admission.rs`).
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 

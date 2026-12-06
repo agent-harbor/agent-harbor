@@ -1001,6 +1001,7 @@ mod tests {
                 current_chars: Some(request.prompt.len()),
                 over_limit_by: None,
                 remaining_chars: None,
+                origin_queued: false,
             })
         }
 

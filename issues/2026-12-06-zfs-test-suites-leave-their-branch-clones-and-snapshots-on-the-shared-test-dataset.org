@@ -1,0 +1,149 @@
+#+TITLE: ZFS test suites leave their branch clones and snapshots on the shared test dataset, and nothing ever reclaims them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: nixos-ci-bare-003, =zfs_root/AH_test_zfs/test_dataset=, residue created 2026-11-29 to 2026-12-04 by test runs of =agents= checkouts
+  :area: crates/ah-cli/tests (session_run_snapshot.rs, branch_tree.rs, branch_exec.rs, sandbox_repository_boundary.rs, sandbox_external_git_dir.rs, branch_view_live_ah_state.rs); scripts/lib/zfs-test-cleanup.sh
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-003 on 2026-12-05 every leftover was more than 24 h old:
+  - 88 ZFS clones of =zfs_root/AH_test_zfs/test_dataset= were mounted under
+    =/tmp/ah-zfs-clones/=, named
+    =<dataset>-ah_branch_branch-<uuid>[-ah_branch_branch-<uuid>…]=;
+  - =test_dataset= held 90 snapshots: 84 =@ah_snapshot_branch-<uuid>= and 6
+    =@ah_snapshot_retained-snapshot-ah_<pid>_<nanos>_0=.
+  - =test_dataset= itself held nothing, so the suites had removed their own
+    directories.
+
+  =ah gc= cannot remove them, because the host daemon's =allowedZfsDatasets=
+  excludes =AH_test_zfs= (correctly: production gc must not own the test
+  tree). The test-tree safety net does not catch them either:
+  =scripts/lib/zfs-test-cleanup.sh= (the "interrupted legacy AH test ZFS
+  workspace" pass) only matches clones named
+  =<dataset>-ah_clone_ah_*=, the naming from before branch ids.
+  =-ah_branch_branch-*= clones and their snapshots fall through it.
+
+  Each suite runs against a private daemon whose ledger lives in the run's
+  temporary =AH_HOME=, removed with the run directory. So a branch whose
+  delete was skipped or failed has no ledger row left anywhere, and no reaper
+  ever comes back for it. The reaper is what eventually clears a transient
+  "dataset is busy" in production
+  (issues/2026-11-14-closing-a-cow-overlay-branch-leaves-an-undestroyable-zfs-dataset-busy-with-no-holder.org).
+
+* Which tests left them
+
+  Attributed by the test directory each clone holds: the newest top-level
+  entry of the clone, which is the fixture directory the test created in the
+  dataset just before =branch create=. For 13 clones, the private daemon's
+  database in a surviving run directory
+  (=~/.aht-b1c46f98/run-1933528=, =run-3686366=) confirms the same names
+  with the branch's =resource_intents= state.
+
+  | clones | test fixture prefix             | test                                                                                       | days seen         |
+  |--------+---------------------------------+--------------------------------------------------------------------------------------------+-------------------|
+  |     42 | =session-run-snapshot-=         | session_run_snapshot.rs (both tests)                                                       | 11-29 … 12-04     |
+  |      6 | =git-dir-regression-=           | sandbox_repository_boundary.rs:442 / sandbox_external_git_dir.rs:105                       | 12-04             |
+  |      8 | =wa3b-tree-zfs-= (2 roots, 6 children) | branch_tree.rs:541 =tree_deleting_a_parent_keeps_its_children_zfs= | 12-04 |
+  |      6 | =wa3b-tree-retained-zfs-= (2 roots, 4 children) | branch_tree.rs =tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs= (prefix at :1069) | 12-04 |
+  |      4 | =wa3b-snap-zfs-= (2 roots, 2 children) | branch_tree.rs:976 =wa3b_snapshot_create_without_rest_target_captures_locally_zfs= | 12-04 |
+  |      4 | =w6g-=                          | sandbox_repository_boundary.rs:1115/1120 (=w6g_member_*=)                                   | 12-04             |
+  |      2 | =w6h-=                          | sandbox_repository_boundary.rs:1250 =w6h_saved_branch_survives_source_changes=              | 12-04             |
+  |      2 | =w6f-workspace-=                | sandbox_repository_boundary.rs:959                                                          | 12-04             |
+  |      6 | =recorded_zfs_{completed,non_zero,sigterm}= | branch_exec.rs:3262-3302 =a_recorded_launch_in_its_own_zfs_clone_settles_*=     | 12-03, 12-04      |
+  |      2 | =sigterm_zfs=                   | branch_exec.rs:2314                                                                         | 12-03, 12-04      |
+  |      1 | =launcher_zfs=                  | branch_exec.rs:2083                                                                         | 12-03             |
+  |      2 | =branch_exec_=                  | branch_exec.rs:933 =branch_exec_runs_in_zfs_cow_overlay_branch=                             | 12-03, 12-04      |
+  |      1 | =live_ah_state_=                | branch_view_live_ah_state.rs:235                                                            | 12-04             |
+  |      2 | =sandbox…=                      | not attributed                                                                              | 12-04             |
+
+  The six =retained-snapshot-ah_*= snapshots are retained-snapshot
+  allocations (crates/ah-fs-snapshots/src/zfs.rs:575). Which test made them
+  was not established.
+
+* The missing cleanup
+
+  There are three shapes. All of them share one gap: no teardown confirms the
+  branch is gone, and a failed delete is silent.
+
+  1. *No branch teardown at all: session_run_snapshot.rs.* =Fixture::drop=
+     (line 617) releases the launch, SIGKILLs its group after 60 s, stops the
+     private daemon and removes the repository. It never deletes the
+     session's clone or snapshot, and it does not check whether the
+     session's own end removed them. =host_snapshots.assert_none_new= checks
+     only for snapshots /outside/ the test dataset, so it cannot see this
+     leak. This is half of all the residue, and it builds up on every day
+     the suite ran.
+  2. *Teardown only on the success path: branch_tree.rs ZFS cells.* The
+     deletes are statements at the end of the test body. No drop guard runs
+     them when an assertion or a delete fails first. In run-1933528 the
+     parent B's intent stayed =terminating= (its delete failed while C1, C2
+     and D were clones of it), and every child stayed =running=: none was
+     deleted, so B, its snapshots and all three children leaked.
+  3. *Teardown that ignores its failure: branch_exec.rs and
+     branch_view_live_ah_state.rs.* =BranchGuard::drop= runs =let _ =
+     run_ah(["branch", "delete", id])= (branch_exec.rs:218,
+     branch_view_live_ah_state.rs:131) and discards the result. A delete
+     that fails (dataset busy, the daemon already stopped, a different
+     =XDG_RUNTIME_DIR= than =create_zfs_branch= passed) leaves the clone
+     with nothing to report it. The =recorded_zfs_*= cells assert "the clone
+     the launch prepared is removed" (branch_exec.rs, the =leaked= check),
+     but a failing assertion leaves that clone in place too.
+
+* Expected
+
+  A test that creates a ZFS branch, session view or retained snapshot on the
+  test dataset leaves no dataset or snapshot behind, whether it passes or
+  fails. A leftover it could not remove makes the test fail (or is reported
+  by name when the test is already failing), instead of passing silently.
+  The test-tree cleanup recognises the current naming, so an interrupted run
+  is recoverable without a privileged by-hand =zfs destroy=.
+
+* Proposed fix
+
+  - One shared guard in =crates/ah-cli/tests/common/host_zfs_isolation.rs=:
+    1. On creation it captures =zfs list -H -r -t all -o name= of the test
+       dataset (plus the clones whose origin is in it).
+    2. On drop it deletes every branch the test registered with it,
+       children before parents.
+    3. It retries a "dataset is busy" a bounded number of times.
+    4. It then re-lists. When not already panicking, it panics naming every
+       new dataset or snapshot that survived; when panicking, it prints
+       them.
+    =session_run_snapshot.rs=, the four =branch_tree.rs= ZFS cells,
+    =branch_exec.rs=, =branch_view_live_ah_state.rs= and the two
+    =git-dir-regression= / =w6*= suites use it in place of their ad-hoc
+    guards. It replaces =HostBranchSnapshots::assert_none_new= where that is
+    the only check.
+  - =scripts/lib/zfs-test-cleanup.sh=: also pair
+    =<dataset>-ah_branch_*= clones with their =<dataset>@ah_snapshot_*=
+    origins, including nested =-ah_branch_*-ah_branch_*= chains, destroyed
+    leaf first. It also destroys =@ah_snapshot_retained-snapshot-ah_*=
+    snapshots that no clone uses. It keeps the existing exact-origin check,
+    so a clone of anything else is still preserved.
+
+* Test for the fix
+
+  Write a red/green test, =zfs_test_suites_leave_no_dataset_behind=, that
+  needs the real ZFS test dataset:
+  1. Snapshot the dataset inventory: =zfs list -H -r -t all -o name,origin=
+     of =test_dataset=, and the filesystems whose origin is in it.
+  2. Run each suite named in the table in its own nextest invocation
+     (=--test <binary>=, so the build stays bounded), once normally and once
+     with an injected failure after =branch create=. Use an environment
+     variable the shared guard honours, such as =AH_TEST_FAIL_AFTER_CREATE=1=.
+  3. Assert that the inventory is unchanged after each run.
+  Red before the fix: =session_run_snapshot= leaves its clone even when it
+  passes, and the injected failure leaves the =branch_tree= and =branch_exec=
+  clones. Add a shell test beside scripts/tests/test-zfs-cleanup-scope.sh
+  that seeds fake =-ah_branch_branch-<uuid>= clone/snapshot pairs (and a
+  nested pair) and checks that the cleanup removes exactly those.
+
+* Not done here
+
+  Nothing was destroyed. The 88 clones and 90 snapshots on nixos-ci-bare-003
+  are still there for whoever applies the fix to verify its cleanup pass
+  against.

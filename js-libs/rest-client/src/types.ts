@@ -1737,6 +1737,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**

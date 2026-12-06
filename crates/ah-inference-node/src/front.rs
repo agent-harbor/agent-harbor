@@ -1,12 +1,17 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The key-checking front for engines without key support of their own
-//! (Inference-Node.md IN-AREQ9).
+//! The key-checking front for every engine of a node reachable from the
+//! network (Inference-Node.md IN-AREQ9: every endpoint requires the key).
 //!
-//! The talker and Kokoro-FastAPI accept any client. When the node has a key
-//! and listens beyond loopback, such an engine binds to `127.0.0.1` on an
+//! The talker and Kokoro-FastAPI accept any client, and the engines that do
+//! check a key leave some endpoints open: llama-server skips its `--api-key`
+//! check for `/health`, `/v1/health`, `/models` and `/v1/models`
+//! (`tools/server/server.cpp`, its public endpoints), and vLLM's
+//! `VLLM_API_KEY` guards only the `/v1` routes. So when the node has a key
+//! and listens beyond loopback, every engine binds to `127.0.0.1` on an
 //! internal port, and the node listens on the engine's public port instead.
+//! An engine that checks the key itself still gets it, as a second check.
 //! For each connection the front reads the first request's head, checks its
 //! `Authorization: Bearer` header (RFC 6750 §2.1) in constant time, and
 //! answers 401 without forwarding anything when the key is missing or wrong.
@@ -35,15 +40,18 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// The offset from an engine's public port to its internal one.
 pub const INTERNAL_PORT_OFFSET: u16 = 10000;
 
-/// Whether this engine checks the key itself.
+/// Whether this engine checks the key itself (on some of its endpoints; see
+/// the module documentation). Such an engine is given the key as well as
+/// being fronted.
 pub fn engine_supports_key(engine: &str) -> bool {
     matches!(engine, "llama-cpp" | "speaches" | "vllm" | "vllm-omni")
 }
 
-/// Whether the node must front this engine: it has a key, it is reachable
-/// from the network, and the engine cannot check the key itself.
-pub fn needs_front(node: &NodeConfig, cfg: &EngineConfig) -> bool {
-    node.api_key_file.is_some() && !node.is_loopback_only() && !engine_supports_key(&cfg.engine)
+/// Whether the node must front this engine: it has a key and it is reachable
+/// from the network. Every engine is fronted then, whether or not it checks
+/// the key itself, because no engine's own check covers every endpoint.
+pub fn needs_front(node: &NodeConfig, _cfg: &EngineConfig) -> bool {
+    node.api_key_file.is_some() && !node.is_loopback_only()
 }
 
 /// The loopback port a fronted engine binds to.

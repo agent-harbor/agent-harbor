@@ -2327,6 +2327,9 @@ impl AgentExecutor for CodexAgent {
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // prompt (or the `-` that reads it from stdin) and its optional `--`.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&config.agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;

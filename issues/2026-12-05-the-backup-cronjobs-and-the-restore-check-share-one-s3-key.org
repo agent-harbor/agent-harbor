@@ -69,6 +69,7 @@
   the same manifest (the bucket prefix, the base-backup role, the chain
   pruner) and not this split.
 
+
 * Suggested direction
 
   Mount =aws-backup-writer= in the two backup CronJobs and
@@ -91,3 +92,15 @@
   CronJob that uploads to the bucket and by one that reads from it, and that
   =postgres-backup-verify= references =aws-restore-reader= only; control:
   the backup jobs reference =aws-backup-writer=.
+
+* Update, 2026-12-05: the Secrets carry no bucket URL
+
+  Spec-review batch r28d002 (cluster cov-agent-harbor-misc-s1): both
+  Secrets of =deploy/postgres/BACKUP-SETUP.md= step 2 set
+  =AWS_S3_BUCKET=s3://agent-harbor-backups/dumps=, while the writer also
+  serves WAL archiving, and =scripts/archive-wal.sh= uploads directly
+  under that URL. Step 2 now gives the Secrets credentials only, and each
+  workload sets its own prefix (commit =a49cb7ee486a= on
+  =spec-review/r28d002=). The fix of this record therefore also sets
+  =AWS_S3_BUCKET=s3://agent-harbor-backups/dumps= on each of the three
+  CronJobs rather than reading it from a Secret. Read, not run.

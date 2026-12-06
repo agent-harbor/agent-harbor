@@ -4300,11 +4300,15 @@ impl AgentLaunch {
         // after the whole subcommand path, and `ah session new` is two
         // words where `ah claude` is one.
         let (mut command, mut args) = build_no_record_command_at(self.subcommand_words)?;
+        // A wrapped re-run (a shell around it) is not the PTY child's direct
+        // child, so it cannot take the gate link: none is served to it.
+        let mut launcher_child = true;
         if let Some((wrapped_command, wrapped_args)) =
             wrap_no_record_command_for_review_report_acceptance(&command, &args)
         {
             command = wrapped_command;
             args = wrapped_args;
+            launcher_child = false;
         }
         // `--seed-from`: the seed is written now, inside the launch's working
         // directory, and the recorded child is told to resume it
@@ -4523,6 +4527,9 @@ impl AgentLaunch {
         // launch's setup to answer in.
         let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
+            // The recorded command is this launcher's own re-run, whose
+            // broker reports gates on the recording's gate link.
+            launcher_child,
             adoption: Default::default(),
             resume_launch: Some(crate::resume_launch::resume_args),
             launch_sandbox: Some(crate::resume_launch::launch_sandbox),
@@ -4871,13 +4878,11 @@ impl AgentLaunch {
         if let (Some(seed), Some(plan)) = (&written_seed, self.seed_plan.as_deref()) {
             match crate::run_sessions::RunSessions::open(&session_id).await {
                 Some(sessions) => {
-                    let affinity = plan.source.affinity.as_ref().map(|parent| {
-                        crate::session_seed::seed_affinity(
-                            parent,
-                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
-                        )
-                    });
-                    sessions.record_seed(&seed.record, affinity).await;
+                    let affinity = crate::session_seed::seed_affinity(
+                        &plan.affinity,
+                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    );
+                    sessions.record_seed(&seed.record, Some(affinity)).await;
                 }
                 None => tracing::warn!(
                     session_id = %session_id,

@@ -1,0 +1,63 @@
+#+TITLE: The bootstrapped ah agent monitor runs as .ah-wrapped, so anti-halting concludes it deadlocked
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: a fleet host's =agent-harbor-cli-0.6.22= release pin (=ah --version=: =0.6.22-dev (channel release)=, revision not printed); code read on agents @ aea5fcfa7dc
+  :area: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (=is_agent_harbor_monitor=); crates/ah-agents/src/notification_capability/stream.rs (=monitor_command=)
+  :spec: specs/Agent-Anti-Halting.md § AAH-AREQ2; specs/Agent-Notification-Channel.md § Proxy first-response monitor bootstrap
+  :owner: live anti-halting (the recorder's monitor)
+  :END:
+
+* Observed
+
+  A Claude Code session whose monitor bootstrap ran this command, as a
+  Claude Code Monitor tool call:
+
+  #+begin_example
+  AH_SESSION_ID=<id> /nix/store/<hash>-agent-harbor-cli-0.6.22/bin/.ah-wrapped agent monitor '--session=<id>' '--database=<home>/.local/share/agent-harbor/daemon.sqlite'
+  #+end_example
+
+  The monitor was idle for its first 30 minutes and then expired, as the
+  bootstrap says it does. Five minutes after the agent re-armed it with the
+  same command, that same monitor delivered a =stall.concluded= event
+  (severity =warning=) about itself: the command (the shell Claude Code
+  runs the tool call in) "is stalled: lock contention or deadlock,
+  concluded at L1 (detailed) after 5m0s". The evidence bundle names the
+  =.ah-wrapped agent monitor= process as where the tree is stuck, with
+  =DeadlockOrContention= at confidence 0.95. Every thread was in
+  =futex_do_wait= or a poll wait, which is an idle async runtime waiting
+  for events.
+
+* Cause
+
+  =LiveAntiHalting= releases a command that runs Agent Harbor's own
+  =ah agent monitor= ("which waits by design") through
+  =is_agent_harbor_monitor=. That check accepts a word only when its base
+  name is =ah= or =ah.exe=. The bootstrap command is built by
+  =monitor_command(ah_binary, …)= from the running binary's path, and in a
+  Nix install that path is the =makeWrapper= target =.ah-wrapped=. So the
+  monitor Agent Harbor itself started is never released, and it is
+  concluded stalled once its deadline passes. The tests cover only =ah=,
+  =/usr/local/bin/ah= and =ah --config …=.
+
+* Expected
+
+  AAH-AREQ2 delivers a stall through the session's =ah agent monitor=.
+  The live recorder's own module documentation says that command is
+  released because it idles by design. A monitor started by the bootstrap
+  in any supported install layout, including the Nix =.ah-wrapped=
+  binary, is released and never reported as a stall, least of all on its
+  own stream.
+
+* Work
+
+  1. Make =is_agent_harbor_monitor= recognise the binary
+     =monitor_command= actually writes: =.ah-wrapped= (the Nix wrapper
+     target, whose launch shape =command_placement.rs='s tests already
+     model), or better, the path the bootstrap was given, so the check and the
+     command cannot drift apart again.
+  2. Add a test that feeds =monitor_command='s own output for a
+     =/nix/store/…/bin/.ah-wrapped= binary through the live recorder and
+     asserts the command is released.

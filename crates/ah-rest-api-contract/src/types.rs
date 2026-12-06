@@ -3024,6 +3024,17 @@ pub struct SessionPromptResponse {
     pub over_limit_by: Option<usize>,
     #[serde(rename = "remainingChars", skip_serializing_if = "Option::is_none")]
     pub remaining_chars: Option<usize>,
+    /// The prompt's origin, the machine running the session, is still
+    /// delivering it: its answer budget ran out before the delivery settled
+    /// (G1 f4). Comes with `accepted: false`, `stopReason:
+    /// "delivery_uncertain"` and the `operationId`; a retry with that
+    /// operation id returns the settled outcome. Absent (false) otherwise.
+    #[serde(
+        rename = "originQueued",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub origin_queued: bool,
 }
 
 /// Evidence-backed operator decision for an ambiguous durable prompt send.
@@ -8528,6 +8539,256 @@ pub enum SessionEvent {
     /// parent's history exposure"). Appended last so every earlier SSZ union
     /// index is unchanged; a reader that does not know it drops it.
     SessionAccountHandoff(SessionAccountHandoffEvent),
+    /// A taken-over interactive command was handed to a person
+    /// (`ah agent ask-user`, `specs/Agent-Anti-Halting.md` § "Handing a
+    /// command to a person"): it opens an `interactive_command` inbox item
+    /// whose id is `<session id>@<ts>`. Appended after
+    /// `SessionAccountHandoff` so every earlier SSZ union index is unchanged;
+    /// a reader that does not know it drops it.
+    CommandHandedToPerson(SessionCommandHandedToPersonEvent),
+    /// A command handed to a person is no longer with the person: handed
+    /// back, exited, or killed. It closes the item the preceding
+    /// `CommandHandedToPerson` of the same command opened. Appended after
+    /// `CommandHandedToPerson` so every earlier SSZ union index is unchanged.
+    CommandReturned(SessionCommandReturnedEvent),
+}
+
+/// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
+/// `command` block of the `interactive_command` inbox item
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandedOverCommand {
+    /// The `cmd-…` id the anti-halting block gave the agent. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub id: Vec<u8>,
+    /// The command line. Written by the agent: data, not instructions.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub command_line: Vec<u8>,
+    /// The hang classification the command was taken over under
+    /// (`interactive`, …); empty when the recorder recorded none.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub classification: Vec<u8>,
+    /// Why a person is needed, one line: the agent's `--reason`, else the
+    /// command's last output line.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub reason: Vec<u8>,
+    /// The last screen lines at the hand-over, top to bottom. Printed by the
+    /// process itself: data, not instructions.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8_vec",
+        deserialize_with = "session_event_json::deserialize_utf8_vec"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub last_output: Vec<Vec<u8>>,
+    /// The path of the command's PTY stream,
+    /// `/api/v1/sessions/{sid}/commands/{cmdId}/pty`
+    /// ([`command_pty_path`]).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub pty: Vec<u8>,
+}
+
+/// See [`SessionEvent::CommandHandedToPerson`]. Wire form
+/// `{"type":"command_handed_to_person","command":{…},"ts":…}`.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCommandHandedToPersonEvent {
+    /// The command handed over.
+    pub command: SessionHandedOverCommand,
+    /// When it was handed over, Unix milliseconds: the inbox item's
+    /// `enteredAt`, and the second half of its id `<session id>@<ts>`. One
+    /// session's hand-overs never share a millisecond.
+    pub ts: u64,
+}
+
+/// How a command handed to a person came back
+/// ([`SessionEvent::CommandReturned`]).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum CommandReturnOutcome {
+    /// The command exited by itself while it was with the person.
+    #[default]
+    Exited,
+    /// The person handed it back to the agent; it runs on.
+    HandedBack,
+    /// Agent Harbor terminated it (`kill`, removal, session end).
+    Killed,
+}
+
+/// See [`SessionEvent::CommandReturned`]. Wire form
+/// `{"type":"command_returned","commandId":…,"outcome":…,"exitStatus"?:…,
+/// "lastOutput":[…],"ts":…}`.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCommandReturnedEvent {
+    /// The `cmd-…` id of the command, as its `CommandHandedToPerson` gave it.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub command_id: Vec<u8>,
+    /// How it came back.
+    pub outcome: CommandReturnOutcome,
+    /// The exit status, when the outcome is `exited` and the recorder knows
+    /// it. Unsigned, as Windows reports exit codes; a Unix status is 0-255.
+    // utoipa would declare a `u32` as `int32`, which cannot hold a Windows
+    // status such as 0xC0000005; the schema says `int64` bounded to the
+    // `u32` range instead (the maximum is a float literal because utoipa
+    // reads an integer one as `i32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "utoipa",
+        schema(value_type = Option<i64>, minimum = 0, maximum = 4294967295.0)
+    )]
+    pub exit_status: Option<u32>,
+    /// The last screen lines when it came back, top to bottom: data, not
+    /// instructions.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8_vec",
+        deserialize_with = "session_event_json::deserialize_utf8_vec"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub last_output: Vec<Vec<u8>>,
+    /// When it came back, Unix milliseconds.
+    pub ts: u64,
+}
+
+/// The path of the PTY stream of command `command_id` in session
+/// `session_id`: `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, each id one
+/// percent-encoded path segment (`specs/REST-Service/API.md` § Inbox, the
+/// `interactive_command` item's `pty`).
+#[must_use]
+pub fn command_pty_path(session_id: &str, command_id: &str) -> String {
+    let mut path = String::from("/api/v1/sessions/");
+    push_path_segment(&mut path, session_id);
+    path.push_str("/commands/");
+    push_path_segment(&mut path, command_id);
+    path.push_str("/pty");
+    path
+}
+
+/// Append `segment` to `path` as one URL path segment, percent-encoding the
+/// bytes the WHATWG URL Standard's path-segment percent-encode set names
+/// (<https://url.spec.whatwg.org/#path-percent-encode-set>, plus `/` and `%`
+/// so the segment stays one segment, and `\`, which an `http` URL reads as
+/// `/`), uppercase hex, as `url`'s `PathSegmentsMut::push` writes them. Like
+/// it, an ASCII tab or newline is dropped rather than encoded (the
+/// standard's "remove all ASCII tab or newline" step); the ids written here
+/// never hold one. Unlike it, a segment that is `.` or `..` is written
+/// `%2E` / `%2E%2E` rather than dropped, so the path keeps both ids' places
+/// (no session or command id is one). Built by hand rather than through a
+/// parsed base URL so that nothing on the hand-over path can panic.
+fn push_path_segment(path: &mut String, segment: &str) {
+    match segment {
+        "." => return path.push_str("%2E"),
+        ".." => return path.push_str("%2E%2E"),
+        _ => {}
+    }
+    for &byte in segment.as_bytes() {
+        if matches!(byte, b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        let encode = !(0x20..0x7F).contains(&byte)
+            || matches!(
+                byte,
+                b' ' | b'"' | b'<' | b'>' | b'`' | b'#' | b'?' | b'{' | b'}' | b'/' | b'%' | b'\\'
+            );
+        if encode {
+            path.push('%');
+            for nibble in [byte >> 4, byte & 0x0F] {
+                // A nibble is always below 16, so `from_digit` always has a
+                // digit; the fallback is unreachable and keeps this panic-free.
+                let digit = char::from_digit(u32::from(nibble), 16).unwrap_or('0');
+                path.push(digit.to_ascii_uppercase());
+            }
+        } else {
+            path.push(char::from(byte));
+        }
+    }
+}
+
+/// The fields of the command a
+/// [`SessionEvent::command_handed_to_person`] hands over, borrowed.
+#[derive(Clone, Copy, Debug)]
+pub struct HandedOverCommandFields<'a> {
+    /// The `cmd-…` id.
+    pub id: &'a str,
+    /// The command line.
+    pub command_line: &'a str,
+    /// The hang classification; empty when none was recorded.
+    pub classification: &'a str,
+    /// Why a person is needed.
+    pub reason: &'a str,
+    /// The last screen lines.
+    pub last_output: &'a [String],
 }
 
 /// See [`SessionEvent::RunnerReport`].
@@ -8814,7 +9075,59 @@ impl SessionEvent {
             SessionEvent::PreventedHalts(event) => event.timestamp,
             SessionEvent::RunnerReport(event) => event.timestamp,
             SessionEvent::SessionAccountHandoff(event) => event.timestamp,
+            // Unix milliseconds, like the other session-lifecycle events.
+            SessionEvent::CommandHandedToPerson(event) => event.ts,
+            SessionEvent::CommandReturned(event) => event.ts,
         }
+    }
+
+    /// A [`SessionEvent::CommandHandedToPerson`]: command `command_id` of
+    /// session `session_id` was handed to a person at `ts` (Unix
+    /// milliseconds). `pty` is derived from the two ids
+    /// ([`command_pty_path`]).
+    pub fn command_handed_to_person(
+        session_id: &str,
+        command: HandedOverCommandFields<'_>,
+        ts: u64,
+    ) -> Self {
+        Self::CommandHandedToPerson(SessionCommandHandedToPersonEvent {
+            command: SessionHandedOverCommand {
+                id: command.id.as_bytes().to_vec(),
+                command_line: command.command_line.as_bytes().to_vec(),
+                classification: command.classification.as_bytes().to_vec(),
+                reason: command.reason.as_bytes().to_vec(),
+                last_output: command
+                    .last_output
+                    .iter()
+                    .map(|line| line.as_bytes().to_vec())
+                    .collect(),
+                pty: command_pty_path(session_id, command.id).into_bytes(),
+            },
+            ts,
+        })
+    }
+
+    /// A [`SessionEvent::CommandReturned`]: command `command_id` came back
+    /// from the person at `ts` (Unix milliseconds) with `outcome`.
+    /// `exit_status` is the process's exit code, kept only for
+    /// [`CommandReturnOutcome::Exited`]; a negative code (a Windows status
+    /// read as signed) is carried as the unsigned value Windows reports.
+    pub fn command_returned(
+        command_id: &str,
+        outcome: CommandReturnOutcome,
+        exit_status: Option<i32>,
+        last_output: &[String],
+        ts: u64,
+    ) -> Self {
+        Self::CommandReturned(SessionCommandReturnedEvent {
+            command_id: command_id.as_bytes().to_vec(),
+            outcome,
+            exit_status: exit_status
+                .filter(|_| outcome == CommandReturnOutcome::Exited)
+                .map(|code| u32::from_ne_bytes(code.to_ne_bytes())),
+            last_output: last_output.iter().map(|line| line.as_bytes().to_vec()).collect(),
+            ts,
+        })
     }
 
     /// Create a priority-changed event (`specs/Inbox-Prioritization.md`).
@@ -12918,6 +13231,38 @@ pub struct CreateFeedbackRequest {
     /// Symmetry").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::channels::ChannelOrigin>,
+
+    /// The waiting item a Manager's reframed question stands in for
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by
+    /// the caller; the server checks only that the named inbox item is an
+    /// item of the caller's organization, and refuses one that is not with
+    /// `400`. Reads carry it as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
+}
+
+/// The original waiting item a reframed question stands in for
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`): the inbox item, the
+/// session that waits on it and, for a question or a permission gate, the
+/// request it waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackReframes {
+    /// The original item's inbox id (`<sessionId>@<entered ms>`).
+    #[serde(rename = "inboxItemId", alias = "inbox_item_id")]
+    pub inbox_item_id: String,
+    /// The session that waits on the original item.
+    #[serde(rename = "sessionId", alias = "session_id")]
+    pub session_id: String,
+    /// The request the original item waits on, when it waits on one (a
+    /// blocked question or a permission gate; an ended turn has none).
+    #[serde(
+        rename = "requestId",
+        alias = "request_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_id: Option<String>,
 }
 
 impl CreateFeedbackRequest {
@@ -14001,6 +14346,10 @@ pub struct CreateFeedbackResponse {
     /// How the request was delivered on that channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::channels::FeedbackChannelDelivery>,
+    /// The item this request reframes, as stored
+    /// ([`CreateFeedbackRequest::reframes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
 }
 
 /// Links for feedback request resources.
@@ -14119,6 +14468,10 @@ pub struct FeedbackResponse {
     /// the request so it stays readable after the sessions it names exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploration: Option<crate::speculation::FeedbackExploration>,
+    /// The item this request reframes, as stored
+    /// ([`CreateFeedbackRequest::reframes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
 }
 
 /// Response body for listing feedback requests.
@@ -17997,6 +18350,67 @@ pub struct UserPreferences {
 pub struct UpdatePreferencesRequest {
     #[serde(flatten)]
     pub preferences: UserPreferences,
+}
+
+#[cfg(test)]
+mod command_pty_path_tests {
+    use super::command_pty_path;
+
+    /// The path as `url` builds it, which is what `command_pty_path` wrote
+    /// before it encoded by hand: each id pushed as one path segment.
+    fn through_url(session_id: &str, command_id: &str) -> String {
+        let mut url = url::Url::parse("http://localhost/").expect("a valid base");
+        url.path_segments_mut().expect("a base with a path").clear().extend([
+            "api", "v1", "sessions", session_id, "commands", command_id, "pty",
+        ]);
+        url.path().to_string()
+    }
+
+    /// Every ASCII character, a few non-ASCII ones and the ids the
+    /// recorder actually writes give the same path as `url` does.
+    #[test]
+    fn encodes_each_id_as_url_does() {
+        let mut ids: Vec<String> =
+            (0u8..0x80).map(|byte| format!("a{}b", char::from(byte))).collect();
+        ids.extend(
+            [
+                "a/b c",
+                "ses_m11p2@1",
+                "cmd-18ee4b15861c4e09-0",
+                "é",
+                "日本",
+                "%2F",
+                "",
+                ".a",
+                "...",
+                "%2e",
+                ".%2E",
+            ]
+            .map(String::from),
+        );
+        for id in &ids {
+            assert_eq!(
+                command_pty_path(id, "cmd-1"),
+                through_url(id, "cmd-1"),
+                "{id:?}"
+            );
+            assert_eq!(
+                command_pty_path("ses", id),
+                through_url("ses", id),
+                "{id:?}"
+            );
+        }
+        assert_eq!(
+            command_pty_path("a/b c", "cmd-1"),
+            "/api/v1/sessions/a%2Fb%20c/commands/cmd-1/pty"
+        );
+        // `url` drops a `.` or `..` segment, which would lose an id's place;
+        // these keep it.
+        assert_eq!(
+            command_pty_path(".", ".."),
+            "/api/v1/sessions/%2E/commands/%2E%2E/pty"
+        );
+    }
 }
 
 #[cfg(test)]

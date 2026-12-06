@@ -1,0 +1,79 @@
+#+TITLE: The Windows build is not linted in CI, so clippy regressions pile up unseen
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ sds3-windows (SDS3 Windows driver, eli-pc, sds3-win-keying)
+  :area: CI (whatever job runs `just lint-rust` / the pre-push `clippy-workspace` hook); scripts/hooks/clippy-scope.py; .pre-commit-config.yaml's `clippy` hook
+  :END:
+
+* Observed
+
+  Landing one unrelated =ah-local-db= change pulled, through the pre-commit
+  =clippy= hook's reverse-dependency scope
+  (=cargo clippy ... --tests --all-targets --all-features --no-deps --
+  -D warnings=), three unrelated crates with clippy-on-Windows failures that
+  had clearly never been caught before:
+
+  - =ah-named-starting-points= (=SessionGuestError=,
+    =clippy::result_large_err=, 21 call sites: one shared error enum's
+    largest variant was at least 128 bytes).
+  - =ah-reprobuild-cache= (=tests/nsp7_delivery_without_a_shell.rs=): a test
+    writes a =#!/bin/sh= script and =chmod='s it executable with
+    =std::os::unix::fs::PermissionsExt= / =Permissions::from_mode=, neither
+    of which exists on =x86_64-pc-windows-msvc=, with no =#[cfg(unix)]=
+    guard — an outright compile failure, not merely a lint.
+  - =ah-server= (=src/spawn.rs=): =escape_unit_argument= is called only
+    from a =#[cfg(unix)]= function and a =#[cfg(all(test, unix))]= test
+    module, but was not itself =#[cfg(unix)]=, so a non-Unix build sees it
+    as dead code (=-D dead-code=, which the clippy gate's =-D warnings=
+    promotes to a hard error).
+
+  All three fixed by this driver (see the commits fixing each), each
+  mechanical and behavior-preserving. The same session also found an
+  identical, already-fixed instance in =ah-credentials='s own test suite
+  (=issues/2026-12-01-ah-credentials-account-limits-facts-test-does-not-compile-on-native-windows.org=)
+  moments earlier. A repo-wide =grep -rl 'std::os::unix::fs::PermissionsExt'=
+  returns 250+ files (the search tool's own display cap); most are
+  presumably already guarded correctly, but at least two were not, found
+  only because this driver's reverse-dependency scope happened to reach
+  them this session.
+
+  None of this is specific to =ah-local-db= or to this driver's actual
+  change (the Windows =daemon.sqlite= keying switch,
+  =specs/Encrypted-Chat-History-Database.md= =ECHD-AREQ1=). It is specific
+  to *running clippy on Windows against a wide-enough package selection
+  for the first time*. The project's own =AGENTS.md= instructs clippy to
+  run on Windows during development and before every push, so the
+  intended coverage already exists — it has simply never fired wide enough,
+  until a change to a crate as central as =ah-local-db= (106 to 111
+  reverse-dependent members) pulled this many packages in at once on this
+  platform.
+
+* Expected
+
+  Whatever CI job lints this workspace (=just lint-rust=, or the
+  Windows-CI pre-push =clippy-workspace= equivalent AGENTS.md describes)
+  runs on a Windows runner at least as often as it runs on Linux/macOS, so
+  a regression like these three is caught at the PR that introduces it
+  (most likely written on Linux or macOS, where the same code has no
+  =#[cfg(unix)]=-related asymmetry to trip over) rather than surfacing
+  later, batched, on whichever unrelated Windows change happens to touch a
+  central-enough crate next.
+
+* Notes
+
+  - Found and fixed while landing =eli-pc:sds3-win-keying@fsa-mgr=
+    (Windows release keying switch). Each fix is its own small commit,
+    separate from the keying-switch commit, per fsa-mgr's direction (cap:
+    up to 5 more such crates fixed this way per session before stopping
+    to ask; 3 fixed this session, including this issue's three).
+  - Related, same session: the toolchain-shadowing issue
+    (=issues/2026-12-01-repro-exec-cannot-find-real-cargo-exe-so-an-ambient-rustup-toolchain-shadows-the-pin-on-eli-pc.org=)
+    means a Windows session that does NOT carefully pin its toolchain can
+    also see *phantom* findings (lints the pinned toolchain's clippy does
+    not have) layered on top of the real ones this issue is about; the two
+    are independent causes of the same symptom ("Windows clippy surprises
+    a driver who touches a central crate") and should not be conflated
+    when triaging a future instance.

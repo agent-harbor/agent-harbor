@@ -217,6 +217,25 @@ async fn with_token(hub: &Hub, origin: &str, token: &str, path: &str) -> (u16, S
     )
 }
 
+/// How long the Manager credential of a session the hub launches on its own
+/// executor lives, in seconds (FM23 step 5, Q4, approved 2026-11-29 by
+/// operator, relayed by fm-mgr): the session capability token's lifetime (30
+/// days by default), counted from the launch. Nothing ends a local session at
+/// the maximum session lifetime, so its credential does not expire there;
+/// only a placed session's credential expires at its placement deadline.
+fn local_session_lifetime_secs(hub: &Hub) -> i64 {
+    let config = hub.server_config.as_ref().expect("the hub's configuration");
+    let harness = hub.harness.as_ref().expect("an in-process hub");
+    let lifetime = harness.sdk_tokens.session_capability_ttl().as_secs() as i64;
+    // A test of the lifetime proves nothing when the two coincide.
+    assert_ne!(
+        lifetime,
+        config.platform.max_session_lifetime_secs() as i64,
+        "the session token's lifetime and the maximum session lifetime are equal on this hub"
+    );
+    lifetime
+}
+
 /// What a Manager session's launch environment must hold on `hub` for `org`:
 /// a token the server accepts as a Bearer, that is the Manager session's own,
 /// its installer's and its tenant's, that lives as long as a session token,
@@ -268,11 +287,10 @@ async fn check_manager_env(hub: &Hub, org: &str, installer: &str, findings: &mut
             claims["org_id"]
         )
     });
-    let harness = hub.harness.as_ref().expect("an in-process hub");
-    let ttl = harness.sdk_tokens.session_capability_ttl().as_secs() as i64;
+    let lifetime = local_session_lifetime_secs(hub);
     let lives = claims["exp"].as_i64().unwrap_or_default() - chrono::Utc::now().timestamp();
-    findings.check((ttl - 30..=ttl + 30).contains(&lives), || {
-        format!("{label}: the token lives {lives}s, a session's lifetime is {ttl}s")
+    findings.check((lifetime - 30..=lifetime).contains(&lives), || {
+        format!("{label}: the token lives {lives}s, a session token lives {lifetime}s")
     });
 
     // The ordinary CLI's request: the token as a Bearer, at the told origin.
@@ -452,14 +470,17 @@ fn the_token_is_not_recorded_or_logged() {
     });
 }
 
-/// The credential is refreshed where the session's capability token is: it
-/// lives as long as that token, and every launch of the session, a relaunch
-/// included, mints a fresh one (the running process's environment cannot
-/// change, so a session that outlives the lifetime is relaunched with a new
-/// credential; the session token has the same lifetime and the same renewal).
+/// The credential is refreshed at the session's renewal points (FM23 step 5,
+/// Q4, approved 2026-11-29 by operator, relayed by fm-mgr): a local launch's
+/// token lives as long as the session's capability token (30 days by
+/// default), and every launch of the session, a relaunch included, mints a
+/// fresh one whose lifetime runs from that launch (the running process's
+/// environment cannot change, so the relaunch is the renewal, as it is for the
+/// session's capability token).
 ///
-/// Falsifying mutation: cache the first token (re-mint nothing) and the second
-/// expiry is not later.
+/// Falsifying mutations: cache the first token (re-mint nothing) and the
+/// second expiry is not later; mint a local token for the maximum session
+/// lifetime (a placed session's) and the lifetime check goes red.
 #[test]
 fn a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime() {
     run_large("manager-session-env-refresh", || async {
@@ -496,12 +517,11 @@ fn a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime() {
                 format!("a token answers {status}: {body}")
             });
         }
-        // The lifetime is the session token's, however long that is.
-        let harness = hub.harness.as_ref().unwrap();
-        let ttl = harness.sdk_tokens.session_capability_ttl().as_secs() as i64;
+        // The session token's lifetime, counted from the relaunch.
+        let lifetime = local_session_lifetime_secs(&hub);
         let lives = exp_b - chrono::Utc::now().timestamp();
-        findings.check((ttl - 30..=ttl + 30).contains(&lives), || {
-            format!("the token lives {lives}s, the session token {ttl}s")
+        findings.check((lifetime - 30..=lifetime).contains(&lives), || {
+            format!("the token lives {lives}s, a session token {lifetime}s")
         });
         findings.finish();
     });
@@ -537,7 +557,16 @@ fn no_credential_is_minted_when_it_could_not_be_used() {
             format!("a launch with no reachable URL still got {:?}", env.len())
         });
 
-        // A multi-tenant tenant nobody has talked to as a user: no installer.
+        // A multi-tenant tenant nobody has talked to as a user: no installer,
+        // neither in memory (`other` has none) nor stored with the session
+        // (FM23 step 5 stores the one the owner's turn recorded; it is
+        // removed here, as a session launched before any owner talked has
+        // none).
+        sqlx::query("DELETE FROM manager_session_installers WHERE session_id = ?")
+            .bind(&manager)
+            .execute(harness.db.pool())
+            .await
+            .expect("remove the stored installer");
         let other = ServerConfig {
             jwt_secret: Some(JWT_SECRET.to_string()),
             deployment_mode: ah_rest_server::DeploymentMode::MultiTenant,
@@ -757,8 +786,9 @@ fn executor_facing_origin() -> String {
         .to_string()
 }
 
-/// How long a Manager credential lives: a session capability token's
-/// lifetime, which the hosted hub's issuer (the deployment key's) mints with.
+/// How long a session capability token minted by the hosted hub's issuer (the
+/// deployment key's) lives: what the Manager's credential lived before FM23
+/// step 5, and what it must not live now.
 fn session_token_ttl_secs() -> i64 {
     let key = ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&hosted_pg_hub::SDK_TOKEN_KEY)
         .expect("the test's SDK token key");
@@ -787,15 +817,16 @@ async fn remote_manager_session(hub: &Hub, tenant: &hosted_pg_hub::HostedTenant)
 
 /// What a remotely placed Manager session's delivered credentials must be:
 /// `AH_JWT` verifying against the hub's key, naming the session in its
-/// Manager claim, of the session's tenant and installer, living as long as a
-/// session token from about `minted_after`, and `AH_API_BASE_URL` the origin
-/// the executor reaches the hub by. The token, when there is one.
+/// Manager claim, of the session's tenant and installer, expiring exactly at
+/// `deadline` (the session's lifetime: its placement's hard deadline, FM23
+/// step 5, Q4), and `AH_API_BASE_URL` the origin the executor reaches the hub
+/// by. The token, when there is one.
 fn check_remote_manager_env(
     label: &str,
     env: &[(String, String)],
     manager: &str,
     tenant: &hosted_pg_hub::HostedTenant,
-    minted_after: i64,
+    deadline: i64,
     findings: &mut Findings,
 ) -> Option<String> {
     let (Some(token), Some(origin)) = (
@@ -839,16 +870,16 @@ fn check_remote_manager_env(
             claims["sub"], tenant.user_id
         )
     });
-    let ttl = session_token_ttl_secs();
     let exp = claims["exp"].as_i64().unwrap_or_default();
-    let now = chrono::Utc::now().timestamp();
-    findings.check(exp >= minted_after + ttl && exp <= now + ttl + 1, || {
+    findings.check(exp == deadline, || {
         format!(
-            "{label}: the token expires at {exp}; minted after {minted_after} with a session \
-             token's lifetime ({ttl}s) it expires in [{}, {}]",
-            minted_after + ttl,
-            now + ttl + 1
+            "{label}: the token expires at {exp}, the session's lifetime ends at {deadline} \
+             (its placement's deadline; a session token's lifetime is {}s)",
+            session_token_ttl_secs()
         )
+    });
+    findings.check(exp > chrono::Utc::now().timestamp(), || {
+        format!("{label}: the delivered token expired at {exp}")
     });
     Some(token.to_string())
 }
@@ -868,7 +899,6 @@ fn a_manager_session_placed_on_a_remote_executor_gets_its_credential() {
         let mut findings = Findings::default();
         let (hub, tenants, control) = hosted_pg_hub::start_with_control(1, true).await;
         let tenant = &tenants[0];
-        let minted_after = chrono::Utc::now().timestamp();
         let manager = remote_manager_session(&hub, tenant).await;
         let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
         let Some((_, env)) = delivered.remove(&manager) else {
@@ -878,14 +908,10 @@ fn a_manager_session_placed_on_a_remote_executor_gets_its_credential() {
                 delivered.keys().collect::<Vec<_>>()
             );
         };
-        if let Some(token) = check_remote_manager_env(
-            "remote",
-            &env,
-            &manager,
-            tenant,
-            minted_after,
-            &mut findings,
-        ) {
+        let deadline = control.session_deadline_unix(&manager).await;
+        if let Some(token) =
+            check_remote_manager_env("remote", &env, &manager, tenant, deadline, &mut findings)
+        {
             // The ordinary CLI's request, at the hub (the test cannot reach
             // the front door, so the hub's own address), as the tenant.
             let response = hub
@@ -1069,18 +1095,67 @@ fn the_remote_manager_credential_is_not_stored_or_logged() {
     });
 }
 
+/// The durable command `session_id`'s placement enqueued, once there is one:
+/// its payload.
+async fn queued_payload(control: &hosted_pg_hub::HostedControl, session_id: &str) -> String {
+    let until = tokio::time::Instant::now() + DUE;
+    loop {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT c.payload FROM public.commands c \
+             JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
+             WHERE a.session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&control.admin)
+        .await
+        .expect("read the session's command")
+        .flatten();
+        if let Some(payload) = payload {
+            return payload;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the command of {session_id} was never enqueued"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait, after a restart, until the recovered dispatch of `session_id` has
+/// replaced its queued command's payload `first` (a dispatch that carries
+/// credentials installs a fresh reference; one that carries none leaves the
+/// payload's credential reference out), up to 15 s: the claim that follows
+/// reads whatever the executor would then be sent.
+async fn await_redispatch(control: &hosted_pg_hub::HostedControl, session_id: &str, first: &str) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let payload: Option<String> = sqlx::query_scalar(
+            "SELECT c.payload FROM public.commands c \
+             JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
+             WHERE a.session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&control.admin)
+        .await
+        .expect("the command survives the restart");
+        if payload.as_deref() != Some(first) || tokio::time::Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A re-dispatch mints a fresh credential: a hub restarted while the Manager
 /// session's command still waits for its executor recovers the placement and
 /// dispatches it again, and what the executor then redeems is a token minted
-/// by that dispatch (it expires a session token's lifetime after the
-/// restart, later than one minted at the first dispatch could), valid for the
-/// same session.
+/// by that dispatch (the renewal point of a placed session; FM23 step 5, Q4),
+/// valid for the same session and expiring at the session's lifetime (its
+/// placement's deadline, which the restart does not move).
 ///
 /// The restarted server is booted with a clone of the first boot's
-/// configuration, whose in-memory Manager installers are shared handles, so
-/// the installer the first boot recorded is known to it; a real restart has
-/// none until an owner talks to the Manager again (the recovered dispatch
-/// then carries no credential and logs why).
+/// configuration, whose in-memory Manager installers are shared handles;
+/// [`a_manager_credential_survives_a_restart_with_fresh_state`] restarts it
+/// with none.
 ///
 /// Falsifying mutation: dispatch without the Manager credential and the
 /// recovered dispatch delivers none.
@@ -1092,68 +1167,636 @@ fn a_re_dispatch_mints_a_fresh_remote_manager_credential() {
         let tenant = &tenants[0];
         let manager = remote_manager_session(&hub, tenant).await;
         // The first dispatch has enqueued the command (unclaimed).
-        let until = tokio::time::Instant::now() + DUE;
-        let first_payload = loop {
-            let payload: Option<String> = sqlx::query_scalar(
-                "SELECT c.payload FROM public.commands c \
-                 JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
-                 WHERE a.session_id = $1",
-            )
-            .bind(&manager)
-            .fetch_optional(&control.admin)
-            .await
-            .expect("read the Manager session's command")
-            .flatten();
-            if let Some(payload) = payload {
-                break payload;
-            }
-            assert!(
-                tokio::time::Instant::now() < until,
-                "the Manager session's command was never enqueued"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        // Long enough that a token minted at the first dispatch expires
-        // measurably earlier than one minted after the restart.
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
-        let restarted_at = chrono::Utc::now().timestamp();
+        let first_payload = queued_payload(&control, &manager).await;
         control.restart().await;
-        // The recovered dispatch replaces the queued command's payload when
-        // it carries credentials (a fresh reference); one that carries none
-        // leaves it as it was, so the wait is bounded and the claim below
-        // reads whatever the executor would then be sent.
-        let until = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            let payload: Option<String> = sqlx::query_scalar(
-                "SELECT c.payload FROM public.commands c \
-                 JOIN public.hosted_executor_assignments a ON a.command_id = c.command_id \
-                 WHERE a.session_id = $1",
-            )
-            .bind(&manager)
-            .fetch_one(&control.admin)
-            .await
-            .expect("the command survives the restart");
-            if payload.as_deref() != Some(first_payload.as_str())
-                || tokio::time::Instant::now() >= until
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        await_redispatch(&control, &manager, &first_payload).await;
         let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
         let Some((_, env)) = delivered.remove(&manager) else {
             panic!("the re-dispatched Manager session {manager} never reached its executor");
         };
+        let deadline = control.session_deadline_unix(&manager).await;
         check_remote_manager_env(
             "re-dispatched",
             &env,
             &manager,
             tenant,
-            restarted_at,
+            deadline,
             &mut findings,
         );
         drop(hub);
         drop(control);
+        findings.finish();
+    });
+}
+
+/// FM23 step 5, Q3 (approved 2026-11-29 by operator, relayed by fm-mgr): the
+/// Manager's installer is stored with the Manager session's durable record, so
+/// its credential survives a real hub restart. The hub is restarted as a new
+/// process would be ([`hosted_pg_hub::HostedControl::restart_fresh`]: no
+/// in-memory Manager state is shared with the first boot, and nobody talks to
+/// the Manager again) while the Manager session's command still waits for its
+/// executor; the recovered dispatch, the renewal point of a placed session,
+/// delivers a freshly minted token that names the session and its installer
+/// (the tenant's owner, read back from the database) and expires at the
+/// session's lifetime. The secret is in no stored row and no log line, the
+/// durable installer record included, before and after the restart.
+///
+/// Falsifying mutations: do not persist the installer, and the recovered
+/// dispatch has no installer to act as (no token); skip the mint at the
+/// re-dispatch, and the recovered command carries no credential reference.
+#[test]
+fn a_manager_credential_survives_a_restart_with_fresh_state() {
+    run_large("manager-remote-credential-restart", || async {
+        let logs = capture_logs();
+        let mut findings = Findings::default();
+        let (hub, tenants, mut control) = hosted_pg_hub::start_with_control(1, true).await;
+        let tenant = &tenants[0];
+        let manager = remote_manager_session(&hub, tenant).await;
+        let first_payload = queued_payload(&control, &manager).await;
+        findings.check(
+            control.config.manager_tenants.installer_of(&tenant.org_id).as_deref()
+                == Some(tenant.user_id.as_str()),
+            || "the first boot did not record the owner as the Manager's installer".to_string(),
+        );
+        control.restart_fresh().await;
+        // The restarted server is a new process's: it knows no installer.
+        findings.check(
+            control.config.manager_tenants.installer_of(&tenant.org_id).is_none(),
+            || {
+                "the restarted server shares the first boot's installers; the test is vacuous"
+                    .to_string()
+            },
+        );
+        await_redispatch(&control, &manager, &first_payload).await;
+        let mut delivered = delivered_by_session(&control, tenant, 1, DUE).await;
+        let Some((_, env)) = delivered.remove(&manager) else {
+            panic!("the recovered Manager session {manager} never reached its executor");
+        };
+        let deadline = control.session_deadline_unix(&manager).await;
+        let token = check_remote_manager_env(
+            "recovered after a fresh restart",
+            &env,
+            &manager,
+            tenant,
+            deadline,
+            &mut findings,
+        );
+        if let Some(token) = token {
+            let payload = token.split('.').nth(1).unwrap_or_default().to_string();
+            let stored = hosted_database_text(&control.admin).await;
+            findings.check(
+                stored.contains(&manager) && stored.contains(&tenant.user_id),
+                || "the database scan read nothing of the session or its installer".to_string(),
+            );
+            findings.check(
+                !stored.contains(&token) && !stored.contains(&payload),
+                || "a stored row holds the renewed Manager token or its payload".to_string(),
+            );
+            let logged = logs.text();
+            findings.check(logged.contains(&manager), || {
+                "the log capture saw nothing of the Manager's session; it proves nothing"
+                    .to_string()
+            });
+            findings.check(
+                !logged.contains(&token) && !logged.contains(&payload),
+                || "a log line holds the renewed Manager token or its payload".to_string(),
+            );
+        }
+        drop(hub);
+        drop(control);
+        findings.finish();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// FM23 step 5, Q2 (approved 2026-11-29 by operator, relayed by fm-mgr): a
+// RESUMED Manager session gets a fresh credential in the `ResumeAgent` request,
+// a versioned wire change: only an executor whose `sessions.resume` is version
+// 1.1 or later redeems a `ResumeAgent`'s credential reference, so only such an
+// executor is sent one.
+//
+// The continuation route places only on a single-user hub with BYO executors
+// (a hosted deployment answers `503`), so the hub is a single-user server on
+// SQLite with the BYO fleet enabled and an executor credential key. The
+// resumed session is an imported (archived) session bound to the Manager's
+// launch contract (`test_harness::record_manager_launch`, what the Manager's
+// own launch writes). The executor is enrolled by writing what its `Hello`
+// writes (SVID, gateway lease, features), and played at the seam a real one
+// uses: the gateway claims the durable command and the executor redeems its
+// single-use credential reference. No agent runs.
+// ---------------------------------------------------------------------------
+
+/// The owner API key of the resume hub.
+const RESUME_OWNER_KEY: &str = "fm23-resume-owner-key";
+
+/// The executor credential key the resume hub seals grants with.
+const RESUME_CREDENTIAL_KEY: [u8; 32] = [0x7a; 32];
+
+/// A single-user hub with BYO executors on SQLite (`continuations/launch`
+/// places only there).
+struct ResumeHub {
+    base: String,
+    db: Arc<ah_local_db::Database>,
+    config: ServerConfig,
+    client: reqwest::Client,
+    handle: tokio::task::JoinHandle<()>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for ResumeHub {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl ResumeHub {
+    async fn start() -> Self {
+        use ah_rest_server::Server;
+        use ah_rest_server::dependencies::DefaultServerDependencies;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut config = ServerConfig {
+            bind_addr: addr,
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: ah_rest_server::DeploymentMode::SingleUser,
+            jwt_secret: Some(JWT_SECRET.to_string()),
+            api_key: Some(RESUME_OWNER_KEY.to_string()),
+            api_keys: Some(std::collections::HashMap::new()),
+            ..Default::default()
+        };
+        config.platform.byo_executor_enabled = true;
+        config.platform.executor_credential_key =
+            ah_local_db::ExecutorCredentialKey::from_bytes(&RESUME_CREDENTIAL_KEY);
+        let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
+        let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+        let db = state.db.clone();
+        let server = Server::with_state(config.clone(), state).await.expect("server");
+        let server = server.bind_with_listener(listener).await.expect("listener");
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            let _ = server.serve().await;
+            for abort in abort_handles.drain(..) {
+                abort.abort();
+            }
+        });
+        let client = reqwest::Client::new();
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        while client
+            .get(format!("{base}/api/v1/healthz"))
+            .send()
+            .await
+            .map(|response| !response.status().is_success())
+            .unwrap_or(true)
+        {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "the resume hub never became healthy"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Self {
+            base,
+            db,
+            config,
+            client,
+            handle,
+            _tmp: tmp,
+        }
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("ApiKey {RESUME_OWNER_KEY}"))
+            .json(body)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("POST {path}: {error}"));
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    /// An archived session of the hub (imported, as an executor's archive
+    /// registers one): its id.
+    async fn archived_session(&self, native_id: &str) -> String {
+        use sha2::Digest as _;
+        let native = format!("native bytes of {native_id}\n");
+        let (status, body) = self
+            .post(
+                "/api/v1/sessions/import",
+                &json!({
+                    "agent": "claude-code",
+                    "native_session_id": native_id,
+                    "cwd": "/home/u/project",
+                    "converter_version": 1,
+                    "native_len": native.len(),
+                    "native_sha256": hex::encode(sha2::Sha256::digest(native.as_bytes())),
+                    "device_id": ah_device_id::DeviceId::random().as_str(),
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "import the archived session: {body}");
+        body["session_id"].as_str().expect("session_id").to_string()
+    }
+
+    /// Enroll `executor` as its `Hello` would, advertising `sessions.resume`
+    /// at `resume_version` for archived sources; the gateway node it is
+    /// connected through.
+    async fn enroll_executor(&self, executor: &str, resume_version: &str) -> String {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+        };
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let now = chrono::Utc::now().timestamp();
+        let gateway = format!("gateway-{executor}");
+        let serial = format!("serial-{executor}");
+        ah_local_db::ServerNodeStore::new(self.db.pool())
+            .register(&gateway, "test", &format!("internal-{gateway}"))
+            .await
+            .expect("register the gateway node");
+        ah_local_db::IssuedSvidStore::new(self.db.pool())
+            .record_issued(&ah_local_db::IssuedSvidRow {
+                serial_hex: serial.clone(),
+                tenant: org.to_string(),
+                team_id: None,
+                owner_user_id: None,
+                project: None,
+                vm_id: executor.to_string(),
+                spiffe_id: format!("spiffe://example.test/ah/executor/{executor}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+                session: None,
+                managed: None,
+            })
+            .await
+            .expect("record the executor's SVID");
+        ah_local_db::ExecutorGatewayStore::new(self.db.pool())
+            .claim_authorized(
+                ah_local_db::DEFAULT_CELL_ID,
+                executor,
+                org,
+                &gateway,
+                300,
+                &serial,
+            )
+            .await
+            .expect("the executor's live gateway lease");
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert(
+            ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE.to_string(),
+            json!([ah_executor_control_proto::RESUME_SOURCE_ARCHIVED]),
+        );
+        ah_local_db::ExecutorFeaturesStore::new(self.db.pool())
+            .replace_features_for_org(
+                executor,
+                org,
+                &[FeatureDescriptor {
+                    name: canonical::SESSIONS_RESUME.clone(),
+                    version: resume_version.to_string(),
+                    attributes: sources,
+                    scope: FeatureScope::SystemWide,
+                    health: FeatureHealth::Available,
+                }],
+            )
+            .await
+            .expect("the executor's advertised features");
+        gateway
+    }
+
+    /// Launch the continuation of `source` on `executor`: its id.
+    async fn resume_on(&self, source: &str, executor: &str) -> String {
+        let continuation = uuid::Uuid::new_v4().to_string();
+        let (status, body) = self
+            .post(
+                &format!("/api/v1/sessions/{source}/continuations/launch"),
+                &json!({"executor": executor, "agent": "claude-code",
+                        "prompt": "go on", "continuation_id": continuation}),
+            )
+            .await;
+        assert_eq!(status, 202, "launch the continuation of {source}: {body}");
+        continuation
+    }
+
+    /// The `ResumeAgent` the continuation's dispatch enqueued, claimed as the
+    /// executor's gateway connection claims it: the command id and the
+    /// request as JSON.
+    async fn claim_resume(&self, gateway: &str, executor: &str) -> (String, Value) {
+        let commands = ah_local_db::CommandStore::new(self.db.pool());
+        let connection = [ah_local_db::OwnedExecutor::in_org(
+            executor.to_string(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )];
+        let until = tokio::time::Instant::now() + DUE;
+        let claimed = loop {
+            if let Some(command) = commands
+                .claim_next_for(gateway, &connection, 60)
+                .await
+                .expect("the gateway claims the executor's command")
+            {
+                break command;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "no command reached executor {executor}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let envelope: Value = serde_json::from_str(
+            claimed.payload.as_deref().expect("the command carries its pull-RPC envelope"),
+        )
+        .expect("the envelope is JSON");
+        assert_eq!(
+            envelope["request"]["method"], "resume_agent",
+            "the continuation's command is a ResumeAgent: {envelope}"
+        );
+        (claimed.command_id.clone(), envelope["request"].clone())
+    }
+
+    /// The credentials `request`'s reference redeems for, as `executor`
+    /// redeems them; none when it carries no reference.
+    async fn redeem(
+        &self,
+        executor: &str,
+        command_id: &str,
+        request: &Value,
+    ) -> Vec<(String, String)> {
+        let Some(reference) = request["credential_reference"].as_str() else {
+            return Vec::new();
+        };
+        let key = ah_local_db::ExecutorCredentialKey::from_bytes(&RESUME_CREDENTIAL_KEY)
+            .expect("the test's executor credential key");
+        let plaintext = ah_local_db::ExecutorCredentialGrantStore::new(self.db.pool())
+            .redeem(
+                &key,
+                &ah_local_db::GrantBinding {
+                    org_id: ah_local_db::DEFAULT_TENANT_ID,
+                    executor_id: executor,
+                    command_id,
+                },
+                reference,
+            )
+            .await
+            .expect("the command's own executor redeems its credential reference");
+        serde_json::from_slice::<ah_executor_control_proto::CredentialBundle>(&plaintext)
+            .expect("a redeemed bundle decodes")
+            .credential_env
+            .into_iter()
+            .map(|entry| (entry.name, entry.value))
+            .collect()
+    }
+
+    /// The hard deadline of `session_id`'s placement, in Unix seconds: the
+    /// session's lifetime.
+    async fn session_deadline_unix(&self, session_id: &str) -> i64 {
+        let assigned_at: String = sqlx::query_scalar(
+            "SELECT assigned_at FROM hosted_executor_assignments WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_one(self.db.pool())
+        .await
+        .unwrap_or_else(|error| panic!("the placement of {session_id}: {error}"));
+        ah_local_db::hosted_session_deadline(
+            &assigned_at,
+            self.config.platform.max_session_lifetime_secs(),
+        )
+        .expect("the placement time parses")
+        .timestamp()
+    }
+
+    /// Whether a credential grant is stored for `command_id`.
+    async fn has_grant(&self, command_id: &str) -> bool {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM executor_credential_grants WHERE command_id = ?",
+        )
+        .bind(command_id)
+        .fetch_one(self.db.pool())
+        .await
+        .expect("count the command's credential grants");
+        count > 0
+    }
+}
+
+/// Every row of the resume hub's SQLite database as one text.
+async fn sqlite_text(db: &ah_local_db::Database) -> String {
+    use sqlx::Row;
+    let pool = db.pool().clone();
+    let tables = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .fetch_all(&pool)
+        .await
+        .expect("list the tables");
+    let mut text = String::new();
+    for table in tables {
+        let table: String = table.get(0);
+        let columns = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
+            .fetch_all(&pool)
+            .await
+            .expect("list the columns");
+        if columns.is_empty() {
+            continue;
+        }
+        let select = columns
+            .iter()
+            .map(|column| {
+                let name: String = column.get(1);
+                format!("COALESCE(CAST(\"{name}\" AS TEXT), '')")
+            })
+            .collect::<Vec<_>>()
+            .join(" || ' ' || ");
+        for row in sqlx::query(&format!("SELECT {select} FROM \"{table}\""))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default()
+        {
+            text.push_str(&row.try_get::<String, _>(0).unwrap_or_default());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The version of `sessions.resume` an executor that redeems a `ResumeAgent`'s
+/// credential reference advertises (FM23 step 5): `1.1.0`.
+const RESUME_WITH_CREDENTIALS: &str = "1.1.0";
+
+/// The version an executor built before FM23 step 5 advertises.
+const RESUME_BEFORE_CREDENTIALS: &str = "1.0.0";
+
+/// FM23 step 5, Q2: the continuation of a Manager session, resumed on an
+/// executor whose `sessions.resume` takes credentials, is delivered a fresh
+/// `AH_JWT` (verifying, naming the resumed Manager session, the single-user
+/// owner as `sub`, expiring at the continuation's lifetime: its placement's
+/// deadline) and `AH_API_BASE_URL` (the origin executors reach the hub by),
+/// through the same channel as a dispatch: the durable command carries only a
+/// single-use credential reference, the token sealed in its grant. Neither the
+/// placement's stored request, nor any row of the database, nor any log line
+/// holds the token or its payload.
+///
+/// Falsifying mutation: drop the resume token and the delivered environment is
+/// empty.
+#[test]
+fn a_resumed_manager_session_gets_a_fresh_credential() {
+    run_large("manager-resume-credential", || async {
+        let logs = capture_logs();
+        let mut findings = Findings::default();
+        let hub = ResumeHub::start().await;
+        let source = hub.archived_session("fm23-resume-manager").await;
+        ah_rest_server::test_harness::record_manager_launch(&hub.db, &source, "evaluation")
+            .await
+            .expect("bind the source to the Manager's launch contract");
+        let gateway = hub.enroll_executor("fm23-resume-executor", RESUME_WITH_CREDENTIALS).await;
+        let continuation = hub.resume_on(&source, "fm23-resume-executor").await;
+        let (command_id, request) = hub.claim_resume(&gateway, "fm23-resume-executor").await;
+        findings.check(
+            request
+                .get("credential_env")
+                .is_none_or(|env| env.as_array().is_some_and(Vec::is_empty)),
+            || format!("the durable command carries credential values: {request}"),
+        );
+        let env = hub.redeem("fm23-resume-executor", &command_id, &request).await;
+        let (Some(token), Some(origin)) = (
+            value_of(&env, MANAGER_JWT_ENV),
+            value_of(&env, API_BASE_URL_ENV),
+        ) else {
+            findings.check(false, || {
+                format!(
+                    "the resumed Manager session was delivered no {MANAGER_JWT_ENV} and \
+                     {API_BASE_URL_ENV}: {:?} (request: {request})",
+                    env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>()
+                )
+            });
+            findings.finish();
+            return;
+        };
+        findings.check(origin == executor_facing_origin(), || {
+            format!(
+                "{API_BASE_URL_ENV} is {origin}, executors reach the hub at the canonical origin"
+            )
+        });
+        let claims = claims_of(token);
+        findings.check(claims["ah_manager_session"] == source.as_str(), || {
+            format!(
+                "the resumed token names {}, not the resumed Manager session {source}",
+                claims["ah_manager_session"]
+            )
+        });
+        findings.check(claims["sub"] == "owner", || {
+            format!("sub is {}, the single-user owner is `owner`", claims["sub"])
+        });
+        findings.check(claims["org_id"] == default_org(), || {
+            format!("org_id is {}", claims["org_id"])
+        });
+        let deadline = hub.session_deadline_unix(&continuation).await;
+        findings.check(claims["exp"].as_i64() == Some(deadline), || {
+            format!(
+                "the resumed token expires at {}, the continuation's lifetime ends at {deadline}",
+                claims["exp"]
+            )
+        });
+
+        let payload = token.split('.').nth(1).unwrap_or_default().to_string();
+        let stored_request: String = sqlx::query_scalar(
+            "SELECT request_payload FROM hosted_executor_assignments WHERE session_id = ?",
+        )
+        .bind(&continuation)
+        .fetch_one(hub.db.pool())
+        .await
+        .expect("the continuation's placement");
+        findings.check(
+            !stored_request.contains("credential") && !stored_request.contains(token),
+            || format!("the placement's stored request holds a credential: {stored_request}"),
+        );
+        let stored = sqlite_text(&hub.db).await;
+        findings.check(stored.contains(&continuation), || {
+            "the database scan read nothing of the continuation; it proves nothing".to_string()
+        });
+        findings.check(
+            !stored.contains(token) && !stored.contains(&payload),
+            || "a stored row holds the resumed Manager token or its payload".to_string(),
+        );
+        let logged = logs.text();
+        findings.check(logged.contains(&continuation), || {
+            "the log capture saw nothing of the continuation; it proves nothing".to_string()
+        });
+        findings.check(
+            !logged.contains(token) && !logged.contains(&payload),
+            || "a log line holds the resumed Manager token or its payload".to_string(),
+        );
+        findings.finish();
+    });
+}
+
+/// The negative control of Q2: the continuation of an ordinary session (no
+/// Manager launch contract), on the same kind of executor, carries no
+/// credential reference and no grant; the Manager's beside it does (so the
+/// absence is the role's, not a failed mint).
+///
+/// Falsifying mutation: mint for every resumed session and this goes red.
+#[test]
+fn a_resumed_ordinary_session_gets_no_manager_credential() {
+    run_large("manager-resume-credential-ordinary", || async {
+        let mut findings = Findings::default();
+        let hub = ResumeHub::start().await;
+        let ordinary = hub.archived_session("fm23-resume-ordinary").await;
+        let manager = hub.archived_session("fm23-resume-manager-control").await;
+        ah_rest_server::test_harness::record_manager_launch(&hub.db, &manager, "evaluation")
+            .await
+            .expect("bind the control to the Manager's launch contract");
+        let gateway = hub.enroll_executor("fm23-resume-executor", RESUME_WITH_CREDENTIALS).await;
+        hub.resume_on(&ordinary, "fm23-resume-executor").await;
+        let (command_id, request) = hub.claim_resume(&gateway, "fm23-resume-executor").await;
+        findings.check(
+            request.get("credential_reference").is_none() && !hub.has_grant(&command_id).await,
+            || format!("an ordinary resumed session was sent a credential: {request}"),
+        );
+        hub.resume_on(&manager, "fm23-resume-executor").await;
+        let (command_id, request) = hub.claim_resume(&gateway, "fm23-resume-executor").await;
+        let env = hub.redeem("fm23-resume-executor", &command_id, &request).await;
+        findings.check(value_of(&env, MANAGER_JWT_ENV).is_some(), || {
+            format!("the resumed Manager session beside it got no credential: {request}")
+        });
+        findings.finish();
+    });
+}
+
+/// Q2's compatibility with executors built before it: an executor whose
+/// `sessions.resume` is 1.0.0 cannot redeem a `ResumeAgent`'s credential
+/// reference (it predates the field), so the resumed Manager session placed on
+/// it is still resumed (the continuation is placed and its command sent, as
+/// before) but is sent no credential at all: the request has no credential
+/// field, so it is exactly what such an executor decodes, and no grant is
+/// sealed for a reference nobody would redeem.
+///
+/// Falsifying mutation: send the credential whatever the executor advertises
+/// (an unversioned field) and this goes red.
+#[test]
+fn an_executor_before_resume_credentials_is_sent_none() {
+    run_large("manager-resume-credential-old-executor", || async {
+        let mut findings = Findings::default();
+        let hub = ResumeHub::start().await;
+        let source = hub.archived_session("fm23-resume-manager-old").await;
+        ah_rest_server::test_harness::record_manager_launch(&hub.db, &source, "evaluation")
+            .await
+            .expect("bind the source to the Manager's launch contract");
+        let gateway = hub.enroll_executor("fm23-old-executor", RESUME_BEFORE_CREDENTIALS).await;
+        hub.resume_on(&source, "fm23-old-executor").await;
+        let (command_id, request) = hub.claim_resume(&gateway, "fm23-old-executor").await;
+        let keys: Vec<&String> =
+            request.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+        findings.check(!keys.iter().any(|key| key.contains("credential")), || {
+            format!("an executor before resume credentials was sent {keys:?}: {request}")
+        });
+        findings.check(!hub.has_grant(&command_id).await, || {
+            "a credential grant was sealed for an executor that cannot redeem it".to_string()
+        });
         findings.finish();
     });
 }

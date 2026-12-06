@@ -62,6 +62,14 @@
   the oracle against a kernel filesystem (tmpfs or ext4) first, so a
   disagreement on AgentHarborFS is the filesystem's and not the model's.
 
+
+  2026-12-06 (spec review r30d002): the spec now also constrains the
+  generator this record asks for. § "Operation Mix" issues a waiting =Lock=
+  only from a worker that holds no lock and releases every lock later in
+  its taker's sequence, so a waiting =Lock= that has gone the deadlock
+  timeout with no conflicting lock held is a daemon deadlock and not a
+  workload that waits on itself.
+
 * Related
 
   - =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=

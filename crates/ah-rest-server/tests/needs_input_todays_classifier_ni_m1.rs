@@ -146,6 +146,7 @@ fn test_ni_m1_todays_classifier_misreports_self_resuming_sessions() {
             "fresh_session_is_idle",
             "late_transcript_line_after_stop",
             "local_command_and_interrupt",
+            "stop_hook_block_cap_ends_the_turn",
             "stop_hook_feedback_continues_the_turn",
             "turn_end_with_nothing_running",
         ]
