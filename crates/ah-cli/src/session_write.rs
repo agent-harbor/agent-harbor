@@ -200,6 +200,15 @@ pub enum SessionOp {
         #[serde(default)]
         working_copy: Option<String>,
     },
+    /// `RunSessions::record_sandbox_spec`: the spec the session runs under
+    /// and its digest (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+    /// boundaries).
+    RecordSandboxSpec {
+        /// The spec's canonical JSON form.
+        spec: String,
+        /// `sha256:<hex>` of it.
+        digest: String,
+    },
     /// `RunSessions::record_seed`: the parent and import record of a session
     /// `ah session new --seed-from` seeded, and the account affinity it
     /// inherits.

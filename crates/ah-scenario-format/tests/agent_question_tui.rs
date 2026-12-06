@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    Keystroke, QuestionDriver, RecognizedKind, drive, keystrokes_to_bytes, recognize,
-    review_step_visible,
+    Keystroke, QuestionDriver, RecognizedKind, RecognizedQuestion, drive, keystrokes_to_bytes,
+    recognize, review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
@@ -235,6 +235,33 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
     );
 }
 
+/// A single-choice question answered by the option labelled `label`.
+fn answered_by(recognized: &RecognizedQuestion, label: &str) -> QuestionSpec {
+    QuestionSpec {
+        id: None,
+        prompt: recognized.prompt.clone(),
+        header: None,
+        kind: QuestionKind::SingleChoice,
+        placeholder: None,
+        options: None,
+        expected_answer: ExpectedAnswer {
+            option_labels: Some(vec![label.to_string()]),
+            ..ExpectedAnswer::default()
+        },
+    }
+}
+
+/// The labels of a recognized `Choice`, in the agent's order; fails the test
+/// on any other kind.
+fn choice_labels(recognized: &RecognizedQuestion) -> Vec<String> {
+    match &recognized.kind {
+        RecognizedKind::Choice { options, .. } => {
+            options.iter().map(|option| option.label.clone()).collect()
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
+}
+
 /// RA-Goose: goose-cli's genuine tool-approval consent surface is a cliclack
 /// `select` prompt goose renders under a gating `GOOSE_MODE` (`approve`) before
 /// running a tool it does not auto-approve. Captured first-hand from the goose
@@ -263,10 +290,13 @@ fn goose_tool_confirmation_dialog() {
     let recognized = recognize(QuestionAgent::Goose, parser.screen())
         .expect("Goose must recognize its tool-confirmation approval dialog");
     assert_eq!(recognized.agent, QuestionAgent::Goose);
+    // AQA-AREQ4: the gate reaches the browser with every option the dialog
+    // offers, in its order and wording, so "Always Allow" and "Cancel" are
+    // choosable, not only a yes/no.
     assert_eq!(
-        recognized.kind,
-        RecognizedKind::Confirmation,
-        "a tool-approval gate is a Confirmation, not a structured choice"
+        choice_labels(&recognized),
+        ["Allow", "Deny", "Cancel", "Always Allow"],
+        "a tool-approval gate lists the dialog's own options"
     );
     assert!(
         recognized.prompt.to_ascii_lowercase().contains("allow"),
@@ -281,11 +311,11 @@ fn goose_tool_confirmation_dialog() {
         id: None,
         prompt: recognized.prompt.clone(),
         header: None,
-        kind: QuestionKind::Confirmation,
+        kind: QuestionKind::SingleChoice,
         placeholder: None,
         options: None,
         expected_answer: ExpectedAnswer {
-            confirm: Some(true),
+            option_labels: Some(vec!["Allow".to_string()]),
             ..ExpectedAnswer::default()
         },
     };
@@ -294,6 +324,44 @@ fn goose_tool_confirmation_dialog() {
         keystrokes,
         vec![Keystroke::Enter],
         "goose 'Allow' is a bare Enter on the default-focused option"
+    );
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Deny")),
+        vec![Keystroke::Down, Keystroke::Enter]
+    );
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Always Allow")),
+        vec![
+            Keystroke::Down,
+            Keystroke::Down,
+            Keystroke::Down,
+            Keystroke::Enter
+        ]
+    );
+
+    // goose-cli after 1.28.0 draws "Always Allow" second
+    // (`crates/goose-cli/src/session/mod.rs`, `prompt_tool_confirmation`), so a
+    // refusal is driven by where "Deny" is on screen, never by a fixed move. The
+    // focused item carries cliclack's hint in parentheses after its label.
+    let reordered = "\
+◆  Goose would like to call the above tool, do you allow?
+│  ● Allow (Allow the tool call once)
+│  ○ Always Allow
+│  ○ Deny
+│  ○ Cancel
+└
+";
+    let parser = render_sized(reordered, 100, 24);
+    let recognized = recognize(QuestionAgent::Goose, parser.screen())
+        .expect("Goose must recognize the reordered tool-confirmation dialog");
+    assert_eq!(
+        choice_labels(&recognized),
+        ["Allow", "Always Allow", "Deny", "Cancel"]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Deny")),
+        vec![Keystroke::Down, Keystroke::Down, Keystroke::Enter]
     );
 }
 
@@ -403,8 +471,13 @@ fn cursor_run_command_approval() {
         } => {
             assert!(!multi_select, "the approval gate is single-select");
             assert_eq!(options.len(), 4, "four cursor approval options");
+            // AQA-AREQ4: each label as the dialog shows it (the key hint
+            // in parentheses is the option's key, not its label).
             assert_eq!(options[0].label, "Run (once)");
-            assert_eq!(options[1].label, "Add to allowlist");
+            assert_eq!(
+                options[1].label,
+                "Add Shell(printf 'edit+command marker') to allowlist?"
+            );
             assert_eq!(options[2].label, "Auto-run everything");
             assert_eq!(options[3].label, "Skip");
             // Default focus is the affirmative "Run (once)" (the `→` row).
@@ -433,6 +506,21 @@ fn cursor_run_command_approval() {
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
     assert_eq!(keystrokes, vec![Keystroke::Type("y".into())]);
+    // Every option answers by the key the dialog shows after it.
+    for (label, key) in [
+        (
+            "Add Shell(printf 'edit+command marker') to allowlist?",
+            "\t",
+        ),
+        ("Auto-run everything", "\x1b[Z"),
+        ("Skip", "n"),
+    ] {
+        assert_eq!(
+            drive(&recognized, &answered_by(&recognized, label)),
+            vec![Keystroke::Type(key.into())],
+            "{label}"
+        );
+    }
 
     // WRAPPED-LABEL variant (verbatim shape from the recorded `.ahr` at 120x40,
     // Data event #54): the long "Add Shell(<full command>) to allowlist?" label
@@ -463,6 +551,11 @@ fn cursor_run_command_approval() {
                 options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>()
             );
             assert_eq!(options[0].label, "Run (once)");
+            assert_eq!(
+                options[1].label,
+                "Add Shell(printf 'edit+command marker %s answer=allow-once' > 'm12.txt'; \
+                 printf 'READBACK '; cat 'm12.txt') to allowlist?"
+            );
             assert_eq!(options[3].label, "Skip");
             assert_eq!(wrec.focused_index(), Some(0));
         }
@@ -500,10 +593,11 @@ fn opencode_permission_dialog_approval() {
     let recognized = recognize(QuestionAgent::OpenCode, parser.screen())
         .expect("OpenCode must recognize its Permission-required approval dialog");
     assert_eq!(recognized.agent, QuestionAgent::OpenCode);
+    // AQA-AREQ4: every option of the button row, "Allow always" included.
     assert_eq!(
-        recognized.kind,
-        RecognizedKind::Confirmation,
-        "a tool-approval gate is a Confirmation, not a structured choice"
+        choice_labels(&recognized),
+        ["Allow once", "Allow always", "Reject"],
+        "a tool-approval gate lists the dialog's own options"
     );
     assert!(
         recognized.prompt.to_ascii_lowercase().contains("shell")
@@ -513,11 +607,73 @@ fn opencode_permission_dialog_approval() {
         recognized.prompt
     );
 
-    // The DRIVER answers "allow" via the Confirmation path (`y` + Enter). OpenCode
-    // ignores the stray `y` (focus stays on the default "Allow once" button) and
-    // Enter confirms — verified first-hand against the live dialog. Recognition is
-    // what gates whether AH can answer; the keystroke driving is exercised by the
-    // recorder pipe and the RA-OpenCode round-trip.
+    // The buttons sit in one row ("⇆ select"): the default "Allow once" is an
+    // Enter, and the later buttons are reached with Right.
+    assert!(recognized.gate);
+    assert_eq!(recognized.focused_index(), Some(0));
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Allow once")),
+        vec![Keystroke::Enter]
+    );
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Allow always")),
+        vec![Keystroke::Right, Keystroke::Enter]
+    );
+    assert_eq!(
+        drive(&recognized, &answered_by(&recognized, "Reject")),
+        vec![Keystroke::Right, Keystroke::Right, Keystroke::Enter]
+    );
+    assert_eq!(
+        keystrokes_to_bytes(&[Keystroke::Right, Keystroke::Left]),
+        b"\x1b[C\x1b[D"
+    );
+    // An option the dialog does not offer is not driven: Enter alone would take
+    // the focused "Allow once".
+    assert_eq!(drive(&recognized, &answered_by(&recognized, "no")), vec![]);
+
+    // Under 80 columns OpenCode stacks the dialog's footer, so the buttons may not
+    // share a row; the dialog is still recognized, as the yes/no it stands for.
+    let stacked = "\
+△ Permission required
+
+# Shell command
+
+echo hi >> notes.md
+
+Allow once
+Allow always
+Reject
+⇆ select  enter confirm
+";
+    let parser = render_sized(stacked, 70, 24);
+    let recognized = recognize(QuestionAgent::OpenCode, parser.screen())
+        .expect("OpenCode must recognize its stacked Permission-required dialog");
+    assert!(recognized.gate);
+    assert_eq!(recognized.kind, RecognizedKind::Confirmation);
+    assert_eq!(recognized.prompt, "Shell command");
+    // The dialog ignores typed letters, so a yes is Enter on the default "Allow
+    // once", and a no is one Left, which wraps from the first button to the last,
+    // "Reject" (opencode 1.14.31: `H[(U-1+H.length)%H.length]`).
+    let confirming = |confirm: bool| QuestionSpec {
+        id: None,
+        prompt: recognized.prompt.clone(),
+        header: None,
+        kind: QuestionKind::Confirmation,
+        placeholder: None,
+        options: None,
+        expected_answer: ExpectedAnswer {
+            confirm: Some(confirm),
+            ..ExpectedAnswer::default()
+        },
+    };
+    assert_eq!(
+        drive(&recognized, &confirming(true)),
+        vec![Keystroke::Enter]
+    );
+    assert_eq!(
+        drive(&recognized, &confirming(false)),
+        vec![Keystroke::Left, Keystroke::Enter]
+    );
 }
 
 /// RA-Copilot: GitHub Copilot CLI's genuine tool-approval consent surface is a
@@ -1382,10 +1538,20 @@ fn test_native_tui_recognizer_per_supported_agent() {
                 );
                 let confirm = render_sized(agent_confirm_frame, 110, 24);
                 let on_confirm = recognize(*agent, confirm.screen());
+                assert!(
+                    on_confirm.as_ref().is_some_and(|r| r.gate),
+                    "{} must recognize its approval prompt as a gate: {on_confirm:?}",
+                    agent.label()
+                );
+                // OpenCode's dialog lists its own buttons; the others' prompt is a
+                // y/n line.
+                let expected_choice = *agent == QuestionAgent::OpenCode;
                 assert_eq!(
-                    on_confirm.as_ref().map(|r| &r.kind),
-                    Some(&RecognizedKind::Confirmation),
-                    "{} must recognize its y/n approval prompt",
+                    on_confirm
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.kind, RecognizedKind::Choice { .. })),
+                    expected_choice,
+                    "{}: {on_confirm:?}",
                     agent.label()
                 );
             }

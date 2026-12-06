@@ -53,7 +53,9 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::cache_warmth::{ManualWarmthClock, WarmthClock as _};
 use ah_rest_server::config::ServerConfig;
-use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
+use ah_rest_server::evaluation_scheduler::{
+    EvaluationHolds, ManagerEvaluationSetup, ManagerScheduleSettings,
+};
 use ah_rest_server::inbox_claims::InboxClaims;
 use ah_rest_server::manager_fresh_spawn::ManagerSpawnConfig;
 use ah_rest_server::manager_session::{self, ManagerMechanisms, ManagerSessionHost};
@@ -171,13 +173,42 @@ impl Fixture {
         now: Option<DateTime<Utc>>,
         claims: InboxClaims,
     ) -> Self {
+        let config = ServerConfig {
+            inbox_claims: claims,
+            ..ServerConfig::default()
+        };
+        Self::start_from(manager, llm, database, now, config).await
+    }
+
+    /// A server whose host configures the scheduler's `schedule`
+    /// (`manager.acting-lifetime`, `manager.acting-bias`), over a Manager
+    /// installed with the setup's defaults, as the fresh spawn installs it.
+    async fn start_scheduled(schedule: ManagerScheduleSettings) -> Self {
+        let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+        let llm =
+            Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+        let config = ServerConfig {
+            manager_schedule: Some(Box::new(schedule)),
+            ..ServerConfig::default()
+        };
+        Self::start_from(llm.clone(), llm, None, None, config).await
+    }
+
+    /// [`Self::start_over`] with the rest of the server's configuration
+    /// from `config`.
+    async fn start_from(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+        config: ServerConfig,
+    ) -> Self {
         let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
             api_key: None,
-            inbox_claims: claims,
-            ..ServerConfig::default()
+            ..config
         };
         config.manager_evaluation.install(setup);
         let controller = Arc::new(TestTaskController::new());
@@ -335,7 +366,9 @@ impl Fixture {
             .into_iter()
             .filter_map(|frame| match frame {
                 InjectedFrame::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                InjectedFrame::Resize(..) | InjectedFrame::ManagerQuestionAnswer(_) => None,
+                InjectedFrame::Resize(..)
+                | InjectedFrame::ManagerQuestionAnswer(_)
+                | InjectedFrame::GateDecision(_) => None,
             })
             .collect()
     }
@@ -531,6 +564,44 @@ async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_point() {
     fixture.at(ChronoDuration::hours(4));
     let later = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert_eq!(later.len(), 1, "one delivery, not two: {later:?}");
+}
+
+/// The host's `manager.acting-lifetime` reaches the running scheduler
+/// (`specs/Configuration.md` → `[manager]` Section): with a 10-minute
+/// lifetime configured over a Manager installed with the 1-hour default, an
+/// ended turn is continued at 9 minutes (the lifetime minus its one-minute
+/// fire margin), not a moment before and not at the default's 54.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_configured_acting_lifetime_moves_the_acting_point() {
+    let mut log = TestLog::new("configured-acting-lifetime");
+    let fixture = Fixture::start_scheduled(ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(10 * 60)),
+        acting_bias: None,
+    })
+    .await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(9) - ChronoDuration::seconds(1));
+    let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        early.is_empty(),
+        "nothing before the configured acting point: {early:?}"
+    );
+
+    fixture.at(ChronoDuration::minutes(9));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "one continuation at the configured acting point: {delivered:?}"
+    );
+    assert!(
+        delivered[0].contains(CONTINUE),
+        "the Manager's message: {delivered:?}"
+    );
 }
 
 /// The rejection twin: the operator answers first, which cancels the timer.

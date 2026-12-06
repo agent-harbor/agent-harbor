@@ -1,0 +1,35 @@
+#+TITLE: The plan-worth mix fit has no source but Prometheus
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents c18d298001a5, reading, while writing the no-Prometheus rule
+  :area: crates/ah-credentials (meter_weights example), scripts/ews-proxy-series-fixture.py, the hub's usage records (crates/ah-rest-server, llm-proxy usage)
+  :spec: specs/Credentials-Management.md § Architecture, "No Prometheus requirement" (operator, 2026-12-04); § Mix rescale, "until the first fit" and "where the fit runs"
+  :owner: selection-and-accounts
+  :END:
+
+* Observed
+
+  The plan-worth weights (mix rescale) are fitted offline from several days
+  of the per-request mix with its =plan=. The only place that history exists
+  today is the fleet's Prometheus (the proxy's counter with its =plan= label,
+  15-day retention): =scripts/ews-proxy-series-fixture.py export= reads it
+  there. The hub keeps the proxy's usage records only when
+  =llm-proxy.persist-usage= is on (LRC-AREQ7, off by default), and nothing
+  derives the fixture from them.
+
+* Expected
+
+  The operator's rule of 2026-12-04: Agent Harbor must not require
+  Prometheus; it works from what the hub and the proxy record and may use an
+  external store only to optimize. So the fit needs a source in the hub or
+  the proxy (for example the persisted usage records, or a small per-plan mix
+  counter the hub keeps), with Prometheus an optional faster input.
+
+* Fix
+
+  Not decided. A design that names the source and its retention, then the
+  fixture builder reading it. Until then the priors stay unrescaled, as the
+  spec says.

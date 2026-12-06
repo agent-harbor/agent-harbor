@@ -1677,13 +1677,24 @@ So the daemon acknowledges what it wrote:
 3. The producer keeps every frame it wrote until an acknowledgement
    covers it, and after a reconnect sends the kept frames again, first,
    with a registration that claims the last acknowledged number. It
-   keeps at most 64 MiB of encoded frames; past that it gives the oldest
-   up, says so, and claims past them.
-4. A producer that hears no acknowledgement within 2 s of registering
-   is talking to an older daemon: for that connection, a frame flushed
-   into the socket counts as delivered, the behaviour before
-   acknowledgements. A producer that predates acknowledgements never
-   sends the request and receives nothing.
+   keeps at most 64 MiB of encoded frames, written or still queued;
+   past that it gives the oldest up, counts them (written and not
+   acknowledged, or never written), says so, and claims past them. A
+   slow daemon delays delivery; only the bound loses events, and every
+   loss is counted.
+4. No frame counts as delivered without an acknowledgement, however
+   long the daemon takes to answer. A daemon too busy to answer within
+   seconds cannot be told from one that predates acknowledgements, and
+   counting a flushed frame as delivered after 2 s of silence lost every
+   event such a daemon read and never wrote (hub-perf, 2026-12-06: a
+   recorder claimed 58.3M events whose recording held 19.1M). Against a
+   daemon that never answers, the kept frames are given up only by the
+   bound. Closing, the producer waits for acknowledgements within its
+   close budget only on a connection that has answered or is within 2 s
+   of registering; a connection silent for longer is closed with its
+   frames written and unconfirmed, and the count of them is logged. A
+   producer that predates acknowledgements never sends the request and
+   receives nothing.
 
 **At least once.** With acknowledgements, an event reaches
 `events.ahr` at least once. An event written and not yet acknowledged
@@ -1725,6 +1736,36 @@ reconnect, so it decides in this order:
    that registration on. A session whose origin never comes back stays
    `running` here, as it does when its origin goes away while this
    server runs.
+
+   Step 1 judges only what a previous run left (G7, 2026-12-04):
+   - A row that started after this start's reconciliation began is left
+     `running`. It is a session launched while the daemon was starting,
+     not one a previous daemon left.
+   - A row whose agent process lives (`pid_agent` names a live process
+     that started no earlier than 120 s before the row) is left
+     `running`, as one whose runner lives is.
+   - No end it writes precedes the row's start. The store writes the
+     row's start in place of any earlier end, whoever publishes it.
+   - Before judging, it undoes what an earlier start got wrong. An
+     `interrupted` row whose end precedes its start becomes `running` with
+     no end, and is judged again. An `interrupted` row whose runner or
+     agent lives becomes `running` with no end.
+   - The sessions it interrupts are marked in their recordings as the
+     start's own interruption, before the daemon accepts a recorder: the
+     `daemon_restart_stopped` orchestration event, then `interrupted`. A
+     session with no recording yet gets one holding these two events.
+     A session whose recording records its agent's exit or a terminal
+     status is left unmarked. So a recorder that registers later for any
+     session step 1 interrupted adopts it by step 3.
+
+   _Amended 2026-12-04 (G7, issue
+   `2026-12-04-the-start-up-reconciliation-interrupts-a-session-started-after-it-began`):
+   on high-mem-server the reconciliation began at 09:19:19Z and
+   interrupted a session started at 09:19:57Z, writing an end before its
+   start. The session had no runner reference, recording or agent pid
+   yet, so nothing spared it. Step 1 wrote no mark, so its returning
+   recorder could not revive it, and it read `interrupted` while its
+   agent ran on._
 
    _Amended 2026-11-27 (operator decision of 2026-11-26, relayed by
    agent-upgrades: "KEEP live direct sessions running across a hub

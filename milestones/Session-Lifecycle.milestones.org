@@ -485,3 +485,27 @@
       description: SessionResumed serializes the deliverer (incl. deliverer=manager that the Prevented-Halts metric reads) and round-trips
       status: passing
       file: crates/ah-rest-api-contract/tests/session_lifecycle_events_m3.rs
+
+** M4: Terminal delivery waits for the prompt composer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   =specs/Session-Lifecycle.md= § Unified Delivery, transport 2: the PTY
+   fallback writes a message only when the agent is at its prompt composer, by
+   the rule of =specs/Agent-Notification-Channel.md= § TUI injection, and
+   otherwise keeps it in the durable inbox. M1 shipped the fallback as an
+   immediate write, so a message that arrives while a permission menu, a
+   password prompt or a program the agent started owns the terminal is typed
+   into it.
+
+*** Deliverables
+    - [ ] The terminal route of =Session::deliver= consults the recorder's prompt-boundary state (the one TUI injection uses) and writes only at a boundary; a message that arrives earlier waits in the durable inbox and is written, in order, at the next boundary.
+    - [ ] A one-turn non-interactive launcher that exits without reaching a boundary leaves its waiting messages to the =Dormant= resume path.
+
+*** Verification
+    - test_name: terminal_delivery_waits_for_the_prompt_composer
+      description: A live PTY-only session whose agent is showing a permission menu receives a follow-up through =Session::deliver=; nothing is written to the terminal and the menu stays unanswered; once the agent returns to its prompt, the message is written once with its carriage return. Control: the same delivery to an agent already at its prompt is written at once.
+      status: pending
+

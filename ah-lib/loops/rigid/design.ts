@@ -12,7 +12,8 @@
  *      each writing pure HTML/CSS/SVG into its own concept directory.
  *   2. Screenshot-driven visual iteration — a reviewer session screenshots the
  *      rendered page, scores it and writes findings; an implementation session
- *      acts on them; repeat until the score hits the bar or the round cap.
+ *      acts on them; repeat until a rendered review's score hits the bar or the
+ *      round cap. A static review (the reviewer could not render) never ends it.
  *   3. Delivery — one `feedback.ask` of type `options`, one option per concept,
  *      each carrying a `url` attachment into the served `contentDir` so the
  *      developer compares live previews in the WebUI.
@@ -53,7 +54,9 @@ const DEFAULT_MAX_ROUNDS = 3;
 const DEFAULT_CONCEPT_COUNT = 3;
 
 /** What a reviewer session writes so the loop can read its verdict. */
-interface ConceptReview {
+export interface ConceptReview {
+  /** `rendered` when the score is of screenshots; `static` for structural checks only. */
+  mode: 'rendered' | 'static';
   score: number;
   findings: string[];
 }
@@ -65,7 +68,7 @@ interface Concept {
 }
 
 /** Read a concept's `review.json`, tolerating a reviewer that wrote nothing. */
-function readReview(conceptDir: string): ConceptReview | undefined {
+export function readReview(conceptDir: string): ConceptReview | undefined {
   const reviewPath = path.join(conceptDir, 'review.json');
   if (!fs.existsSync(reviewPath)) return undefined;
   try {
@@ -73,12 +76,22 @@ function readReview(conceptDir: string): ConceptReview | undefined {
     const score = Number(parsed.score);
     if (!Number.isFinite(score)) return undefined;
     return {
+      // Only a review that says it rendered counts as rendered.
+      mode: parsed.mode === 'rendered' ? 'rendered' : 'static',
       score,
       findings: Array.isArray(parsed.findings) ? parsed.findings.map(String) : [],
     };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether a review ends a concept's refinement early: only a rendered review
+ * that meets the threshold does. A static review informs the next round.
+ */
+export function reviewEndsRefinement(review: ConceptReview, threshold: number): boolean {
+  return review.mode === 'rendered' && review.score >= threshold;
 }
 
 async function executeLoop(): Promise<void> {
@@ -195,7 +208,10 @@ async function executeLoop(): Promise<void> {
       scores.set(concept.slug, review.score);
       console.log(`  ${concept.slug}: ${review.score}/${threshold}`);
 
-      if (review.score >= threshold) break;
+      if (reviewEndsRefinement(review, threshold)) break;
+      if (review.mode === 'static') {
+        console.log(`  ${concept.slug}: static review — it does not end refinement`);
+      }
 
       await runSession(`refine ${concept.style}`, {
         agent,
@@ -269,4 +285,7 @@ async function executeLoop(): Promise<void> {
   console.log(`Done. Winning concept: ${chosen.slug}`);
 }
 
-runLoop('rigid design loop', executeLoop);
+// Auto-run only as a script; importing it for a test must not start a campaign.
+if (require.main === module) {
+  runLoop('rigid design loop', executeLoop);
+}

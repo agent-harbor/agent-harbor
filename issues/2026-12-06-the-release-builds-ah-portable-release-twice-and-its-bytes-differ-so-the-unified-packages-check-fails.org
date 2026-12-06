@@ -1,0 +1,61 @@
+#+TITLE: The release builds ah-portable-release twice and its bytes differ, so the unified packages check fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ e58efb5307d (tag v0.6.18), release run 47553558733
+  :area: =.github/workflows/release.yml= jobs =build-electron-linux-x64= and =build-linux=; the Nix output =ah-portable-release=
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  Release run 47553558733 (v0.6.18) failed "Build Linux packages" in "Check
+  the unified packages carry the Electron x64 app":
+
+  #+begin_example
+  error: agent-harbor_0.6.18-1_amd64.deb: its Electron tree's content digest is c6e59a7b5302..., the electron-linux-x64-app manifest says fb093c129c22...
+  #+end_example
+
+  The app's =resources/cli/= entries are links into the package's =bin/=
+  payload (BPP-M2p), so the check compares the CLI binaries =build-linux=
+  packages with the ones =build-electron-linux-x64= built the app from. Both
+  jobs evaluated the same derivations (the unpack step checks that), so the
+  same store path held different bytes:
+
+  | Run | Electron x64 job | Build Linux packages | Check |
+  |-----+------------------+----------------------+-------|
+  | dry run 47491209722 (same commit) | built =ah-portable-release= | found it in the host's store | passed |
+  | tag run 47553558733 | found it in the host's store (from the dry run) | built it itself | failed |
+
+  Of the six CLI payloads, the four that the binary cache serves
+  (=ah-fs-snapshots-daemon=, =ah-mcp-connector=, =llm-api-proxy=, =oq=)
+  match the manifest's =cli_sha256= byte for byte; =ah-portable-release=
+  (and =agent-harbor-background-portable=) are not in the cache, so each job
+  builds its own. Nothing was published: =build-and-upload-repos= needs
+  =build-linux=.
+
+* Expected
+
+  The unified packages carry the app the Electron job built (BPP-M2m,
+  [[file:../specs/Packaging.md][Packaging.md]]), and a release passes or
+  fails on its content, not on which host built which output first. Two
+  builds of one derivation should be byte-identical
+  (=DETERMINISTIC_BUILD=1= is set in the dev shell).
+
+* Options
+
+  1. =build-linux= takes the CLI payloads from the Electron job's artifact
+     (or both jobs from one producer), so the bytes are the same by
+     construction. Smallest change; it extends BPP-M2m's reuse to the CLI.
+  2. The job that builds =ah-portable-release= pushes it to the shared
+     binary cache, and the other substitutes it. It depends on cache
+     publishing from CI.
+  3. Make =ah-portable-release= reproducible: find what differs between two
+     builds (=diffoscope= on the two outputs). The root fix; it also serves
+     the reproducibility the record store promises. Do it in any case.
+
+  A re-run of the failed job alone does not help: =build-linux='s host now
+  holds its own build, which differs from the app's.

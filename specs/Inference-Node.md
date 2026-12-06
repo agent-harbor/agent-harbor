@@ -350,7 +350,9 @@ cpu-weight = 8192
 nice = -20
 ```
 
-**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so the node fronts it with its key check, as it does for the talker and Kokoro (IN-AREQ9); vLLM checks the key itself (`VLLM_API_KEY`).
+**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so it gets none; vLLM gets the key in its environment (`VLLM_API_KEY`).
+
+**Every engine sits behind the node's key check.** An engine's own key check does not cover all of its endpoints: llama-server answers `/health`, `/v1/health`, `/models` and `/v1/models` without its `--api-key`, and vLLM checks `VLLM_API_KEY` only on its `/v1` routes. The talker, Kokoro and SGLang check no key at all. So on a node reachable from the network, every engine binds to loopback on an internal port (its port + 10000), and the node's key-checking front listens on the engine's public port (IN-AREQ9). The front refuses a request without the key before anything reaches the engine, and passes a keyed one through byte for byte, WebSocket upgrades included. An engine that can check the key itself is also given it, as a second check.
 
 **One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and a deployment may list several. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
 

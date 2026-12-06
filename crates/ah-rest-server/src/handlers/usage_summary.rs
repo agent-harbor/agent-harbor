@@ -342,7 +342,8 @@ pub(crate) fn follow_sources(
         // A session with no row is served only while its binding holds: when it
         // goes, the stream closes, and the client reconnects and is admitted
         // afresh, or refused.
-        sources.push(state.proxy_usage.stream(
+        sources.push(state.proxy_usage.stream_with_stored(
+            crate::proxy_usage::stored_usage_pool(state),
             tenant_ctx.org_id().as_str(),
             session_id,
             pinned,

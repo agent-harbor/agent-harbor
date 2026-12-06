@@ -241,7 +241,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-38** **ExecutorSummary** (top-bar fleet badge): `available/total`
   in mono ≥ 12 px plus per-OS mini badges; status colour paired with the
   number. Its dropdown uses the popup surface, rows ≥ 28 px, empty state "No
-  executors" in `--text-muted` (fixed to ≥ 4.5:1). Today it uses `gray-300/
+  executors" in `--text-muted` (fixed to ≥ 4.5:1). "No executors" means the
+  summary was read and counts none: a summary that cannot be read shows
+  "Executors unavailable" on the badge and in the dropdown, never the empty
+  state. Today it uses `gray-300/
 400/500` and `gray-800` hover — replace with tokens (light theme fails
   otherwise).
 - **DASH-39** **OrgChartPageView**: in the app frame (title "Org & Heartbeat" in

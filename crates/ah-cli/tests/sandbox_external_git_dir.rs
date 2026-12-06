@@ -32,25 +32,16 @@ const SCRIPT: &str = "git rev-parse HEAD; git -c core.hooksPath=/dev/null commit
 #[ignore = "subprocess entrypoint exercised by the three isolation tests"]
 fn sandbox_command_child() {
     use ah_cli::{sandbox::SandboxRunArgs, tui::FsSnapshotsType};
-    use ah_config_types::sandbox::{SandboxConfig, SandboxLimits};
     use clap::{Args, FromArgMatches};
     let matches = SandboxRunArgs::augment_args(clap::Command::new("sandbox"))
         .try_get_matches_from(["sandbox", "--", "sh", "-ec", SCRIPT])
         .unwrap();
     let args = SandboxRunArgs::from_arg_matches(&matches).unwrap();
-    let config = SandboxConfig {
-        limits: Some(SandboxLimits {
-            pids_max: None,
-            memory_max: None,
-            memory_high: None,
-            cpu_max: None,
-            io_max: None,
-        }),
-        ..Default::default()
-    };
+    // No configuration layers: the built-in `local` profile.
+    let config = ah_config_types::sandbox_profiles::EffectiveConfig::default();
     tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(args.run(Some(FsSnapshotsType::Zfs), Some(&config)))
+        .block_on(args.run(Some(FsSnapshotsType::Zfs), &config))
         .unwrap();
 }
 

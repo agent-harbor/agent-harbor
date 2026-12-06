@@ -6,8 +6,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
-  :last_updated: 2026-11-30
-  :executive_summary: Planned: five gaps between the WebUI design briefs (arena, activity feed, portal, feedback) or the cloud-coding notes and the code (WBG-M1 to WBG-M5).
+  :last_updated: 2026-12-05
+  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M15).
   :current_milestone: WBG-M1
   :END:
 
@@ -181,10 +181,15 @@
     - [ ] The invite-accept page compares the signed-in account's email with the invitation's and, when they differ, shows both and offers "Sign in as <invited email>", which signs out and returns to the invitation with its token ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46).
     - [ ] An acceptance the server refuses because of the account shows the same state instead of a generic error.
     - [ ] Its story, =pages-auth-inviteaccept--another-account=.
+    - [ ] The card names the organization, the inviter, the role and the invited email from =GET /api/v1/auth/invite/:token= ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-40), in both invite pages (=InviteAcceptView.tsx= here and the platform's =src/auth/InviteAcceptPage.tsx=). The platform's =InvitationDetailsResponse= (=crates/ah-platform-api/src/invitation_handlers.rs=) returns organization, role and email today; it gains the inviter's display name.
+    - [ ] Both invite pages show AUTH-43's state for a token the server answers with 404 (a revoked invitation's) and AUTH-47's for an invitation whose =status= is =accepted=, each without an accept action ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-43, AUTH-47).
 
 *** Verification
     - test_name: an_invitation_for_another_email_offers_to_switch_account
       description: Invitation details for alice@example.com while signed in as bob@example.com; the VM exposes the mismatch with both emails and a switch action whose target keeps the token. Control: signed in as alice@example.com, Accept invitation is the primary action.
+      status: pending
+    - test_name: an_invitation_names_its_organization_inviter_and_role
+      description: Invitation details for Acme Corp, role Member, inviter Jane Smith, email alice@example.com; the card shows all four before the accept action. Control: an expired invitation shows the expired state, a 404 the invalid-link state and an accepted invitation the already-accepted state, none with an accept action.
       status: pending
 
 *** Key Source Files
@@ -301,3 +306,49 @@
 
 *** Outstanding Tasks
     - [ ] Make the test above pass and change its =it.fails= to =it=.
+
+** WBG-M14: A workspace's index page names its own workspace in the crumb
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
+
+*** Verification
+    - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
+      description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
+    - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+
+** WBG-M15: The status bar holds no page chip but the inbox strip
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The task page puts only the inbox strip (=InboxItemStrip=, while the operator arrived through Next) into the status bar's =start= group; the session handle chip, the upgrade badges and the session =<select>= elements leave the bar ([[file:../specs/Design-System/WebUI/status-bar.md][status-bar.md]] STAT-3, STAT-22, STAT-26). Today =TaskDetailsPageView= portals all four into the left group from 1536 px, so they show in the 1600 and 1920 captures.
+    - [ ] A story of the task page arrived at through Next, over a stand-in inbox that opens pages, so the 1600 and 1920 captures show the strip and the 900 and 1280 captures the compact "1 of 3" beside the bell (status-bar.md § 9).
+
+*** Verification
+    - test_name: the_task_pages_status_bar_shows_only_the_inbox_strip
+      file: webui/app/src/pages/task-details/__tests__/
+      description: The task page at 1600 px, arrived through Next with a session that has a handle and an upgrade state; the status bar's start group holds the inbox strip and no handle chip, upgrade badge or select. Control: the same page not arrived through Next has an empty start group.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - the status bar's =start= children.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.

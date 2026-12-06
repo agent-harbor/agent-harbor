@@ -1170,18 +1170,22 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   highest-accepted `shard_epoch` (per `(cell_id, shard_id)`) across process
   restarts** — an in-memory "highest epoch seen" does not survive an executor
   restart followed by an old buffered command.
-- **Non-idempotent commands need a journal, not just a result cache (Finding
-  from review).** A result cache only helps when the executor lives long
-  enough to persist the result; a crash can occur _after_ an irreversible
-  side effect but _before_ the result is written, and redelivery then cannot
-  tell whether the effect happened. So a non-idempotent `exec` is tracked in
-  a durable **executor-local journal** with states
+- **Non-idempotent commands need a journal, not just a result cache.** A
+  result cache only helps when the executor lives long enough to persist the
+  result; a crash can occur _after_ an irreversible side effect but _before_
+  the result is written, and redelivery then cannot tell whether the effect
+  happened. So a non-idempotent `exec` is tracked in a durable
+  **executor-local journal** with states
   `received → started → succeeded | failed | outcome_unknown`. After a crash
-  observed in `started`, the command is reported **`outcome_unknown`** and is
-  **never auto-re-executed**; resolution requires a command-specific status
-  probe, reconciliation, compensation, or operator action. Idempotent
-  commands retry normally. (`commands.state` carries `outcome_unknown` to
-  surface this upstream.)
+  observed in `started`, the command is **never auto-re-executed**. The
+  hosted workspace verbs are resolved by the executor from the pre-state it
+  recorded in the journal
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations),
+  "An interrupted command"), and an `ExecuteOperation` run lets its lease
+  lapse and is blocked as `effect_ambiguous` until it is reconciled
+  ([Graph-Workflows.md](Graph-Workflows.md#operation-executions-on-an-organizations-executor)).
+  What no such rule decides is reported **`outcome_unknown`**
+  (`commands.state` carries it upstream). Idempotent commands retry normally.
 - **No long-lived secrets in durable payloads.** Command `payload` carries
   **references to short-lived, session-bound secrets** (fetched at execution
   time), not raw long-lived credentials; where a value must be inlined it is
@@ -1258,6 +1262,15 @@ production database requirements are therefore explicit:
   append tables (session events, usage events, audit). We do **not**
   create a schema/partition per tenant by default — only for very large or
   regulated tenants once workload justifies it.
+  Where a tenant is given its own partitions, the partition DDL is built
+  from the validated tenant UUID inside one typed function call
+  (`SELECT provision_tenant_partitions($1::uuid)`): table names with
+  `format('%I', …)` from an allowlist of parent tables, the partition bound
+  with `format('%L', …)` of the UUID. The value never reaches the DDL as a
+  bind parameter, which neither a `DO` block nor a partition bound accepts.
+  The call succeeds only when every listed parent exists, is partitioned
+  by tenant, and has the tenant's partition afterwards; a missing or
+  unpartitioned parent fails the call and names the parent.
 
 The shared primary is the **single largest failure domain**: every replica,
 shard/gateway lease, operations worker, command poller, billing reporter,

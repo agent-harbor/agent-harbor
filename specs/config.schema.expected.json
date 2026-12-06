@@ -2719,6 +2719,33 @@
               },
               "type": "array"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "description": "`[manager_agent.seed] sandbox`.",
+                  "oneOf": [
+                    {
+                      "description": "The local sandbox with the network allowed.",
+                      "enum": [
+                        "local"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "No sandbox.",
+                      "enum": [
+                        "none"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How the baseline and every fork of it are sandboxed: `local` (the default) is the local sandbox with the network allowed, `none` turns the sandbox off (operator ruling 2026-12-04). `ah manager tui --no-sandbox` overrides it."
+            },
             "system-prompt-path": {
               "description": "A file appended to the product's Manager role prompt in the system prompt of the baseline and every fork of it.",
               "type": [

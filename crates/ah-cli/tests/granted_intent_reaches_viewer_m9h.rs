@@ -800,17 +800,23 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         log.context()
     );
 
-    // Case 4 (M9e, delivery to a viewer): two viewers show the session, and an
-    // account switch reaches the one focused most recently, with its account
-    // (`specs/Intents.md` § Delivery). The revoke above covered only the popup
-    // grant, so the switch is still granted.
+    // Case 4 (M9i, the manager's correction of 2026-12-04): a granted account
+    // switch switches at once, with no confirmation (`specs/Intents.md`
+    // § Switch a session's account, "From `extension` with the grant"). The
+    // hub runs it; it is never delivered to a viewer, whose Switch Account
+    // would ask. This session is served by no remote proxy, so the hub cannot
+    // switch it and tells the Extension `unavailable`; with two viewers on the
+    // session neither receives anything. (The switch itself, against a proxy,
+    // is `ah-rest-server`'s `account_switch_hub`
+    // `m9i_a_granted_extension_switch_switches_at_once`.) The revoke above
+    // covered only the popup grant, so the switch is still granted.
     let third = ah_cli::dashboard_lease::register_viewer(&host.daemon_socket(), &session_id)
         .await
         .map_err(anyhow::Error::msg)?;
     let mut third_intents = third.take_intents().context("the third viewer's intent channel")?;
     third.report_focus().await.map_err(anyhow::Error::msg)?;
-    let ok = frame_marker(r#"data-ok="true""#);
-    let oks = seen.matches(&ok).count();
+    let unavailable = frame_marker(&format!(r#"data-error="{INTENT_ERROR_UNAVAILABLE}""#));
+    let refusals = seen.matches(&unavailable).count();
     let (status, body) = hub_request(
         &hub,
         reqwest::Method::POST,
@@ -826,74 +832,26 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         read_until_count(
             &mut frames,
             &mut seen,
-            &ok,
-            oks + 1,
+            &unavailable,
+            refusals + 1,
             Duration::from_secs(60)
         )
         .await,
-        "the switch must be delivered; frames seen: {}; {}",
+        "the hub runs the switch and, with no proxy serving the session, answers \
+         unavailable; frames seen: {}; {}",
         tail(&seen),
         log.context()
     );
-    let switched = tokio::time::timeout(Duration::from_secs(20), third_intents.recv())
-        .await
-        .context("the most recently focused viewer receives the switch in time")?
-        .context("the third viewer's intent channel closed")?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     ensure!(
-        switched
-            == ViewerIntent::SwitchAccount {
-                to: Some(ACCOUNT.to_string())
-            },
-        "the most recently focused viewer receives the switch to {ACCOUNT}, not {switched:?}"
-    );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    ensure!(
-        intents.try_recv().is_err() && other_intents.try_recv().is_err(),
-        "the switch reaches no other viewer; {}",
+        third_intents.try_recv().is_err()
+            && intents.try_recv().is_err()
+            && other_intents.try_recv().is_err(),
+        "a granted switch reaches no viewer, so no confirmation opens; {}",
         log.context()
     );
-
-    // Case 5: the most recently focused viewer exits. It leaves the registry, so
-    // the same switch reaches the viewer that still shows the session.
     drop(third_intents);
     drop(third);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let oks = seen.matches(&ok).count();
-    let (status, body) = hub_request(
-        &hub,
-        reqwest::Method::POST,
-        "/api/v1/plugin/events",
-        Some(&switch_click(&session_id, ACCOUNT)),
-    )
-    .await?;
-    log.record(format!(
-        "switch {session_id} after the viewer exited -> {status} {body}"
-    ));
-    ensure!(status.is_success(), "the switch click: {body}");
-    ensure!(
-        read_until_count(
-            &mut frames,
-            &mut seen,
-            &ok,
-            oks + 1,
-            Duration::from_secs(60)
-        )
-        .await,
-        "the switch must be delivered to the remaining viewer; frames seen: {}; {}",
-        tail(&seen),
-        log.context()
-    );
-    let remaining = tokio::time::timeout(Duration::from_secs(20), intents.recv())
-        .await
-        .context("the remaining viewer receives the switch in time")?
-        .context("the viewer's intent channel closed")?;
-    ensure!(
-        remaining
-            == ViewerIntent::SwitchAccount {
-                to: Some(ACCOUNT.to_string())
-            },
-        "the remaining viewer receives the switch, not {remaining:?}"
-    );
 
     Ok(())
 }

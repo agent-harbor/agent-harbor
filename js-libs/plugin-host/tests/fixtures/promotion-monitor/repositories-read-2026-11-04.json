@@ -1,0 +1,3732 @@
+{
+  "about": "What repositories.read (protocol 1.8) answers for the promotion monitor's two calls on each repository of the 2026-11-04 capture (captured-2026-11-04/), derived from it by tests/helpers.ts repositoriesReadFromCapture. Written by tests/promotion-monitor-phases.test.ts with BLESS_GOLDENS=1.",
+  "capture": "captured-2026-11-04/index.json",
+  "calls": {
+    "query": {
+      "branchPrefix": "agents"
+    },
+    "compare": {
+      "base": "dev",
+      "branchPrefix": "agents"
+    }
+  },
+  "devTipPlaceholder": "dddddddddddddddddddddddddddddddddddddddd",
+  "repos": {
+    "github.com/metacraft-labs/agent-harbor": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/agent-harbor",
+        "fetched": false,
+        "remotes": []
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/agent-harbor",
+        "fetched": false,
+        "remotes": []
+      }
+    },
+    "github.com/metacraft-labs/aztec-avm-runtime": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/aztec-avm-runtime",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "238a3a5b9fe9346868cc7fab84a8aa54513287dd",
+              "agents-to-dev-2026-10-03": "a377df6ddda24afddade5705b0e74caa9c97e034"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/aztec-avm-runtime",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 64,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 59,
+                "committedAt": "2026-10-09T04:30:43Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/blocktracer": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/blocktracer",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "5b7864a631e4f3ca33cddbcce72cd48c07d2a0c5",
+              "agents-to-dev-2026-10-03": "18b7eec8e2b3e172b1415f61a14e842046e78739",
+              "agents-to-dev-2026-10-09": "cf69cb9b24672aace86118d3949fa8663f85b49c",
+              "agents-to-dev-2026-10-20": "2e0897c6d46b96968a1866c5370e649e3ce4bb93",
+              "agents-to-dev-2026-10-20b": "4290e8b2272d5be572b6149f3374a08ea1d81411",
+              "agents-to-dev-2026-10-22": "34a8641d67a00498ff33a0ec091c0f78a62f8cc7",
+              "agents-to-dev-2026-10-22b": "bbcc8709d0946a5d97a61fcb95e8bbee699398a1",
+              "agents-to-dev-2026-10-23": "8c6741e9ab0f41c9d19f283f2cd742f95445b50b",
+              "agents-to-dev-2026-10-23-sol": "6098f6a51d57c877282abf477e80cca18178693b",
+              "agents-to-dev-2026-10-25": "9174e44d1c8c55fa8d6300ee5532ec8af9d2cc9b",
+              "agents-to-dev-2026-10-25b": "684a53f8f65d7cf81da735ccc83b5a8548f29702",
+              "agents-to-dev-2026-10-31": "0992a134f947a878959a5ae3f61a1107b9d26b60",
+              "agents-to-dev-2026-10-31b": "d4a68d5e446f9e54ab529e5c3039cf063de378c4",
+              "agents-to-dev-2026-11-02": "23addfba3969dbfb848533e336b61e5727cfa183",
+              "agents-to-dev-2026-11-03": "b8b3b3c8c8370eb8e993bb94114a7458251baaee",
+              "agents-to-dev-2026-11-03b": "6c56aead12f9ad4332ae1b1c32d45209b396b895",
+              "agents-to-dev-2026-11-03c": "b4cea52b4927a638d4dc2a3f08aeef1c2b03f5ec",
+              "agents-to-dev-2026-11-04": "b73c00218ba5ec4cd30ecf33a174ed283e4e10e7"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/blocktracer",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 26,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-02T15:39:23Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-09",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-09T22:02:21Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-20",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-20T13:55:03Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-20b",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-20T15:02:13Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-22",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-22T14:28:45Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-22b",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-22T19:07:50Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-23",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-23T04:25:10Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-23-sol",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-23T16:23:41Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-25",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-24T23:59:22Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-25b",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-25T09:26:13Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-31",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-31T01:14:46Z"
+              },
+              {
+                "head": "agents-to-dev-2026-10-31b",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-01T22:03:48Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-02",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-02T18:23:38Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-03",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-02T23:53:49Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-03b",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-03T04:14:59Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-03c",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-03T06:58:01Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 20,
+                "committedAt": "2026-11-04T04:20:31Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "0b83650995cfaab5d931e5128d2805ebe4476da6",
+              "agents-to-dev-2026-11-01": "ab17cb5b1935ffacc94c9dd44b59d040347297d8"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 186,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-01",
+                "known": true,
+                "ahead": 124,
+                "committedAt": "2026-11-03T22:34:27Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-agent-evals": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-agent-evals",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "3c6390e824a0c54b7a118be5e93192c96cdd3421",
+              "agents-to-dev-2026-10-24": "88902d68a18f8b19caf7e538c356145b252011c7"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-agent-evals",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-24",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-24T07:40:12Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-beam-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-beam-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "3f1045f0d0e60c0c57ed992e41c38f1d081af5f1",
+              "agents-to-dev-2026-10-03": "1ca034963f53f3a92d770c213381276545943f45"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-beam-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 34,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 15,
+                "committedAt": "2026-10-04T08:16:21Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-browser-extension": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-browser-extension",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "52835ccfc093b4b5aa252ed712df60a58af0f842",
+              "agents-to-dev-2026-11-04": "52835ccfc093b4b5aa252ed712df60a58af0f842"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-browser-extension",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-11-04T09:59:56Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-cairo-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-cairo-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:21Z",
+            "branches": {
+              "agents": "8f0d043534a3e6e6ff9862414c44cd7a68d67682",
+              "agents-to-dev-2026-11-04": "0b0b5c2a865cb8355ebe5f9c38c3edcb10554cae"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-cairo-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 44,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 45,
+                "committedAt": "2026-11-04T08:10:50Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-cardano-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-cardano-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "f2fe4301ec7efe0f96b81bf94701f19c9afe603c",
+              "agents-to-dev-2026-11-04": "96fc97a2d162f522f418a604ca1f357e83ae812f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-cardano-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 26,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 26,
+                "committedAt": "2026-11-04T10:41:43Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-ci": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-ci",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "07931bbe67d11fc05d6fa86de697ff0d130cbbe3"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-ci",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 199,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-circom-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-circom-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "2beb5af95709724b67853df0998aaf799b40b65a"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-circom-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-design-system": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-design-system",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "d7219c38931bb85c24e34d4bcfd7e9c6df6ff5c2",
+              "agents-to-dev-2026-10-20": "470a8c49ede9250cc3da8f138784a71bf7430ea5"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-design-system",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 2,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-20",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-20T12:45:39Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-evm-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-evm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "290dafa036a31710539de919a1c9f3fc51740091"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-evm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 59,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-example-recordings": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-example-recordings",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "143a0e2e0096167dd661f075ce10f437e0b65eff",
+              "agents-to-dev-2026-10-03": "9876116f84a7aa04a3e17541fa2e367baa004899"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-example-recordings",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 40,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 8,
+                "committedAt": "2026-10-04T00:27:28Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-flame-demo": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-flame-demo",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {
+              "agents": "1fd662c2638800ecec6f0fc42659de911648281e",
+              "agents-to-dev-2026-10-11": "34773d307c36b8db49732f64d583f9f801e29c02"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-flame-demo",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-11",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-11T09:32:25Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-flame-server": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-flame-server",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:26Z",
+            "branches": {}
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-flame-server",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": []
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-flow-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-flow-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "9d7152c5e030807e506bdc9c83a7c7c2f2cb4bf0"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-flow-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 15,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-fuel-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-fuel-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "cd526a87c4ed1d3dc4912776024a9f09413e2ee9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-fuel-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-image-diff": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-image-diff",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "e002498eac522ccc90c1dab4800e0b934bdc72fd"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-image-diff",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-js-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-js-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "406d321121029adb45dbfc3738509e0ab13aa939",
+              "agents-to-dev-2026-11-04": "6aa232b9b9143a74ce30a7e16f163664496b360c"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-js-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 91,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 95,
+                "committedAt": "2026-11-04T02:14:49Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-launcher": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-launcher",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "ef70d90538652c44a2fc3e9a3d83c5dfc9ad4281",
+              "agents-to-dev-2026-10-03": "a04c0a7883b31d188bd1dc7154b253e27b8d5bb4"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-launcher",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 37,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 24,
+                "committedAt": "2026-10-26T22:22:20Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-leo-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-leo-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "dc9a68881364c299f38776c622b76ef4fce52c9d"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-leo-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 6,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-marketing": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-marketing",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "f29516da943b4c033d5c5c78ae0413bb570c9097",
+              "agents-to-dev-2026-10-04": "a401faa715e288350696e402c75345b0028babac"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-marketing",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 7,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 10,
+                "committedAt": "2026-10-05T15:18:42Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-miden-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-miden-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:30Z",
+            "branches": {
+              "agents": "b6208c12e6510432bd1ac9e2571081960f83b87f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-miden-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 2,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-move-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-move-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "34a569a963e8691b2a44384c362f1a8fc5b60b28",
+              "agents-to-dev-2026-10-03": "8d99694eb11d2036962b21bbfb6868675bbc4378"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-move-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 25,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 5,
+                "committedAt": "2026-10-03T18:37:47Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-native-backend": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-backend",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "c1a0eb91ab307fae913c28f3e7bffdb6f0411d35",
+              "agents-to-dev-2026-11-04": "719fabf1e1d69340b8f632b0dfd6f85ee3de0ac2"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-backend",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 110,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 112,
+                "committedAt": "2026-11-04T06:36:22Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-native-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "5c2c0d6daf3504833bb8abdbe20170d815d0dbf4",
+              "agents-to-dev-2026-11-04": "e57f21e475d2e0f07ab0bb60179262676879bbb0"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1180,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 1179,
+                "committedAt": "2026-11-04T08:14:16Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-native-test-programs": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-test-programs",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "af5a77b20f5a4ae09c202902b3ee01e9edf5473f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-native-test-programs",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-observability-cli": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-cli",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "52a821b3cabaaba0cce5672115ad49b037e57e63",
+              "agents-to-dev-2026-10-16": "1df9178912e10c7e2c9607af90f0cefb75c6347f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-cli",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 2,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-16",
+                "known": true,
+                "ahead": 11,
+                "committedAt": "2026-10-16T14:00:08Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-observability-e2e": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-e2e",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "3c661e32c51fda61038d1b4c028dea121ec0b700",
+              "agents-to-dev-2026-10-03": "70543a08dcc8041ae992cbdb35a675a5c7c1d2b9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-e2e",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 64,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-02T16:46:47Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-observability-grafana": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-grafana",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "421af936d2f423bffcb7ec8c46e436716359ac54",
+              "agents-to-dev-2026-10-03": "b853b744fb053347b2def0dae92fdd798a12bc3e"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-grafana",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 8,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 6,
+                "committedAt": "2026-10-05T19:11:25Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-observability-jaeger": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-jaeger",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:34Z",
+            "branches": {
+              "agents": "8a610f9a3056afc260d47b40a108f638c83fada7"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-observability-jaeger",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 16,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-php-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-php-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "8f61b1e20a2793f17ea903705ac6915b120186e2",
+              "agents-to-dev-2026-11-04": "8f61b1e20a2793f17ea903705ac6915b120186e2"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-php-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 25,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 25,
+                "committedAt": "2026-11-04T08:22:34Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-polkavm-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-polkavm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "c14fb5ef6cb3b3b1950c8adf42489ec6fa12439e"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-polkavm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-private-recordings": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-private-recordings",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "f0b9b6f49a686ddbdaf9cbb1b5f23b0af6e80d9b",
+              "agents-to-dev-2026-10-13": "85c50a475e2a30e87b2765f24478aedd570b0f45"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-private-recordings",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 2,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-13",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-13T09:35:41Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-python-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-python-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "f44880f3ad12d6f4b9b914f1a204f323b15ee61b",
+              "agents-to-dev-2026-11-04": "43862dc1787c63b9876964ad22a5bf874e1eb489"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-python-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 47,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 46,
+                "committedAt": "2026-11-04T02:37:38Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-ruby-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-ruby-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "6b1a6e7afcb6bff62efde13f7ed49a8473c391ff",
+              "agents-to-dev-2026-11-04": "6c1a64e47d638dbe8d735191b122a81d22b01933"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-ruby-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 17,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 15,
+                "committedAt": "2026-11-01T22:42:53Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-shell-recorders": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-shell-recorders",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "b175e82a9060618a04d2fe72ab866b34713d28be",
+              "agents-to-dev-2026-10-03": "dac811fdf770a33317cf90ff18e0cd4a93c64432"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-shell-recorders",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 11,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 6,
+                "committedAt": "2026-10-03T17:37:49Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-snapshot-codecs": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-snapshot-codecs",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "c5007afd880fbec02351aa80f27ded5c5fbc4bac"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-snapshot-codecs",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 2,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-solana-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-solana-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:39Z",
+            "branches": {
+              "agents": "026a06f49c7158ecd1c40e796cbcc12975f4255b"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-solana-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 17,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-test-mirror": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-test-mirror",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "2bf9a6fcb8b0f34d321a692b44fdb851e3c5d3e7"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-test-mirror",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-ton-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-ton-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "dee42fa8a9c4ee0fa715d0bfc8aedda71d7abd65",
+              "agents-to-dev-2026-10-03": "2d60316b90fb2cf9524a45d4341401f3f1a8206c"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-ton-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 5,
+                "behind": 6
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-04T01:49:57Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-trace-format": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-trace-format",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "dc4991ad078599fc6187bdf466b10d4da5b43f27",
+              "agents-to-dev-2026-11-04": "016d4ddfd151dcfd70d8a4ace7087318683cfbdf"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-trace-format",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 159,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 158,
+                "committedAt": "2026-11-04T01:06:31Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-trace-format-nim": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-trace-format-nim",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "5802203c356fa865070daf7599dcb0fc164ed47e",
+              "agents-to-dev-2026-11-04": "1f0b4c7863891ba9cd3f0311aa5345cd446aac93"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-trace-format-nim",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 144,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 143,
+                "committedAt": "2026-11-04T07:12:02Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-visual-replay": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-visual-replay",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "d1a374379039d0214ef6a896380abe5cc2650c3b",
+              "agents-to-dev-2026-10-04": "abc5259a38d3a4edecff0de4d31f67e09e5c3ab9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-visual-replay",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 9,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-04T10:48:45Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-visual-replay-fixtures": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-visual-replay-fixtures",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "eae7974bff36a32c8e5716366bad2c62eb609b8b"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-visual-replay-fixtures",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-vscode-extension": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-vscode-extension",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "800bfdc5ac557ea3798b6fc35bb1a5cbdb19d604",
+              "agents-to-dev-2026-11-04": "800bfdc5ac557ea3798b6fc35bb1a5cbdb19d604"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-vscode-extension",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 19,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 19,
+                "committedAt": "2026-10-31T11:56:56Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-wasm-instrumenter": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-wasm-instrumenter",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:43Z",
+            "branches": {
+              "agents": "11ee5df69791859c1a1071fe5b5b55d651235663",
+              "agents-to-dev-2026-10-03": "b8ef7ae42ca509ddaad8fd3d5b034bf265cdbd50"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-wasm-instrumenter",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 5,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 6,
+                "committedAt": "2026-10-03T18:33:34Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/codetracer-wasm-recorder": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/codetracer-wasm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "dbbeff80a198313c3365539c33876813875fccb1",
+              "agents-to-dev-2026-10-03": "c8c88d0e61827ff8d19b6ac84c8a0dbf0e3457f6"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/codetracer-wasm-recorder",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 26,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 13,
+                "committedAt": "2026-10-02T11:30:15Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/ctfs-poc": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/ctfs-poc",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "4674052648990acaa4d5950e9ed723254ef33853",
+              "agents-to-dev-2026-10-04": "3e5851cbb5dde3b0bd23e71db09e9b496a4fe569"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/ctfs-poc",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-04T06:48:01Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideoscript": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideoscript",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "0509e34aa40e45f5783a817c8f3862ec25e30070"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideoscript",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 10,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideoscript-guiassert": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-guiassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "f0470dd0e98a883c98301035a8f2c4d6c31fc5a0"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-guiassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideoscript-playwright": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-playwright",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "faa5e0071d06ca2221274911020a8cb0fc777eec"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-playwright",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideoscript-termassert": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-termassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "465573f9e6996045e2882d5be3c08f4281cda174"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-termassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideoscript-webdriverio": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-webdriverio",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "b5c4675b0b649f3a13ed4bb0eeb7bbb40025f0e4"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideoscript-webdriverio",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/demovideostudio": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/demovideostudio",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:48Z",
+            "branches": {
+              "agents": "475464207af67005a21dceb76821e36b91230dd1"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/demovideostudio",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 32,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "863ef0ee3ff34bde3db4e9d4b19967fd2057c256",
+              "agents-to-dev-2026-11-04": "77d2a2625662241983b70f5627bbaac79787cdd1"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 70,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 71,
+                "committedAt": "2026-11-04T02:45:18Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-did": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-did",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "2bab49b0cb33d29ace2ebc14981f550d87b6d956",
+              "agents-to-dev-2026-10-04": "0b6241cb954ddeb65d3e89c3b00808325e955afd"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-did",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-10-05T00:25:27Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-elevenlabs": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-elevenlabs",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "9bc8d5b323c06982748fb8783d379eb4fe4446df",
+              "agents-to-dev-2026-10-04": "17d34655d8df08fe91a9a536ff800c322c30dc7a"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-elevenlabs",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 6,
+                "committedAt": "2026-10-05T15:04:48Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-heygen": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-heygen",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "fe0e84cc7dbd7595728d1156e9b1ad923ade758f",
+              "agents-to-dev-2026-10-04": "731f7415db323b73eacb0ae072ad22e5f6817d40"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-heygen",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-10-05T00:25:28Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-musetalk": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-musetalk",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "eb54c0d1cc8440c3c8976e0fae46a2995666a6b3",
+              "agents-to-dev-2026-10-04": "fed037d1add13bbe05810c3533d79fc1a7c38eae"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-musetalk",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-04T07:45:25Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-sadtalker": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-sadtalker",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "c4db1ac3e961f2763e45f09b1c8f8aeafcd97ac4",
+              "agents-to-dev-2026-10-04": "8349cc41b1837a2ba92436fd9ff8fbd38ad5ab9e"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-sadtalker",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-04T07:46:38Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-synthesia": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-synthesia",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "b191d5f20280a362de8c9b14fa4c9be02766fedd",
+              "agents-to-dev-2026-10-04": "57b4e19c7c1d03708b0f5c62e87f6904116b79c6"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-synthesia",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-10-05T00:25:27Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-tavus": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-tavus",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:51Z",
+            "branches": {
+              "agents": "b6496c1cb994898696a1ee82e72688cf4052cfaf",
+              "agents-to-dev-2026-10-04": "c024e691176e15c59ee89a65bac61f87b38c1571"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-tavus",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-10-05T00:25:29Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/guiassert-wav2lip": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/guiassert-wav2lip",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "554fe5e5d4cc69155f7601205553140f492f211a",
+              "agents-to-dev-2026-10-04": "a0d1860a9c98de3757a607968aaafd5bb59cbc5d"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/guiassert-wav2lip",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-04T07:50:13Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/hypervisor-primitive-probes": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/hypervisor-primitive-probes",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {}
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/hypervisor-primitive-probes",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": []
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/io-mon": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/io-mon",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "b60947c1fa1477e530e959eb4806696227ecd2a9",
+              "agents-to-dev-2026-11-04": "9cd683f7f1ac9c81474ccd5917ecbcaeae7e2ae5"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/io-mon",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 4
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-11-04T12:53:14Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "15f6d922f9838c0f225cb17a9139b34a96be9760"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 170,
+                "behind": 23
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-docs": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-docs",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "e7a467f0aa37a48edc65c479d583a578938d6e22",
+              "agents-to-dev-2026-10-23": "03615aef0782a8a859c632e0dca616b1154a39d4"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-docs",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 9,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-23",
+                "known": true,
+                "ahead": 7,
+                "committedAt": "2026-10-22T16:49:57Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-email": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-email",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "f092404b510cfa213a001de29760ba48a92196cb",
+              "agents-to-dev-2026-10-03": "21af2644b69a078c2887426f11eed95d77773025"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-email",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 65,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 29,
+                "committedAt": "2026-10-03T07:16:24Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-examples": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-examples",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "0849fb887b3a388fbabcfb8beb24f999bdf5c950",
+              "agents-to-dev-2026-10-14": "ae1286ddea7d9cc4ae8c6bf54812c8ba3f6ede44"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-examples",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 8,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-14",
+                "known": true,
+                "ahead": 7,
+                "committedAt": "2026-10-12T16:53:16Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-gpui": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-gpui",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:06:55Z",
+            "branches": {
+              "agents": "65e7c654802f1641ef64aa1eb759c7f46f70f1bc",
+              "agents-to-dev-2026-10-03": "11b2faa37a34151143669623795706623abd4302"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-gpui",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 51,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 6,
+                "committedAt": "2026-10-03T00:27:13Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-render-serve": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-render-serve",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "cd47ad7ef3cef66f073e16a4c6b5a15b3f279e24",
+              "agents-to-dev-2026-10-14": "6570b46901f81553c78c0ae6f926b981e8a70b19"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-render-serve",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 10,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-14",
+                "known": true,
+                "ahead": 8,
+                "committedAt": "2026-10-12T16:55:01Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-tui": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-tui",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "ff295f7be6d7efc095ef4d249b1df0577d969c89",
+              "agents-to-dev-2026-10-03": "f4ed07ea64c7c29f4140512e340e4b6543fbc9c9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-tui",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 27,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 11,
+                "committedAt": "2026-10-04T09:13:59Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/isonim-tui-serve": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/isonim-tui-serve",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "7ffb219170f2ef355d11479fa1bb6bb5c0b04303",
+              "agents-to-dev-2026-10-03": "0440ddb9d823cdd4c8016092d19e898e35bfd4b9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/isonim-tui-serve",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 6,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-03T16:01:33Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/metacraft-github-actions": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/metacraft-github-actions",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "a190f3a8b37c5a239d88b8c964b6d13f64fbaa0d",
+              "agents-to-dev-2026-10-28": "063cb3370ec1ba6444ebc147774d3d1b88fb508f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/metacraft-github-actions",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 13,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-28",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-28T16:54:49Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-acp": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-acp",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "9f3c80611590cdd8c0dc1b9f7ad31b9741260cb6",
+              "agents-to-dev-2026-11-04": "9f3c80611590cdd8c0dc1b9f7ad31b9741260cb6"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-acp",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 67,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 67,
+                "committedAt": "2026-11-04T03:55:34Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-agent-harbor": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-agent-harbor",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "4e9b8208b312a949a15dfcf1f3eb9491da78ad64",
+              "agents-to-dev-2026-11-04": "4e9b8208b312a949a15dfcf1f3eb9491da78ad64"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-agent-harbor",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 30,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 30,
+                "committedAt": "2026-11-04T04:03:52Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-agents": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-agents",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "d49813aaeadfe0c64615316414e171012d7e0d6e",
+              "agents-to-dev-2026-10-03": "a6c821ca7e7bc2b7a3d144a404dc3647773f26d4"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-agents",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 20,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 74,
+                "committedAt": "2026-10-20T11:57:42Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-everywhere": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-everywhere",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:00Z",
+            "branches": {
+              "agents": "1ef439320e7c11cad9a11a13960e94d37afe8482",
+              "agents-to-dev-2026-11-04": "1ef439320e7c11cad9a11a13960e94d37afe8482"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-everywhere",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 13,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 13,
+                "committedAt": "2026-11-04T04:45:28Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-faststreams": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-faststreams",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "bf59d7dcfc7631c127fdff068b967a7a07309e07"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-faststreams",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-libvterm": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-libvterm",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "a64b261f93d349a1496198f2f86eb9aeb4415ee0",
+              "agents-to-dev-2026-11-04": "a64b261f93d349a1496198f2f86eb9aeb4415ee0"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-libvterm",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 53,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 53,
+                "committedAt": "2026-11-04T04:32:44Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-pty": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-pty",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "2845abd58dd2073475177301590c8b51aa5c9094",
+              "agents-to-dev-2026-10-03": "1aa33787b0a24ce78beeac3f8ea585fabcc64650"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-pty",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 5,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 43,
+                "committedAt": "2026-10-27T08:10:34Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-shm-gset": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-shm-gset",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "6333cc915689559b00f81371734783c2e894ca45"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-shm-gset",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-shm-queue": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-shm-queue",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "84fd76b174d4868e703ba3d599668ee340e0b6ea",
+              "agents-to-dev-2026-11-04": "84fd76b174d4868e703ba3d599668ee340e0b6ea"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-shm-queue",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-30T07:55:01Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-stackable-hooks": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-stackable-hooks",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "c1d55ce33fb2a29e4cf8d8bdbe1713f355370d0a",
+              "agents-to-dev-2026-10-20": "88913f2bef1b40110f0de007756898b0764b12d9"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-stackable-hooks",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 0,
+                "behind": 1
+              },
+              {
+                "head": "agents-to-dev-2026-10-20",
+                "known": true,
+                "ahead": 0,
+                "committedAt": "2026-10-18T13:38:51Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nim-termctl": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nim-termctl",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "16a81f4d2fc90598a4c61b72aaf93b51162bed3e",
+              "agents-to-dev-2026-10-03": "e5e373c92a002233b86b94275bc83d45bed35049"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nim-termctl",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 12,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 15,
+                "committedAt": "2026-10-26T21:44:01Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nix-blockchain-development": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nix-blockchain-development",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:04Z",
+            "branches": {
+              "agents": "1b00fe59ca0f474acdad919cbf97d838a0d6248d",
+              "agents-to-dev-2026-11-04": "cc5644ab64486e194e2c7454810b06e49cf771c2"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nix-blockchain-development",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 11,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 10,
+                "committedAt": "2026-11-04T04:06:18Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nix-codetracer-toolchains": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nix-codetracer-toolchains",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "a5232c55b249c1e652b1101ffe19ab8f69201efe"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nix-codetracer-toolchains",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nix-nim-development": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nix-nim-development",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "705972c19a01c9789c5c290d97b5d60d3add2b7f"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nix-nim-development",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 3,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/nixos-modules": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/nixos-modules",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "e78d5c603dcd912da501a73cc2e8c1b7c1b58f16",
+              "agents-to-dev-2026-11-03": "f975046990ef695ba6037420de404eddd6514682",
+              "agents-to-dev-2026-11-04-nix-diff": "f2fa285b919df53bb8437b0c3ebf6046345a937c"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/nixos-modules",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 6,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-11-03",
+                "known": true,
+                "ahead": 2,
+                "committedAt": "2026-11-03T11:31:00Z"
+              },
+              {
+                "head": "agents-to-dev-2026-11-04-nix-diff",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-11-04T06:23:13Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/reprobuild": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/reprobuild",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "b1e22cc6e143d88ba64dc762fbd45427d20e8824",
+              "agents-to-dev-2026-10-31": "c26c4ca20ccc4cb727c80a1166998a28ab25bfbf"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/reprobuild",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1756,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-31",
+                "known": true,
+                "ahead": 1676,
+                "committedAt": "2026-11-01T23:42:35Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/reprobuild-test-adapters": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/reprobuild-test-adapters",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24",
+              "agents-to-dev-2026-10-20": "b0fc1bcb9c2f1cb6a7fc3a558592ae7051782c24"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/reprobuild-test-adapters",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 4,
+                "behind": 13
+              },
+              {
+                "head": "agents-to-dev-2026-10-20",
+                "known": true,
+                "ahead": 4,
+                "committedAt": "2026-10-12T16:54:14Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/runquota": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/runquota",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "672adfd3e9bcd0256f0e7b0b103c1acd68699878",
+              "agents-to-dev-2026-11-04": "ad5476f0b9f79470dced0430cb1448a97e7f293d"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/runquota",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 30,
+                "behind": 2
+              },
+              {
+                "head": "agents-to-dev-2026-11-04",
+                "known": true,
+                "ahead": 31,
+                "committedAt": "2026-11-04T06:18:39Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/stackable-hooks-macos-tools": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/stackable-hooks-macos-tools",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "1ad378d58776ec9b6cc73e1c27b8e53c15676f03",
+              "agents-to-dev-2026-10-15": "1ad378d58776ec9b6cc73e1c27b8e53c15676f03"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/stackable-hooks-macos-tools",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 1,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-15",
+                "known": true,
+                "ahead": 1,
+                "committedAt": "2026-10-14T21:36:16Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/termassert": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/termassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:09Z",
+            "branches": {
+              "agents": "ed57a07cc959feec0a2e25fee911068264ddb19e",
+              "agents-to-dev-2026-10-03": "c560753888e228750470e37a5a66d5c053e497ea"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/termassert",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 12,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-03",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-02T11:00:30Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/termassertclient": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/termassertclient",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:16Z",
+            "branches": {
+              "agents": "57a620b1a88b36320c0fa70b26e4a5d5c295d24a"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/termassertclient",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 5,
+                "behind": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/tracing-formats-benchmarks": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/tracing-formats-benchmarks",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:16Z",
+            "branches": {
+              "agents": "8dfcf88ace954bb6d7891aca76cc2e7eb6d83d12",
+              "agents-to-dev-2026-10-04": "427b493cde7be15e0da569f4998e001935923866"
+            }
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/tracing-formats-benchmarks",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": [
+              {
+                "head": "agents",
+                "known": true,
+                "ahead": 86,
+                "behind": 0
+              },
+              {
+                "head": "agents-to-dev-2026-10-04",
+                "known": true,
+                "ahead": 3,
+                "committedAt": "2026-10-04T00:03:19Z"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "github.com/metacraft-labs/tree-sitter-nim": {
+      "query": {
+        "canonical": "github.com/metacraft-labs/tree-sitter-nim",
+        "fetched": true,
+        "remotes": [
+          {
+            "state": "ok",
+            "confirmedAt": "2026-11-04T13:07:16Z",
+            "branches": {}
+          }
+        ]
+      },
+      "compare": {
+        "canonical": "github.com/metacraft-labs/tree-sitter-nim",
+        "fetched": true,
+        "remotes": [
+          {
+            "baseTip": "dddddddddddddddddddddddddddddddddddddddd",
+            "heads": []
+          }
+        ]
+      }
+    }
+  }
+}

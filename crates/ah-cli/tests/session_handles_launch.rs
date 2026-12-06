@@ -19,7 +19,7 @@
 
 #![cfg(unix)]
 
-use ah_process_output::ReliableOutput;
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -110,6 +110,15 @@ impl Machine {
         log: &mut FailureLog,
         label: &str,
     ) -> Output {
+        let mut command = self.command_as(mode, extra);
+        let output = command.reliable_output().expect("run ah claude");
+        log.output(label, &output);
+        output
+    }
+
+    /// The `ah claude <mode> … <extra>` command [`Self::launch_as`] runs, for
+    /// a test that spawns it and acts on it while it runs.
+    fn command_as(&self, mode: &[&str], extra: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
         command
             .arg("claude")
@@ -143,9 +152,7 @@ impl Machine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.daemon.configure(&mut command);
-        let output = command.reliable_output().expect("run ah claude");
-        log.output(label, &output);
-        output
+        command
     }
 
     /// One line per start of the stand-in agent, in order.
@@ -560,4 +567,116 @@ fn sh_areq5_foreground_launch_with_held_name_is_refused_before_its_setup() {
         "the refused launch recorded a session or task row; log: {}",
         log.path().display()
     );
+}
+
+/// Each session's `status`, by id, from the database at `path`.
+fn session_statuses(path: &Path) -> Vec<(String, String)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime");
+    runtime.block_on(async {
+        let url = format!("sqlite:{}", path.display());
+        let db = ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open the daemon database");
+        let mut conn = db.pool().acquire().await.expect("acquire a connection");
+        sqlx::query("SELECT id, status FROM sessions ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("list sessions")
+            .iter()
+            .map(|row| {
+                (
+                    sqlx::Row::try_get::<String, _>(row, "id").expect("id"),
+                    sqlx::Row::try_get::<String, _>(row, "status").expect("status"),
+                )
+            })
+            .collect()
+    })
+}
+
+/// G5 of the Bridge Manager step-0 smoke (2026-12-04): a recorded foreground
+/// launch that a `SIGTERM` ends after it registered its session row and
+/// before its recorder handles stop signals (`timeout 60 ai … claude`,
+/// whose `timeout` signals the whole process group while the launch waited
+/// on a slow daemon) left the row `running` with no process, and the row
+/// held its `--name` for good: the next launch with that name was refused
+/// "held by live session". A `SIGTERM` reads as a lost execution
+/// (`specs/Session-Activity-States.md`, NI-OD5), so the row must end
+/// `interrupted` and free the name (SH-AREQ5 counts only a live holder).
+///
+/// `AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL` (debug builds only)
+/// holds the launch right after its row is registered, which in a test
+/// launch is otherwise a window of milliseconds; the test signals it there.
+///
+/// Fails if the signalled launch's row is left `running` (or anything but
+/// `interrupted`), if its agent started, or if a later launch with the same
+/// name is refused.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag integration
+#[test]
+fn g5_a_foreground_launch_signalled_before_its_recorder_handles_signals_frees_its_name() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "g5_a_foreground_launch_signalled_before_its_recorder_handles_signals_frees_its_name",
+    );
+    let machine = Machine::new();
+    const NAME: &str = "g5-killed@agent-upgrades";
+    let release = machine._tmp.path().join("release-after-registration");
+    let held = machine._tmp.path().join("release-after-registration.held");
+
+    let mut command = machine.command_as(&[], &["--name", NAME]);
+    command.env("AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL", &release);
+    let child = command.spawn().expect("spawn the foreground launch");
+    let deadline = Instant::now() + DEADLINE;
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the launch never reached the hold after its registration; log: {}",
+            log.path().display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let statuses = session_statuses(&machine.database_path());
+    assert_eq!(
+        statuses.iter().map(|(_, status)| status.as_str()).collect::<Vec<_>>(),
+        vec!["running"],
+        "premise: the held launch registered one running row; log: {}",
+        log.path().display()
+    );
+    let session = statuses[0].0.clone();
+
+    // SAFETY: kill(2) on the child this test spawned.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "signal the launch");
+    let output = child.reliable_wait_with_output().expect("wait for the signalled launch");
+    log.output("the signalled foreground launch", &output);
+
+    let statuses = session_statuses(&machine.database_path());
+    assert_eq!(
+        statuses,
+        vec![(session.clone(), "interrupted".to_string())],
+        "a launch a SIGTERM ended before its recorder handled signals left its row \
+         {statuses:?}, not interrupted; log: {}",
+        log.path().display()
+    );
+    assert!(
+        machine.agent_starts().is_empty(),
+        "the signalled launch started its agent; log: {}",
+        log.path().display()
+    );
+
+    // The name is free again: a launch asking for it is not refused.
+    let next = machine.launch(&["--name", NAME], &mut log, "next launch with the name");
+    let stderr = String::from_utf8_lossy(&next.stderr);
+    assert!(
+        next.status.success() && !stderr.contains("is held by live session"),
+        "the name stayed held by the signalled launch's row; log: {}",
+        log.path().display()
+    );
+    machine.wait_for_starts(1, &mut log);
+    std::fs::write(&machine.stop, "").expect("let the stand-in agent exit");
 }

@@ -1056,6 +1056,29 @@
   off-TUI), gated only by wiring an eliciting MCP extension. The earlier
   "3 off-TUI-by-design" tally over-counted goose.
 
+** M15: Prompt parity — every terminal prompt whole in the browser, any option submittable
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M12, M13, M14
+   :END:
+   Delivers AQA-AREQ4 (specs/Agent-Question-Automation.md) and REST-Service/API.md
+   § "The held prompt", both approved 2026-12-06 by ZK. Where each agent stands:
+   specs/Agent-Prompt-Parity.md.
+
+   Built:
+   - The WebUI (2026-12-03, branch =ux-prompt-parity=): the shape in js-libs/rest-client
+     (=SessionAgentQuestionEvent=, =SessionAgentQuestionOption=, =AgentQuestionAnswer=),
+     the card (=AgentQuestionCard=), the stand-in of captured prompts and its stories.
+
+   Not built:
+   - The recorder filling the shape's optional fields (option ids, descriptions, previews,
+     keys, free-text flags, title, step, command, detail, danger, promptKind, autoAnswer).
+   - A parked safety prompt taking a person's answer, Yes included, and the card's
+     confirmation before a safety prompt's approving option.
+   - Each remaining gap is a line of the handover list (~/ah/ux-prompt-parity-handover.md,
+     items 1–18): the recorder and server lane has items 1–5, 11–14 and 16, the recognizer
+     lane items 6–10 and 17, and item 18 is the per-agent E2E.
+
 * Per-Agent Real Integration Verification (RA milestones)
   :PROPERTIES:
   :initiative_goals: Prove — one agent at a time — that Agent Harbor's question / consent automation works END-TO-END against the REAL agent binary (from the nix dev shell), with ONLY the LLM mocked. Each supported agent is its own milestone (doctrine: one agent = one milestone). "Pass" means the strong integration test genuinely completes the round-trip on real output: the real agent asks its genuine question (or hits its genuine consent surface), Agent Harbor DETECTS it, ANSWERS it, and the SAME real agent CONTINUES to the scripted post-answer step — no fakes, no rendered-but-not-continued skips. Binaries are present via =direnv exec= (codex 0.128.0, claude-code 2.1.123, gemini 0.40.1, goose 1.28.0, grok 0.2.82, opencode 1.17.9, copilot 1.0.40, qwen 0.14.5, cursor-agent, amp). Run each with =direnv exec . scripts/run-test-suite.sh cargo test ...=. Where a host limit genuinely blocks an agent (e.g. opencode SIGILLs — needs AVX2), the milestone records an HONEST, evidenced blocker, never a faked pass.

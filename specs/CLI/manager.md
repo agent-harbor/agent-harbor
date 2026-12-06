@@ -201,7 +201,7 @@ DESCRIPTION
 ### ah manager tui
 
 ```text
-ah manager tui --workspace <DIR> [--print-seed]
+ah manager tui --workspace <DIR> [--print-seed] [--no-sandbox]
 
 DESCRIPTION
   Launch the Manager as an interactive TUI in the current directory, seeded
@@ -215,8 +215,11 @@ OPTIONS
   --workspace <DIR>  The workspace root repository.
   --print-seed       Print the assembled seed as JSON (the script, the system
                      prompt, the allowed tools, the watches and the names of
-                     the inherited variables, never their values) and launch
-                     nothing.
+                     the inherited variables, never their values, and the
+                     sandbox) and launch nothing.
+  --no-sandbox       Run the Manager and every fork of it without a sandbox.
+                     Default: the workspace's [manager_agent.seed] sandbox,
+                     else the local sandbox with the network allowed.
 ```
 
 The launch: S, the baseline, runs `ah claude --non-interactive` in the current
@@ -225,6 +228,11 @@ directory with the seed in its feed spec. When S's ledger records
 to the terminal. A failed seed ends the command with the proxy's reason. The
 state of each launch (feed state, the system prompt file, the captures with
 S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+S, the operator's fork and the event forks run in the local sandbox with the
+network allowed unless the workspace (`sandbox = "none"`) or `--no-sandbox`
+turns it off (operator ruling 2026-12-04; Manager-Agent.md § The seed script,
+"The sandbox"). The command passes the posture to each process it starts and
+registers it in the launch configuration, so the event forks match.
 Before attaching the terminal, the command registers S with the running local
 daemon (`POST /api/v1/manager/baseline`), whose
 Manager then forks S at events, in S's launch configuration, with

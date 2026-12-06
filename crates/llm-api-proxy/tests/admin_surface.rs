@@ -166,7 +166,8 @@ fn parse_labels(text: &str) -> Option<&str> {
 /// (<https://prometheus.io/docs/instrumenting/exposition_formats/#text-format-details>):
 /// every family has one `# HELP` and one `# TYPE` line before its samples,
 /// every sample line is `name[{labels}] value` with a sample name of the
-/// family most recently typed (a summary's `_sum` and `_count`), a float
+/// family most recently typed (a summary's `_sum` and `_count`, a
+/// histogram's `_bucket`, `_sum` and `_count`), a float
 /// value and no timestamp, and no family is described twice. Returns the
 /// family names.
 fn assert_exposition_parses(log: &mut TestLog, label: &str, text: &str) -> Vec<String> {
@@ -220,8 +221,9 @@ fn assert_exposition_parses(log: &mut TestLog, label: &str, text: &str) -> Vec<S
         );
         let of_family = current.as_ref().is_some_and(|(family, kind)| {
             name == family
-                || (kind == "summary"
+                || ((kind == "summary" || kind == "histogram")
                     && (name == format!("{family}_sum") || name == format!("{family}_count")))
+                || (kind == "histogram" && name == format!("{family}_bucket"))
         });
         log.check(
             of_family,
@@ -270,8 +272,13 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 57] = [
+const SERVE_REMOTE_FAMILIES: [&str; 60] = [
     "requests_total",
+    // OBS-AREQ19 (OBS-M16): every request the listener answers, in the hub's
+    // `ah_hub_http_*` shape.
+    "http_requests_total",
+    "http_request_duration_seconds",
+    "http_requests_in_flight",
     // The cold-cache classifier's class counter (LOSS-AREQ4, LSM8): written
     // from the first scrape, unlike the three loss families.
     "cold_cache_classified_turns_total",
@@ -754,6 +761,295 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
             .any(|line| line == format!("ah_llm_proxy_ca_not_after_timestamp_seconds {not_after}")),
         "metrics reports the CA expiry",
     );
+    assert_secret_free(&mut log, "metrics", &text);
+}
+
+/// A request with any method, target and extra header lines.
+fn request_with(method: &str, target: &str, headers: &[(&str, &str)]) -> String {
+    let extra: String =
+        headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    format!("{method} {target} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n{extra}content-length: 0\r\n\r\n")
+}
+
+/// The `status_class` the hub and the proxy give a status.
+fn expected_status_class(status: u16) -> &'static str {
+    match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        404 => "404",
+        409 => "409",
+        400..=499 => "4xx",
+        _ => "5xx",
+    }
+}
+
+/// OBS-M16 `t_request_accounting_counts_every_request` (OBS-AREQ19): a
+/// replay of requests of every shape the listener answers (public, refused,
+/// unrouted, unknown, proxied, admin) is counted exactly, by route
+/// template, method, status class and credential kind, 404s and 5xx
+/// included, and the series carry no device, token, session or host.
+#[tokio::test]
+async fn t_request_accounting_counts_every_request() {
+    let mut log = TestLog::new("t_request_accounting_counts_every_request");
+    let work = tempfile::tempdir().expect("tempdir");
+    let (provider, _reset) = provider_with_limit_headers(work.path()).await;
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let hashes = write_admin_hashes(work.path());
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let admin = bearer(ADMIN_TOKEN);
+    let device = bearer(VALID_TOKEN);
+    let unknown = bearer(UNKNOWN_TOKEN);
+
+    // Opening the capture session is itself a request:
+    // POST capture-sessions, a device token in Bearer form.
+    let session = proxy.session_auth(&ca_pem).await;
+    let messages = format!("/p/{PROVIDER_HOST}/v1/messages");
+    let message_body = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+    // (request, method label, route label, credential label)
+    let replay: Vec<(String, &str, &str, &str)> = vec![
+        (
+            request_with("GET", "/.well-known/agent-harbor/proxy-ca.pem", &[]),
+            "GET",
+            "/.well-known/agent-harbor/proxy-ca.pem",
+            "none",
+        ),
+        (
+            request_with("GET", "/.well-known/agent-harbor/proxy-ca.json", &[]),
+            "GET",
+            "/.well-known/agent-harbor/proxy-ca.json",
+            "none",
+        ),
+        (
+            post(&messages, Some(&session), message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "bearer",
+        ),
+        (
+            post(&messages, Some(&session), message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "bearer",
+        ),
+        (
+            post(&messages, None, message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "none",
+        ),
+        (
+            post(&messages, Some(&unknown), message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "bearer",
+        ),
+        (
+            post(&messages, Some("Digest nonsense"), message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "other",
+        ),
+        (
+            request_with(
+                "GET",
+                "/p/unrouted.example/v1/models",
+                &[("Proxy-Authorization", &device)],
+            ),
+            "GET",
+            "/p/{host}/{path}",
+            "bearer",
+        ),
+        (
+            request_with("GET", "/nothing-here", &[("Proxy-Authorization", &device)]),
+            "GET",
+            "unmatched",
+            "bearer",
+        ),
+        (
+            request_with("BREW", "/teapot", &[("Proxy-Authorization", &device)]),
+            "other",
+            "unmatched",
+            "bearer",
+        ),
+        (
+            request_with(
+                "GET",
+                "/.well-known/agent-harbor/capture-sessions/no-such-session/requests",
+                &[("Proxy-Authorization", &device)],
+            ),
+            "GET",
+            "/.well-known/agent-harbor/capture-sessions/{id}/requests",
+            "bearer",
+        ),
+        (
+            request_with(
+                "CONNECT",
+                "unrouted.example:443",
+                &[("Proxy-Authorization", &device)],
+            ),
+            "CONNECT",
+            "{authority}",
+            "bearer",
+        ),
+        (
+            request_with("CONNECT", "unrouted.example:443", &[]),
+            "CONNECT",
+            "{authority}",
+            "none",
+        ),
+        // An admin token on a device endpoint is refused (403), and counted
+        // under the endpoint: as presented in Proxy-Authorization it is a
+        // bearer; in Authorization (the provider's header on a device
+        // route) no proxy credential was presented.
+        (
+            post(&messages, Some(&admin), message_body),
+            "POST",
+            "/p/{host}/{path}",
+            "bearer",
+        ),
+        (
+            request_with("POST", &messages, &[("Authorization", &admin)]),
+            "POST",
+            "/p/{host}/{path}",
+            "none",
+        ),
+        (
+            request_with("GET", "/.well-known/agent-harbor/health", &[]),
+            "GET",
+            "/.well-known/agent-harbor/health",
+            "none",
+        ),
+        (
+            request_with(
+                "GET",
+                "/.well-known/agent-harbor/status",
+                &[("Authorization", &admin)],
+            ),
+            "GET",
+            "/.well-known/agent-harbor/status",
+            "bearer",
+        ),
+        (
+            request_with("GET", "/.well-known/agent-harbor/status", &[]),
+            "GET",
+            "/.well-known/agent-harbor/status",
+            "none",
+        ),
+    ];
+
+    let mut expected: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    *expected
+        .entry(
+            "method=\"POST\",route=\"/.well-known/agent-harbor/capture-sessions\",status_class=\"2xx\",credential_kind=\"bearer\""
+                .to_string(),
+        )
+        .or_default() += 1;
+    let mut classes = std::collections::BTreeSet::new();
+    for (request, method, route, credential) in &replay {
+        let response = fetch(proxy.addr(), &ca_pem, request).await;
+        let class = expected_status_class(response.status);
+        classes.insert(class);
+        log.line(format!(
+            "{} {route} {credential} -> {}",
+            request.lines().next().unwrap_or_default(),
+            response.status
+        ));
+        *expected
+            .entry(format!(
+                "method=\"{method}\",route=\"{route}\",status_class=\"{class}\",credential_kind=\"{credential}\""
+            ))
+            .or_default() += 1;
+    }
+    log.check(
+        classes.contains("2xx") && classes.contains("4xx") && classes.contains("404"),
+        format!("the replay covers answers, refusals and a 404: {classes:?}"),
+    );
+
+    let metrics = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &get_with(
+            "/.well-known/agent-harbor/metrics",
+            &[("Authorization", admin.as_str())],
+        ),
+    )
+    .await;
+    let text = metrics.body_text();
+    log.line(format!("metrics:\n{text}"));
+    log.check(metrics.status == 200, "metrics answers 200");
+    assert_exposition_parses(&mut log, "serve-remote metrics", &text);
+
+    let prefix = "ah_llm_proxy_http_requests_total{";
+    let mut counted: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix(prefix) else {
+            continue;
+        };
+        let (labels, value) = rest.split_once("} ").expect("a counter sample");
+        counted.insert(
+            labels.to_string(),
+            value.parse::<f64>().expect("a count") as u64,
+        );
+    }
+    log.check(
+        counted == expected,
+        format!(
+            "every request is counted exactly once:\nexpected {expected:#?}\ncounted {counted:#?}"
+        ),
+    );
+    let sent = replay.len() as u64 + 1;
+    log.check(
+        counted.values().sum::<u64>() == sent,
+        format!("the counts add up to the {sent} requests sent"),
+    );
+    // Every answered request was timed, under the same labels less the status.
+    let timed: u64 = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("ah_llm_proxy_http_request_duration_seconds_count{"))
+        .filter_map(|rest| rest.split_once("} ")?.1.parse::<f64>().ok())
+        .map(|value| value as u64)
+        .sum();
+    log.check(timed == sent, format!("{timed} of {sent} requests timed"));
+    // Only the scrape being answered is in flight.
+    for line in text
+        .lines()
+        .filter(|line| line.starts_with("ah_llm_proxy_http_requests_in_flight{"))
+    {
+        let in_flight_now = line.starts_with(
+            "ah_llm_proxy_http_requests_in_flight{route=\"/.well-known/agent-harbor/metrics\",credential_kind=\"bearer\"}",
+        );
+        log.check(
+            line.ends_with(if in_flight_now { " 1" } else { " 0" }),
+            format!("in flight: {line}"),
+        );
+    }
+    // Bounded: no device, token, digest, session, or host the requests named.
+    for identifier in [
+        DEVICE_ID,
+        VALID_TOKEN,
+        UNKNOWN_TOKEN,
+        ADMIN_TOKEN,
+        "unrouted.example",
+        "no-such-session",
+        "/v1/messages",
+        "/nothing-here",
+        "/teapot",
+    ] {
+        log.check(
+            !text
+                .lines()
+                .filter(|line| line.starts_with("ah_llm_proxy_http_"))
+                .any(|line| line.contains(identifier)),
+            format!("no request series names {identifier}"),
+        );
+    }
     assert_secret_free(&mut log, "metrics", &text);
 }
 
