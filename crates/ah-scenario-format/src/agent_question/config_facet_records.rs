@@ -1,9 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The configuration facet's records of every key but `commands`
-//! (`specs/Agent-Capability-Model.md` § Configuration Facet, Records; the
-//! `commands` records are [`super::config_facet::COMMAND_RECORDS`]).
+//! The configuration facet's records of every key but `commands` and
+//! `subagents` (`specs/Agent-Capability-Model.md` § Configuration Facet,
+//! Records; those are [`super::config_facet::COMMAND_RECORDS`] and
+//! [`super::config_facet::SUBAGENT_RECORDS`]).
 //!
 //! SAC-M10 seeded them on 2026-12-04 from the native-forms tables of
 //! `specs/Shared-Agent-Configuration/` and the survey's measurements
@@ -139,8 +140,6 @@ const fn documented(source: &'static str) -> Basis {
 
 const INSTRUCTIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Native forms");
-const SUBAGENTS_TABLE: Basis =
-    documented("specs/Shared-Agent-Configuration/Subagents.md § Native forms");
 const PERMISSIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Permissions.md § Native forms");
 // `strict` fails the launch when a rule cannot be expressed in the agent: a
@@ -965,82 +964,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         pieces("2026-07-17"),
     )
     .form(file("~/.gemini/config/mcp_config.json")),
-    // ---- subagents
-    r(A::Claude, CLAUDE, SUBAGENTS, Supported, SUBAGENTS_TABLE).form(argument("--agents '<json>'")),
-    r(A::Codex, CODEX, SUBAGENTS, Supported, SUBAGENTS_TABLE)
-        .form(file("$CODEX_HOME/agents/<name>.toml"))
-        .features(&[("tools", Partial("Codex has no per-agent tool list"))]),
-    r(A::Gemini, GEMINI, SUBAGENTS, Supported, SUBAGENTS_TABLE)
-        .form(file("agents/<name>.md in the session's .gemini/")),
-    r(A::Qwen, QWEN, SUBAGENTS, Supported, SUBAGENTS_TABLE)
-        .form(file("agents/<name>.md in the session's .qwen/")),
-    r(A::Copilot, COPILOT, SUBAGENTS, Supported, SUBAGENTS_TABLE)
-        .form(file("$COPILOT_HOME/agents/<name>.agent.md")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        SUBAGENTS,
-        Supported,
-        SUBAGENTS_TABLE,
-    )
-    .form(file(".cursor/agents/<name>.md (delivery rule 3)"))
-    .features(&[("tools", Partial("the tool list becomes readonly only"))]),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        SUBAGENTS,
-        Unverified(CURSOR_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    r(A::Opencode, OPENCODE, SUBAGENTS, Supported, SUBAGENTS_TABLE).form(file(
-        "agents/<name>.md in the session's config directory, mode: subagent",
-    )),
-    r(
-        A::Goose,
-        GOOSE,
-        SUBAGENTS,
-        Unsupported("Goose has recipes, not custom subagents"),
-        SUBAGENTS_TABLE,
-    ),
-    r(A::Grok, GROK, SUBAGENTS, Supported, SUBAGENTS_TABLE).form(argument("--agents '<json>'")),
-    r(
-        A::Amp,
-        AMP,
-        SUBAGENTS,
-        Unsupported("Amp has custom subagents only in plugin code"),
-        SUBAGENTS_TABLE,
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        SUBAGENTS,
-        Unverified("the table marks Muse's --agents '<json>' unverified"),
-        SUBAGENTS_TABLE,
-    )
-    .form(argument("--agents '<json>'")),
-    r(
-        A::Zcode,
-        ZCODE,
-        SUBAGENTS,
-        Unsupported("ZCode documents no custom subagents"),
-        SUBAGENTS_TABLE,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        SUBAGENTS,
-        Unsupported("MiniMax Code documents no custom subagents"),
-        SUBAGENTS_TABLE,
-    ),
-    r(A::AntiGravity, AGY, SUBAGENTS, Supported, SUBAGENTS_TABLE)
-        .form(file("config/agents/<name>.md in the session's ~/.gemini/")),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        SUBAGENTS,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
+    // ---- subagents: SAC-M4's measured records,
+    // `super::config_facet::SUBAGENT_RECORDS`.
     // ---- model-tiers
     r(
         A::Claude,

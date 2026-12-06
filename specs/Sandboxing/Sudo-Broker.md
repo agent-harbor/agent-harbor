@@ -660,10 +660,11 @@ requests take the same path
   parked (decided elsewhere, expired) answers `404`.
 - **A request lives as long as its launcher.** When the launcher's execution
   ends (the session stops, is interrupted or ends) or a later execution
-  starts (`queued`, `provisioning`, `resuming`), its broker and every request
-  it parked are gone, and every server takes their items out without a
-  decision. A `session_resumed` event within the execution (an answered
-  question, an approved budget pause) leaves them.
+  starts (`queued`, `provisioning`), its broker and every request it parked
+  are gone, and every server takes their items out without a decision. A
+  pause and its resume (`paused`, `resuming`) keep the execution, and so does
+  a `session_resumed` event within it (an answered question): they leave
+  them.
 - **Inside one process.** The TUI decider decides in the launcher's process. A
   broker that runs in the server's own process (an in-process launch, tests)
   is reached through the server's `SudoApprovalBridge` directly.

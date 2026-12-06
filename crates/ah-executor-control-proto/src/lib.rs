@@ -593,6 +593,28 @@ pub struct ResumeAgentRequest {
     /// ([`PROMPT_SNAPSHOT_REFUSED_CODE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_snapshot: Option<String>,
+    /// Scoped credential env vars the resumed agent is given, as an
+    /// `ExecuteAgent`'s `credential_env` (FM23 step 5, approved 2026-11-29 by
+    /// operator, relayed by fm-mgr): the hub sends a resumed Manager session
+    /// its `AH_JWT` and `AH_API_BASE_URL` here. A durable command never carries
+    /// them: the hub seals them in a grant bound to the command and the
+    /// executor, and the request carries only `credential_reference`, which
+    /// the executor redeems before the agent runs.
+    ///
+    /// Versioned with [`SESSION_RESUME_FEATURE`]: an executor redeems them
+    /// from version 1.1.0 on ([`SESSION_RESUME_CREDENTIALS_VERSION_REQ`]), and
+    /// the hub sends them only to an executor that advertises it. Both fields
+    /// are optional on the wire and absent when empty, so a request without
+    /// them is exactly what an executor built before them decodes, and a
+    /// request from a hub built before them decodes here with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    /// The opaque, single-use reference a durable command carries in place
+    /// of `credential_env` ([`CREDENTIAL_REFERENCE_PREFIX`]), redeemed over
+    /// the executor's own SVID-authenticated connection for the
+    /// [`CredentialBundle`] the hub sealed, exactly as an `ExecuteAgent`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_reference: Option<String>,
 }
 
 /// What a [`ResumeAgentRequest`] resumes.
@@ -655,8 +677,15 @@ pub struct ResumeAgentPayload {
 /// request (which could not decode it) is refused up front, naming it.
 pub const SESSION_RESUME_FEATURE: &str = "sessions.resume";
 
-/// The version of the [`SESSION_RESUME_FEATURE`] surface.
-pub const SESSION_RESUME_FEATURE_VERSION: &str = "1.0.0";
+/// The version of the [`SESSION_RESUME_FEATURE`] surface. 1.1.0 (FM23 step
+/// 5): the executor redeems a [`ResumeAgentRequest`]'s `credential_reference`
+/// and gives its `credential_env` to the resumed agent.
+pub const SESSION_RESUME_FEATURE_VERSION: &str = "1.1.0";
+
+/// The [`SESSION_RESUME_FEATURE`] version requirement of an executor the hub
+/// sends a [`ResumeAgentRequest`] with credentials: one that advertises 1.0.0
+/// predates the fields, and is sent the request without them.
+pub const SESSION_RESUME_CREDENTIALS_VERSION_REQ: &str = "^1.1";
 
 /// The [`SESSION_RESUME_FEATURE`] attribute listing the [`ResumeSource`]
 /// kinds the executor resumes (`"archived"`, `"native"`), which
@@ -1717,6 +1746,69 @@ mod tests {
         );
     }
 
+    /// FM23 step 5 (approved 2026-11-29 by operator, relayed by fm-mgr): the
+    /// `ResumeAgent` credential fields are a versioned, optional addition.
+    ///
+    /// * A request from a hub built before them (no credential field at all)
+    ///   decodes on this executor, with no credential: the fields are optional
+    ///   on the wire.
+    /// * A request that carries none serializes exactly as such a hub's did
+    ///   (no credential key), so an executor built before them is sent what it
+    ///   always decoded.
+    /// * A request that carries a credential reference round-trips it, and its
+    ///   `Debug` never shows a credential value.
+    /// * `sessions.resume` names the version that redeems them, and the
+    ///   requirement a hub checks admits it and refuses the version before.
+    #[test]
+    fn resume_agent_credentials_are_optional_and_versioned() {
+        let old_hub = serde_json::json!({
+            "method": "resume_agent",
+            "session_id": "continuation-1",
+            "agent": "claude-code",
+            "source": {"kind": "archived", "session_id": "source-1"},
+            "prompt": "go on",
+        });
+        let decoded: PullRpcRequest =
+            serde_json::from_value(old_hub.clone()).expect("an older hub's request decodes");
+        let PullRpcRequest::ResumeAgent(resume) = &decoded else {
+            panic!("decoded as a resume: {decoded:?}");
+        };
+        assert!(resume.credential_env.is_empty());
+        assert!(resume.credential_reference.is_none());
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("serialize"),
+            old_hub,
+            "a resume without credentials is the request an older executor decodes"
+        );
+
+        let mut referenced = resume.clone();
+        referenced.credential_reference = Some(format!("{CREDENTIAL_REFERENCE_PREFIX}abc"));
+        let referenced = PullRpcRequest::ResumeAgent(referenced);
+        let json = serde_json::to_value(&referenced).expect("serialize");
+        assert_eq!(
+            json["credential_reference"],
+            format!("{CREDENTIAL_REFERENCE_PREFIX}abc")
+        );
+        assert!(json.get("credential_env").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<PullRpcRequest>(json).expect("decode"),
+            referenced
+        );
+
+        let mut valued = resume.clone();
+        valued.credential_env = vec![AgentCredentialEnv {
+            name: "AH_JWT".into(),
+            value: "a-secret-token".into(),
+        }];
+        assert!(
+            !format!("{valued:?}").contains("a-secret-token"),
+            "a credential value is redacted in Debug"
+        );
+
+        assert_eq!(SESSION_RESUME_FEATURE_VERSION, "1.1.0");
+        assert_eq!(SESSION_RESUME_CREDENTIALS_VERSION_REQ, "^1.1");
+    }
+
     /// A session resume survives the wire under its own method with its
     /// source tagged by kind, is a launch (journaled, never re-run), carries no
     /// credential, and its answer round-trips.
@@ -1732,6 +1824,8 @@ mod tests {
             prompt: "go on".into(),
             cwd: None,
             prompt_snapshot: None,
+            credential_env: Vec::new(),
+            credential_reference: None,
         });
         write_message(&mut a, &request).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
@@ -1778,6 +1872,8 @@ mod tests {
             prompt: "go on".into(),
             cwd: None,
             prompt_snapshot: None,
+            credential_env: Vec::new(),
+            credential_reference: None,
         });
         write_message(&mut a, &native).await.expect("write");
         let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");

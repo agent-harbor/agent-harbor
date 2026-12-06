@@ -400,9 +400,13 @@ Precedence order for **ordinary preferences** (highest to lowest):
 13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
-    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
-    Never a file; every configured layer overrides it and may pin over it, and
-    `ah config <key> --explain` reports it as the `built-in` layer.
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions))
+    and the model tiers that ship in ah-lib
+    (`agent-config.model-tiers`, from `ah-lib://agent-config/model-tiers.toml`,
+    which may set nothing else; [Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+    Both are read through the ah-lib overlay chain the trusted layers select.
+    Never a configuration file; every configured layer overrides it and may pin
+    over it, and `ah config <key> --explain` reports it as the `built-in` layer.
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`

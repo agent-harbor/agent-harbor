@@ -1,7 +1,7 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-12-05
+last_updated: 2026-12-06
 ---
 
 # Agent Capability Model
@@ -299,15 +299,22 @@ facet of the agent, not of a mode.
     file kind and the syntax inside it), with the value mapping where it is
     not the identity (an effort level, an inverted boolean, a unit
     conversion). For commands it is the command file kind and the template
-    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms)).
+    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms));
+    for subagents, the definition kind and how it restricts tools (allow
+    and deny lists, an allow list, a permission allow list, a read-only
+    switch, or none). Which native tool names spell each neutral tool is
+    the launcher's per-agent tool mapping, not the facet's
+    ([Subagents.md § Neutral tool names](Shared-Agent-Configuration/Subagents.md#neutral-tool-names)).
     The launcher (`ah-agents`) renders the form and owns the locations it is
     written to under the three delivery rules; it never decides whether a
     value is delivered or in which form. An `unsupported` entry may name the
     form the agent reads where delivery cannot reach it (Muse's plugin
     commands);
   - `features`: for a concept with sub-features, each one's support (a command
-    template's `arguments`, `positional`, `shell` and `file` placeholders and
-    its per-command `model`, a hook's events, a sandbox's `network` field); a
+    template's `arguments`, `positional`, `shell` and `file` placeholders, its
+    per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
+    `max-turns`, `skills` and `mcp-servers`, a hook's events, a sandbox's
+    `network` field); a
     feature the entry does not list is `unverified`;
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
@@ -367,8 +374,8 @@ facet of the agent, not of a mode.
     and the documented form: Codex before `0.118.0`, Qwen Code, GitHub
     Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the Cursor and
     Antigravity GUI launchers.
-  - Every other key (SAC-M10, seeded 2026-12-04) from the native-forms
-    tables of Instructions-and-Rules.md, Subagents.md, Hooks.md,
+  - Every other key but `subagents` (SAC-M10, seeded 2026-12-04) from the
+    native-forms tables of Instructions-and-Rules.md, Hooks.md,
     Permissions.md and Session-Settings.md: `measured` where the survey's
     session-settings measurements
     (`docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md`)
@@ -390,6 +397,24 @@ facet of the agent, not of a mode.
   - `skills` and `mcp-servers`: the Extensions translator's facets of SAC-M0,
     moved here from `extra_translation_capability`, each scoped from the
     version that table was verified on.
+
+  The `commands` records of Claude Code and OpenCode list the `subagent`
+  feature `supported` and Gemini CLI's `unsupported` (SAC-M4, measured
+  2026-12-06).
+
+  The `subagents` records are SAC-M4's (measured 2026-12-05 and 2026-12-06
+  on nixos-ci-bare-003); they replace the ones SAC-M10 seeded from
+  Subagents.md's table:
+  - `supported` from the measured version: Claude Code `2.1.322`, Gemini CLI
+    `0.68.0`, OpenCode `1.19.5`, and the Cursor CLI `2026.11.10-731fb78`
+    (documented from the installed build's source); `partial` Codex from
+    `0.167.1`. Each lists `max-turns`, `skills` and `mcp-servers`:
+    supported, partial (OpenCode's soft `steps`), unsupported with the
+    reason, or (Codex) unverified with the reason;
+  - `unsupported`: Grok Build from `1.0.77` (measured), Amp, Goose, ZCode,
+    MiniMax Code;
+  - `unverified`, `Any`, with the documented form: Qwen Code, GitHub Copilot
+    CLI, Antigravity CLI, Muse, and the Cursor and Antigravity GUI launchers.
 
   ☐ The keys SAC-M11 promotes and SAC-M12's agent-specific keys, `native`
   (with Cursor's `known_paths`) and `native-files.<id>` get entries with

@@ -1138,6 +1138,76 @@ _Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
   deciding on that platform are refused with a reason that names the missing
   store; the command never holds a decision key in software.
 
+### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "TPM
+> access: the person's user gets rw on /dev/tpmrm0 through the tss group, set
+> by a NixOS module; no privileged helper."
+
+**Outcome.** On Linux, the APR-AREQ12 decision key lives in the TPM and is
+reached through its resource manager, `/dev/tpmrm0`. A NixOS module grants the
+person's user read and write on `/dev/tpmrm0` through the `tss` group. No
+privileged helper takes part, and `/dev/tpm0`, the raw device, stays root's.
+
+**Rationale.** The resource manager lets unprivileged processes share the TPM
+safely, so a privileged helper would add attack surface and buy nothing.
+
+**Observed:** on a host with the module enabled, `/dev/tpmrm0` is group `tss`
+with mode `0660`, and the person's user is in `tss`. On a host without that
+access, enrolment is refused with `no TPM access`, naming the `tss` group.
+
+_Open, raised with the manager 2026-12-06 (FES-M2 driver):_ APR-AREQ14 puts
+the signing inside `ah-key-custody`'s broker, which runs as its own system
+uid (`ah-key-custody`, `specs/Sensitive-Store-Key-Custody.md` § Tier 1). The
+broker, not the person's user, would then open `/dev/tpmrm0`. Whose `tss`
+membership this requirement means is awaiting an answer.
+
+### APR-AREQ14: The Linux decision helper lives inside `ah-key-custody`'s broker `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "The
+> Linux decision-signing helper lives inside ah-key-custody's broker, not as
+> its own binary."
+
+**Outcome.** The APR-AREQ12 decision helper on Linux is a service of
+`ah-key-custody`'s broker, not a binary of its own. The broker already tells
+its callers apart by their kernel credentials (`SCM_CREDENTIALS`). It
+creates, signs with and deletes decision keys only for requests from the
+person's own user, and signs only after polkit has authenticated the person
+for `dev.agentharbor.approvals.decide`, with no authorization retained. An
+agent's sandbox cannot reach the broker's socket.
+
+**Rationale.** The broker is already Agent Harbor's one key-holding process
+with caller checks, and a second one would duplicate that boundary.
+
+**Observed:** `ah approvals front-ends enrol` and `ah approvals decide` on
+Linux reach the decision keys only through the broker's socket. A request from
+another user, or a signature without polkit's authentication, is refused and
+nothing is signed. No separate decision-helper binary is installed.
+
+### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045):
+> "Packaging: agent-harbor's NixOS module installs the polkit action
+> (dev.agentharbor.approvals.decide) and the helper, enabled per host from the
+> dotfiles repo."
+
+**Outcome.** Agent Harbor's NixOS module has one option that turns on Linux
+decision keys for a host. The option installs the polkit action
+`dev.agentharbor.approvals.decide` (`auth_self`, nothing retained), enables
+the `ah-key-custody` broker with its decision service, and grants
+APR-AREQ13's `tss` access to the person's user. Each host turns it on in its
+own configuration, kept in the dotfiles repository; nothing turns it on by
+default.
+
+**Rationale.** These steps change how a person's machine is configured, so
+they belong in declarative per-host configuration the operator controls.
+
+**Observed:** a host whose configuration enables the option has the action in
+`/run/current-system/sw/share/polkit-1/actions/`, the broker running and
+`/dev/tpmrm0` reachable by the person's user. A host that does not enable it
+has none of these, and its enrolment is refused with a reason naming what is
+missing.
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and

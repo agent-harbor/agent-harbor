@@ -9170,6 +9170,10 @@ mod tests {
             ("already-cancelled", "cancelled", "interrupted", None),
         ] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the end published below, as every real session
+            // is: an end before the start is never written (the store writes
+            // the start instead, `specs/Auto-Daemonization.md` § Adoption).
+            set_started_at(db.pool(), id, "2026-11-11T00:00:00Z").await;
             store.update_status(id, row, None).await.unwrap();
             let written =
                 store.publish_terminal_status_returning(id, published, ended).await.unwrap();
