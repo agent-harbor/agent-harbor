@@ -23316,12 +23316,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -23455,12 +23455,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -33526,7 +33526,7 @@
           },
           "sandbox": {
             "type": "boolean",
-            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`: the creator resolved its own selection to `disabled`.\nA sub-session without an envelope selects nothing, so its launcher\nruns under its default profile, `local` (`specs/CLI/sandbox.md`\n§ Sandbox Profile Selection and Shared Flags, decided 2026-12-01)."
           },
           "sandboxType": {
             "type": [
