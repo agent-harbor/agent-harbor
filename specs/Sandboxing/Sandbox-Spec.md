@@ -1,6 +1,6 @@
 # Sandbox Spec: the Resolved Sandbox Domain Type
 
-> **Status:** 🚧 In progress (the type: SBP-M1; every command reduces through it: SBP-M3) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
+> **Status:** 🚧 In progress (the type: SBP-M1; every command reduces through it: SBP-M3; backend admission on Linux hosts: SBP-M4) — designed by the [Sandbox Profiles](../Sandbox-Profiles.md)
 > initiative, tracked in
 > [2026-09-29-Sandbox-Profiles.milestones.org](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org)
 > (SBP-M1, SBP-M3, SBP-M4).
@@ -76,11 +76,11 @@ pub enum ConfinementProfile {
 
 `HostView` names how much of the host tree is visible besides the workspace:
 
-| Value    | Visible                                                                                                                                                                                                                              |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                   |
-| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                  |
-| `none`   | The [workspace](#workspace-write-boundary) and a fresh scratch area only. This realizes the third-party "scratch-only filesystem" and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
+| Value    | Visible                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `full`   | The host tree, read-only (`static`) or approval-gated (`dynamic`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `system` | The system runtime read view only (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `none`   | The [workspace](#workspace-write-boundary), a fresh scratch area, and the program runtime read-only: the system's binaries and shared libraries (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, the Nix store and the system profile link where they exist), without which no program starts. No `/etc`, no home directory, nothing else of `/run`. This realizes the third-party "scratch-only filesystem" (scratch plus a read-only minimal runtime) and [Delegated-Agent-Layer § Sandbox profile](../Delegated-Agent-Layer.md#sandbox-profile) item 3. |
 
 Validation rules, each a typed parse error naming the offending key:
 
@@ -188,28 +188,77 @@ and names the field. It never ignores the field. This is what makes "the same
 spec behaves the same on every command" hold across backends of differing
 capability.
 
-| Field                     | Linux `local`   | macOS `local` | Windows `local` | `devcontainer` | `vm`      |
-| ------------------------- | --------------- | ------------- | --------------- | -------------- | --------- |
-| `filesystem` path classes | ✓               | ✓             | ✓               | ☐ measure      | ☐ measure |
-| `filesystem.host_view`    | ✓               | ☐ measure     | ☐ measure       | ☐ measure      | ☐ measure |
-| `network: Allowlist`      | ✓ dns+nft       | ☐ measure     | ☐ measure       | ☐ measure      | ☐ measure |
-| `network: Brokered`       | ✓ egress broker | ☐ measure     | ☐ measure       | ☐ measure      | ☐ measure |
-| `limits`                  | ✓ cgroups v2    | ☐ measure     | ✓ Job Objects   | ☐ measure      | ☐ measure |
-| `confinement`             | ✓ (gated)       | refused       | refused         | refused        | refused   |
+| Field                                        | Linux `local`   | macOS `local` | Windows `local` | `devcontainer` | `vm`    |
+| -------------------------------------------- | --------------- | ------------- | --------------- | -------------- | ------- |
+| `filesystem` path classes                    | ✓               | ✓             | ✓               | refused        | refused |
+| `filesystem.host_view`                       | ✓               | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.access` (`mode`)                 | ✓               | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.tmpfs_size`                      | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Allowlist`                         | ✓ dns+nft       | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Brokered`                          | ✓ egress broker | ☐ measure     | ☐ measure       | refused        | refused |
+| `nesting` (`containers`, `vms`, `kvm`)       | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
+| `process` (`debug`, `mmap_exec`)             | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
+| `escape`                                     | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
+| `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2    | ☐ measure     | ✓ Job Objects   | refused        | refused |
+| `limits.io_max`                              | refused         | ☐ measure     | ☐ measure       | refused        | refused |
+| `confinement`                                | ✓ (gated)       | refused       | refused         | refused        | refused |
 
-"☐ measure" cells are filled in by SBP-M4 (Linux hosts, devcontainer, vm),
-SBP-M5 (macOS) and SBP-M6 (Windows), each from an end-to-end test that observes
-the enforcement from inside the sandbox. Until a cell is measured, that backend
-refuses a spec that sets the field to a non-default value. The Linux `local`
-column is realized by sandbox-core
-([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)) and the
-allowlist by its DNS-filter + nftables egress path
-([Egress-Broker](Egress-Broker.md)). The path-class row (`rw_paths`,
-`overlay_paths`, `hidden_paths`) is the contract
+A ✓ cell is backed by an end-to-end test that observes the enforcement from
+inside the sandbox against an unconfined control. A "refused" or
+"☐ measure" cell admits only the field's default, and the backend refuses a
+spec that sets the field to any other value, naming the field. A backend's
+default for a field is the value the built-in profile of its kind
+(`local`, `devcontainer`, `vm`) resolves to on the launching host with
+nothing set; for `local` that is `host_view = full`, no allowlist, no
+broker, no `io_max` and no confinement. A field outside the table is not
+decided by admission. `disabled` runs on the host and admits every spec.
+Linux `local`'s "☐ measure" cells (`tmpfs_size`, nesting, `process`,
+`escape`) are the exception to that rule: Linux `local` admits every value of
+those fields, although no test has observed them inside it. On
+macOS and Windows a "☐ measure" cell of the `host_view`, `network` and
+`io_max` rows admits only `network = none | host`, `host_view = full` and no
+`io_max`, as their launch paths enforce.
+
+The Linux `local` column is realized by sandbox-core
+([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)):
+
+- `host_view`: every host entry outside the view is hidden in every posture,
+  except the workspace, the writable, overlay and read-only paths and the
+  endpoint directories the launch carries in, and the sandbox's own `/proc`,
+  `/dev` and `/tmp`.
+- `network: Allowlist`: an uplink behind the deny-by-default egress
+  firewall; host patterns go through the in-netns filtering resolver and
+  CIDRs are admitted whole ([Egress-Broker](Egress-Broker.md)). When a
+  third-party Extension set restricts egress too, the two restrictions
+  intersect: an Extension host stays only when an allowlist pattern covers
+  it, and the CIDRs are not added.
+- `network: Brokered`: no direct egress. Every launch of a brokered spec
+  runs the egress broker ([Egress-Broker](Egress-Broker.md)), whichever
+  command launches it, and a host becomes reachable only through a grant of
+  that broker, over the resolver control channel. A launch under a session
+  sends its domain requests to that session's approval queue; a standalone
+  `ah sandbox` asks for them in its own terminal. A launch with neither a
+  session nor a terminal has nobody to approve a request and is refused,
+  naming `network`. The session's
+  [necessary services](Local-Sandboxing-on-Linux.md) stay reachable under
+  `none`, `allowlist` and `brokered` alike.
+- `limits`: the cgroup v2 controllers of the launch's delegated cgroup. A
+  memory limit also sets `memory.swap.max` to zero.
+
+The path-class row (`rw_paths`, `overlay_paths`, `hidden_paths`) is the
+contract
 [`sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs)
-already verifies on all three platforms. `confinement` is admitted only with a
-`NativeRoutingWitness` from the grant router
-([Sandbox-Profiles § Conformance artifact](../Sandbox-Profiles.md#conformance-artifact-format-sandboxconformanceartifact)).
+verifies on all three platforms. The `mode` cell of Linux `local` (`static`
+seals the host tree read-only; `dynamic` keeps it writable where DAC allows)
+is the contract `static_mode_filesystem_default_deny` in
+[`sandbox_isolation_linux.rs`](../../crates/ah-cli/tests/sandbox_isolation_linux.rs)
+verifies: writes outside the workspace are denied under `static` and reach
+the host under `dynamic`. `confinement` is admitted only with a
+`NativeRoutingWitness` from the grant router for exactly the spec's profile
+and version
+([Sandbox-Profiles § Conformance artifact](../Sandbox-Profiles.md#conformance-artifact-format-sandboxconformanceartifact));
+a launch that did not go through the router has none, so its confinement
+spec is refused.
 
 The lowering from `SandboxSpec` to each backend's native configuration
 (`sandbox_core::SessionSandboxConfig`, the Seatbelt profile, the AppContainer
@@ -282,7 +331,10 @@ not fields of `SandboxSpec`:
 ## Implementation
 
 🚧 The type and the reduction at the edge are implemented, and every launching
-command reduces through it (SBP-M3); backend admission is not (SBP-M4..M6).
+command reduces through it (SBP-M3). Backend admission is implemented for the
+backends of a Linux host (SBP-M4), except that a `brokered` launch arming the
+egress broker is planned (☐, SBP-M4 deliverables Q5 (a)–(c)); macOS and
+Windows admission is SBP-M5 and SBP-M6.
 
 - [`crates/ah-domain-types/src/sandbox.rs`](../../crates/ah-domain-types/src/sandbox.rs):
   `SandboxSpec` and its parts, the parsing constructors (`ByteSize`,
@@ -292,15 +344,29 @@ command reduces through it (SBP-M3); backend admission is not (SBP-M4..M6).
   RFC 8785 canonicalization.
 - [`crates/ah-domain-types/tests/dependency_boundary.rs`](../../crates/ah-domain-types/tests/dependency_boundary.rs):
   the dependency-boundary test.
-
+- [`crates/ah-sandbox/src/spec_admission.rs`](../../crates/ah-sandbox/src/spec_admission.rs):
+  the Linux-host matrix (`linux_host_cell`) and `admit_on_linux_host`, which
+  returns `Admitted::LinuxLocal` (the lowering), `Admitted::Guest` or
+  `Admitted::Host`, or a `Refusal` naming the field.
+- [`crates/ah-sandbox/src/linux_local.rs`](../../crates/ah-sandbox/src/linux_local.rs):
+  the Linux `local` lowering (`LinuxLocalLowering`) and the sandbox-core
+  configuration it renders: the host view's hidden entries
+  (`host_view_hidden_paths`, through `sandbox_core::hidden_outside_readable`),
+  the egress settings and CIDR ranges (`egress`,
+  `sandbox_core::EgressNetwork`), the cgroup limits (`cgroup_config`) and a
+  session sandbox's configuration (`session_sandbox_config`).
 - [`crates/ah-cli/src/sandbox_selection.rs`](../../crates/ah-cli/src/sandbox_selection.rs):
   the shared selection and override clap groups every launching command
   flattens, the `AH_SANDBOX_*` mapping, `--print-sandbox-spec`, reading and
-  writing `--resolved-sandbox-spec`, and the bridge that lowers a spec onto the
-  `[sandbox]` settings today's launch paths consume
-  (`lower_to_sandbox_config`, which refuses each field none of them enforces
-  with `sandbox_field_not_enforced`) until SBP-M4 moves lowering beside each
-  backend.
+  writing `--resolved-sandbox-spec`, and `admit_sandbox`, which has the
+  spec's backend admit it (on a Linux host through `admit_on_linux_host`,
+  with the guest kinds' defaults resolved from their built-ins) and returns
+  the `[sandbox]` settings the launch paths read with the Linux lowering. A
+  refusal is `sandbox_field_not_enforced`, naming the field.
+- `ah sandbox` (`crates/ah-cli/src/sandbox.rs`) and `ah agent start`
+  (`crates/ah-cli/src/agent/start_sandbox.rs`) apply the Linux lowering's
+  host view and egress settings; `ah sandbox` takes its cgroup limits from
+  it.
 - [`crates/ah-core/src/agent_executor.rs`](../../crates/ah-core/src/agent_executor.rs):
   `TaskLaunchParams::sandbox_spec` is written to the session directory and
   handed to the agent process with `--resolved-sandbox-spec`.
@@ -323,7 +389,26 @@ command reduces through it (SBP-M3); backend admission is not (SBP-M4..M6).
   configuration changed.
 - [`crates/ah-cli/tests/agent_start_configured_limits_linux.rs`](../../crates/ah-cli/tests/agent_start_configured_limits_linux.rs):
   configured `[sandbox.limits]` reach the cgroup of an `ah agent start` sandbox.
-- ☐ Planned: the Verification section of SBP-M4.
+- `e2e_linux_local_spec_fields_enforced_inside_sandbox`
+  ([`spec_admission_linux.rs`](../../crates/ah-sandbox/tests/spec_admission_linux.rs)):
+  each ✓ cell of the Linux `local` column but the path classes and `mode`
+  (`network` none, allowlist with host names and address ranges, with an
+  address range alone or admitting nothing, and brokered; `host_view` full, system and none;
+  `limits`) observed by a probe
+  inside the sandbox lowered from the spec, each against an unconfined
+  control that observes the opposite outcome; egress is counted as bytes
+  received at listeners the test owns.
+- `e2e_backend_refuses_unmeasured_field` (same file): a `devcontainer` spec
+  with an egress allowlist is refused naming `network` before anything is
+  started; the same spec without it is admitted.
+- `static_mode_filesystem_default_deny`
+  ([`sandbox_isolation_linux.rs`](../../crates/ah-cli/tests/sandbox_isolation_linux.rs)):
+  the `mode` cell of Linux `local`, through `ah sandbox --mode`.
+- `every_linux_host_cell_admits_or_refuses_its_field`,
+  `a_guest_refuses_each_field_of_a_row` and
+  `confinement_is_admitted_only_with_a_matching_witness`
+  ([`spec_admission_tests.rs`](../../crates/ah-sandbox/src/spec_admission_tests.rs)):
+  every cell of the three Linux-host backends.
 
 ## Workspace write boundary
 

@@ -135,15 +135,35 @@ OVERRIDES (every launching command; applied over the profile under its
   the names that resolve in this scope, and a policy-floor refusal (a
   third-party grant's `third_party_*` ids) points at `ah config --explain-security`.
 - A spec the selected backend cannot enforce is refused before launch, with exit
-  code `2` and the unenforceable field named
+  code `2` (`sandbox_field_not_enforced`) and the unenforceable field named
   ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
-  Until backend admission lands (SBP-M4..M6) the launch paths enforce
-  `network = none | host`, `host-view = full`, the path classes, `mode`, nesting,
-  `tmpfs-size` and the `pids`/`memory`/`cpu` limits; a spec with an egress
-  allowlist, brokered egress, another `host-view`, a `confinement` profile or an
-  `io-max` throttle is refused with `sandbox_field_not_enforced` naming the
-  field. `ah sandbox` runs only the `local` kind and `ah task create` only `local`
-  and `disabled`; another kind is refused the same way, naming `backend`.
+  On a Linux host the `local` backend enforces the path classes, a
+  restricted `host-view`, `mode`, an egress allowlist, brokered egress and the
+  `pids`/`memory`/`cpu` limits; it admits every value of `tmpfs-size`, nesting
+  (`allow-containers`, `allow-vms`, `allow-kvm`), `debug`, the `mmap-exec`
+  policy and `allow-escape`, which no test has observed inside it (their
+  matrix cells read "☐ measure"); and it refuses an `io-max` throttle and a
+  `confinement` profile (which runs only through the grant router).
+  `devcontainer` and `vm` admit only their kind's defaults in the path
+  classes, `host-view`, `mode`, `tmpfs-size`, `network` (allowlist,
+  brokered), nesting (`allow-containers`, `allow-vms`, `allow-kvm`), `debug`,
+  the `mmap-exec` policy and allowlist, `allow-escape`, `limits` and
+  `io-max`. On macOS and Windows the launch paths enforce
+  `network = none | host`, `host-view = full`, the path classes, `mode`,
+  nesting, `tmpfs-size` and the `pids`/`memory`/`cpu` limits, and refuse an
+  egress allowlist, brokered egress, another `host-view`, a `confinement`
+  profile or an `io-max` throttle. `ah sandbox` runs only the `local` kind and
+  `ah task create` only `local` and `disabled`; another kind is refused the
+  same way, naming `backend`.
+- A `brokered` spec always runs the egress broker
+  ([Egress-Broker § Who arms the broker](../Sandboxing/Egress-Broker.md#who-arms-the-broker)).
+  Under a session (`ah agent start`, or `ah sandbox` launching a task's
+  workflow operation for its session) the domain requests go to that
+  session's approval queue, with or without `--allow-dynamic-domains`. A
+  standalone `ah sandbox` asks for each request in its own terminal. A
+  launch that has neither a session nor a terminal (no TTY, as in CI) is
+  refused before launch with exit code `2` (`sandbox_field_not_enforced`),
+  naming `network`.
 - With no selection (no selection flag, no `AH_SANDBOX_PROFILE`, no configured
   `sandbox.profile`), every command uses the built-in `local` profile, except
   `ah ssh` / `ah winrm`, which use `disabled` (below). Running unsandboxed
