@@ -23,8 +23,8 @@
 //!
 //! # Adding a concept
 //!
-//! Each concept lives in its own module (`commands.rs` here; SAC-M3..M7 add
-//! `instructions.rs`, `subagents.rs`, `hooks.rs`, `permissions.rs`,
+//! Each concept lives in its own module (`commands.rs` and `subagents.rs`
+//! here; SAC-M3, M5..M7 add `instructions.rs`, `hooks.rs`, `permissions.rs`,
 //! `session.rs`) implementing [`ConceptEmitter`], and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
@@ -32,11 +32,17 @@
 //! shared edit a concept needs. The shared helpers an emitter uses — item
 //! sources ([`ItemSource`]), shadowing ([`shadow`]), agent filters
 //! ([`applies_to`]), file references ([`read_file_reference`]) — are here.
+//! The neutral tool vocabulary and its one mapping per agent, which
+//! subagents, permission rules and hook matchers share, is [`tools`]; the
+//! model-tier resolver commands and subagents share is [`model_tiers`].
 
 pub mod commands;
 pub mod delivery;
+pub mod model_tiers;
 pub mod pending;
 pub mod report;
+pub mod subagents;
+pub mod tools;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -265,7 +271,7 @@ pub trait ConceptEmitter: Sync {
 pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
     &pending::INSTRUCTIONS,
-    &pending::SUBAGENTS,
+    &subagents::Subagents,
     &pending::HOOKS,
     &pending::SKILLS_AND_MCP,
     &pending::PERMISSIONS,
@@ -304,6 +310,8 @@ pub fn plan(
     for emitter in EMITTERS {
         emitter.plan(inputs, target, &mut planner, &mut report);
     }
+    // After every emitter: commands and subagents both use the tiers.
+    model_tiers::report_model_tiers(inputs.resolution, target, &mut report);
     report_resolution_outcomes(inputs.resolution, &mut report);
     AgentConfigPlan {
         report,

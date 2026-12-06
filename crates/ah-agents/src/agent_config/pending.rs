@@ -10,7 +10,7 @@
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
 //! item must. When a concept's module lands (`instructions.rs`,
-//! `subagents.rs`, `hooks.rs`, `permissions.rs`, `session.rs`), it replaces
+//! `hooks.rs`, `permissions.rs`, `session.rs`), it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
@@ -199,52 +199,6 @@ pub static INSTRUCTIONS: PendingConcept = PendingConcept {
                     &rule.name,
                     rule.required,
                     Some(&rule.agents),
-                    target,
-                ));
-            }
-        }
-        items
-    },
-};
-
-/// `agent-config.subagents.<name>` (with `model-tiers`) and the Extensions'
-/// `[[subagents]]`.
-pub static SUBAGENTS: PendingConcept = PendingConcept {
-    concept: "subagents",
-    milestone: "SAC-M4",
-    collect: |inputs, target| {
-        let mut items = Vec::new();
-        for (name, subagent) in &inputs.resolution.subagents {
-            let source = ItemSource::Config(subagent.defined_by.clone());
-            items.push(filtered_item(
-                &source,
-                "subagents",
-                "subagent",
-                name,
-                subagent.entry.required == Some(true),
-                subagent.entry.agents.as_deref(),
-                target,
-            ));
-        }
-        for (tier, per_agent) in &inputs.resolution.model_tiers {
-            for (agent, value) in per_agent {
-                items.push(setting_under(
-                    "model-tiers",
-                    &format!("model-tiers.{tier}.{agent}"),
-                    value.layer.to_string(),
-                ));
-            }
-        }
-        for extension in &inputs.extensions {
-            let source = extension_source(extension);
-            for subagent in &extension.manifest.subagents {
-                items.push(filtered_item(
-                    &source,
-                    "subagents",
-                    "subagent",
-                    &subagent.name,
-                    subagent.required,
-                    Some(&subagent.agents),
                     target,
                 ));
             }
@@ -497,8 +451,11 @@ prompt = "You review."
             rule.fails_launch(),
             "a required pending item fails the launch"
         );
+        // Subagents have their emitter (SAC-M4): an unverified agent version
+        // is the capability model's reason, not a pending milestone.
         let subagent = report.lines.iter().find(|l| l.name == "reviewer").unwrap();
-        assert!(subagent.detail.contains("SAC-M4"), "{subagent:?}");
+        assert_eq!(subagent.result, ReportResult::Unsupported, "{subagent:?}");
+        assert!(!subagent.detail.contains("SAC-M4"), "{subagent:?}");
     }
 
     #[test]
