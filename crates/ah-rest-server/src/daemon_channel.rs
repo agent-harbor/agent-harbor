@@ -178,6 +178,12 @@ pub enum DaemonChannelRequest {
         id: String,
         session_id: String,
         request: SessionPromptRequest,
+        /// When this server sent the request, in its wall-clock milliseconds
+        /// (G1 f4): the origin logs it beside its own receive time, so the
+        /// reverse stream's carry time shows (including the two hosts' clock
+        /// skew). Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_at_ms: Option<u64>,
     },
     /// A Manager decision for the session, answered by its origin as its own
     /// `POST /api/v1/sessions/{id}/manager-decision` answers `request` for a
@@ -612,6 +618,7 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             request,
+            sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
         })
         .await
     }
