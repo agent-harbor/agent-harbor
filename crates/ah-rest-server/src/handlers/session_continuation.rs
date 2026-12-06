@@ -365,6 +365,10 @@ pub async fn launch_continuation(
         // Filled in at dispatch from the source's snapshot, which
         // `place_session` records for the continuation.
         prompt_snapshot: None,
+        // Minted at dispatch for the continuation of a Manager session and
+        // never stored with the placement (FM23 step 5).
+        credential_env: Vec::new(),
+        credential_reference: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
@@ -692,6 +696,9 @@ pub async fn resume_native_session(
         // A native session the hub never recorded has no snapshot: the agent's
         // own resume runs with what its store kept.
         prompt_snapshot: None,
+        // A native session is no Manager session of the hub: no credential.
+        credential_env: Vec::new(),
+        credential_reference: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
