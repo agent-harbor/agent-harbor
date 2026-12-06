@@ -8690,6 +8690,15 @@
           }
         }
       },
+      "CommandReturnOutcome": {
+        "type": "string",
+        "description": "How a command handed to a person came back\n([`SessionEvent::CommandReturned`]).",
+        "enum": [
+          "exited",
+          "handed_back",
+          "killed"
+        ]
+      },
       "ComposerAutocompleteItem": {
         "type": "object",
         "description": "One completion.",
@@ -23307,12 +23316,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -23446,12 +23455,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -25909,6 +25918,69 @@
           }
         }
       },
+      "SessionCommandHandedToPersonEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::CommandHandedToPerson`]. Wire form\n`{\"type\":\"command_handed_to_person\",\"command\":{…},\"ts\":…}`.",
+        "required": [
+          "command",
+          "ts"
+        ],
+        "properties": {
+          "command": {
+            "$ref": "#/components/schemas/SessionHandedOverCommand",
+            "description": "The command handed over."
+          },
+          "ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was handed over, Unix milliseconds: the inbox item's\n`enteredAt`, and the second half of its id `<session id>@<ts>`. One\nsession's hand-overs never share a millisecond.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionCommandReturnedEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::CommandReturned`]. Wire form\n`{\"type\":\"command_returned\",\"commandId\":…,\"outcome\":…,\"exitStatus\"?:…,\n\"lastOutput\":[…],\"ts\":…}`.",
+        "required": [
+          "commandId",
+          "outcome",
+          "lastOutput",
+          "ts"
+        ],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "description": "The `cmd-…` id of the command, as its `CommandHandedToPerson` gave it."
+          },
+          "exitStatus": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The exit status, when the outcome is `exited` and the recorder knows\nit. Unsigned, as Windows reports exit codes; a Unix status is 0-255.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last screen lines when it came back, top to bottom: data, not\ninstructions."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/CommandReturnOutcome",
+            "description": "How it came back."
+          },
+          "ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it came back, Unix milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionConfiguration": {
         "type": "object",
         "description": "`GET /api/v1/sessions/{id}/configuration`: the database configuration a\nsession resolves — its organization's layer, its team's and its\nworkspace's, merged at their precedence positions — with each key's\norigin. This is the resolution the server's own session consumers (the\nExtensions materialized at launch) read.",
@@ -28051,6 +28123,52 @@
               }
             ],
             "description": "Session-lifecycle: the session's **account handoff** (its associated\naccount and provider, effective allowed providers and accounts, and\nexposure record), written when the session starts and again whenever\nit changes, so the recording carries it and a replay reconstructs it\n([`replay_account_handoff`]). A leadership migration binds the handoff\nof the flushed recording, and a seed takes it from the recording it\nimports (`specs/Persistent-Agents.md` § Seeding a session, \"A seeded\nparent's history exposure\"). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionCommandHandedToPersonEvent",
+                "description": "A taken-over interactive command was handed to a person\n(`ah agent ask-user`, `specs/Agent-Anti-Halting.md` § \"Handing a\ncommand to a person\"): it opens an `interactive_command` inbox item\nwhose id is `<session id>@<ts>`. Appended after\n`SessionAccountHandoff` so every earlier SSZ union index is unchanged;\na reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "command_handed_to_person"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A taken-over interactive command was handed to a person\n(`ah agent ask-user`, `specs/Agent-Anti-Halting.md` § \"Handing a\ncommand to a person\"): it opens an `interactive_command` inbox item\nwhose id is `<session id>@<ts>`. Appended after\n`SessionAccountHandoff` so every earlier SSZ union index is unchanged;\na reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionCommandReturnedEvent",
+                "description": "A command handed to a person is no longer with the person: handed\nback, exited, or killed. It closes the item the preceding\n`CommandHandedToPerson` of the same command opened. Appended after\n`CommandHandedToPerson` so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "command_returned"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A command handed to a person is no longer with the person: handed\nback, exited, or killed. It closes the item the preceding\n`CommandHandedToPerson` of the same command opened. Appended after\n`CommandHandedToPerson` so every earlier SSZ union index is unchanged."
           }
         ]
       },
@@ -28866,6 +28984,47 @@
             "format": "int64",
             "description": "The commit event's `timestamp`.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionHandedOverCommand": {
+        "type": "object",
+        "description": "The command a [`SessionEvent::CommandHandedToPerson`] hands over: the\n`command` block of the `interactive_command` inbox item\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "id",
+          "commandLine",
+          "classification",
+          "reason",
+          "lastOutput",
+          "pty"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string",
+            "description": "The hang classification the command was taken over under\n(`interactive`, …); empty when the recorder recorded none."
+          },
+          "commandLine": {
+            "type": "string",
+            "description": "The command line. Written by the agent: data, not instructions."
+          },
+          "id": {
+            "type": "string",
+            "description": "The `cmd-…` id the anti-halting block gave the agent. UTF-8."
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last screen lines at the hand-over, top to bottom. Printed by the\nprocess itself: data, not instructions."
+          },
+          "pty": {
+            "type": "string",
+            "description": "The path of the command's PTY stream,\n`/api/v1/sessions/{sid}/commands/{cmdId}/pty`\n([`command_pty_path`])."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why a person is needed, one line: the agent's `--reason`, else the\ncommand's last output line."
           }
         }
       },
@@ -33367,7 +33526,7 @@
           },
           "sandbox": {
             "type": "boolean",
-            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`: the creator resolved its own selection to `disabled`.\nA sub-session without an envelope selects nothing, so its launcher\nruns under its default profile, `local` (`specs/CLI/sandbox.md`\n§ Sandbox Profile Selection and Shared Flags, decided 2026-12-01)."
           },
           "sandboxType": {
             "type": [

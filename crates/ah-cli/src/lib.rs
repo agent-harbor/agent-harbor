@@ -964,6 +964,15 @@ pub enum AgentCommands {
     /// Terminate a backgrounded command and its whole process tree.
     #[cfg(unix)]
     Kill(agent::background::AgentKillArgs),
+    /// Hand a backgrounded command to a person.
+    ///
+    /// The command becomes an `interactive_command` item in the inbox and is
+    /// not auto-terminated while a person has it: use it for a password, a
+    /// passphrase or one-time code, a trust confirmation, or a choice that is
+    /// the user's. Returns at once with the item; `ah agent monitor` reports
+    /// when the command is back.
+    #[cfg(unix)]
+    AskUser(agent::background::AgentAskUserArgs),
     /// List the backgrounded commands of a session.
     ///
     /// What each one is, how long it has been running, how long until it is
