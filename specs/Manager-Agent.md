@@ -2020,13 +2020,15 @@ request gets which step, failure, what the launcher reads): _Approved 2026-12-04
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
-first main-loop request (it offers tools, and its last user turn carries no seed
-tool result).
+first main-loop request (it offers tools or holds the start prompt as a text block of
+its own, and its last user turn carries no seed tool result); one that offers no
+tools fails the seed at step 1 (_Approved 2026-12-05 by ZK (FM20 follow-up 4: a
+tool-less first seed turn fails visibly)._).
 Step _k + 1_ answers the request whose last user turn carries the results of step
 _k_'s calls (by their ids). The hand-off turn answers the request carrying the last
 step's results; a script with no steps answers the first main-loop request with
 the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
-feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+feed stage's fixed reply. Before it plays a step, the proxy checks that
 every call's tool is in the request's `tools`.
 
 **Failure.** A step fails when any of its calls' results is `is_error: true` (Claude

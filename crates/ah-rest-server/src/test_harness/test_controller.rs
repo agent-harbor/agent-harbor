@@ -22,6 +22,9 @@ pub enum InjectedFrame {
     /// The Manager's answer to a question the session's recorder parked
     /// (`TaskController::deliver_manager_question_answer`).
     ManagerQuestionAnswer(Vec<u8>),
+    /// A person's decision on a request the session's launcher parked
+    /// (`TaskController::deliver_gate_decision`).
+    GateDecision(ah_core::task_manager_wire::GateDecisionPayload),
 }
 
 /// Lightweight TaskController for tests that need PTY/CommandChunk fanout
@@ -89,6 +92,20 @@ impl TaskController for TestTaskController {
         self.injected.lock().await.entry(session_id.to_string()).or_default().push(
             InjectedFrame::ManagerQuestionAnswer(answer.as_bytes().to_vec()),
         );
+        Ok(())
+    }
+
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedFrame::GateDecision(decision));
         Ok(())
     }
 

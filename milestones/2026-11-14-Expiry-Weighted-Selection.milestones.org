@@ -2936,7 +2936,9 @@
       reported at both bounds and passing on the lower one; the counter of measure (b) in
       =crates/ah-credentials/src/selection_sim.rs= today counts such a session as ended before the
       limit. =X15= is
-      rerun under the rule and its numbers replace the ones reported in EWS9.
+      rerun under the rule and its numbers replace the ones reported in EWS9 and the figures the
+      =OD-36= row of Credentials-Management.md (§ =MAS-AREQ9= decisions) quotes for the shipped point
+      (0.999 of the sessions ending before the weekly limit was counted under the old rule).
 
 *** Verification
     - The tests of the items above, as the specs name them; none is written yet.
