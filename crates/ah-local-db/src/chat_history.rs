@@ -2904,7 +2904,7 @@ pub(crate) fn add_word_scores<K: Ord>(
 }
 
 /// [`SearchProbes::rank_by_index_rule`] over `sessions`, already filtered:
-/// the index rule (SDS-AREQ16, `specs/Encrypted-Chat-History-Database.md`
+/// the index rule (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md`
 /// § "One ranking for chat-history and coding-session search") computed over
 /// an in-memory FTS5 index of them with the SQLite store's rows: each
 /// session's segments, rendered as the segment tables render them (a word
@@ -3506,7 +3506,7 @@ impl SearchProbes {
     }
 
     /// The hits among `candidates` that pass the query's filters, ranked by
-    /// the index rule (SDS-AREQ16) computed over them in memory
+    /// the index rule (SDS-AREQ17) computed over them in memory
     /// ([`rank_by_index_rule_in_memory`]): the PostgreSQL content store's
     /// ranking, which has no index of its own, so that it orders as the
     /// SQLite store does.

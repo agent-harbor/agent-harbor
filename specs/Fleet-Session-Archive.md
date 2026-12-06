@@ -1712,7 +1712,7 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   transcripts cost seconds on 173 sessions and grows with the candidates;
   the latency target is in that section.
 
-  **Replaced by SDS-AREQ16 (approved 2026-12-03 and 2026-12-05):** one ranking
+  **Replaced by SDS-AREQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
   serves chat-history and session search
   ([Encrypted-Chat-History-Database.md § "One ranking for chat-history and
   coding-session search"](Encrypted-Chat-History-Database.md#one-ranking-for-chat-history-and-coding-session-search)).

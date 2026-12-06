@@ -247,7 +247,7 @@ impl TextClass {
     }
 
     /// The weight of a match in this class's text in a search's score
-    /// (SDS-AREQ16, operator decision 2026-12-05;
+    /// (SDS-AREQ17, operator decision 2026-12-05;
     /// `specs/Encrypted-Chat-History-Database.md` § "One ranking for
     /// chat-history and coding-session search"): created 4, authored 2,
     /// observed 1, the URL list ½, so a session that wrote a pull request

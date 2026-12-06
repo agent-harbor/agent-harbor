@@ -2957,14 +2957,14 @@ and FSA8's import code are changed only after asking fsa-mgr.
 - [x] Remove =build_session_blind_index=, the HMAC blind-index tables
   (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
   ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
-  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. 2026-12-03: chat-history search (=ChatSessionStore::search= and the structured search) ranks from the index (SDS-AREQ16); the BM25 over decrypted candidates remains only in the SDS8 store and the PostgreSQL chat store. 2026-12-05: coding-session search ranks by the same rule (SDS-AREQ16).
+  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. 2026-12-03: chat-history search (=ChatSessionStore::search= and the structured search) ranks from the index (SDS-AREQ17); the BM25 over decrypted candidates remains only in the SDS8 store and the PostgreSQL chat store. 2026-12-05: coding-session search ranks by the same rule (SDS-AREQ17).
 - [x] Search served from FTS5 inside the encrypted databases: the segment
   index, option (b) (=words= + =full-trigrams=) by default; the chat-history
   candidate rule no longer checks blind-index tokens. — 2026-12-02: =record_candidates= is the segment lookup alone.
 - [x] =ah chat-history search= moved onto the FTS5 store only. — It opens =history.sqlite= (=Fts5HistoryStore=); the SDS8 store answers only in-memory databases, by a bounded scan.
 - [x] The import path simplified: an imported or indexed session writes its
   payload and segments only, no blind tokens. — 2026-12-02: no tokens are computed for an imported or indexed session.
-- [x] One ranking for chat-history and coding-session search (SDS-AREQ16,
+- [x] One ranking for chat-history and coding-session search (SDS-AREQ17,
   approved 2026-12-03): filters first on plaintext columns, every word
   verified by the index, score = sum of the best FTS5 =bm25()= per word
   (title 3, substring-only half), ties by recency then id, only the hits

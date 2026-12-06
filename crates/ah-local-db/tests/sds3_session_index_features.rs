@@ -240,7 +240,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 /// `found` with its hits in id order and their scores zeroed: the backends
 /// agree on the hits and each hit's details, not on their order or scores
-/// (SDS-AREQ16, operator decision 2026-12-05: SQLite ranks with FTS5's
+/// (SDS-AREQ17, operator decision 2026-12-05: SQLite ranks with FTS5's
 /// `bm25()`, PostgreSQL with `ts_rank_cd`; see
 /// `issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org`).
 fn hit_set(mut found: SessionIndexSearch) -> SessionIndexSearch {
@@ -687,7 +687,7 @@ async fn sqlite_and_postgres_answer_every_read_the_same_for_each_feature_set() {
     }
 }
 
-/// SDS-AREQ16 (`specs/Encrypted-Chat-History-Database.md` § "One ranking
+/// SDS-AREQ17 (`specs/Encrypted-Chat-History-Database.md` § "One ranking
 /// for chat-history and coding-session search"), on both backends: the same
 /// word, once each, in a pull-request call (created text), a user message
 /// (authored) and tool output (observed) ranks created, authored, observed,
