@@ -1,0 +1,61 @@
+#+TITLE: The fleet balance aggregator recomputes every organization from full reads on any session event
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor fbal-feed (FBAL-M2, before landing)
+  :area: crates/ah-rest-server/src/fleet_balance/aggregator.rs, crates/ah-rest-server/src/fleet_balance/gather.rs
+  :END:
+
+* Observed
+
+  The aggregator (=fleet_balance/aggregator.rs=) samples on its interval
+  and, debounced by about 2 s, on every inbox change and account-limit
+  change. The inbox change signal fires on every session event but a tool
+  call, and it is global: an event in one organization resamples every
+  organization the aggregator knows.
+
+  Each sample of one organization (=fleet_balance/gather.rs=):
+  - loads every session row of the organization once and filters the live
+    statuses in memory (FBAL-M2 removed the earlier three reads per sample);
+  - runs the full inbox ranking (=ranked_inbox=), which as a side effect
+    queues cache-warmth hydrations and drift catch-up writes;
+  - re-walks =specs/=, =milestones/= and =issues/= of the hosted checkout
+    (=WorkspaceIndex::refresh=), even when nothing changed;
+  - on a daemon that relays to a hub, reads the hub's account limits over
+    the network.
+
+  The event stream then sends one full snapshot per sample.
+
+  Nothing measured the cost. On a busy daemon it is a continuous cycle of
+  whole-table reads and checkout walks, about every 2 s.
+
+* Expected
+
+  =specs/Fleet-Balance/Balance-Model.md= § Interfaces: the balance is
+  recomputed on its sample interval and on state changes, and the event
+  stream sends an event on every state change and at most once per sample
+  interval otherwise. The spec sets no cost bound, but a recompute should
+  read only what changed and only for the organization it changed in.
+
+* Suggested direction
+
+  - Carry the organization on the inbox change signal and resample only
+    that organization.
+  - Read the waiting sessions from the inbox's own index instead of a full
+    ranking, so a balance sample has no side effects.
+  - Refresh the workspace index on file change (or by mtime) rather than per
+    sample.
+  - Cache the hub's limits per sample interval on a relaying daemon.
+  - FBAL-M3's rate rule for the stream.
+  - Measure first: sample duration and rows read per sample, on a daemon
+    with a few hundred live sessions.
+
+* Evidence
+
+  - FBAL-M2 verification round 2, finding F5.
+
+* Related
+
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= (FBAL-M2, FBAL-M3).

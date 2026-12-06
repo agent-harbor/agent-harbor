@@ -118,6 +118,7 @@ mod task_names {
         "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const FLEET_BALANCE_AGGREGATOR: &str = "fleet balance aggregator";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
@@ -593,6 +594,16 @@ impl Server {
             dependency_tasks.push(
                 task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
                 notifier.abort_handle(),
+            );
+        }
+
+        // FBAL-M2: the fleet balance, sampled on its interval and on relevant
+        // changes, when a computed source is installed (the daemon and the
+        // hub install one; a scripted or absent source starts nothing).
+        if let Some(aggregator) = crate::fleet_balance::start_fleet_balance_aggregator(&state) {
+            dependency_tasks.push(
+                task_names::FLEET_BALANCE_AGGREGATOR,
+                aggregator.abort_handle(),
             );
         }
 
@@ -3895,10 +3906,11 @@ impl Server {
             .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
-            // Fleet Balance skeleton (Balance-Model.md, Interfaces): the
-            // snapshot and its `balance` events, served from the source in
-            // `AppState::fleet_balance` until FBAL-M1/M2 compute one. Paths
-            // are `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
+            // Fleet Balance (Balance-Model.md, Interfaces): the caller's
+            // organization's snapshot and its `balance` events, served from
+            // the source in `AppState::fleet_balance` (FBAL-M2's aggregator,
+            // or a scripted source). Paths are
+            // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
             .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
 

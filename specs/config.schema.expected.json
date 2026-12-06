@@ -1867,6 +1867,43 @@
       },
       "type": "array"
     },
+    "fleet-balance": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[fleet-balance]` section.",
+      "properties": {
+        "burn-prior": {
+          "additionalProperties": false,
+          "description": "`burn-prior.*`: the burn priors per window kind.",
+          "properties": {
+            "five-hour": {
+              "description": "The prior of a `rolling_5h` window, in window fractions per session-hour ([`DEFAULT_BURN_PRIOR_FIVE_HOUR`] when unset).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "weekly": {
+              "description": "The prior of a `weekly` window ([`DEFAULT_BURN_PRIOR_WEEKLY`] when unset).",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "fleet_manager": {
       "additionalProperties": false,
       "default": null,
