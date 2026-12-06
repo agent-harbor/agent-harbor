@@ -1267,7 +1267,7 @@ impl ChatSessionStore for PgContentStore {
             return Ok(Vec::new());
         };
         // This store has no index of its own: the reader's records are
-        // ranked in memory by the SQLite store's rule (SDS-AREQ16,
+        // ranked in memory by the SQLite store's rule (SDS-AREQ17,
         // `chat_history::rank_by_index_rule_in_memory`), so both order alike.
         let mut candidates: Vec<DecryptedChatSession> = self
             .records(own_sources(kind_filter), self.max_scan)

@@ -121,7 +121,7 @@ that is not committed and published in its repository.
 _Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
 infra)._
 
-### SDS-AREQ16: Chat-history and coding-session search rank by one rule, read from the index
+### SDS-AREQ17: Chat-history and coding-session search rank by one rule, read from the index
 
 A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
 and the structured search) and a coding-session search (the session index
@@ -148,6 +148,25 @@ record's payload cannot be decompressed; a record missing a query word is not
 returned; a title match ranks above the same word in a body, and a word match
 above a substring-only one; equal scores order by recency, then id.
 _Approved 2026-12-03 by ZK (one ranking for chat and coding-session search)._
+
+Three further rules belong to the same ranking. **Class weights:** each
+row's `bm25()` is weighted by its text class: created 4, authored 2 (with the
+title at 3 within it), observed 1, the URL list ½. A session that wrote a
+pull request so outranks one that only printed it. A chat's text is all
+authored, so one formula serves both searches, and hits keep reporting their
+tier and phrase flag for the federated merge. **PostgreSQL:** the PostgreSQL
+session index scores with its built-in `ts_rank_cd`, with the same class
+weights, not with a re-implementation of BM25. The two backends therefore
+agree on which sessions a search finds, but not necessarily on their order
+or scores, and the parity test (`tests/sds3_session_index_features.rs`)
+compares hit sets only (see
+[issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
+**The PostgreSQL chat store** (`PgContentStore`) has no index of its own.
+It applies the one rule in memory, over an FTS5 index of the records it
+already reads, so chat search orders the same on both backends and FHA-M3's
+conformance test stays as it is. A persistent PostgreSQL index for it waits
+for FSA12's per-tenant design. _Approved 2026-12-05 by ZK (class weights;
+ts_rank_cd on PostgreSQL with hit-set parity)._
 
 ---
 
@@ -1661,7 +1680,7 @@ out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
 
 #### One ranking for chat-history and coding-session search
 
-Serves: SDS-AREQ16 (_Approved 2026-12-03 by ZK (one ranking for chat and
+Serves: SDS-AREQ17 (_Approved 2026-12-03 by ZK (one ranking for chat and
 coding-session search)._). Cited by the session index's ranking (§ "Search
 ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
 it replaces. Before it, the FTS5 store found a chat-history search's
@@ -1712,12 +1731,37 @@ blind index needed; the session index ranked by tiers of text classes.
 - **Unchanged.** The SDS8 store (in-memory databases, `daemon.sqlite`) keeps
   the decrypted ranking, so `tests/sds3_chat_session_seam.rs` compares the two
   stores' hit sets, not their scores or order.
-- **Coding sessions** (the session index, `SessionIndexStore`): moving them to
-  this rule is the next step of SDS30. Two points went back to the operator on
-  2026-12-03 before it is built: how the created-first preference of
-  Fleet-Session-Archive.md §4 and the tier of a federated hit
-  (Federated-Session-Search.md, "Ordering across sources") are kept, and how
-  the PostgreSQL session index, which has no `bm25()`, scores.
+- **Class weights** (operator decision 2026-12-05). Each word-table row's
+  `bm25()` is multiplied by its text class's weight (`TextClass::weight`):
+  created 4, authored 2, observed 1, the URL list ½. A word-table row's class
+  is `rowid % 4`. The previous segment format's rows carry no class, and the
+  trigram table has one row per segment, so both weigh as authored text (the
+  trigram table's at half that). A chat's text is all authored.
+- **Coding sessions** (the session index, `SessionIndexStore`). The
+  candidates are the lookup rule's, capped at 2,000 as before ("Search ranks
+  from the index" below). They are ordered by the sum over the query words
+  of each word's best class-weighted score (`chat_history::session_index::rank_index_candidates`),
+  then recency, then id; `SessionIndexHit::score` carries the sum, no longer
+  a value in `[0, 1)`. A candidate that the lookup found through another
+  alternative of a word (a vocabulary term, an identifier phrase) gains
+  nothing for that word. Each hit still reports the tier and phrase flag of
+  `index_rank`, for the federated merge (Federated-Session-Search.md,
+  "Ordering across sources") and for where its details look for the matched
+  turn. The tiered score `(2 × tier + phrase + ½ × event) / 8` is gone; an
+  observed hit's details look in every class but the URL list first, then
+  in any turn.
+  - **SQLite:** each word's best class-weighted FTS5 `bm25()` over the
+    entry's segments, in the snapshot of the lookup
+    (`fts_segments::word_scores`).
+  - **PostgreSQL** (operator decision 2026-12-05): each word's best
+    `ts_rank_cd` over the entry's `history_index_segments` rows, times the
+    row's class weight (`pg_session_index::rank_scores`). A word found only
+    as a substring adds nothing there. The rows hold the title in the
+    header's authored text, so the title has no weight of its own. The two
+    backends find the same sessions with the same details. Their order and
+    scores may differ, so `tests/sds3_session_index_features.rs` compares
+    hit sets
+    ([issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
 - **The PostgreSQL chat-history store** (`PgContentStore`, FSA12) has no
   index of its own: it applies the same rule over the records the reader may
   see, in an in-memory FTS5 index of them, one row per session, with the
@@ -1726,7 +1770,10 @@ blind index needed; the session index ranked by tiers of text classes.
   records to build that index; only the statistics `bm25()` reads differ
   from the SQLite store's. FHA-M3's `tests/history_store_conformance.rs`
   requires the two backends to return the same chat hits in the same order,
-  which this keeps.
+  which this keeps. Decided 2026-12-05 (operator, relayed by fsa-mgr): it
+  stays so; a persistent PostgreSQL index for chat history waits for FSA12's
+  per-tenant design. Chat search is therefore order-equal across backends,
+  while the session index is compared on hit sets only.
 - **Tests.** `tests/sds30_ranking_from_index.rs`: the filters apply before a
   record is decompressed; only the hits returned are decompressed; a record
   missing a word is not a hit; a title match ranks above a body match, a word
@@ -2261,6 +2308,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         an entry row carries `index_updated_at` and `index_agent`, which
         the ranking orders and filters by.
       - **The rank** (`chat_history::session_index::index_rank`, shared).
+        **Replaced as the order by SDS-AREQ17 (approved 2026-12-03 and
+        2026-12-05):** hits are ordered by the class-weighted score of
+        [One ranking for chat-history and coding-session
+        search](#one-ranking-for-chat-history-and-coding-session-search);
+        the tier and phrase flag below are still computed and reported. The
+        score formula at the end of this item no longer applies.
         The tier is _created_ when every query word is a word of created
         text, _authored_ when every word is a word of created or authored
         text, _observed_ when every word is a word of any class but the
@@ -3284,13 +3337,15 @@ harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
 `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
 a test run without injected keys never reaches the OS store.
 
-**Keying at daemon start (SDS3 step 4, 2026-11-19; on in Linux release
-builds since 2026-11-30).**
+**Keying at daemon start (SDS3 step 4, 2026-11-19; on in release builds on
+Linux since 2026-11-30, Windows since 2026-12-01 and macOS since
+2026-12-06).**
 
 - **The switch.** `ah_local_db::daemon_db_key::keying_enabled` returns
-  true in a release build on Linux and false in a release build on macOS or
-  Windows (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a compile-time constant;
-  plan step 6, 2026-11-30). A release build follows the platform alone; the
+  true in a release build on Linux, Windows and macOS and false in a release
+  build on any other platform (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a
+  compile-time constant; plan step 6: Linux 2026-11-30, Windows 2026-12-01,
+  macOS 2026-12-06). A release build follows the platform alone; the
   test hook neither turns it on nor off. A debug build ignores the platform
   and reads only the test hook `AH_TEST_DAEMON_DB_KEYING=1`, which follows
   `TestKeyCustody`: it is read only under `debug_assertions`, and a shipped
@@ -3680,6 +3735,71 @@ local bug: recorded as
 for the operator's decision on switching keying on in release builds for
 Windows (the plan step 9 openers list, read-side).
 
+#### ECHD-AREQ1: Windows release keying is on; the Credential Manager reach stays open
+
+**Outcome.** `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for Windows release
+builds, alongside Linux, since 2026-12-01 (plan step 6,
+`cfg!(any(target_os = "linux", target_os = "windows"))`;
+`ah-local-db` `sds3_daemon_db_keying`
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
+
+**Rationale.** Keying protects `daemon.sqlite` at rest. The Credential
+Manager reach gap above is a read-time gap (a sandboxed process with the
+launcher's own token can call `CredReadW` directly and read back any
+credential the logon session holds, including a daemon key kept there), not
+an at-rest one: it does not get worse by turning keying on, and it is not
+made better by leaving every Windows `daemon.sqlite` plaintext indefinitely.
+Closing it (an AppContainer or restricted-token launch; see the issue below)
+is separate, still-open work.
+
+**Observation.** This decision does not close the gap above; the issue it is
+recorded in stays open. It also converts nothing at start. Since SDS30
+(`89fd6433c2`), a release daemon's start opens an existing plaintext
+`daemon.sqlite` as it is and logs why (`Database::open_daemon_database`,
+`DaemonDatabaseKeying::LeftPlaintext`; SDS-AREQ14), on Windows as on Linux;
+only a new `daemon.sqlite` is created keyed. An existing plaintext file is
+converted only by the gated, operator-run `ah server encrypt-database` (an
+escrow check outside the directory, backup verification, a progress log):
+the gate a prior incident showed was needed, when the hub's unguarded
+conversion at start took it down for 53 minutes with no rollback. This
+Windows switch was built and tested on eli-pc (`sds3-win-keying`,
+2026-12-01) and landed on `agents` after SDS30's gate, on 2026-12-06.
+
+_Approved 2026-12-01 by ZK (switch Windows release keying on now; the
+Credential Manager reach stays open)._
+
+**The macOS Keychain was in a workload's reach (measured, fixed); macOS
+release keying is on (2026-12-06, SDS3 macOS driver, m3).** On macOS the
+daemon key is an item of the file-based login Keychain
+(`apple-native-keyring-store`), and a workload can run `security` or `ah`
+itself, which the item's access list trusts, so the profile's file rules
+are what keep it out of reach. The operator-approved measurement
+(2026-12-01, a throw-away `-dev` Keychain beside the login Keychain, deleted
+afterwards; the login Keychain and the real `agent-harbor.*` items untouched)
+found that an `ah agent start` workload with the network allowed read the
+item and could open the Keychain file, and with the network denied could
+still open the file; `ah sandbox` reached neither. `configure_macos_launcher`,
+the base of both profiles, now denies reading `~/Library/Keychains` of the
+account and of `HOME`, and after that change no cell reads the item or opens
+the file (SDS-AREQ16 in [Sensitive Data Sources](Sensitive-Data-Sources.md),
+which holds the measurement, the tests and the helpers a workload loses).
+With the key out of reach, the macOS sandbox marker set (above) and SDS3's
+suites passing on macOS, `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for macOS
+release builds too (plan step 6, `cfg!(any(target_os = "linux", target_os =
+"windows", target_os = "macos"))`). As on Linux and Windows, it converts
+nothing at start: an existing plaintext `daemon.sqlite` stays plaintext until
+the gated `ah server encrypt-database` converts it (SDS-AREQ14), and only a
+new file is created keyed. Built on m3 (Darwin 25.5 arm64): the
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`
+assertion was extended for macOS first (red against the unmodified
+constant), then the constant changed (green); `ah-local-db`'s SDS3 suites
+(`sds3_daemon_db_keying`, `sds3_segment_format_upgrade`, `sds3_migration`,
+`sds3_daemon_encrypt`, `sds3_daemon_keyed_open` and the rest) 73/73, `ah-cli`'s
+(`sds3_daemon_db_keying`, `sds3_sandboxed_daemon_routes`,
+`sds3_foreign_helper`, `sds3_session_writer_helper`,
+`session_search_server`) 28/28 with 1 skipped, and `ah-foreign-helper`
+`helper_fail_closed` 2/2.
+
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
 monitor`'s queue pool and its endpoint fallback pool, the notification drain's
@@ -4003,11 +4123,13 @@ true in release builds only after these steps, each with its tests:
    an offline CLI command and a sandboxed agent's hooks, against one keyed
    file, with no opener refused. Built on Linux, 2026-11-26 (above): no
    opener refused.
-6. The switch: `keying_enabled` returns true in release builds on Linux.
-   macOS and Windows follow when SDS3's suites pass there (Outstanding
-   Tasks), each a separate change. The test hook stays for debug builds.
-   Built on Linux, 2026-11-30: `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is
-   `cfg!(target_os = "linux")`, tested by `ah-local-db`
+6. The switch: `keying_enabled` returns true in release builds on Linux,
+   Windows and macOS. The test hook stays for debug builds.
+   Built on Linux, 2026-11-30, Windows, 2026-12-01, and macOS, 2026-12-06
+   (after SDS3's suites passed there and the Keychain was put out of a
+   workload's reach, SDS-AREQ16):
+   `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is `cfg!(any(target_os = "linux",
+target_os = "windows", target_os = "macos"))`, tested by `ah-local-db`
    `sds3_daemon_db_keying`
    (`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
    Until 2026-12-01 the first start of a release daemon after the update

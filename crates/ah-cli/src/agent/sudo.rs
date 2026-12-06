@@ -327,6 +327,53 @@ impl RecorderGateLink {
     fn report(&self, report: ah_recorder::ipc::GateReport) {
         self.link.report(report);
     }
+
+    /// Resolve each decision the recorder sends down the link on the
+    /// registry of its gate (`sudo` or `egress`), as a person deciding on
+    /// this host would: the parked request runs or is refused. A decision for
+    /// a request no longer parked, or for a vertical not armed, changes
+    /// nothing. Never logs the credential.
+    pub fn resolve_decisions(
+        &self,
+        sudo: Option<PendingRegistry<SudoApprovalRequest>>,
+        domain: Option<PendingRegistry<DomainApprovalRequest>>,
+    ) -> std::io::Result<()> {
+        self.link.on_decisions(move |decision| {
+            let outcome = ApprovalOutcome {
+                decision: broker_decision(decision.verdict),
+                credential: decision.credential,
+            };
+            let resolved = match (decision.gate.as_str(), &sudo, &domain) {
+                ("sudo", Some(registry), _) => registry.resolve(decision.request_id, outcome),
+                ("egress", _, Some(registry)) => registry.resolve(decision.request_id, outcome),
+                _ => false,
+            };
+            if !resolved {
+                tracing::info!(
+                    gate = %decision.gate,
+                    request_id = decision.request_id,
+                    "a decision for a request no longer parked here changes nothing"
+                );
+            }
+        })
+    }
+}
+
+/// The broker's decision for a [`ah_recorder::gate_link::GateVerdict`].
+fn broker_decision(verdict: ah_recorder::gate_link::GateVerdict) -> Decision {
+    use ah_recorder::gate_link::{GateScope, GateVerdict};
+    let scope = |scope| match scope {
+        GateScope::Session => PolicyScope::Session,
+        GateScope::User => PolicyScope::User,
+        GateScope::Project => PolicyScope::Project,
+        GateScope::Organization => PolicyScope::Organization,
+    };
+    match verdict {
+        GateVerdict::Allow => Decision::Allow,
+        GateVerdict::Deny => Decision::Deny,
+        GateVerdict::AllowPersist(s) => Decision::AllowPersist { scope: scope(s) },
+        GateVerdict::DenyPersist(s) => Decision::DenyPersist { scope: scope(s) },
+    }
 }
 
 /// A [`GateReporter`] over a [`RecorderGateLink`] for one vertical: its gate
@@ -485,6 +532,15 @@ impl ArmedBroker {
             context = context.with_domain_support(domain_decider, grant_sink);
         }
         let broker = Arc::new(Broker::bind_with(config, context)?);
+        // A person's decision from another host resolves the parked request.
+        if let Some(link) = &link {
+            if let Err(error) =
+                link.resolve_decisions(sudo_registry.clone(), domain_registry.clone())
+            {
+                tracing::warn!(%error, "the gate link takes no decisions; requests are decided here only");
+            }
+        }
+
         let stop = broker.stop_flag();
         let serve_broker = Arc::clone(&broker);
         let serve_handle = std::thread::spawn(move || {
@@ -662,7 +718,8 @@ mod tests {
         use ah_sudo_broker::{PeerIdentity, ReportingDecider, SudoApprovalRequest};
 
         let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
-        let address = ah_recorder::gate_link::serve(
+        let (address, _) = ah_recorder::gate_link::serve(
+            "s-1",
             commands_tx,
             Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
             ah_recorder::gate_link::LauncherDepth::PtyChild,
@@ -764,6 +821,88 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A person's decision from another host, sent down the gate link,
+    /// resolves the request the broker parked, credential included, as the
+    /// request's own gate; a decision for an unknown request changes nothing
+    /// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+    #[test]
+    fn a_decision_down_the_link_resolves_the_parked_request() {
+        use ah_recorder::gate_link::{GateDecision, GateScope, GateVerdict};
+        use ah_sudo_broker::{PeerIdentity, SudoApprovalRequest};
+
+        let (commands_tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        let (address, sender) = ah_recorder::gate_link::serve(
+            "s-1",
+            commands_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
+            ah_recorder::gate_link::LauncherDepth::PtyChild,
+        )
+        .expect("serve the link");
+        let link = RecorderGateLink::over(
+            ah_recorder::gate_link::GateLinkWriter::connect(&address).expect("connect"),
+        );
+        let sudo = PendingRegistry::<SudoApprovalRequest>::new();
+        let domains = PendingRegistry::<DomainApprovalRequest>::new();
+        link.resolve_decisions(Some(sudo.clone()), Some(domains.clone()))
+            .expect("reader");
+
+        let request = SudoApprovalRequest {
+            id: 7,
+            session_id: "s-1".to_string(),
+            requester: PeerIdentity {
+                uid: Some(1000),
+                gid: Some(1000),
+                sid: None,
+            },
+            command: "systemctl restart docker".to_string(),
+            reason: None,
+            cwd: "/work".to_string(),
+            run_as: "root".to_string(),
+            armed: false,
+        };
+        let parking = sudo.clone();
+        let parked = std::thread::spawn(move || parking.decide(&request));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sudo.list_pending().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the request parks");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let decide = |request_id, verdict, credential: Option<&str>| GateDecision {
+            gate: "sudo".to_string(),
+            request_id,
+            verdict,
+            credential: credential.map(str::to_string),
+        };
+        // Unknown first: it changes nothing, and the real one still lands.
+        while sender.send(&decide(99, GateVerdict::Deny, None)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recorder holds the link"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        sender
+            .send(&decide(
+                7,
+                GateVerdict::AllowPersist(GateScope::User),
+                Some("hunter2"),
+            ))
+            .expect("send");
+        let outcome = parked.join().expect("join").expect("decided");
+        assert_eq!(
+            outcome.decision,
+            Decision::AllowPersist {
+                scope: PolicyScope::User
+            }
+        );
+        // Compared without printing it on failure.
+        assert!(
+            outcome.credential.as_deref() == Some("hunter2"),
+            "the credential"
+        );
+        assert!(domains.list_pending().is_empty());
     }
 
     /// A launch handed no gate link has none, and the launcher sends a

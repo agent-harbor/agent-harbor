@@ -119,14 +119,18 @@
           =nix/nixos-modules/ah-inference-node.nix=, verified by
           =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
           engines' cgroup cpu.weight and nice as configured).
-    - [x] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
-          and Speaches (=API_KEY=) check it natively; the talker and
-          Kokoro-FastAPI have no key support, so the node fronts their ports
-          with a key-checking proxy (=src/front.rs=: the engine binds to
-          loopback on its port + 10000, the front checks the first request's
-          bearer key and then copies bytes both ways, WebSocket upgrades
-          included). Found by IN3's smoke run on 2026-11-29: the
-          =cpu= image's port 8080 answered without the key before the fix.
+    - [x] The key on every engine port (IN-AREQ9): on a networked node the
+          node fronts every engine with a key-checking proxy (=src/front.rs=:
+          the engine binds to loopback on its port + 10000, the front checks
+          the first request's bearer key and then copies bytes both ways,
+          WebSocket upgrades included). Engines that check a key themselves
+          (llama.cpp =--api-key-file=, Speaches =API_KEY=, vLLM
+          =VLLM_API_KEY=) get it too, as a second check. Found by IN3's smoke
+          run on 2026-11-29: the =cpu= image's port 8080 answered without the
+          key before the front existed. Found again by IN12's check on
+          2026-12-04: llama-server answers =/health= and =/v1/models= without
+          its own key, so the front now covers engines with a key check too
+          (813a45f3cc).
 
 *** Verification
     - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,

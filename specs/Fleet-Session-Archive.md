@@ -786,7 +786,11 @@ for each session file:
 
     The working directory is the first one the session records, the one
     the agent started in (a later `cd /tmp` does not count); for a session
-    of a SQLite store it is the session row's. Paths are compared lexically,
+    of a SQLite store it is the session row's. Such a session is excluded
+    whether or not it converts: when its conversion fails, the facts are
+    read from its native records instead (an early scenario-mock rollout
+    converts to no conversation event and is still excluded, not reported
+    `unconvertible`). Paths are compared lexically,
     with `\` read as `/` and a Windows verbatim or device prefix ignored
     (`\\?\C:\Windows\Temp` is `C:\Windows\Temp`, `\\?\UNC\server\share` is
     `\\server\share`).
@@ -985,9 +989,22 @@ for each session file:
     changed at or after the date. A session file named on the command line
     is imported alone, whatever its time. `--agents` limits the formats.
   - **`--dry-run`** contacts no server and writes nothing: it reports each
-    session in scope as `would-upload` (`new`, `changed`, or `finalize` for
-    a grown session whose file is now quiet) or `unchanged` by the per-file
-    state, after the same exclusions. After a complete run
+    session in scope as `would-upload` (`new`, or `changed`), `growing` or
+    `unchanged` by the per-file state, after the same exclusions. A session
+    whose finalize the per-file state records as deferred (step 5,
+    "Finalize of a grown session") is `growing`, with `finalize_deferred`,
+    never `would-upload`: the server holds every frame the import uploaded
+    and its recording is not finalized. Its detail says what a run would
+    do: none when it would do nothing (held as it is, the file not yet
+    quiet), `changed` when the session changed since (the run uploads its
+    new frames), `finalize` when it is held as it is and its file is now
+    quiet (the run finalizes it). It is the dry-run counterpart of
+    `--count`'s `growing`, so a census that reads the dry run (FSA8) never
+    takes a deferred session for one the server lacks (requested by fsa-mgr
+    via session-search-mgr, 2026-12-05, for FSA8's census). A run that
+    uploads reports these sessions `appended` or `unchanged`. Observed by
+    `a_dry_run_reports_a_session_whose_finalize_waits_as_growing`
+    (`crates/ah-cli/tests/session_import_upload.rs`). After a complete run
     it therefore reports nothing left to import. "Writes nothing" covers
     the native stores too, as §6 "Read-only on native stores" requires of
     every reader, the import's included. Its diagnostics go where every
@@ -1039,13 +1056,17 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     `unconvertible` and skipped until its file changes, or `--all` retries
     it, so one bad session cannot end every later run (it ends two).
   - **Report.** Per session: the action (`created`, `appended`,
-    `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
-    its reason, `unconvertible`, `failed`), the server's session, the frames
-    and bytes sent and the high-water mark before them, and
-    `finalize_deferred` when its recording is left unfinalized while its
-    file is not yet quiet; and counts per action, exclusion and left-out
-    reason, and of the deferred finalizes (`finalize_deferred`; JSON schema
-    `ah.session-import-upload.v1`). The exit status is non-zero when an
+    `reimported`, `resumed`, `unchanged`, `would-upload`, `growing`
+    (`--dry-run` only: its finalize deferred, the dry-run counterpart of
+    `--count`'s `growing`; requested by fsa-mgr via session-search-mgr,
+    2026-12-05, for FSA8's census), `excluded` with its reason,
+    `unconvertible`, `failed`), the server's session, the frames and bytes
+    sent and the high-water mark before them, and `finalize_deferred` when
+    its recording is left unfinalized while its file is not yet quiet (a
+    dry run's `growing` sessions included); and counts per action,
+    exclusion and left-out reason, and of the deferred finalizes
+    (`finalize_deferred`; JSON schema `ah.session-import-upload.v1`, to
+    which `growing` is an added value). The exit status is non-zero when an
     upload failed; a session the converter refuses does not fail the run,
     and is not retried before its file changes or `--all`.
   - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
@@ -1711,6 +1732,18 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   classes that holds the query. Why: verifying candidates against their
   transcripts cost seconds on 173 sessions and grows with the candidates;
   the latency target is in that section.
+
+  **Replaced by SDS-AREQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
+  serves chat-history and session search
+  ([Encrypted-Chat-History-Database.md § "One ranking for chat-history and
+  coding-session search"](Encrypted-Chat-History-Database.md#one-ranking-for-chat-history-and-coding-session-search)).
+  A session's score is the sum over the query words of its best
+  class-weighted match: FTS5 `bm25()` on SQLite, `ts_rank_cd` on
+  PostgreSQL. The class weights are created 4, authored 2, observed 1 and
+  the URL list ½, so a session that created a pull request still ranks
+  ahead of one that listed it. Ties go to the most recently updated
+  session, then the id. A hit still reports its tier and phrase flag as
+  above.
 
 - **`GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`:** the turns
   around the first `max` (default 3, at most 20) turns of one session that

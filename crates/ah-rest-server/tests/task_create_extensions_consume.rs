@@ -30,8 +30,9 @@
 //! the production `TaskExecutor`, the server's resolution and the same seam
 //! with connectors that declare `shield_patterns` (operator decision E): a
 //! task this server launches itself hands such a connector to its launcher,
-//! which runs its patterns in the session's LLM proxy; a task that may be
-//! handed off, and a role's set, refuse it.
+//! which runs its patterns in the session's LLM proxy; a task handed off over
+//! REST is allowed (the receiving server shields it, M7f S2); a task that may
+//! run in a delegated VM, and a role's set, refuse it.
 //!
 //! `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`
 //! drives the server's resolution and the same seam with a credentialed
@@ -561,9 +562,10 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
 
 // ---------------------------------------------------------------------------
 // Department SaaS Connectors M7f (operator decision E): connector
-// `shield_patterns` run only in the session's LLM proxy, and no launch route of
-// the REST server hands them to one, so a task whose connectors declare any is
-// refused. No test double: the executor, the session store, the database, the
+// `shield_patterns` run only in the session's LLM proxy, so a task whose
+// connectors declare any is launched only on a route that hands them to one
+// (S1: this server's launcher; S2: a remote REST hand-off, which delivers the
+// selection) and refused on any other. No test double: the executor, the session store, the database, the
 // Extension store and the manifests are the production ones over real
 // directories and an in-memory database.
 // ---------------------------------------------------------------------------
@@ -804,9 +806,11 @@ async fn a_rest_task_hands_its_shield_pattern_connector_to_the_launcher() {
 ///
 /// - a task set's pattern-declaring connector is allowed on a launch this
 ///   server runs itself, materialized, and handed to the launcher; it is
-///   refused before provisioning when the task may be handed off (its image
-///   starting point may route it to a remote REST access point or a cloud VM,
-///   which do not deliver the selection yet);
+///   allowed (its patterns resolved) when the task's image starting point
+///   hands it to a remote REST access point, which delivers the selection to
+///   a server that shields it (S2); it is refused before provisioning when
+///   the image launch may run the session in a cloud VM, whose guest is
+///   delivered no selection yet (S3);
 /// - a role set's pattern-declaring connector is refused by both, with
 ///   nothing materialized;
 /// - an unknown pattern name refuses the task set on every route, before
@@ -928,22 +932,34 @@ async fn a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_ref
         !files_containing(&workspace, "marker-ledger-a").is_empty(),
         "task set: the connector's skill was materialized"
     );
-    // ... and refused before provisioning when the task may be handed off.
-    let message = check(task("ledger-a"), ServerLaunchRoute::MayHandOff)
+    // ... allowed when the task is handed off over REST, which delivers the
+    // selection to a server that shields it (S2; refused before S2) ...
+    check(task("ledger-a"), ServerLaunchRoute::MayHandOffOverRest)
+        .await
+        .unwrap_or_else(|err| panic!("task set, REST hand-off: allowed: {err}"));
+    // ... and refused before provisioning when the task may run in a
+    // delegated VM, which is not delivered the selection.
+    let message = check(task("ledger-a"), ServerLaunchRoute::MayRunInDelegatedVm)
         .await
         .expect_err("a hand-off that does not deliver the selection is refused");
-    log.record(format_args!("task set, may hand off: {message}"));
+    log.record(format_args!(
+        "task set, may run in a delegated VM: {message}"
+    ));
     for needle in [
         "connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\"]",
         "which run in the session's LLM proxy",
-        "may hand the session to a remote REST access point or a cloud VM",
+        "may run the session as a child session in a cloud VM",
         "would reach the provider untokenized",
     ] {
         assert!(message.contains(needle), "missing {needle:?} in: {message}");
     }
 
     // A role set: refused by both, on every route.
-    for route in [ServerLaunchRoute::ThisServer, ServerLaunchRoute::MayHandOff] {
+    for route in [
+        ServerLaunchRoute::ThisServer,
+        ServerLaunchRoute::MayHandOffOverRest,
+        ServerLaunchRoute::MayRunInDelegatedVm,
+    ] {
         let message = check(role("ledger-a"), route)
             .await
             .expect_err("a role set's pattern-declaring connector is refused");
@@ -969,7 +985,11 @@ async fn a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_ref
     );
 
     // An unknown pattern name refuses the task set before anything is written.
-    for route in [ServerLaunchRoute::ThisServer, ServerLaunchRoute::MayHandOff] {
+    for route in [
+        ServerLaunchRoute::ThisServer,
+        ServerLaunchRoute::MayHandOffOverRest,
+        ServerLaunchRoute::MayRunInDelegatedVm,
+    ] {
         let message = check(task("ledger-bad"), route)
             .await
             .expect_err("an unknown pattern name is refused");
@@ -998,7 +1018,11 @@ async fn a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_ref
         ("plain task set", task("ledger-plain")),
         ("plain role set", role("ledger-plain")),
     ] {
-        for route in [ServerLaunchRoute::ThisServer, ServerLaunchRoute::MayHandOff] {
+        for route in [
+            ServerLaunchRoute::ThisServer,
+            ServerLaunchRoute::MayHandOffOverRest,
+            ServerLaunchRoute::MayRunInDelegatedVm,
+        ] {
             check(request.clone(), route)
                 .await
                 .unwrap_or_else(|err| panic!("{label}, {route:?}: allowed: {err}"));
@@ -1020,7 +1044,7 @@ async fn a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_ref
 
 /// M7f: the pre-provisioning check still refuses a pattern-declaring
 /// connector when another Extension of the set does not load, on a task that
-/// may be handed off. The organization enables `ghost`, which is not
+/// may run in a delegated VM. The organization enables `ghost`, which is not
 /// installed: resolution keeps it (an unresolvable name is session-affecting)
 /// and only loading fails, which consumption reports on a local launch, but a
 /// remote REST or delegated-VM route never consumes, so the unloadable
@@ -1070,7 +1094,7 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
         &with_builtins,
         &entitlement,
         ThirdPartyGrantPresence::Absent,
-        ServerLaunchRoute::MayHandOff,
+        ServerLaunchRoute::MayRunInDelegatedVm,
     )
     .await
     .expect_err("the connector is refused despite its unloadable neighbour");

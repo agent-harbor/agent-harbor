@@ -14,6 +14,13 @@
 > Item 3 of § 3's alternative, tenant filtering in Grafana dashboards, is not
 > access control: the stack is operator-only (`nix/nixos-modules/README.md`
 > § `services.agent-harbor.observability`).
+>
+> The PASS of § 3 and § 6 rests on labels and on Tempo itself, not on what is
+> stored: Promtail ships each log line's message as written, and Tempo keeps
+> every span attribute it receives, so neither section shows that a token stays
+> out of Loki or Tempo. For the spans Agent Harbor exports, the redaction
+> contract is
+> [Outbound Secret Shielding Guarantee](../specs/OpenTelemetry-Observability-Export.md#outbound-secret-shielding-guarantee).
 
 ## Executive Summary
 
