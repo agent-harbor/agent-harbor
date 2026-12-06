@@ -1042,6 +1042,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session ("A seeded parent's history exposure", the paragraph on a recording that carries no account handoff); also specs/Session-Leadership-Migration.md (Migration Flow, step 6)
       summary: Settles the case record 20 left open: how a seed derives the exposure of a recording written before the AHR carried the account handoff. It does not. A seed from a recording that carries no handoff, and a leadership migration of a session whose flushed recording carries none, are refused with an error that says the recording carries no account handoff; the exposure is not derived from the parent's row in a daemon database or from the account the server's session view names, and no compatibility code is kept for such recordings. Backwards compatibility becomes a concern once the product ships; no recording in use now has an exposure that matters. _Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
+      commits: 1c02256a34
       approval: approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)
 
 *** Deliverables
