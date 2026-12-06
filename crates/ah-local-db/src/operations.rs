@@ -175,6 +175,12 @@ pub enum OpError {
 /// Result alias for operations-store calls.
 pub type OpResult<T> = std::result::Result<T, OpError>;
 
+/// The claim filter of the database-restore barrier (M20): a destructive op
+/// (anything but a `create`) is claimable only while no restore barrier row is
+/// unapproved. A constant fragment over the candidate alias `q`.
+const RESTORE_BARRIER_FILTER: &str = "AND (q.op_type = 'create' OR NOT EXISTS (\
+     SELECT 1 FROM restore_barriers b WHERE b.approved_at IS NULL))";
+
 /// Durable operations outbox store over the `operations` table.
 pub struct OperationsStore<'a> {
     pool: &'a AnyPool,
@@ -349,6 +355,12 @@ impl<'a> OperationsStore<'a> {
         } else {
             ""
         };
+        // M20: while the database-restore barrier is closed, only creates are
+        // claimed; a destructive op (anything else) stays queued. Read in the
+        // claim's own statement, so no destructive op is claimed under a
+        // closed barrier (specs/Durable-Execution-State-and-HA.md § 3, "The
+        // barrier row and its lifecycle").
+        let barrier_filter = RESTORE_BARRIER_FILTER;
         let now = db_now(self.pool).await?;
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
         // The DB-time cutoff before which a row counts as "starving" and jumps
@@ -379,6 +391,7 @@ impl<'a> OperationsStore<'a> {
                          WHERE q.state = 'queued'
                            AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= $3)
                            {type_filter}
+                           {barrier_filter}
                          ORDER BY
                            CASE WHEN q.created_at <= $4 THEN 0 ELSE 1 END ASC,
                            (SELECT COUNT(*) FROM operations r
@@ -414,6 +427,7 @@ impl<'a> OperationsStore<'a> {
                          WHERE q.state = 'queued'
                            AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= ?)
                            {type_filter}
+                           {barrier_filter}
                          ORDER BY
                            CASE WHEN q.created_at <= ? THEN 0 ELSE 1 END ASC,
                            (SELECT COUNT(*) FROM operations r
@@ -444,6 +458,8 @@ impl<'a> OperationsStore<'a> {
                             attempt = attempt + 1,
                             updated_at = ?
                          WHERE operation_id = ? AND state = 'queued'
+                           AND (op_type = 'create' OR NOT EXISTS (
+                               SELECT 1 FROM restore_barriers b WHERE b.approved_at IS NULL))
                         "#,
                     )
                     .bind(worker_node)
@@ -898,6 +914,45 @@ mod tests {
         );
         let create = store.claim_next("worker", 60).await.unwrap().expect("claim");
         assert_eq!(create.operation_id, "op-create");
+    }
+
+    /// M20: while the database-restore barrier is closed a destructive op is
+    /// never claimed, by either claim; a create still is. Fails if a delete
+    /// can be claimed under a closed barrier, or stays stuck after approval.
+    #[tokio::test]
+    async fn a_closed_restore_barrier_holds_back_destructive_ops() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = OperationsStore::new(db.pool());
+        let barrier = crate::RestoreBarrierStore::new(db.pool());
+        barrier.raise("r1", "latest").await.unwrap();
+        for (op_id, op_type) in [("op-create", "create"), ("op-delete", "delete")] {
+            store
+                .enqueue(&EnqueueOp {
+                    identity: ident(op_id),
+                    lease_id: None,
+                    op_type: op_type.to_string(),
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(
+            store.claim_next_except_creates("worker", 60).await.unwrap().is_none(),
+            "the delete is held back by the closed barrier"
+        );
+        let create = store.claim_next("worker", 60).await.unwrap().expect("a create still runs");
+        assert_eq!(create.operation_id, "op-create");
+        assert!(store.claim_next("worker", 60).await.unwrap().is_none());
+        assert_eq!(
+            store.state_of("op-delete").await.unwrap(),
+            Some(OpState::Queued)
+        );
+
+        barrier.record_inventory("aws-ec2", true).await.unwrap();
+        barrier.mark_reconciled(&["aws-ec2".to_string()]).await.unwrap();
+        barrier.approve("r1", "ops", None).await.unwrap();
+        let delete = store.claim_next("worker", 60).await.unwrap().expect("approved: claimable");
+        assert_eq!(delete.operation_id, "op-delete");
     }
 
     #[tokio::test]

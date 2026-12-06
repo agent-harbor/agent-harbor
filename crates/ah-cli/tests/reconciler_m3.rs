@@ -1937,3 +1937,107 @@ async fn reconciler_on_a_does_not_reap_bs_executor() {
     );
     assert!(!cloud.present("vm-gone"));
 }
+
+/// Seed the restore scenario on `pool`: a `running` lease the operator asked
+/// to terminate, with its resource still at the provider, and an unknown
+/// resource (tagged with a lease the restored database does not have).
+async fn seed_restore_scenario(pool: &AnyPool, cloud: &MockCloud) {
+    let store = LeaseStore::new(pool);
+    intend_lease(
+        &store,
+        "lease-terminated",
+        LeaseKind::SessionInstance,
+        "aws-ec2",
+    )
+    .await;
+    store
+        .record_substrate_id("lease-terminated", Some("vm-terminated"), None)
+        .await
+        .unwrap();
+    store.mark_running("lease-terminated", Some("exec-gone")).await.unwrap();
+    store.mark_desired_terminated("lease-terminated").await.unwrap();
+    cloud.seed_tagged("vm-terminated", "lease-terminated", VmState::Running);
+    cloud.seed_tagged("vm-unknown", "lease-the-restore-lost", VmState::Running);
+}
+
+/// M20: `restore_barrier_holds_a_replica_started_mid_restore`. With the
+/// durable restore barrier closed, a replica started with its normal
+/// reconciler configuration (no restore mode) finds a lease the operator
+/// asked to terminate and an unknown resource past its quarantine threshold,
+/// and deletes neither: its passes reconcile the restore instead (inventory
+/// progress recorded, the restore marked reconciled). After the operator's
+/// approval opens the barrier, the reaper deletes the terminated lease's
+/// resource. Control: with no restore row the same reconciler reaps at once.
+#[tokio::test]
+async fn restore_barrier_holds_a_replica_started_mid_restore() {
+    use ah_local_db::RestoreBarrierStore;
+
+    // Control: no restore row, the same scenario, the same configuration.
+    let control_db = Database::open_in_memory().await.expect("db");
+    let control_cloud = MockCloud::new("aws-ec2");
+    seed_restore_scenario(control_db.pool(), &control_cloud).await;
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let control = reconciler(
+        control_db.pool().clone(),
+        control_cloud.clone(),
+        liveness.clone(),
+        config(),
+    )
+    .reconcile_once()
+    .await;
+    assert!(!control.restore_barrier_closed);
+    assert!(
+        !control_cloud.present("vm-terminated"),
+        "no barrier: the reaper deletes as today"
+    );
+
+    let db = Database::open_in_memory().await.expect("db");
+    let cloud = MockCloud::new("aws-ec2");
+    seed_restore_scenario(db.pool(), &cloud).await;
+    let barrier = RestoreBarrierStore::new(db.pool());
+    barrier.raise("restore-1", "2026-01-01T00:00:00Z").await.unwrap();
+
+    // The replica's normal configuration: no restore mode, tight quarantine
+    // thresholds (1 ms, two scans), so only the barrier stands in the way.
+    let replica = reconciler(db.pool().clone(), cloud.clone(), liveness, config());
+    for pass in 0..3 {
+        let report = replica.reconcile_once().await;
+        assert!(report.restore_barrier_closed, "pass {pass}: {report:?}");
+        assert!(report.reaped.is_empty(), "pass {pass}: {report:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        cloud.present("vm-terminated"),
+        "the terminated lease's resource is kept"
+    );
+    assert!(cloud.present("vm-unknown"), "the unknown resource is kept");
+    assert!(
+        !cloud
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("delete_vm") || c.starts_with("stop_vm")),
+        "no destructive provider call under a closed barrier: {:?}",
+        cloud.calls()
+    );
+    let row = barrier.list().await.unwrap().remove(0);
+    assert!(
+        row.inventory_progress
+            .get("aws-ec2")
+            .is_some_and(|progress| progress.inventoried),
+        "the pass recorded the account's inventory: {row:?}"
+    );
+    assert!(
+        row.reconciled_at.is_some(),
+        "every account inventoried: reconciled"
+    );
+
+    // The operator approves (runbook step 5): the reaper resumes.
+    barrier.approve("restore-1", "ops", Some("reviewed")).await.unwrap();
+    let report = replica.reconcile_once().await;
+    assert!(!report.restore_barrier_closed, "{report:?}");
+    assert!(
+        report.reaped.contains(&"lease-terminated".to_string()),
+        "the reaper deletes the terminated lease's resource once approved: {report:?}"
+    );
+    assert!(!cloud.present("vm-terminated"));
+}

@@ -1331,3 +1331,110 @@ async fn a_daemon_whose_replica_died_is_reached_through_the_survivor() -> Result
     cluster.shutdown().await;
     outcome
 }
+
+/// Run `ah server restore-barrier <args>` against `cluster`'s database, with
+/// an isolated home; returns the exit status and stderr.
+fn restore_barrier(
+    cluster: &HubCluster,
+    home: &std::path::Path,
+    args: &[&str],
+) -> Result<(i32, String)> {
+    let output = std::process::Command::new(fleet_connect_harness::ah_bin())
+        .args(["server", "restore-barrier"])
+        .args(args)
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("AH_HUB_POSTGRES_URL", cluster.database_url())
+        .env_remove("AH_COORDINATION_MODE")
+        .env_remove("DATABASE_URL")
+        .env_remove("RUST_LOG")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("run ah server restore-barrier")?;
+    Ok((
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+/// M20: the restore hook's `raise` works on a backup taken before the barrier
+/// table existed: it applies the hub's migrations first, then writes the row
+/// closed. The database is migrated, then the barrier's migration is undone
+/// (table dropped, its tracking row deleted) to stand for such a backup. The
+/// hook's reruns are idempotent at the same horizon and refused at another;
+/// another restore is refused while one is closed; `status` reports a closed
+/// barrier with exit 4; and approval is refused before reconciliation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
+    let log = TestLog::create(
+        SUITE,
+        "raise_works_on_a_backup_from_before_the_barrier_table",
+    )?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let home = root.join("operator-home");
+        std::fs::create_dir_all(&home)?;
+        let pool = cluster.pool().await?;
+        // Migrate fully (any command opens the database migrated).
+        let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(code == 0, "status on a fresh hub: {code} {stderr}");
+        // Stand for a backup from before migration 20261206100100.
+        sqlx::query("DROP TABLE restore_barriers").execute(&pool).await?;
+        sqlx::query("DELETE FROM ah_schema_migrations WHERE version = 20261206100100")
+            .execute(&pool)
+            .await?;
+
+        let raise = [
+            "raise",
+            "--restore-id",
+            "restore-1",
+            "--horizon",
+            "2026-12-01T00:00:00Z",
+        ];
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "raise on a pre-table backup: {code} {stderr}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM restore_barriers")
+            .fetch_one(&pool)
+            .await?;
+        ensure!(rows == 1, "the row is written after the migration: {rows}");
+
+        let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(code == 4, "status while closed exits 4: {code} {stderr}");
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "the hook's rerun is a no-op: {code} {stderr}");
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["raise", "--restore-id", "restore-1", "--horizon", "latest"],
+        )?;
+        ensure!(
+            code == 3 && stderr.contains("2026-12-01T00:00:00Z") && stderr.contains("latest"),
+            "a rerun at another horizon is refused naming both: {code} {stderr}"
+        );
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["raise", "--restore-id", "restore-2", "--horizon", "latest"],
+        )?;
+        ensure!(
+            code == 3 && stderr.contains("restore-1"),
+            "another restore is refused while one is closed: {code} {stderr}"
+        );
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &["approve", "--restore-id", "restore-1", "--operator", "ops"],
+        )?;
+        ensure!(
+            code == 3,
+            "approval before reconciliation is refused: {code} {stderr}"
+        );
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}

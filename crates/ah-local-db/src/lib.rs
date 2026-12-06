@@ -85,6 +85,7 @@ pub mod recording_generations;
 pub mod recording_summaries;
 pub mod repository_fetcher;
 pub mod resource_intents;
+pub mod restore_barriers;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
@@ -702,6 +703,7 @@ pub use shards::{
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
 pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
 pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
+pub use restore_barriers::RestoreBarrierStore;
 
 /// Database leases with fencing terms for the jobs one hub replica runs at a
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker

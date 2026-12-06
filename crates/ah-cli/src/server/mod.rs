@@ -103,6 +103,7 @@ pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
 pub mod import_census;
+pub mod restore_barrier;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -295,6 +296,11 @@ pub enum ServerCommands {
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
     #[command(name = "tls-internal")]
     TlsInternal(tls_internal::TlsInternalArgs),
+    /// The durable database-restore barrier of a hub on PostgreSQL: `raise`
+    /// (the restore hook's command), `status`, and the operator's `approve`
+    /// (Durable-Execution-State-and-HA.md § 3).
+    #[command(name = "restore-barrier")]
+    RestoreBarrier(restore_barrier::RestoreBarrierArgs),
     /// Decision A of the cloud launchers: at boot, read the launcher's
     /// `/etc/ah/hub-launcher.env`, select the TLS mode and the database of the
     /// OSS Hub appliance, record the choice on the data volume and publish it
@@ -388,6 +394,7 @@ impl ServerArgs {
             Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
+            Some(ServerCommands::RestoreBarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
             Some(ServerCommands::Healthcheck(args)) => args.run().await,

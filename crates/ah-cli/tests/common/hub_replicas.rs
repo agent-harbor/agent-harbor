@@ -255,6 +255,11 @@ impl HubCluster {
         self.node_lease_ttl
     }
 
+    /// The shared database's URL, for running an `ah` command against it.
+    pub fn database_url(&self) -> &str {
+        &self.database.url
+    }
+
     /// A connection to the shared database, for assertions.
     pub async fn pool(&self) -> Result<sqlx::AnyPool> {
         connect(&self.database.url).await

@@ -386,6 +386,17 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
             std::process::exit(failed.exit_code());
         }
+        // `ah server restore-barrier`: a refusal exits 3 and a closed
+        // barrier's `status` exits 4 (`specs/CLI/server.md`
+        // § "ah server restore-barrier"), so the restore hook and scripts can
+        // tell them from a failure.
+        if let Some(exit) =
+            error.downcast_ref::<ah_cli::server::restore_barrier::RestoreBarrierExit>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         // A Manager tool run outside a Manager session (specs/CLI/manager.md:
         // "refused (exit 2, naming the reason)").
         if error.downcast_ref::<ah_cli::agent_manager_cmd::ManagerOnlyRefused>().is_some() {

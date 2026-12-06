@@ -342,6 +342,10 @@ impl ReconcileMetrics {
     }
 }
 
+/// The horizon a `latest` restore compares creation times with: no resource
+/// is newer than it (M20).
+const LATEST_HORIZON: &str = "9999-12-31T23:59:59Z";
+
 /// The singleton job the periodic reconciler runs under (FHA-M8 G5).
 pub const RECONCILER_JOB: &str = "reconciler";
 
@@ -361,6 +365,9 @@ pub struct ReconcileReport {
     /// check-then-act ([`Reconciler::reconcile_once_as`]): the last effect
     /// listed may have completed after the lease moved.
     pub fenced_out: bool,
+    /// M20: the durable restore barrier was closed, so the pass reconciled the
+    /// restore (or stopped) and took no destructive effect.
+    pub restore_barrier_closed: bool,
     /// Orchestrators whose inventory returned "state unknown" (exit `47`):
     /// destructive action was deferred for them.
     pub deferred_orchestrators: Vec<String>,
@@ -453,6 +460,85 @@ impl Reconciler {
             node_id,
         });
         self
+    }
+
+    /// M20: while the durable restore barrier is closed, a pass runs the
+    /// restore runbook's steps 2-4 instead of reconciling destructively: it
+    /// inventories every account, records each one's progress in the barrier
+    /// row, and marks the restore reconciled once every account is
+    /// inventoried (`specs/Durable-Execution-State-and-HA.md` § 3, "The
+    /// barrier row and its lifecycle"). It deletes and stops nothing.
+    async fn reconcile_under_barrier(&self, report: &mut ReconcileReport) {
+        report.restore_barrier_closed = true;
+        let barrier = ah_local_db::RestoreBarrierStore::new(&self.pool);
+        let closed = match barrier.closed().await {
+            Ok(closed) => closed,
+            Err(error) => {
+                warn!(%error, "M20: reading the restore barrier failed; nothing destructive this pass");
+                return;
+            }
+        };
+        // The earliest restored horizon governs; `latest` (every archived
+        // change replayed) makes no resource newer than the horizon.
+        let horizon = closed
+            .iter()
+            .map(|row| {
+                if row.restored_horizon == "latest" {
+                    LATEST_HORIZON.to_string()
+                } else {
+                    row.restored_horizon.clone()
+                }
+            })
+            .min()
+            .unwrap_or_else(|| LATEST_HORIZON.to_string());
+        info!(
+            restores = closed.len(),
+            horizon = %horizon,
+            "M20: the restore barrier is closed; reconciling the restore, deleting nothing"
+        );
+        let runbook = self.run_restore_runbook_with(&RestoreMode::new(horizon)).await;
+        let accounts: Vec<String> = self.orchestrators.keys().cloned().collect();
+        for account in &accounts {
+            let inventoried = !runbook.deferred_orchestrators.contains(account);
+            if let Err(error) = barrier.record_inventory(account, inventoried).await {
+                warn!(account, %error, "M20: recording a restore's inventory progress failed");
+            }
+        }
+        match barrier.mark_reconciled(&accounts).await {
+            Ok(marked) if !marked.is_empty() => info!(
+                restores = ?marked,
+                "M20: every account is inventoried; the restore awaits the operator's approval"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(%error, "M20: marking a restore reconciled failed"),
+        }
+        report.deferred_orchestrators = runbook.deferred_orchestrators;
+    }
+
+    /// Whether the pass must stop before its next effect: its singleton term
+    /// was superseded ([`Self::fenced_out`]), or the restore barrier closed
+    /// mid-pass (M20). Records which in `report`. A barrier that cannot be
+    /// read counts as closed.
+    async fn stop_before_effect(
+        &self,
+        term: Option<ah_local_db::LeaseTerm>,
+        report: &mut ReconcileReport,
+    ) -> bool {
+        if self.fenced_out(term).await {
+            report.fenced_out = true;
+            return true;
+        }
+        let closed = ah_local_db::RestoreBarrierStore::new(&self.pool)
+            .is_closed()
+            .await
+            .unwrap_or_else(|error| {
+                warn!(%error, "M20: reading the restore barrier failed; stopping this pass");
+                true
+            });
+        if closed {
+            report.restore_barrier_closed = true;
+        }
+        closed
     }
 
     /// Whether the pass must stop because this replica no longer holds the
@@ -586,17 +672,23 @@ impl Reconciler {
     /// alerts (reusing the §3 quarantine path) and NEVER deletes — even past
     /// the normal threshold — so a restore can never reap live cloud work.
     pub async fn run_restore_runbook(&self) -> RestoreRunbookReport {
-        let mut report = RestoreRunbookReport::default();
-
         let restore = match &self.config.restore {
             Some(r) => r.clone(),
             None => {
                 warn!(
                     "M8d: run_restore_runbook called without restore mode active; refusing to run"
                 );
-                return report;
+                return RestoreRunbookReport::default();
             }
         };
+        self.run_restore_runbook_with(&restore).await
+    }
+
+    /// [`Self::run_restore_runbook`] under `restore`: the durable restore
+    /// barrier's reconciliation runs it with the barrier's horizon (M20).
+    async fn run_restore_runbook_with(&self, restore: &RestoreMode) -> RestoreRunbookReport {
+        let mut report = RestoreRunbookReport::default();
+        let restore = restore.clone();
 
         info!(
             db_horizon = %restore.db_horizon,
@@ -850,6 +942,21 @@ impl Reconciler {
             report.fenced_out = true;
             return report;
         }
+        // M20: a closed restore barrier turns the pass into the restore's
+        // reconciliation, which deletes and stops nothing. A barrier that
+        // cannot be read counts as closed.
+        match ah_local_db::RestoreBarrierStore::new(&self.pool).is_closed().await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.reconcile_under_barrier(&mut report).await;
+                return report;
+            }
+            Err(error) => {
+                warn!(%error, "M20: reading the restore barrier failed; nothing destructive this pass");
+                report.restore_barrier_closed = true;
+                return report;
+            }
+        }
         // --- K2, decision D5: a session instance ends. Past its deadline a
         //     `session_instance` lease is torn down and its SVIDs revoked,
         //     before (and whatever) the inventory below finds. ---
@@ -1016,8 +1123,7 @@ impl Reconciler {
                 if let Some(r) = resource {
                     matched_vm_ids.insert(r.vm_id.clone());
                 }
-                if self.fenced_out(term).await {
-                    report.fenced_out = true;
+                if self.stop_before_effect(term, &mut report).await {
                     return report;
                 }
                 self.reconcile_lease(
@@ -1045,8 +1151,7 @@ impl Reconciler {
                 if is_known {
                     continue;
                 }
-                if self.fenced_out(term).await {
-                    report.fenced_out = true;
+                if self.stop_before_effect(term, &mut report).await {
                     return report;
                 }
                 self.handle_unknown(
@@ -1072,8 +1177,7 @@ impl Reconciler {
             //     orchestrator/shard. (Scoping by orchestrator rather than the
             //     active-lease set means a just-failed/terminated lease's op is
             //     still resolved this pass.) ---
-            if self.fenced_out(term).await {
-                report.fenced_out = true;
+            if self.stop_before_effect(term, &mut report).await {
                 return report;
             }
             self.resolve_uncertain_ops(orchestrator_id, &mut report).await;
