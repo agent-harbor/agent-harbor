@@ -160,18 +160,23 @@ pub fn recognize_safety_prompt_from_bytes(
 /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
 /// A gate the recognizer saw as a bare yes/no confirmation gets the two
 /// options it stands for, `Yes` (allow once) and `No` (reject once).
+///
+/// A terminal agent names none of its options, so each gets `opt-<n>`, its
+/// 1-based place in the agent's order, and an answer names an option by it
+/// (`specs/REST-Service/API.md` § "The held prompt").
 pub fn recognized_to_contract(
     recognized: &RecognizedQuestion,
 ) -> (SessionAgentQuestionKind, Vec<SessionAgentQuestionOption>) {
     let gate = recognized.gate;
-    let option = |label: &str, recommended: Option<bool>| SessionAgentQuestionOption {
-        id: None,
-        label: label.to_string(),
-        description: None,
-        preview: None,
-        recommended,
-        permission: gate.then(|| approval_option_kind(label)).flatten(),
-    };
+    let option =
+        |index: usize, label: &str, recommended: Option<bool>| SessionAgentQuestionOption {
+            id: Some(format!("opt-{}", index + 1)),
+            label: label.to_string(),
+            description: None,
+            preview: None,
+            recommended,
+            permission: gate.then(|| approval_option_kind(label)).flatten(),
+        };
     match &recognized.kind {
         RecognizedKind::Choice {
             options,
@@ -182,13 +187,17 @@ pub fn recognized_to_contract(
             } else {
                 SessionAgentQuestionKind::SingleChoice
             };
-            let opts = options.iter().map(|o| option(&o.label, Some(o.selected))).collect();
+            let opts = options
+                .iter()
+                .enumerate()
+                .map(|(index, o)| option(index, &o.label, Some(o.selected)))
+                .collect();
             (kind, opts)
         }
         RecognizedKind::FreeForm => (SessionAgentQuestionKind::FreeForm, Vec::new()),
         RecognizedKind::Confirmation if gate => (
             SessionAgentQuestionKind::Confirmation,
-            vec![option("Yes", None), option("No", None)],
+            vec![option(0, "Yes", None), option(1, "No", None)],
         ),
         RecognizedKind::Confirmation => (SessionAgentQuestionKind::Confirmation, Vec::new()),
     }
@@ -202,7 +211,10 @@ pub fn recognized_to_contract(
 /// an approval.
 fn approval_option_kind(label: &str) -> Option<ah_rest_api_contract::PermissionOptionKind> {
     use ah_rest_api_contract::PermissionOptionKind as Kind;
-    let label = label.to_lowercase();
+    // What a label quotes in parentheses is not what the option does: Cursor's
+    // "Add Shell(git commit -m \"no tests\") to allowlist?" allows from now on
+    // whatever its command says, and a key hint such as "(esc)" is no word of it.
+    let label = without_parentheses(&label.to_lowercase());
     let words: Vec<&str> = label
         .split(|c: char| !c.is_alphanumeric() && c != '-')
         .filter(|word| !word.is_empty())
@@ -230,6 +242,22 @@ fn approval_option_kind(label: &str) -> Option<ah_rest_api_contract::PermissionO
     None
 }
 
+/// `text` with every parenthesised span removed, nested ones included; an
+/// unclosed parenthesis removes the rest.
+fn without_parentheses(text: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Shape a delivered answer into a [`QuestionSpec`] the M1
 /// [`drive`](ah_scenario_format::agent_question::tui::drive) function answers
 /// against.
@@ -240,7 +268,11 @@ fn approval_option_kind(label: &str) -> Option<ah_rest_api_contract::PermissionO
 /// question kind:
 ///
 /// - **Choice** — the answer is the target option label
-///   (`expectedAnswer.optionLabels = [answer]`).
+///   (`expectedAnswer.optionLabels = [answer]`), or an option's id `opt-<n>`
+///   ([`recognized_to_contract`]). A permission gate's answer may also be a
+///   yes, which chooses its allow-once option, or a no, which chooses its
+///   reject-once option (else any refusing one), as the Manager's answer to a
+///   gate does (`ah_rest_server::blocking_question_bridge::gate_option_for`).
 /// - **Free-form** — the answer is the literal text (`expectedAnswer.text`).
 /// - **Confirmation** — the answer is parsed as a yes/no
 ///   (`expectedAnswer.confirm`).
@@ -254,9 +286,10 @@ pub fn answer_to_question_spec(recognized: &RecognizedQuestion, answer: &str) ->
                     .split(['\n', ','])
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
+                    .map(|s| option_label_for(recognized, &s))
                     .collect()
             } else {
-                vec![answer.trim().to_string()]
+                vec![option_label_for(recognized, answer.trim())]
             };
             let kind = if *multi_select {
                 QuestionKind::MultiChoice
@@ -295,6 +328,56 @@ pub fn answer_to_question_spec(recognized: &RecognizedQuestion, answer: &str) ->
         options: None,
         expected_answer,
     }
+}
+
+/// The label of the option `answer` chooses on a recognized choice list: the
+/// option labelled so, in any case, else the option whose id it is (`opt-<n>`),
+/// else, on a
+/// permission gate, the option a yes or a no stands for. Anything else is
+/// returned as given, so the caller refuses it as naming no option.
+fn option_label_for(recognized: &RecognizedQuestion, answer: &str) -> String {
+    use ah_rest_api_contract::PermissionOptionKind as Kind;
+    let RecognizedKind::Choice { options, .. } = &recognized.kind else {
+        return answer.to_string();
+    };
+    if options.iter().any(|option| labels_match(&option.label, answer)) {
+        return answer.to_string();
+    }
+    if let Some(option) = options
+        .iter()
+        .find(|option| labels_match(&option.label.to_lowercase(), &answer.to_lowercase()))
+    {
+        return option.label.clone();
+    }
+    let by_id = answer
+        .strip_prefix("opt-")
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|index| options.get(index));
+    if let Some(option) = by_id {
+        return option.label.clone();
+    }
+    let refuses = matches!(
+        answer.to_ascii_lowercase().as_str(),
+        "n" | "no" | "false" | "0" | "deny" | "reject" | "refuse"
+    );
+    if recognized.gate && (parse_confirm(answer) || refuses) {
+        let kinds: Vec<_> =
+            options.iter().map(|option| approval_option_kind(&option.label)).collect();
+        let pick =
+            |wanted: &dyn Fn(Kind) -> bool| kinds.iter().position(|kind| kind.is_some_and(wanted));
+        let chosen = if refuses {
+            pick(&|kind| kind == Kind::RejectOnce).or_else(|| pick(&|kind| !kind.allows()))
+        } else {
+            // Only allow-once: allowing from now on grants more than this gate
+            // asks, and only naming that option chooses it.
+            pick(&|kind| kind == Kind::AllowOnce)
+        };
+        if let Some(index) = chosen {
+            return options[index].label.clone();
+        }
+    }
+    answer.to_string()
 }
 
 /// Parse a delivered confirmation answer into a boolean. Accepts the common
@@ -474,6 +557,132 @@ mod tests {
         assert!(!SessionAgentQuestionOption::is_permission_gate(
             &recognized_to_contract(&claude).1
         ));
+    }
+
+    /// Each recognized option carries a stable id, `opt-<n>`, its 1-based
+    /// place in the agent's order, so a browser answer can name any option
+    /// (`specs/REST-Service/API.md` § "The held prompt"; AQA-AREQ4). A gate
+    /// the recognizer saw as a bare yes/no gets ids for the `Yes` and `No`
+    /// it stands for too.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn recognized_options_carry_their_place_as_id() {
+        let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
+            .expect("codex question recognized");
+        let ids = |options: Vec<SessionAgentQuestionOption>| {
+            options.into_iter().map(|option| (option.id, option.label)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(recognized_to_contract(&recognized).1),
+            [
+                (Some("opt-1".to_string()), "JWT (Recommended)".to_string()),
+                (Some("opt-2".to_string()), "Session cookies".to_string()),
+            ]
+        );
+
+        let gate = RecognizedQuestion {
+            agent: QuestionAgent::OpenCode,
+            gate: true,
+            review_step: false,
+            prompt: "Permission required".into(),
+            kind: RecognizedKind::Confirmation,
+        };
+        assert_eq!(
+            ids(recognized_to_contract(&gate).1),
+            [
+                (Some("opt-1".to_string()), "Yes".to_string()),
+                (Some("opt-2".to_string()), "No".to_string()),
+            ]
+        );
+    }
+
+    /// A gate that lists its options takes a yes or a no as its allow-once or
+    /// reject-once option, never a bare Enter on its allowing default, and an
+    /// option id as the option it names (`PtyRunningAgent::respond_to_permission`
+    /// answers `"yes"` / `"no"`; a browser or the Manager may answer `opt-<n>`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_gate_takes_yes_no_and_ids_as_its_own_options() {
+        use ah_scenario_format::agent_question::tui::{
+            RecognizedOption, drive, keystrokes_to_bytes,
+        };
+        let gate = |labels: &[&str]| RecognizedQuestion {
+            agent: QuestionAgent::Goose,
+            gate: true,
+            review_step: false,
+            prompt: "Goose would like to call the above tool, do you allow?".into(),
+            kind: RecognizedKind::Choice {
+                options: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(row, label)| RecognizedOption {
+                        row,
+                        label: (*label).to_string(),
+                        focused: row == 0,
+                        selected: row == 0,
+                    })
+                    .collect(),
+                multi_select: false,
+            },
+        };
+        let driven = |recognized: &RecognizedQuestion, answer: &str| {
+            answer_to_question_spec(recognized, answer).expected_answer.option_labels
+        };
+        let goose = gate(&["Allow", "Always Allow", "Deny", "Cancel"]);
+        assert_eq!(driven(&goose, "no"), Some(vec!["Deny".to_string()]));
+        assert_eq!(driven(&goose, "yes"), Some(vec!["Allow".to_string()]));
+        assert_eq!(
+            driven(&goose, "opt-2"),
+            Some(vec!["Always Allow".to_string()])
+        );
+        assert_eq!(driven(&goose, "Cancel"), Some(vec!["Cancel".to_string()]));
+        // A label in another case names the option as shown.
+        assert_eq!(
+            driven(&goose, "always allow"),
+            Some(vec!["Always Allow".to_string()])
+        );
+        // An id past the end names nothing, so it stays as given and is refused.
+        assert_eq!(driven(&goose, "opt-9"), Some(vec!["opt-9".to_string()]));
+        // A yes never grants more than this gate: a gate with no allow-once
+        // option is not approved by it.
+        let always_only = gate(&["Always Allow", "Deny"]);
+        assert_eq!(driven(&always_only, "yes"), Some(vec!["yes".to_string()]));
+        assert_eq!(
+            keystrokes_to_bytes(&drive(
+                &always_only,
+                &answer_to_question_spec(&always_only, "yes")
+            )),
+            b""
+        );
+
+        // A question, not a gate, reads "no" only as one of its labels, never as
+        // a refusal of whatever it offers.
+        let question = RecognizedQuestion {
+            gate: false,
+            ..gate(&["Yes", "No"])
+        };
+        assert_eq!(driven(&question, "no"), Some(vec!["No".to_string()]));
+        let question = RecognizedQuestion {
+            gate: false,
+            ..gate(&["Allow", "Deny"])
+        };
+        assert_eq!(driven(&question, "no"), Some(vec!["no".to_string()]));
+    }
+
+    /// The command Cursor quotes in its allowlist option never decides what the
+    /// option does: it allows from now on even when the command says "no".
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_quoted_command_does_not_decide_a_gate_options_kind() {
+        use ah_rest_api_contract::PermissionOptionKind as Kind;
+        assert_eq!(
+            approval_option_kind("Add Shell(git commit -m \"no tests\") to allowlist?"),
+            Some(Kind::AllowAlways)
+        );
+        assert_eq!(
+            approval_option_kind("No, and tell Claude what to do differently (esc)"),
+            Some(Kind::RejectOnce)
+        );
     }
 
     #[test]

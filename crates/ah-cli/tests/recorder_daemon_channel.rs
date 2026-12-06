@@ -206,6 +206,16 @@ impl Fixture {
                 "AH_DAEMON_CONTROL_SOCK",
                 set(&self.ah_home.join("daemon.sock")),
             ),
+            // The launch's sudo and egress settings are its flags': nothing
+            // the developer's environment or configuration holds.
+            ("XDG_CONFIG_HOME", set(&self.root.path().join("config"))),
+            ("AH_SUDO_ALLOWED_COMMANDS", None),
+            ("AH_SUDO_ALLOW_DYNAMIC", None),
+            ("AH_SUDO_RUN_AS", None),
+            ("AH_SUDO_KEEPALIVE_SECS", None),
+            ("AH_SUDO_CONFIG_JSON", None),
+            ("AH_SUDO_USE_DAEMON", None),
+            ("AH_NET_AUTO_APPROVE_DOMAINS", None),
             ("AH_SESSION_ID", None),
             ("AH_DETACH_AGENTS", None),
             ("AH_TASK_MANAGER_SOCKET", None),
@@ -284,6 +294,19 @@ impl Fixture {
             if text.lines().any(|line| line.trim_end_matches('\r') == needle)
                 || Instant::now() >= deadline
             {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// What the agent recorded once a line of it contains `needle` (or
+    /// `timeout` passed).
+    fn wait_for_received_containing(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = std::fs::read_to_string(&self.received).unwrap_or_default();
+            if text.contains(needle) || Instant::now() >= deadline {
                 return text;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1635,6 +1658,206 @@ fn tmux_areq3_view_matches_pane_private_tmux() {
         top_rows(&agent_screen, rows),
         "the view must show the agent pane's text over the session's grid;\nview:\n{view_screen}\n\
          agent pane:\n{agent_screen}\nlog: {}",
+        fixture.log_ref()
+    );
+}
+
+/// The built `ah-sudo-broker` beside this test's `ah` (the test script builds
+/// it first: it is a library dependency of `ah-cli`, so a test build does not
+/// build its binary).
+fn sudo_broker_bin() -> PathBuf {
+    let path = ah_bin().with_file_name("ah-sudo-broker");
+    assert!(
+        path.exists(),
+        "build ah-sudo-broker first: {}",
+        path.display()
+    );
+    path
+}
+
+/// S2b end to end (`specs/Sandboxing/Sudo-Broker.md` § Approval transport):
+/// a real `ah claude` launch with dynamic sudo, whose agent runs a probe
+/// script under `sudo` through the broker's shim. The broker parks the request in the launcher;
+/// it reaches the daemon over the gate link and the recorder's timeline and
+/// is listed as a `security_approval` inbox item; a person decides it on the
+/// daemon's decision route; the decision travels down to the launcher's
+/// broker, which runs the command (a stand-in `sudo` that runs its command
+/// unprivileged); and the item leaves.
+#[test]
+fn a_parked_sudo_request_is_listed_decided_on_the_route_and_runs() {
+    let fixture = Fixture::new("sudo-gate");
+    // What the agent asks to run with privilege: a script of its own, not a
+    // multi-call tool's symlink (the broker shows a symlink's target, so `id`
+    // would read as coreutils; issues/2026-12-06-the-sudo-broker-shows-a-multi-
+    // call-tools-symlink-target-so-a-person-approves-coreutils-for-sudo-id.org).
+    let probe = fixture.bin.join("privileged-probe");
+    ah_test_process_tree::write_executable(&probe, "#!/bin/sh\nid -u\n").expect("write the probe");
+    // The stand-in agent asks for privilege, records what came of it, then
+    // takes lines like the others until QUIT.
+    ah_test_process_tree::write_executable(
+        fixture.bin.join("claude"),
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+             printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
+             ( sleep 150; kill $$ 2>/dev/null ) &\n\
+             out=$(sudo {probe} 2>&1); printf 'sudo-rc=%s out=%s\\n' $? \"$out\" >> {received}\n\
+             while IFS= read -r line; do\n\
+             printf '%s\\n' \"$line\" >> {received}\n\
+             [ \"$line\" = QUIT ] && exit 0\n\
+             done\n",
+            ids = fixture.session_ids.display(),
+            probe = probe.display(),
+            received = fixture.received.display(),
+        ),
+    )
+    .expect("write the sudo-asking agent");
+    let fake_sudo = fixture.bin.join("fake-sudo");
+    ah_test_process_tree::write_executable(
+        &fake_sudo,
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do case \"$1\" in -u) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done\n\
+         [ $# -eq 0 ] && exit 0\n\
+         exec \"$@\"\n",
+    )
+    .expect("write the stand-in sudo");
+
+    let mut launch = fixture.launch(&["--detach", "--allow-dynamic-sudo", "--no-sudo-daemon"]);
+    launch
+        .env("AH_SUDO_REAL_SUDO", &fake_sudo)
+        .env("AH_SUDO_BROKER_BIN", sudo_broker_bin());
+    let status = launch.status().expect("run ah claude --detach");
+    assert!(
+        status.success(),
+        "the launch failed; log: {}",
+        fixture.log_ref()
+    );
+    // The daemon stops however the test ends, so a failure leaves no daemon
+    // (or the launcher's broker it serves) behind.
+    struct StopDaemon<'a>(&'a Fixture);
+    impl Drop for StopDaemon<'_> {
+        fn drop(&mut self) {
+            self.0.stop_daemon();
+        }
+    }
+    let _stop = StopDaemon(&fixture);
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client");
+    let gate_item = |wanted: bool| {
+        let client = client.clone();
+        let origin = origin.clone();
+        let session_id = session_id.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let items = match client.get(format!("{origin}/api/v1/inbox")).send().await {
+                    Ok(response) => response
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|inbox| inbox["items"].as_array().cloned())
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                let item = items.into_iter().find(|item| {
+                    item["session"]["id"] == session_id.as_str()
+                        && item["kind"] == "security_approval"
+                });
+                if item.is_some() == wanted {
+                    return item;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the inbox never {} the gate",
+                    if wanted { "listed" } else { "dropped" }
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+
+    let item = runtime.block_on(gate_item(true)).expect("the gate");
+    assert_eq!(item["security"]["gate"], "sudo", "{item}");
+    let summary = item["security"]["summary"].as_str().unwrap_or_default().to_string();
+    assert!(
+        summary.contains("privileged-probe"),
+        "the command a person approves: {summary:?}"
+    );
+    let request_id = item["security"]["requestId"].as_u64().expect("a request id");
+    assert!(
+        std::fs::read_to_string(&fixture.received).unwrap_or_default().is_empty(),
+        "nothing ran before the decision"
+    );
+
+    let decided = runtime.block_on(async {
+        client
+            .post(format!(
+                "{origin}/api/v1/sessions/{session_id}/sudo-approvals/{request_id}/decision"
+            ))
+            .json(&serde_json::json!({"decision": {"action": "allow"}}))
+            .send()
+            .await
+            .expect("decide")
+    });
+    assert_eq!(
+        decided.status(),
+        reqwest::StatusCode::OK,
+        "log: {}",
+        fixture.log_ref()
+    );
+    let decided: serde_json::Value = runtime.block_on(decided.json()).expect("JSON");
+    assert_eq!(
+        decided,
+        serde_json::json!({"id": request_id, "resolved": true})
+    );
+
+    let received = fixture.wait_for_received_containing("sudo-rc=", Duration::from_secs(30));
+    runtime.block_on(gate_item(false));
+    // It left because the broker decided it, not because the session ended.
+    let status = runtime.block_on(async {
+        client
+            .get(format!("{origin}/api/v1/sessions/{session_id}"))
+            .send()
+            .await
+            .expect("the session")
+            .json::<serde_json::Value>()
+            .await
+            .expect("JSON")
+    });
+    assert_eq!(
+        status["status"], "running",
+        "the session is still running: {status}"
+    );
+
+    let _ = fixture
+        .ah(&fixture.work)
+        .args(["session", "prompt", &session_id, "QUIT"])
+        .reliable_output();
+    fixture.wait_for_received("QUIT", Duration::from_secs(10));
+    let owner_marker = fixture
+        .ah_home
+        .join("detached-runs")
+        .join(&session_id)
+        .join("ah-review-run.owner");
+    let settled_by = Instant::now() + Duration::from_secs(30);
+    while owner_marker.exists() && Instant::now() < settled_by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let own_uid = String::from_utf8_lossy(
+        &Command::new("id").arg("-u").reliable_output().expect("id -u").stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(
+        received.contains(&format!("sudo-rc=0 out={own_uid}")),
+        "the approved command ran: {received:?}; log: {}",
         fixture.log_ref()
     );
 }

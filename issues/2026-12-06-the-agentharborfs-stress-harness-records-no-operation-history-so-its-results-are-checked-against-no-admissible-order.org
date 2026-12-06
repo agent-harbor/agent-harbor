@@ -1,0 +1,78 @@
+#+TITLE: The AgentHarborFS stress harness records no operation history, so its results are checked against no admissible order
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ c396eaabe5a8
+  :area: crates/agentharborfs-concurrency-stress-tests/src/worker.rs, crates/agentharborfs-concurrency-stress-tests/src/verification.rs, crates/agentharborfs-concurrency-stress-tests/src/harness.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r30d002, three findings), checked by an independent reader 2026-12-06
+  :END:
+
+* Observed
+
+  The harness records no invocation or completion instant, keeps no
+  orchestrator-owned log of invocations, and has no checker that searches
+  for an order of the operations. Its verification compares results and
+  final contents directly. It has no phase that kills a worker either: the
+  only =kill= in the crate stops a standalone daemon in =Drop=.
+
+* Expected
+
+  =AgentHarborFS-Concurrency-Stress-Test.md=:
+  - § "Operation History": each operation's invocation and completion
+    instants on =CLOCK_MONOTONIC=; the checker accepts a history when some
+    real-time-respecting order gives every operation its returned result.
+    A worker writes each invocation to a log the orchestrator owns before
+    the call, and an operation with no recorded completion is pending,
+    taking effect at some point after its invocation or never.
+  - Same section: a =read= that overlaps a =write= to a byte it reads takes
+    no place in the order, and each of its bytes passes the byte rule
+    (from a write that began before the read completed and was not
+    superseded before the read began).
+  - § "Model Checking": the state read after each batch, with every worker
+    idle, is one more observation; the batch passes when some admissible
+    order yields the returned results and that state.
+  - § "Implementation Phases", Phase 4: random process kills.
+
+* Evidence
+
+  Demonstrated by a search of the crate at =c396eaabe5a8= (=agents=):
+
+  #+begin_example
+  $ git grep -n -i -E 'CLOCK_MONOTONIC|invocation|history|linearizab|admissib|chaos|kill\(' -- crates/agentharborfs-concurrency-stress-tests/src
+  crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs:466:                    let _ = child.kill();
+  crates/agentharborfs-concurrency-stress-tests/src/lib.rs:14://! 3. **Stress and Chaos Testing**: Random operations under high concurrency
+  crates/agentharborfs-concurrency-stress-tests/src/lib.rs:125:/// extended stress test, chaos test).
+  crates/agentharborfs-concurrency-stress-tests/src/lib.rs:200:    /// Configuration for chaos testing with random parameters
+  crates/agentharborfs-concurrency-stress-tests/src/lib.rs:201:    pub fn chaos() -> Self {
+  #+end_example
+
+  "chaos" is only a configuration of operation counts and worker numbers.
+  Nothing in use depends on the history check today, hence =low=.
+
+* Suggested direction
+
+  Record per-operation intervals, arguments, results and bytes read in a
+  log the orchestrator owns (invocation written before the call). Build the
+  checker as a search for an admissible order (a Wing–Gong style search
+  over the model of § "Model Checking", with pending operations optional
+  and overlapping reads checked byte by byte), and include the state read
+  after each batch as its last observation. Add the kill phase once the
+  pending-operation rule is in the checker.
+
+* Related
+
+  - =issues/2026-12-05-the-agentharborfs-stress-harness-generates-no-advisory-lock-operations-so-lock-correctness-is-never-checked.org=
+  - =issues/2026-12-06-the-agentharborfs-stress-harness-takes-snapshots-and-creates-branches-only-before-its-workers-start.org=
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression tests are
+  checker unit tests on hand-made histories: two overlapping successful
+  =chmod=s with either final mode accepted; a pending =rename= whose new
+  name is in the final state accepted; a read returning =10= while =00=
+  becomes =11= accepted, and a read returning a byte overwritten by a write
+  completed before the read began rejected.

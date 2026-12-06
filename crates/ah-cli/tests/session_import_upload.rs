@@ -30,7 +30,8 @@
 //!   whatever the file's age. Whether a recording is finalized is read from
 //!   the server's database (`recordings_index`).
 //! * `--dry-run` uploads nothing and writes no state; after a real run it
-//!   reports nothing left to import.
+//!   reports nothing left to import. It reports a session whose finalize
+//!   waits `growing`, never `would-upload`, with what a real run would do.
 //! * A tool output larger than the server's default 2 MiB request body limit
 //!   (one frame of over 3 MiB) uploads in an append of its own, round-trips
 //!   byte for byte, and is found by the session search, by a word at its start
@@ -1145,6 +1146,110 @@ async fn a_dry_run_uploads_nothing_and_then_reports_nothing_left() {
     assert_eq!(result_for(&after, &session)["action"], "unchanged");
 }
 
+/// Fleet-Session-Archive.md §3 "Bulk import" `--dry-run` (requested by
+/// fsa-mgr via session-search-mgr, 2026-12-05, for FSA8's census): a session
+/// whose finalize waits is reported `growing`, never `would-upload`, because
+/// the server holds every frame the import uploaded. Its detail says what a
+/// real run would do: nothing (no detail) when the session neither grew nor is
+/// quiet, `changed` when it grew again (whether or not its file is now quiet),
+/// `finalize` when it did not grow and its file is now quiet.
+/// A never-uploaded session in the same dry run is still `would-upload` `new`,
+/// and a finalized unchanged one is `unchanged`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_reports_a_session_whose_finalize_waits_as_growing() {
+    let mut log = FailureLog::new(SUITE, "dry_run_growing");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let idle_id = "e1e1e1e1-1111-4111-8111-111111111111";
+    let regrown_id = "e2e2e2e2-2222-4222-8222-222222222222";
+    let stilled_id = "e3e3e3e3-3333-4333-8333-333333333333";
+    let regrown_quiet_id = "e6e6e6e6-6666-4666-8666-666666666666";
+    let idle = host.claude(idle_id, "/home/dev/fsa6", 2);
+    let regrown = host.claude(regrown_id, "/home/dev/fsa6", 2);
+    let stilled = host.claude(stilled_id, "/home/dev/fsa6", 2);
+    let regrown_quiet = host.claude(regrown_quiet_id, "/home/dev/fsa6", 2);
+    let finalized = host.claude("e4e4e4e4-4444-4444-8444-444444444444", "/home/dev/fsa6", 2);
+
+    let first = host.upload(&mut log, &[]).await;
+    log.note(&format!("first run: {first:#}"));
+    for path in [&idle, &regrown, &stilled, &regrown_quiet, &finalized] {
+        assert_eq!(result_for(&first, path)["action"], "created", "{first:#}");
+    }
+
+    // Four grow and were written a minute and a half ago: the run appends
+    // to them and defers their finalize.
+    for (path, id) in [
+        (&idle, idle_id),
+        (&regrown, regrown_id),
+        (&stilled, stilled_id),
+        (&regrown_quiet, regrown_quiet_id),
+    ] {
+        append_lines(path, &claude_lines(id, "/home/dev/fsa6", 2, 1, ""));
+        age(path, JUST_QUIET);
+    }
+    let grown = host.upload(&mut log, &[]).await;
+    log.note(&format!("grown run: {grown:#}"));
+    for path in [&idle, &regrown, &stilled, &regrown_quiet] {
+        let result = result_for(&grown, path);
+        assert_eq!(result["action"], "appended", "{result:#}");
+        assert_eq!(result["finalize_deferred"], true, "{result:#}");
+    }
+
+    // `idle` is left as it is; `regrown` grows again; `stilled` has been
+    // quiet for six hours; `regrown_quiet` grows again and has been quiet
+    // since (changed, not a bare finalize); a new session appears.
+    append_lines(
+        &regrown,
+        &claude_lines(regrown_id, "/home/dev/fsa6", 3, 1, ""),
+    );
+    age(&regrown, JUST_QUIET);
+    age(&stilled, PAST_GROWTH_QUIET_PERIOD);
+    append_lines(
+        &regrown_quiet,
+        &claude_lines(regrown_quiet_id, "/home/dev/fsa6", 3, 1, ""),
+    );
+    age(&regrown_quiet, PAST_GROWTH_QUIET_PERIOD);
+    let fresh = host.claude("e5e5e5e5-5555-4555-8555-555555555555", "/home/dev/fsa6", 2);
+
+    let dry = host.upload(&mut log, &["--all", "--dry-run"]).await;
+    log.note(&format!("dry run: {dry:#}"));
+    for (path, detail) in [
+        (&idle, None),
+        (&regrown, Some("changed")),
+        (&stilled, Some("finalize")),
+        (&regrown_quiet, Some("changed")),
+    ] {
+        let result = result_for(&dry, path);
+        assert_eq!(result["action"], "growing", "{result:#}");
+        assert_eq!(result["finalize_deferred"], true, "{result:#}");
+        assert_eq!(
+            result.get("detail").and_then(Value::as_str),
+            detail,
+            "{result:#}"
+        );
+    }
+    let fresh_result = result_for(&dry, &fresh);
+    assert_eq!(fresh_result["action"], "would-upload", "{fresh_result:#}");
+    assert_eq!(fresh_result["detail"], "new", "{fresh_result:#}");
+    let finalized_result = result_for(&dry, &finalized);
+    assert_eq!(
+        finalized_result["action"], "unchanged",
+        "{finalized_result:#}"
+    );
+    assert!(
+        finalized_result
+            .get("finalize_deferred")
+            .is_none_or(|deferred| deferred == false),
+        "{finalized_result:#}"
+    );
+    assert_eq!(count(&dry, "actions", "growing"), 4, "{dry:#}");
+    assert_eq!(count(&dry, "actions", "would-upload"), 1, "{dry:#}");
+    assert_eq!(count(&dry, "actions", "unchanged"), 1, "{dry:#}");
+    assert_eq!(dry["finalize_deferred"], 4, "{dry:#}");
+    assert_eq!(dry["frames_uploaded"], 0, "{dry:#}");
+}
+
 /// One `~` for the import's discovery, its `[import] exclude` and the audit:
 /// the native agent store home (Fleet-Session-Archive.md §3 "Bulk import"),
 /// which is `USERPROFILE` on Windows, where the user's agents write, and
@@ -1360,6 +1465,81 @@ async fn a_session_with_nothing_to_import_is_excluded_as_empty() {
         .expect("set mtime");
     let next = host.upload(&mut log, &[]).await;
     assert_eq!(result_for(&next, &codex)["action"], "created", "{next:#}");
+}
+
+/// FSA8 (m4's dry run, 2026-12-05): test pollution is excluded whether or not
+/// it converts (Fleet-Session-Archive.md §3 "Exclusions"). An early
+/// scenario-mock rollout keeps its `session_meta` under `payload.meta`
+/// (originator `mock-agent`, cwd in a test dataset) and writes flat
+/// `reasoning` and `agent_message` records, a layout no Codex release wrote,
+/// so it converts to no conversation event. Before the fix the import read
+/// its pollution facts only from a successful conversion and reported such a
+/// rollout `unconvertible` on every run (three on m4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mock_agent_rollout_that_does_not_convert_is_excluded_as_test_pollution() {
+    let mut log = FailureLog::new(SUITE, "unconvertible_pollution");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let conversation = host.claude("eeeeeeee-8888-4888-8888-888888888888", "/home/dev/fsa6", 1);
+
+    let mock_id = "eeeeeeee-9999-4999-8999-999999999999";
+    let mock = host.home.join(format!(
+        ".codex/sessions/2025/10/27/rollout-2025-10-27T23-04-57-{mock_id}.jsonl"
+    ));
+    write_lines(
+        &mock,
+        &[
+            json!({"timestamp": timestamp(0), "type": "session_meta", "payload": {"meta": {
+                "id": mock_id, "timestamp": timestamp(0), "originator": "mock-agent",
+                "cli_version": "0.1.0", "cwd": "/home/dev/fsa6-mock"}}})
+            .to_string(),
+            json!({"timestamp": timestamp(1), "type": "turn_context", "payload": {
+                "cwd": "/home/dev/fsa6-mock", "approval_policy": "never",
+                "sandbox_policy": "danger-full-access", "model": "mock", "effort": "low",
+                "summary": "auto"}})
+            .to_string(),
+            json!({"timestamp": timestamp(2), "type": "reasoning", "payload": {
+                "summary": [{"type": "summary_text", "text": "thinking"}]}})
+            .to_string(),
+            json!({"timestamp": timestamp(3), "type": "agent_message", "payload": {
+                "id": "m1", "message": "done"}})
+            .to_string(),
+        ],
+    );
+    quiet(&mock);
+
+    let dry = host.upload(&mut log, &["--all", "--dry-run"]).await;
+    let result = result_for(&dry, &mock);
+    assert_eq!(result["action"], "excluded", "{dry:#}");
+    assert_eq!(
+        result["detail"], "test-pollution:mock-agent-originator",
+        "{dry:#}"
+    );
+    assert_eq!(count(&dry, "actions", "unconvertible"), 0, "{dry:#}");
+    assert_eq!(result_for(&dry, &conversation)["action"], "would-upload");
+
+    let run = host.upload(&mut log, &[]).await;
+    assert_eq!(
+        count(&run, "actions", "created"),
+        1,
+        "only the conversation: {run:#}"
+    );
+    assert_eq!(
+        count(&run, "excluded", "test-pollution:mock-agent-originator"),
+        1,
+        "{run:#}"
+    );
+    let (status, sessions) = server.get("/api/v1/sessions").await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = serde_json::to_string(&sessions).expect("json");
+    assert!(
+        !sessions.contains(mock_id),
+        "test pollution is never registered: {sessions}"
+    );
+    let after = host.upload(&mut log, &["--all", "--dry-run"]).await;
+    assert_eq!(count(&after, "actions", "unconvertible"), 0, "{after:#}");
+    assert_eq!(count(&after, "actions", "would-upload"), 0, "{after:#}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

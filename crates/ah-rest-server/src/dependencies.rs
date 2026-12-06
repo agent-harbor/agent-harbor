@@ -778,6 +778,23 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// (a sudo or egress gate) to the session's recorder, which passes it to
+    /// the launcher's broker (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport). Only over the recorder's attested control link. A
+    /// successful return means the recorder was handed it, not that the
+    /// broker resolved the request.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        _decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
     /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
     /// interrupt" in the agent's own terminal does
     /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
@@ -1073,6 +1090,14 @@ impl TaskController for TaskExecutor {
 
     async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_gate_decision(self, session_id, decision).await
     }
 
     async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {

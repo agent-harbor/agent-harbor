@@ -30,7 +30,7 @@ use ah_config_types::agent_config::ConsentQuery;
 use ah_config_types::agent_config::validate::{TemplateFeatures, analyse_template};
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{
-    COMMANDS, ConfigFacet, ConfigSupport, NativeForm, config_facet,
+    COMMANDS, ConfigFacet, ConfigSupport, NativeForm,
 };
 pub use ah_scenario_format::agent_question::config_facet::{CommandFile, TemplateDialect};
 
@@ -907,7 +907,7 @@ fn decide_inner(
     let refuse = |result, detail: String| Outcome::Refuse { result, detail };
     // Support, the native form and the dialect come from the capability model
     // alone; this module only spells a supported command and places it.
-    let facet = config_facet(target.agent, target.version.as_deref(), COMMANDS);
+    let facet = target.facet(COMMANDS);
     let template = match &command.template {
         TemplateSource::Inline(text) => text.clone(),
         TemplateSource::File(reference) => match read_file_reference(reference, &command.source) {
@@ -1328,10 +1328,7 @@ mod tests {
             AgentSoftware::Grok => "1.0.77",
             _ => "0.0.0",
         };
-        TargetAgent {
-            agent,
-            version: Some(version.to_string()),
-        }
+        TargetAgent::new(agent, Some(version.to_string()))
     }
 
     /// A repository layer's `prompt-file` that runs a shell command is
@@ -1471,10 +1468,7 @@ mod tests {
         let at = |agent, version: &str| {
             decide(
                 &item,
-                &TargetAgent {
-                    agent,
-                    version: Some(version.to_string()),
-                },
+                &TargetAgent::new(agent, Some(version.to_string())),
                 &consent,
             )
         };

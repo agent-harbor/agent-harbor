@@ -1,0 +1,102 @@
+#+TITLE: The capture-cost report and the accessibility record format state an unconditional keyframe bound that the capture code does not keep on an idle screen
+# cspell:words SDS keyframe keyframes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ c396eaabe5a8
+  :area: crates/ah-screen-capture-bench/src/report.rs, crates/ah-screen-capture-bench/reports/report-linux-x86_64.md, crates/ah-screen-activity/src/accessibility.rs
+  :severity: low (wording of a generated report and a module doc; the stored records are what the spec describes)
+  :END:
+
+* Observed
+
+  The SDS14 report generator writes an unconditional bound into every
+  report's "Parameters" section, and the committed Linux report carries it:
+
+  #+begin_example
+  - SSIM gate: `1 - SSIM` of the most-changed tile of a 4x4 grid > 0.1; keyframe at least every 300 s; diff blocks 32 px
+  - Accessibility: full snapshot at least every 300 s, deltas otherwise
+  #+end_example
+
+  The same report, "Pipelines" § "a11y", measured over 3,600 s from t = 0:
+
+  #+begin_example
+  - Entries: 916 (11 full, 905 diffs)
+  - Samples: 3600 (0 overran their interval)
+  #+end_example
+
+  Eleven full snapshots, the first at t = 0 (=SnapshotDiffer::observe_flat=
+  stores a full snapshot for its first observation, and the benchmark counts
+  it), cannot keep every gap at 300 s or less up to t = 3,599 s: that needs
+  full snapshots at 0, 300, ..., 3,300, which is twelve. So the report
+  contradicts its own "Parameters" line.
+
+  The code is the reason, and it is the intended design:
+  =SnapshotDiffer::observe_flat= (=crates/ah-screen-activity/src/accessibility.rs=)
+  returns nothing for an unchanged tree (=(Some(last), _) if *last == nodes => return None=)
+  and stores a full snapshot only at the first change once
+  =t_ms.saturating_sub(full_at)= reaches =full_interval_ms=. The pixel
+  pipeline's keyframe rule (=crates/ah-screen-capture-bench/src/keyframes.rs=)
+  is also evaluated only on a change. The module doc of =accessibility.rs=
+  nonetheless says "a full snapshot is stored at least every
+  `full_interval_ms`".
+
+* Expected
+
+  =specs/Screen-Activity-Archive.md= § "Layer 2: the capture tool" (the
+  sampling paragraph): "A pipeline's first entry is a keyframe (for the
+  accessibility pipeline, a full snapshot), and so is the first change N
+  minutes or more after the last keyframe. The interval bounds how long after
+  its keyframe a diff can be, not the age of the last keyframe: an unchanged
+  screen writes nothing, keyframes included, so on an idle screen the last
+  keyframe may be older than N minutes". The defaults table in § "Capture
+  cost (SDS14)" refers to that rule.
+
+  The report's "Parameters" lines (both, from =report.rs=) and the
+  =accessibility.rs= module doc should state the same rule, for example
+  "full snapshot at the first change 300 s or more after the last one,
+  deltas otherwise", and the committed report's two lines should match the
+  generator. No change to what is stored.
+
+* Evidence
+
+  At =c396eaabe5a8=:
+
+  #+begin_example
+  $ grep -n "at least every" crates/ah-screen-capture-bench/src/report.rs crates/ah-screen-activity/src/accessibility.rs crates/ah-screen-capture-bench/reports/report-linux-x86_64.md
+  crates/ah-screen-activity/src/accessibility.rs:14://! and a full snapshot is stored at least every `full_interval_ms`, so a
+  crates/ah-screen-capture-bench/src/report.rs:361:            "- SSIM gate: `1 - SSIM` of the most-changed tile of a {}x{} grid > {}; keyframe at least every {} s; diff blocks {} px",
+  crates/ah-screen-capture-bench/src/report.rs:370:            "- Accessibility: full snapshot at least every {} s, deltas otherwise",
+  crates/ah-screen-capture-bench/reports/report-linux-x86_64.md:25:- SSIM gate: `1 - SSIM` of the most-changed tile of a 4x4 grid > 0.1; keyframe at least every 300 s; diff blocks 32 px
+  crates/ah-screen-capture-bench/reports/report-linux-x86_64.md:26:- Accessibility: full snapshot at least every 300 s, deltas otherwise
+  $ grep -n "Entries: 916\|Samples: 3600" crates/ah-screen-capture-bench/reports/report-linux-x86_64.md
+  48:- Entries: 916 (11 full, 905 diffs)
+  49:- Samples: 3600 (0 overran their interval)
+  $ grep -n "(Some(last), _) if \*last == nodes\|saturating_sub(full_at)" crates/ah-screen-activity/src/accessibility.rs
+  152:            (Some(last), _) if *last == nodes => return None,
+  153:            (Some(last), Some(full_at)) if t_ms.saturating_sub(full_at) < self.full_interval_ms => {
+  #+end_example
+
+  The arithmetic (twelve full snapshots needed, eleven reported) is from the
+  report's own figures. The full-snapshot timestamps are not in the report;
+  that the gaps exceeded 300 s on idle stretches is inferred from the code
+  above, not measured.
+
+  No test: the fix is wording in a report generator, a committed report and
+  a module doc.
+
+* Suggested direction
+
+  Change the two =writeln!= format strings in =report.rs= and the module doc
+  of =accessibility.rs=; edit the two lines of the committed report to the
+  new generator output rather than rerunning the hour-long benchmark.
+  Reporting the largest keyframe-to-diff span per pipeline would let a
+  reader check the interval from the report; that is optional.
+
+* Related
+
+  =specs/Screen-Activity-Archive.md= § "Capture cost (SDS14)";
+  =issues/2026-10-26-guiassert-serve-keeps-memory-from-every-request.org=
+  (same benchmark, different defect).
