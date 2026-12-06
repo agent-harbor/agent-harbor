@@ -785,7 +785,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M10: The configuration facet in the Agent Capability Model
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2
 :END:
 
@@ -855,13 +855,13 @@ capture or the agent's recorded session, never only on the written file).
   summary: Shape lists the keys once (=CONFIG_KEYS=) with the schema paths each covers (=instructions= covers text, files and =inherit=; =model-tiers= its three tiers; per-agent keys spelled with the =--agent= name), and says a =supported= entry with no form is a value the agent needs nothing for (it already reads =AGENTS.md=, adds no attribution; =permissions.strict=). Version scopes: an entry holds from the version its basis was measured or read on, so an older release and an unknown version have no record; =Any= only for Qwen Code, ZCode, the GUI launchers, Codex's pre-0.118 =commands= and Copilot's =skills=. Readers adds the Extensions translator for skills and MCP servers (read at =extra_translation_capability().verified_version=, since it is handed no installed version; plugins stay there) and the facet as part of the translator's target (=TargetAgent::facets=). Records describes the seeded entries of every key and their bases, and makes a cell that reads "none documented" =unverified= like an empty one (MiniMax Code's permission rules). The upkeep check adds the per-key check plan, the observations (in effect, no effect, accepted, rejected), a line for an =unverified= entry observed in effect, the no-record line, the per-key granularity (the example is now a key line) and the proposal's one edit per line.
   why: the approved section left the records of every other key, the upkeep check and the Extensions translator's own support table to SAC-M10 without saying how versions anchor, how a seeded snapshot without a version is scoped, or what the check observes; the example line named a feature the per-key check does not produce.
   commits: 43b42e05bad2
-  approval: pending
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
 - spec: specs/Extensions.md
   sections: Per-Agent Translation
   summary: The authoritative skill and MCP records are the configuration facet's =skills= and =mcp-servers= entries (=config_facet_records.rs=), read through =extension_piece_support=; the plugin facet stays in =extra_translation_capability=.
   why: deliverable 3 removes the =ExtensionPieceSupport= skill and MCP constants.
   commits: 43b42e05bad2
-  approval: pending
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
 - spec: specs/3rd-Party-Agents/OpenCode.md
   sections: How is the use of MCP servers configured?
   summary: The unverified skill and MCP facets of OpenCode are cited as configuration-facet entries.
