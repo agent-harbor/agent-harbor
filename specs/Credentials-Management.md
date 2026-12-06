@@ -3340,9 +3340,12 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     so an increment it shares with a described class is `mixed`, not drain.
     `[weights]` derives a prior for a class without a row; it does not weight the measurement.
   - _Background drain._ The drain rate is the median $\Delta u / \Delta t$ over
-    increments with no served traffic (at least 3 are needed). An increment whose drain
-    is at least half its movement, or with no movement, is excluded and counted; the
-    rest have the drain subtracted before the fit.
+    increments with no served traffic (at least 3 are needed). An increment of the fit
+    with no movement is not dropped: it is joined to the increments after it until the
+    reading moves, so each increment the fit reads spans a movement of the reading and
+    the dollars served since the last one (a span a reset ends with no movement is left
+    out and counted). An increment whose drain is at least half its movement is excluded
+    and counted; the rest have the drain subtracted before the fit.
   - _Spread._ The spread is the standard error of the median: $1.2533\,\sigma_\beta /
     \sqrt{n}$ with $\sigma_\beta$ the IQR divided by 1.349, in USD. The log-scale
     $\sigma_m$ is the spread divided by $\hat K$, floored at 0.01 so that identical
@@ -3436,8 +3439,8 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     fit's own tests cover only windows that never restart. A
     reviewed change that records a 5-hour pool's weights states the pool's movement per window.
     The report states whether a pool's readings were whole percent. _Background drain_ above,
-    which drops increments with no movement or dominated by drain, is the rule of the measurement
-    of $K$, not of this fit.
+    which joins increments with no movement and drops those a drain dominates, is the rule of the
+    measurement of $K$, not of this fit.
   - _Mix rescale, minimum data._ A pool is fitted only with at least 2 accounts that each have at
     least 5 served increments (an account with fewer is left out and counted), at least 30 served
     increments in all, and uncached input served; otherwise it is refused as a whole, and none of

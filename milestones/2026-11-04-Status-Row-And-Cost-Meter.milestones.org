@@ -961,6 +961,40 @@
       vacuity_guard: The hooks run for real.
       negative_control: none (gates).
 
+** M6d: The measurement of K keeps the increments a whole-percent reading leaves still (Credentials-Management.md § Plan cost, _Background drain_)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6b
+   :END:
+
+   The spec joins an increment with no movement to the increments after it until the reading
+   moves, so each increment the fit of $K$ reads spans a movement of the reading and the dollars
+   served since the last one. =ah_account_limits::plan_cost::estimate_with= drops such an
+   increment (=exclusions.no_movement=), which on a window read in whole percent selects the
+   increments that happened to cross a quantum and measures $K$ too low: one point per ten
+   one-dollar hours reads as $K$ = $100 instead of $1,000.
+
+*** Deliverables
+    - [ ] =plan_cost::estimate_with= joins still increments of the series to the next moving one
+      (served dollars summed, the span's start kept), counts a span a reset ends with no
+      movement, and keeps the drain rate read from the raw increments with no served traffic.
+    - [ ] The exclusion counts in =Exclusions= and the cost popup name joined spans, not
+      =no_movement= drops.
+
+*** Verification
+    - test_name: k_on_a_whole_percent_window_keeps_the_still_increments
+      file: crates/ah-account-limits/tests/plan_cost_whole_percent.rs
+      description: One weekly window of one class served $1 per hour against a true K of $1,000, read floored to whole percent (16 movements in 160 hours, nine still readings between each); the measured K is within 20% of $1,000. Today it reads $100. The test is on branch =provisional/plan-cost-k-keeps-still-increments= until this milestone lands it.
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: The fixture asserts 16 movements, so the window moves and most readings are still.
+      falsifying_mutation: dropping still increments again (today's rule) turns it red.
+    - test_name: the M6 verification of tests/plan_cost.rs
+      file: crates/ah-account-limits/tests/plan_cost.rs
+      description: The fractional-reading fixture still recovers each class's K within its spread.
+      status: pending
+      allowed_mocks: none
+
 ** M7: Account runway and the operator-initiated switch (AL-AREQ13, SVSB-AREQ7, Operator-initiated switch)
    :PROPERTIES:
    :status: completed
