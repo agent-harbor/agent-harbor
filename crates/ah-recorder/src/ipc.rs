@@ -540,16 +540,18 @@ impl IpcServer {
     /// Serve this recording's gate link ([`crate::gate_link::serve`]): its
     /// reports reach the recorder as [`IpcCommand::Gate`]. Returns the
     /// address the launcher is handed in
-    /// [`crate::gate_link::GATE_LINK_SOCKET_ENV`]. `pty_child` holds the
+    /// [`crate::gate_link::GATE_LINK_SOCKET_ENV`], and the sender of
+    /// decisions to the launcher. `pty_child` holds the
     /// recorder's PTY child once it is spawned (0 before); the launcher, at
     /// `depth` under it, takes the link.
     #[cfg(unix)]
     pub fn serve_gate_link(
         &self,
+        session_id: &str,
         pty_child: Arc<std::sync::atomic::AtomicU32>,
         depth: crate::gate_link::LauncherDepth,
-    ) -> io::Result<PathBuf> {
-        crate::gate_link::serve(self.command_tx.clone(), pty_child, depth)
+    ) -> io::Result<(PathBuf, crate::gate_link::GateLinkSender)> {
+        crate::gate_link::serve(session_id, self.command_tx.clone(), pty_child, depth)
     }
 
     /// Start the IPC server
