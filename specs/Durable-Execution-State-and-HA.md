@@ -592,6 +592,39 @@ steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
 replica that starts while it is closed runs quarantine-only whatever its
 local configuration says.
 
+**The barrier row and its lifecycle (plan milestone M20).** The barrier is a
+`restore_barriers` row: `restore_id` (the key), `restored_horizon` (RFC-3339
+UTC), `raised_at`, `inventory_progress` (one entry per provider
+account/region: inventoried or deferred, with when), `reconciled_at`,
+`approved_by`, `approved_at`, and the `deletion_enabled` generation, which
+starts at 0 and advances when the row is approved. The barrier is **closed**
+while any row has no `approved_at`, and open when every row has one; no row
+at all is the normal, open state.
+
+- **Raise.** The restore tooling runs `ah server restore-barrier raise`
+  ([CLI/server.md](CLI/server.md)) against the restored database before any
+  replica serves. It writes the row closed; raising the same `restore_id`
+  again changes nothing, and raising another while one is closed is
+  refused, naming the open one.
+- **Reconcile.** While the barrier is closed, the reconciler's singleton
+  holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-AREQ8 keeps
+  it to one replica): it inventories every provider account/region, records
+  each one's progress in the row, compares creation times with the restored
+  horizon and reconstructs the leases it can prove. When every configured
+  account is inventoried with none deferred, it sets `reconciled_at`. A
+  replica restarted halfway resumes from the recorded progress.
+- **Approve.** `ah server restore-barrier approve` records the operator
+  (step 5) with the `restore_id`, refuses while `reconciled_at` is unset, and
+  in one transaction sets `approved_by`, `approved_at` and advances
+  `deletion_enabled`. The approval is an audit event. Normal reaping resumes
+  on each worker's next claim.
+- **Workers read it in the claim's transaction.** The reaper, the
+  unknown-resource quarantine's deletion, the operations worker for a
+  destructive operation and the safety-action importer read the barrier in
+  the same transaction as their claim; while it is closed they make no
+  destructive provider call and report the claim deferred by the barrier.
+  Creating, starting and renewing are not destructive and continue.
+
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.
 

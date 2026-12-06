@@ -1110,6 +1110,42 @@ status) and nothing else, never a token or a key. It is hidden from `--help`.
 It never skips verification. The certificates the first-start init creates cover
 `127.0.0.1` and `localhost`, so the default probe validates in full.
 
+### ah server restore-barrier
+
+```text
+ah server restore-barrier raise --restore-id <ID> --horizon <RFC3339> [--json]
+ah server restore-barrier status [--json]
+ah server restore-barrier approve --restore-id <ID> --operator <NAME> [--note <TEXT>] [--json]
+```
+
+DESCRIPTION
+
+The durable restore barrier of a hub on PostgreSQL
+([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
+§ 3, "Database restore is a special, dangerous case", and "The barrier row and
+its lifecycle"). Each subcommand opens the hub's database from
+`AH_HUB_POSTGRES_URL` and holds no server running.
+
+- `raise`: the restore tooling's step, run against the restored database
+  before any replica serves. Writes the barrier row for `--restore-id`,
+  closed, with `--horizon` (the point in time the database was restored to).
+  Raising the same id again changes nothing and exits `0`; raising another
+  while one is closed is refused, naming the open one, with exit status
+  **3**.
+- `status`: the barrier's rows: each one's restore id, horizon, per-account
+  inventory progress, whether it is reconciled, and its approval. Exits `0`
+  when the barrier is open and **4** while it is closed, so a script can
+  wait on it.
+- `approve`: the operator's step 5. Refused (exit **3**) unless
+  `--restore-id` names a closed row that is reconciled. Records `--operator`
+  and `--note` with the approval, advances the row's `deletion_enabled`
+  generation, and logs the approval as an audit event; destructive
+  reconciliation resumes on each worker's next claim.
+
+`--json` prints the row (or rows) as JSON. A database that is not PostgreSQL
+is refused: a single node restores from its own backup with no replicas to
+hold back.
+
 ### ah server tls-internal
 
 ```text
