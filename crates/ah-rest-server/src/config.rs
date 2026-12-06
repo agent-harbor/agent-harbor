@@ -952,6 +952,15 @@ pub struct ServerConfig {
     /// FM-AREQ27). The default is one fresh fork per event.
     pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
 
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias` (`specs/Configuration.md` → `[manager]`
+    /// Section), applied to the installed Manager's setup when the scheduler
+    /// starts. `None` by default, and when the host sets neither: the
+    /// setup's own defaults (1 h, 0.5) apply. Boxed: every byte this struct
+    /// gains is copied into each unoptimized `Router::layer` frame of the
+    /// server's middleware stack (FM25 S3's stack note).
+    pub manager_schedule: Option<Box<crate::evaluation_scheduler::ManagerScheduleSettings>>,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1782,6 +1791,7 @@ impl Default for ServerConfig {
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),
+            manager_schedule: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

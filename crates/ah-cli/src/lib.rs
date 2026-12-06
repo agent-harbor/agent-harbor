@@ -20,8 +20,10 @@ pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_config_consent;
+pub mod agent_config_launch;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
+pub mod approvals_cmd;
 pub mod areq_ledger_settings;
 pub mod ask;
 pub mod ask_engine;
@@ -581,6 +583,9 @@ pub enum Commands {
     /// (operator decision, 2026-11-27).
     #[command(name = "extensions")]
     Extensions(extensions::ExtensionsArgs),
+    /// Shared Agent Configuration: what the `[agent-config]` section delivers
+    /// to an agent (`specs/CLI/agent-config.md`).
+    AgentConfig(agent_config_launch::AgentConfigArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -737,6 +742,12 @@ pub enum Commands {
     /// show` and `ah capabilities requests`; a policy is changed in the WebUI
     /// (Settings → Capability policy), which asks for the person credential.
     Capabilities(capabilities_cmd::CapabilitiesArgs),
+    /// The front-ends that decide approval requests themselves
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ12): `ah approvals
+    /// front-ends enrol|list|revoke` and `ah approvals decide`. A front-end's
+    /// decision key lives in its platform's key store and signs only after the
+    /// platform confirms the person.
+    Approvals(approvals_cmd::ApprovalsArgs),
     /// Your public profile: `ah profile badge` configures your public
     /// telemetry badge, prints its README embed snippet and exports a static
     /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
@@ -953,6 +964,15 @@ pub enum AgentCommands {
     /// Terminate a backgrounded command and its whole process tree.
     #[cfg(unix)]
     Kill(agent::background::AgentKillArgs),
+    /// Hand a backgrounded command to a person.
+    ///
+    /// The command becomes an `interactive_command` item in the inbox and is
+    /// not auto-terminated while a person has it: use it for a password, a
+    /// passphrase or one-time code, a trust confirmation, or a choice that is
+    /// the user's. Returns at once with the item; `ah agent monitor` reports
+    /// when the command is back.
+    #[cfg(unix)]
+    AskUser(agent::background::AgentAskUserArgs),
     /// List the backgrounded commands of a session.
     ///
     /// What each one is, how long it has been running, how long until it is
@@ -1170,6 +1190,7 @@ impl Cli {
             Some(Commands::AccountLimits(_)) => {}
             Some(Commands::Policy(_)) => {}
             Some(Commands::Extensions(_)) => {}
+            Some(Commands::AgentConfig(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
@@ -1208,6 +1229,7 @@ impl Cli {
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
             Some(Commands::Capabilities(_)) => {}
+            Some(Commands::Approvals(_)) => {}
             Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}

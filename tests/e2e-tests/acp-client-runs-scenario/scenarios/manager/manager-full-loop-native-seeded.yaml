@@ -1,0 +1,109 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The seeded launch's event forks (dotfiles BRM5b; FM21 in
+# milestones/2026-10-14-Inbox-Prioritization.milestones.org; served by
+# tests/manager_full_loop_e2e.rs, `the_seeded_launchs_event_forks_run_its_tools`).
+#
+# The Manager is a baseline S seeded as `ah manager tui` seeds it and adopted
+# by the server, so each event is a fork of S in S's launch configuration.
+# S itself never reaches this mock: the capture proxy plays its seed script.
+#
+# - `leaf` and `leaf_b`: two native TUI Claude Code sessions, each ending its
+#   first turn; the second turn of each starts with the Manager's message.
+# - `manager`: each event's fork. It runs `seed-tool`, which only the
+#   launch's PATH supplies, then decides to continue the leaf.
+#
+# Two events, so the second fork's first request can be checked against the
+# first's: the prefix the first fork wrote to the provider's cache.
+name: manager_full_loop_native_seeded
+server:
+  roles:
+    leaf:
+      promptContains: 'FULL-LOOP-LEAF'
+      promptExcludes:
+        - 'Heartbeat Decision'
+        - 'FULL-LOOP-LEAF-B'
+    leaf_b:
+      promptContains: 'FULL-LOOP-LEAF-B'
+      promptExcludes:
+        - 'Heartbeat Decision'
+    manager:
+      promptContains: 'Heartbeat Decision'
+timeline:
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-TASK'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-1-DONE'
+      - usage:
+          inputTokens: 24
+          outputTokens: 8
+          cacheWrite5mTokens: 30000
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Heartbeat Decision'
+  - role: manager
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: seeded-event-tool-1
+      args:
+        command: 'seed-tool'
+        description: 'Run the workspace tool'
+      result: ''
+      status: ok
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The workspace tool ran. {"action":"continue","message":"FULL-LOOP-CONTINUE-1"}'
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-CONTINUE-1'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-2-DONE'
+  - role: leaf_b
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-B-TASK'
+  - role: leaf_b
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-B-TURN-1-DONE'
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Heartbeat Decision'
+  - role: manager
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: seeded-event-tool-2
+      args:
+        command: 'seed-tool'
+        description: 'Run the workspace tool'
+      result: ''
+      status: ok
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The workspace tool ran again. {"action":"continue","message":"FULL-LOOP-CONTINUE-2"}'
+  - role: leaf_b
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-CONTINUE-2'
+  - role: leaf_b
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-B-TURN-2-DONE'

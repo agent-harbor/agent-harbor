@@ -80,7 +80,6 @@ impl World {
                 ..AwsEnvironment::default()
             },
             AwsEc2Config {
-                endpoint_override: Some(ec2.url().to_string()),
                 credential: AwsCredentialConfig {
                     selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
                     role_arn: Some(PROVISIONER_ROLE.to_string()),
@@ -91,7 +90,7 @@ impl World {
                     ..AwsCredentialConfig::default()
                 },
                 limits,
-                ..AwsEc2Config::default()
+                ..ec2.config()
             },
             None,
         )
@@ -182,9 +181,15 @@ fn assert_counted_from_the_account(log: &TestLog, ec2: &Ec2Fake, from: usize, wh
 #[test]
 fn aws_launch_refuses_beyond_the_instance_and_vcpu_limits() {
     let log = TestLog::new("aws_launch_refuses_beyond_the_instance_and_vcpu_limits");
+    // The launches below request types outside the default instance-type
+    // allowlist (`[cloud.aws.limits] instance-types`, AWP2's launch
+    // parameters), which is checked first and would refuse them before the
+    // count: the operator's configuration admits them, so that what refuses
+    // or admits each launch here is the instance and vCPU limits.
     let limits = AwsLimits {
         instances: 3,
         vcpus: 8,
+        instance_types: ["t3.micro", "m5.xlarge", "m5.2xlarge"].map(String::from).to_vec(),
         ..AwsLimits::default()
     };
     let world = World::new(limits);

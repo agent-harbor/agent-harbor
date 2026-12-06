@@ -7227,6 +7227,71 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
     );
 }
 
+/// `ah agent start --agent acp --acp-agent-cmd "agy acp" --account <agy
+/// account>` (the agy Manager's launch, with `manager.account`) selects the
+/// account of the bridged agent, agy, and projects its login into the ACP
+/// agent's isolated home where agy reads it: both token files, owner-only,
+/// with agy kept off the OS keyring, as a native `ah agy --account` does.
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn an_acp_launch_of_agy_projects_its_account_into_the_isolated_home() {
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let _env = crate::test_env::EnvSnapshot::take();
+    let log = create_test_log("agy-acp-account-projection");
+    let _failure_log = FailureLog(log.clone());
+    let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
+    let fx = AgyAccountLaunchFixture::new(&stored).await;
+    let _bridge = EnvVarGuard::remove("AH_ACP_AGENT_CMD");
+    let args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--acp-agent-cmd",
+        "/opt/agy/bin/agy acp",
+        "--account",
+        "work",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    assert_eq!(args.credential_agent(), AgentSoftware::AntiGravity);
+    let resolved = ResolvedCredentials::Account(Box::new(fx.account.clone()));
+    let (config, projected) = args
+        .build_agent_config_projecting(AgentSoftware::Acp, &resolved)
+        .await
+        .expect("the agy account is projected for the ACP launch");
+    assert_eq!(projected.as_deref(), Some("work"));
+    let home = config.home_dir.clone();
+    append_test_log(&log, &format!("managed home: {}", home.display()));
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/antigravity-cli/antigravity-oauth-token")),
+        stored,
+        "agy's CLI stack reads its login here"
+    );
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/jetski-standalone-oauth-token")),
+        stored,
+        "agy's login stack reads its login here"
+    );
+    assert!(
+        !home.join(".credentials/acp.json").exists(),
+        "the generic fallback path is never read by agy"
+    );
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home) {
+        assert!(
+            marker.exists(),
+            "{} keeps agy off the OS keyring",
+            marker.display()
+        );
+    }
+}
+
 /// A token agy rotated during a session is re-imported at the next launch
 /// whichever of its two stacks wrote it, and is then projected into both.
 #[tokio::test]
@@ -8448,11 +8513,13 @@ async fn test_mcp_config_tilde_expansion() {
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8604,11 +8671,13 @@ async fn test_mcp_config_absolute_path() {
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -12399,11 +12468,13 @@ fn vm_orch_test_args(
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -19044,6 +19115,36 @@ fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
     )
     .expect_err("--model refused");
     assert!(error.to_string().contains("--model"), "{error}");
+}
+
+/// The armed broker's preambles go in front of the launch's prompt, the
+/// domain one first; under `--acp-stdio` they do not, since that launch has
+/// no prompt of its own and the bridge refuses one (review finding on
+/// Inbox-Prioritization M15: the skip had no test).
+#[cfg(unix)]
+#[test]
+fn broker_preambles_lead_the_prompt_but_not_under_acp_stdio() {
+    let sudo = || Some("SUDO-PREAMBLE".to_string());
+    let domain = || Some("DOMAIN-PREAMBLE".to_string());
+
+    let mut prompt = Some("the task".to_string());
+    apply_broker_preambles(&mut prompt, sudo(), domain(), false);
+    assert_eq!(
+        prompt.as_deref(),
+        Some("DOMAIN-PREAMBLE\nSUDO-PREAMBLE\nthe task")
+    );
+
+    // No prompt of its own: the preamble becomes the prompt.
+    let mut prompt = None;
+    apply_broker_preambles(&mut prompt, sudo(), None, false);
+    assert_eq!(prompt.as_deref(), Some("SUDO-PREAMBLE"));
+
+    // Under `--acp-stdio` nothing is added, with or without a prompt.
+    for start in [None, Some(String::new())] {
+        let mut prompt = start.clone();
+        apply_broker_preambles(&mut prompt, sudo(), domain(), true);
+        assert_eq!(prompt, start, "no prompt is made for an --acp-stdio launch");
+    }
 }
 
 /// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's

@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment, AwsLaunchOptions};
 use ah_cloud_vm::aws_ledger::{
     LedgerContents, LedgerEvent, LedgerRecord, RunLedger, ledger_file_name, read_ledger,
 };
@@ -133,6 +133,15 @@ impl World {
                 },
                 limits: AwsLimits::default(),
                 ledger_dir: Some(ledger_dir.to_path_buf()),
+                // A configured security group (the contract's
+                // `network.mode = given`), so the launches here create no
+                // per-run group and the ledger holds what these tests count;
+                // the per-run group's ledger entry is
+                // `aws_teardown_proves_nothing_remains_and_reports_what_does`'s.
+                launch: AwsLaunchOptions {
+                    security_group_ids: vec!["sg-0awp2ledger".to_string()],
+                    ..AwsLaunchOptions::default()
+                },
                 ..AwsEc2Config::default()
             },
             Some(self.store.clone()),

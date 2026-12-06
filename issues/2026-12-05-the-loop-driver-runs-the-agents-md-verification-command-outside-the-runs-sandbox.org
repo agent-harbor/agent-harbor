@@ -1,0 +1,77 @@
+#+TITLE: The loop driver runs the AGENTS.md verification command outside the run's sandbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ c519b35abc23
+  :area: crates/loop-driver-poc/src/verification.rs, crates/loop-driver-poc/src/main.rs, crates/loop-driver-poc/src/session.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch r24d001 (2026-12-05), cluster cov-agent-harbor-misc-s1
+  :END:
+
+* Observed
+
+  The automatic verification runs the test command it reads from the
+  workspace's =AGENTS.md=, a file the agent can edit. Both callers build the
+  verifier from the workspace path alone, with no sandbox configuration, and
+  the verifier spawns the command directly:
+
+  #+begin_example
+  $ git grep -n "Verifier::new\|fn run_tests\|Command::new(parts\[0\])" -- crates/loop-driver-poc/src
+  crates/loop-driver-poc/src/main.rs:878:    let verifier = Verifier::new(workspace);
+  crates/loop-driver-poc/src/session.rs:476:        let verifier = verification::Verifier::new(&self.config.workspace_dir);
+  crates/loop-driver-poc/src/verification.rs:75:    fn run_tests(&self) -> Result<(bool, String)> {
+  crates/loop-driver-poc/src/verification.rs:102:            let output = Command::new(parts[0])
+  crates/loop-driver-poc/src/verification.rs:299:        let verifier = Verifier::new(tmp.path());
+  crates/loop-driver-poc/src/verification.rs:315:        let verifier = Verifier::new(tmp.path());
+  crates/loop-driver-poc/src/verification.rs:324:        let verifier = Verifier::new(Path::new("/tmp"));
+  #+end_example
+
+  =verification.rs= lines 102–105 run =Command::new(parts[0]).args(&parts[1..]).current_dir(&self.workspace_dir)=:
+  the driver's own process, its user, its filesystem view and its network,
+  whether or not the run was started with =--sandbox=. So an agent confined
+  by =--sandbox= can write a command into =AGENTS.md= and have it run
+  unconfined after its session ends.
+
+* Expected
+
+  =crates/loop-driver-poc/IMPLEMENTATION_SUMMARY.md= "Automatic Verification"
+  (under § "Deliverables Completed"): "The agent can edit that file, so the command runs with the
+  agent's confinement: inside the run's sandbox when the run is started with
+  =--sandbox=, and as the driver's user otherwise". The README's
+  =--sandbox= row says the same (both from =f67b3592f59a=, 2026-12-05).
+
+* Evidence
+
+  The search above, run at =c519b35abc23= on 2026-12-05. Nothing was run: the
+  escape was not provoked.
+
+  The finding came from a reading of the summary (cluster
+  cov-agent-harbor-misc-s1, snapshot =ea8e1616361=). The reviewer described
+  the unsandboxed case; the independent checker corrected it: without
+  =--sandbox= the agent's own commands already run as the driver's user, so
+  the editable command adds no privilege there, and the summary says so. The
+  defect is the =--sandbox= case, where the documented confinement is not
+  implemented.
+
+* Suggested direction
+
+  Give =Verifier= the run's sandbox configuration (the one =--sandbox= builds
+  for agent commands) and run the test command through the same sandbox
+  launcher; with no sandbox, keep today's direct spawn.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under * Observed. The regression test the fix
+  owes is a Linux-gated =loop-driver-poc= test: a workspace whose =AGENTS.md=
+  names a test command that writes a marker file outside the workspace
+  (=$TMPDIR/escaped=), verification run with the sandbox configuration
+  =--sandbox= produces. Today the marker is written; after the fix the write
+  fails inside the sandbox and the marker is absent. Control: the same run
+  without a sandbox writes the marker.

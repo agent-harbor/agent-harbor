@@ -25,6 +25,15 @@
   112.092545ms (50 items; the second took 120.40184ms)". The other inbox
   tests pass in the same runs.
 
+  A second bound of the same kind misses too:
+  =test_restart_reads_rows_with_zero_replay_for_5k_sessions= (the inbox over
+  5000 sessions read from their rows, under 100 ms):
+
+  | tree                                   | host load (1 min) | answered in |
+  |----------------------------------------+-------------------+-------------|
+  | inbox-last-message (S5)                | ~64-93            | 183.0 ms, 179.0 ms |
+  | inbox-security-approval (S2, no S5)    | ~52-57            | 210.1 ms    |
+
 * Why it matters
 
   A wall-clock bound measured on a shared build host fails for reasons that
@@ -40,4 +49,4 @@
     guard's reserved CPUs, or mark it as a benchmark kept out of the
     landing gate.
   - Until then, a run on a loaded host can exclude it with
-    =-E '... - test(test_restart_with_status_drift_answers_in_100ms_for_5k_sessions)'=.
+    =-E '... - test(test_restart_with_status_drift_answers_in_100ms_for_5k_sessions) - test(test_restart_reads_rows_with_zero_replay_for_5k_sessions)'=.

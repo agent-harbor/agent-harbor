@@ -54,10 +54,10 @@ Grok is intentionally out of scope for the M5 usage-limit adapter prioritisation
 just check-browser-profiles
 ```
 
-This re-runs `ah browser-profiles show` for every profile listed by `ah browser-profiles list` and prints the per-service cookie status. Cross-reference the output against the "Active profiles" table above:
+This re-runs `ah browser-profiles show` for every profile listed by `ah browser-profiles list` and prints the per-service cookie status. Cookies show that a session exists, not which account it belongs to. Cross-reference the output against the "Active profiles" table above:
 
 - **All ✅ in this doc but the heuristic gap rows show ✗ in `show`**: expected — known limitation noted above.
-- **A row that should be ✅ but the heuristic says ✗ for everything**: cookies probably expired. Re-run `ah browser-profiles login --profile <P> --services <PRIMARY>` and re-verify.
+- **A row that should be ✅ but the heuristic says ✗ for everything**: cookies probably expired. Re-run `ah browser-profiles login --profile <P> --services <PRIMARY>`, then confirm the account as in step 5 of [Adding a new profile](#adding-a-new-profile): an SSO account picker can sign the profile in to another account, and the cookie status does not show it.
 - **A row that should be ✅ but the profile is missing from `list`**: someone removed it. Re-create with `ah browser-profiles create <NAME>` and log in.
 - **An unexpected profile in `list` that is not in this doc**: someone added it; either update this doc or delete the profile.
 
@@ -82,6 +82,8 @@ for p in claude-main claude-metacraft claude-agent-harbor \
     ah browser-profiles show "$p" | grep -E 'Service cookies|✓|✗'
 done
 ```
+
+Then confirm each profile's account as in step 5 of [Adding a new profile](#adding-a-new-profile) before updating **Last verified**.
 
 ## Source files referenced
 

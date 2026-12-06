@@ -21,10 +21,12 @@
 //! owned `Command` (the Linux session container's `spawn_owned`, the macOS
 //! container's `adopt`).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 /// Rebuild `cmd` with its program, arguments, working directory and
 /// environment changes; see the [module docs](self) for what is lost.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn rebuild_command(cmd: &Command) -> Command {
     let mut rebuilt = Command::new(cmd.get_program());
     rebuilt.args(cmd.get_args());
@@ -40,7 +42,7 @@ pub(crate) fn rebuild_command(cmd: &Command) -> Command {
     rebuilt
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;

@@ -556,6 +556,12 @@ pub struct CommonAgentFlags {
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
+    /// Print the launch report of the `[agent-config]` section (Shared Agent
+    /// Configuration) before the agent starts, then launch as usual. See
+    /// `specs/CLI/agent-config.md`.
+    #[arg(long = "show-agent-config")]
+    pub show_agent_config: bool,
+
     /// Restore workspace from filesystem snapshot
     #[arg(long, conflicts_with = "starting_point")]
     pub from_snapshot: Option<String>,
@@ -975,17 +981,11 @@ impl CommonAgentFlags {
     /// The server this launch creates its session on, if any: the Direct API
     /// base URL (`--api-base-url` / `AH_API_BASE_URL`, which wins, as for
     /// `ah agent start`), else `--server` (Self-Hosted-Fleet M14). `None`:
-    /// the session runs on this machine.
+    /// the session runs on this machine. The recorded launch of a session
+    /// does not read the ambient base URL ([`launch_server_target`]).
     #[must_use]
     pub fn server_target(&self) -> Option<String> {
-        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
-            .or_else(|| {
-                self.server
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|server| !server.is_empty())
-                    .map(str::to_string)
-            })
+        launch_server_target(self.no_record, self.server.as_deref())
     }
 
     /// The REST target of this launch's server-side reads (the executor
@@ -1130,6 +1130,7 @@ impl CommonAgentFlags {
 
         let mut args = AgentStartArgs {
             print_launch_secret_needs: false,
+            show_agent_config: self.show_agent_config,
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
@@ -1172,6 +1173,7 @@ impl CommonAgentFlags {
             sandbox_config: None,
             vm_orchestrator: self.vm_orchestrator,
             vm_guest_os: self.vm_guest_os,
+            aws_doctor: Default::default(),
             vm_name: self.vm_name,
             seccomp: None,
             seccomp_debug: None,
@@ -1471,6 +1473,76 @@ pub struct EmptyStart {
 #[must_use]
 pub fn rest_base_url_is_configured() -> bool {
     crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default()).is_some()
+}
+
+/// The server a launch (`ah <agent>`, `ah session new`, and the `ah agent
+/// start` a launcher runs in-process) creates its session on, or `None` when
+/// it runs on this machine: the Direct API base URL (`--api-base-url` /
+/// `AH_API_BASE_URL`, `specs/Remote-Mode.md` §4), which wins, else `--server`
+/// (`specs/Self-Hosted-Fleet.md` §3.5).
+///
+/// **Except for the recorded launch of a session**
+/// ([`recorded_session_launch_in`]): that launch is the session, which its
+/// recorder (and the server's executor that started the recorder) already
+/// placed on this machine, so the ambient `AH_API_BASE_URL` is not a target
+/// for it. A Manager session is why this matters: the executor puts
+/// `AH_API_BASE_URL` (with `AH_JWT`) in its environment for its agent's `ah`
+/// commands (`specs/Manager-Agent.md` § "How the credential reaches the
+/// session"), and the launcher it records would otherwise create a second
+/// session on that server and exit instead of running the agent (issue
+/// `2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server`).
+/// Only that one launch is pinned: the agent's own launches (the Manager's
+/// `ah claude --label ah.conversation=<id>`, FM-AREQ52) carry no
+/// `--no-record` and still read the ambient server.
+///
+/// `--server` stays a target even for a recorded launch. Neither a recorder
+/// nor the executor puts one on the launch it records, so only a caller that
+/// asked for it does. The global `--api-base-url` flag cannot be told apart
+/// from the variable here (`main` re-exports the flag as `AH_API_BASE_URL`),
+/// and neither puts it on a recorded launch either: a launcher given it is a
+/// server launch, which records nothing and so never re-executes itself.
+#[must_use]
+pub(crate) fn launch_server_target(no_record: bool, server: Option<&str>) -> Option<String> {
+    launch_server_target_in(no_record, server, &|key| std::env::var(key).ok())
+}
+
+/// [`launch_server_target`], reading the environment through `env`.
+pub(crate) fn launch_server_target_in(
+    no_record: bool,
+    server: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let ambient = if recorded_session_launch_in(no_record, env) {
+        None
+    } else {
+        env("AH_API_BASE_URL").filter(|url| !url.is_empty())
+    };
+    ambient
+        .or_else(|| server.map(str::trim).filter(|server| !server.is_empty()).map(str::to_string))
+}
+
+/// Whether this process is the launch a recorder started for its own
+/// session: `--no-record` on its command line, and the task-manager socket
+/// and session id a recorder that reports a session exports to the command it
+/// records (`AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`; `ah agent record
+/// --task-manager-socket … --session-id …`, which is how a server's executor
+/// launches and relaunches every launcher session, and how a launcher re-runs
+/// itself under its own recorder).
+///
+/// `--no-record` alone is not enough: a caller may type it
+/// (`ah session new --no-record --executor …` stays a server launch). The
+/// variables alone are not enough either. A launch removes both from its
+/// own environment (`agent::start::INTERNAL_ENV_VARS`), but its sandbox arms
+/// hand them to a sandboxed agent again, for the agent's events. So an
+/// agent's own launch is told apart by having no `--no-record` (the
+/// Manager's `ah claude --label …` must stay a server launch), not by
+/// lacking the variables.
+pub(crate) fn recorded_session_launch_in(
+    no_record: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let set = |key: &str| env(key).is_some_and(|value| !value.trim().is_empty());
+    no_record && set("AH_TASK_MANAGER_SOCKET") && set("AH_SESSION_ID")
 }
 
 /// Why this empty start cannot wait for a prompt, or `None` if it can.
@@ -2724,6 +2796,7 @@ mod tests {
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
+            show_agent_config: false,
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
@@ -4031,6 +4104,141 @@ mod tests {
                 .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
                 .is_some(),
             "{error:#}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The recorded launch of a session runs on this machine (FM25 S5)
+    // -----------------------------------------------------------------------
+
+    /// The environment of the launch a task-manager recorder started for its
+    /// session (`ah agent record --task-manager-socket … --session-id … --
+    /// ah claude --no-record …`), inside a Manager session that FM23 gave
+    /// `AH_API_BASE_URL`.
+    fn recorded_launch_env(
+        api_base_url: Option<&'static str>,
+        task_manager_socket: Option<&'static str>,
+        session_id: Option<&'static str>,
+    ) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            match key {
+                "AH_API_BASE_URL" => api_base_url,
+                "AH_TASK_MANAGER_SOCKET" => task_manager_socket,
+                "AH_SESSION_ID" => session_id,
+                _ => None,
+            }
+            .map(str::to_string)
+        }
+    }
+
+    /// The recorded launch of a session (`--no-record`, under a recorder that
+    /// reports the session to a task manager) runs here: the ambient
+    /// `AH_API_BASE_URL` is the session's credential for its agent's `ah`
+    /// commands, not a target for the launch. Revert check: without the pin
+    /// the launch selects the server and creates a second session there
+    /// (issue 2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-
+    /// as-a-new-session-on-that-server).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_recorded_launch_of_a_session_ignores_the_ambient_server() {
+        let env = recorded_launch_env(
+            Some("http://hub.example:8080"),
+            Some("/run/ah/tm.sock"),
+            Some("session-1"),
+        );
+        assert!(recorded_session_launch_in(true, &env));
+        assert_eq!(launch_server_target_in(true, None, &env), None);
+        // `--server` on the command line is still a target: neither a recorder
+        // nor the executor passes one, so only a caller who asked for it does.
+        assert_eq!(
+            launch_server_target_in(true, Some("hub"), &env).as_deref(),
+            Some("hub")
+        );
+    }
+
+    /// FM-AREQ52 guard: the Manager's agent starts a worker with `ah claude
+    /// --label ah.conversation=<id>` (no `--no-record`), which must stay a
+    /// server launch through the ambient `AH_API_BASE_URL`, whatever recorder
+    /// variables reach it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_without_no_record_keeps_the_ambient_server() {
+        let env = recorded_launch_env(
+            Some("http://hub.example:8080"),
+            Some("/run/ah/tm.sock"),
+            Some("session-1"),
+        );
+        assert!(!recorded_session_launch_in(false, &env));
+        assert_eq!(
+            launch_server_target_in(false, None, &env).as_deref(),
+            Some("http://hub.example:8080")
+        );
+        // `--api-base-url` / `AH_API_BASE_URL` still wins over `--server`.
+        assert_eq!(
+            launch_server_target_in(false, Some("other"), &env).as_deref(),
+            Some("http://hub.example:8080")
+        );
+    }
+
+    /// A `--no-record` the caller typed (`ah session new --no-record
+    /// --executor …`, as `executor_discovery` launches) is not a recorded
+    /// launch: without a recorder's task-manager socket and session id it
+    /// keeps the ambient server, and so does one with only half of them.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_typed_no_record_keeps_the_ambient_server() {
+        for env in [
+            recorded_launch_env(Some("http://hub.example:8080"), None, None),
+            recorded_launch_env(
+                Some("http://hub.example:8080"),
+                Some("/run/ah/tm.sock"),
+                None,
+            ),
+            recorded_launch_env(Some("http://hub.example:8080"), None, Some("session-1")),
+            recorded_launch_env(Some("http://hub.example:8080"), Some(""), Some("session-1")),
+            recorded_launch_env(
+                Some("http://hub.example:8080"),
+                Some("/run/ah/tm.sock"),
+                Some(" "),
+            ),
+        ] {
+            assert!(!recorded_session_launch_in(true, &env));
+            assert_eq!(
+                launch_server_target_in(true, None, &env).as_deref(),
+                Some("http://hub.example:8080")
+            );
+        }
+    }
+
+    /// The launcher and the in-process `ah agent start` it runs decide alike
+    /// from the real process environment: a recorded launch is local in both
+    /// ([`CommonAgentFlags::server_target`],
+    /// [`AgentStartArgs::direct_remote_base_url`]), and the same launch
+    /// without `--no-record` is a server launch in both.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_launcher_and_its_agent_start_agree_on_a_recorded_launch() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_var("AH_API_BASE_URL", "http://hub.example:8080");
+        std::env::set_var("AH_TASK_MANAGER_SOCKET", "/run/ah/tm.sock");
+        std::env::set_var("AH_SESSION_ID", "session-1");
+
+        let mut recorded = default_flags();
+        recorded.no_record = true;
+        assert_eq!(recorded.server_target(), None);
+        assert!(!recorded.passthrough_route().remote);
+        let args = recorded.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(args.direct_remote_base_url(), None);
+
+        let plain = default_flags();
+        assert_eq!(
+            plain.server_target().as_deref(),
+            Some("http://hub.example:8080")
+        );
+        let args = plain.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(
+            args.direct_remote_base_url().as_deref(),
+            Some("http://hub.example:8080")
         );
     }
 }

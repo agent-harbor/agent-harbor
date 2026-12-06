@@ -349,7 +349,10 @@ declare const browser: {
     init?: RequestInit,
   ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
 
-  /** Snapshot of network activity since the last `clearNetwork()` (or page load). */
+  /**
+   * Snapshot of network activity since the last `clearNetwork()` (or page
+   * load). Credential headers are withheld (see "What the methods still give").
+   */
   network(): Promise<NetworkEntry[]>;
   clearNetwork(): void;
 
@@ -376,7 +379,10 @@ declare const browser: {
     opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
   ): Promise<void>;
 
-  /** Read-only cookie listing for the current profile. */
+  /**
+   * Read-only cookie listing for the current profile. An `httpOnly` cookie is
+   * listed without its value.
+   */
   cookies(domain?: string): Promise<Cookie[]>;
 
   /** Stamp a structured artifact onto the run's manifest. Bodies are written to `--output-dir`. */
@@ -424,7 +430,8 @@ interface NetworkEntry {
 }
 interface Cookie {
   name: string;
-  value: string;
+  /** Absent for an `httpOnly` cookie. */
+  value?: string;
   domain: string;
   path: string;
   expires?: number;
@@ -659,7 +666,12 @@ browser-profile:<name>`), which puts it in the session's capability token.
   daemon reads the stored request instead), it reports that
   (`POST /api/v1/browser-network`, `{"network":"none"}`, audited as
   `browser_network_narrowed`), and it does not start the agent when the
-  report is not recorded. The route only narrows (the token is also the
+  report is not recorded. A launch given the session's token but no session
+  listener (a server that binds none) reports nothing and starts its agent:
+  its sandbox passes the token alone and opens no listener port, so the
+  session reaches no daemon route and can drive no browser of the daemon,
+  and there is no browser network to narrow. _(Agent-proposed amendment,
+  2026-12-06, approval pending.)_ The route only narrows (the token is also the
   agent's; any other value is `400`, audited as
   `browser_network_widen_refused`), and the daemon keeps a narrowing for the
   session's lifetime, also across its own restart (in
@@ -985,7 +997,9 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of spending less. Proposed: a settlement names the reservation it settles,
+and the ledger settles each reservation once, so a settlement sent again (a
+retry after a lost answer) changes nothing. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
 of a solve or of a failure, is counted as charged, audited as
 `captcha_overcharged`, and suspends the provider for the organization: every
 later captcha of the month goes to the person (`provider_suspended`) until an
@@ -1541,6 +1555,21 @@ error, a promise or its value, `this` in a callback).
   Inside an agent session the host is the daemon's, outside the session's
   sandbox, so it refuses `browser.setInputFiles` (`FILE_INPUT_REFUSED`)
   ([From inside a sandbox](#handing-the-page-to-a-person)).
+- **Using the profile's login is not exporting it.** A script gets no more
+  of the profile's credentials than the page's own JavaScript can read, so a
+  grant to use a profile is not a grant to carry its login elsewhere.
+  `browser.cookies` lists an `httpOnly` cookie without its value.
+  `browser.network` withholds the values of the request headers `Cookie`,
+  `Authorization` and `Proxy-Authorization` and of the response header
+  `Set-Cookie` (each is listed with the value `"[withheld]"`). `browser.fetch`
+  answers with the headers a page's `fetch` sees, which never include
+  `Set-Cookie`. What the page itself can read (a cookie without `httpOnly`, a
+  token in its storage or in a response body) the script can read through
+  `browser.evaluate` and return, so a profile for a site that keeps its
+  login in page storage grants that login. A site pack's confinement to its
+  domains applies on top of this rule. An agent that may use a login but must
+  not script the page gets a restricted session instead
+  ([Restricted-Sessions-and-Credential-Isolation.md](../Restricted-Sessions-and-Credential-Isolation.md)).
 - **Why a separate process.** Node.js documents that `node:vm` "is not a
   security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
   `node:vm` beside host objects reached the host's `process` through any

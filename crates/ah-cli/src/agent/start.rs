@@ -706,6 +706,39 @@ pub(crate) fn manager_feed_fork_check(
     Ok(())
 }
 
+/// Put the armed broker's preambles in front of the launch's prompt: the
+/// privileged-commands one (sudo) and the network-access one (domain), each
+/// present only when its vertical is armed. The domain preamble ends up
+/// first, as it is prepended last.
+///
+/// Not under `--acp-stdio` (`acp_stdio`): that launch has no prompt of its
+/// own (the caller is the agent's ACP client and sends its prompts), and a
+/// prompt would be refused next to `ah tui acp-client --stdio-bridge`. The
+/// broker stays armed; telling the agent about it is left to the client.
+#[cfg(unix)]
+pub(crate) fn apply_broker_preambles(
+    prompt: &mut Option<String>,
+    sudo: Option<String>,
+    domain: Option<String>,
+    acp_stdio: bool,
+) {
+    if acp_stdio {
+        if sudo.is_some() || domain.is_some() {
+            tracing::info!(
+                "--acp-stdio: the broker is armed, but its prompt preamble is left to the ACP \
+                 client"
+            );
+        }
+        return;
+    }
+    for preamble in [sudo, domain].into_iter().flatten() {
+        *prompt = Some(match prompt.take() {
+            Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+            _ => preamble,
+        });
+    }
+}
+
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
 /// hand over, has no prompt of its own to send nor a model to select (the
@@ -1679,7 +1712,7 @@ impl RecorderLifecycleSink {
     }
 }
 
-async fn emit_session_log_to_task_manager_socket(
+pub(crate) async fn emit_session_log_to_task_manager_socket(
     socket_path: &Path,
     session_id: &str,
     message: String,
@@ -4051,6 +4084,9 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "auto")]
     pub vm_guest_os: String,
 
+    #[command(flatten)]
+    pub aws_doctor: crate::cloud::aws::AwsStartFlags,
+
     /// Name of an existing VM to use for VM-based sandboxing.
     ///
     /// When specified, uses the named VM instead of creating a temporary one.
@@ -4270,6 +4306,11 @@ pub struct AgentStartArgs {
     /// asks before it launches (`ah_proc_contain::launch_secrets`).
     #[arg(long, hide = true)]
     pub print_launch_secret_needs: bool,
+
+    /// Print the `[agent-config]` launch report before the agent starts
+    /// (`specs/CLI/agent-config.md`).
+    #[arg(long = "show-agent-config")]
+    pub show_agent_config: bool,
 
     /// Remove an Extension (by name, version-agnostic) from the effective set for
     /// this launch. Repeatable. Removals always win. See `--with`.
@@ -5539,11 +5580,12 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token (no daemon session) has nothing to
-    /// narrow. Any failure stops the launch: starting the agent un-narrowed
-    /// would let its browser reach a network its sandbox does not.
+    /// A launch without a session token or listener has nothing to narrow
+    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
+    /// Any failure stops the launch: starting the agent un-narrowed would
+    /// let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {
@@ -6603,8 +6645,9 @@ impl AgentStartArgs {
         // stage is in `prepare_agent_command_with_optional_request_capture`,
         // and a baseline exec'd past it would send its feed turns to the
         // model. Nor, for the same reason, a prefix-normalization launch
-        // (FM-AREQ37).
+        // (FM-AREQ37). Nor one whose agent-config delivery ends with the agent.
         if !self.request_capture_should_wrap_agent(agent_software)
+            && !extras_teardown_guard.as_ref().is_some_and(|g| g.must_outlive_agent())
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
@@ -8693,9 +8736,9 @@ impl AgentStartArgs {
         // `--api-base-url` wins over every other target source
         // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
         // §3.5) names the server otherwise. Either way this launch is a thin
-        // REST client of that server.
-        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
-            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
+        // REST client of that server. The launchers decide by the same rule,
+        // which keeps a recorded launch here.
+        crate::common_agent_flags::launch_server_target(self.no_record, self.server.as_deref())
     }
 
     /// `--priority` for the **`ah agent start` command** run locally: resolve
@@ -10624,8 +10667,18 @@ impl AgentStartArgs {
         // exits and before `process::exit` (see the desktop path below and
         // `run_prepared_command_and_exit`), so a foreground launch also leaves a
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
-        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port) =
+        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port, resolved) =
             self.apply_launch_extras(agent_software, &mut config).await?;
+        // SAC-M2 (`crate::agent_config_launch`): fails before the agent starts
+        // on an undeliverable `required` item; teardown follows the agent.
+        self.attach_agent_config(
+            agent_software,
+            agent.as_ref(),
+            &resolved,
+            &mut config,
+            &mut extras_teardown_guard,
+        )
+        .await?;
         // The broker's port is admitted by the Linux and macOS sandboxes; no
         // other platform runs a broker.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -11407,13 +11460,14 @@ impl AgentStartArgs {
                 // directory (`crate::sandbox::agent_exec_dirs`).
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = agent_exec_dirs;
 
+                // The resolved spec's writable paths (`--mount-rw` and
+                // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
-                // carve-out like `--mount-rw`.
+                // carve-out like them.
                 let macos_mount_rw: Vec<PathBuf> = self
-                    .mount_rw
-                    .iter()
-                    .chain(self.directory_exposure.read_write.iter())
-                    .cloned()
+                    .sandbox_rw_paths()
+                    .into_iter()
+                    .chain(self.directory_exposure.read_write.iter().cloned())
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
@@ -13871,32 +13925,12 @@ impl AgentStartArgs {
             config.env_vars.push((k, v));
         }
 
-        // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed. Not
-        // under `--acp-stdio`: that launch has no prompt of its own (the
-        // caller is the agent's ACP client and sends its prompts), and a
-        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
-        if self.acp_stdio {
-            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
-                tracing::info!(
-                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
-                     ACP client"
-                );
-            }
-            return Ok(Some(armed));
-        }
-        if let Some(preamble) = armed.prompt_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
-        if let Some(preamble) = armed.domain_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
+        apply_broker_preambles(
+            &mut config.prompt,
+            armed.prompt_preamble(),
+            armed.domain_preamble(),
+            self.acp_stdio,
+        );
 
         Ok(Some(armed))
     }
@@ -13930,7 +13964,7 @@ impl AgentStartArgs {
     /// cloud) rather than the local host. Remote launches deliver + materialize
     /// the effective Extension set inside the executor (see [`Self::run_vm_task`]),
     /// not on the local host.
-    fn is_remote_executor_launch(&self) -> bool {
+    pub(crate) fn is_remote_executor_launch(&self) -> bool {
         self.sandboxed_in_guest()
     }
 
@@ -14267,13 +14301,21 @@ impl AgentStartArgs {
         Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         crate::agent::extensions_launch::ExtensionsSandboxPosture,
         Option<u16>,
+        Vec<crate::agent::extensions_launch::ResolvedExtension>,
     )> {
         use crate::agent::extensions_launch::{
             self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtensionsSandboxPosture::unrestricted(), None);
+        let unrestricted = || {
+            (
+                None,
+                ExtensionsSandboxPosture::unrestricted(),
+                None,
+                Vec::new(),
+            )
+        };
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
         extensions_launch::export_department_shield_patterns(&[]);
@@ -14332,7 +14374,12 @@ impl AgentStartArgs {
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
                 }
-                return Ok((Some(guard), ExtensionsSandboxPosture::unrestricted(), port));
+                return Ok((
+                    Some(guard),
+                    ExtensionsSandboxPosture::unrestricted(),
+                    port,
+                    Vec::new(),
+                ));
             }
         };
 
@@ -14480,7 +14527,7 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture, connector_broker_port))
+        Ok((Some(guard), posture, connector_broker_port, resolved))
     }
 
     /// EX14: resolve, record, AND materialize the per-role effective Extension sets for
@@ -20295,7 +20342,7 @@ impl AgentStartArgs {
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
-                let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
+                let config = self.aws_doctor.config()?;
                 let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
                     .map_err(|e| {
                         anyhow::anyhow!(

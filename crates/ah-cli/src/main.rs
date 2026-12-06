@@ -263,6 +263,12 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The gate link a recorder handed this launcher
+    // (`specs/Sandboxing/Sudo-Broker.md` § Approval transport): connected and
+    // its address removed before anything is started, so nothing this
+    // process starts, the agent included, can take it. Still the only thread.
+    #[cfg(unix)]
+    ah_recorder::gate_link::take_at_process_start();
     // The front-end this launch was started from (FES-AREQ10), taken out of
     // the environment unless it is `manager`, so a session an agent starts
     // does not inherit `ah-lite`. Still the only thread.
@@ -1279,6 +1285,8 @@ async fn run() -> Result<()> {
             #[cfg(unix)]
             AgentCommands::Kill(ref args) => args.run(cli.json),
             #[cfg(unix)]
+            AgentCommands::AskUser(ref args) => args.run(cli.json),
+            #[cfg(unix)]
             AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
@@ -1391,6 +1399,9 @@ async fn run() -> Result<()> {
         },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
+        Some(Commands::AgentConfig(args)) => {
+            args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
+        }
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
@@ -1503,6 +1514,7 @@ async fn run() -> Result<()> {
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
         Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
+        Some(Commands::Approvals(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {

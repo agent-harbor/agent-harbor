@@ -1,0 +1,133 @@
+#+TITLE: ah-postgresql accepts replica names that are not slot names, and renders a host-name replica as an HBA address PostgreSQL refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 41a48179e
+  :area: nix/nixos-modules/ah-postgresql.nix, nix/nixos-modules/README.md, docs/M13-SEC-Security-Review-Report.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-s2, batch k012), checked by an independent reader 2026-12-05
+  :END:
+
+* Observed
+
+  Each entry of =replication.replicas= has a =name= and a =host=
+  (=nix/nixos-modules/ah-postgresql.nix=, lines 676-693). Both are
+  =lib.types.str=, and no assertion checks either (lines 779-806):
+
+  #+begin_example
+  name = lib.mkOption {
+    type = lib.types.str;
+    example = "replica-01";
+    description = ''
+      Name of the replica (used for replication slot name).
+
+      Must be a valid PostgreSQL identifier (alphanumeric + underscore).
+  ...
+  host = lib.mkOption {
+    type = lib.types.str;
+    example = "replica-01.internal.example.com";
+    description = ''
+      Hostname or IP address of the replica server.
+
+      Used for monitoring and alerting (not for replication itself,
+      which uses streaming replication protocol).
+  #+end_example
+
+  The name goes unchecked into =pg_create_physical_replication_slot('${replica.name}')=
+  (line 1160), and the host into the replica's =pg_hba.conf= line as
+  =${replica.host}/32= (line 926). So the option's own examples fail:
+
+  - =replica-01= is not a slot name. PostgreSQL slot names are lowercase
+    letters, digits and underscores; the hyphen is refused, and so is an
+    uppercase letter, which the description's "alphanumeric" admits.
+  - =replica-01.internal.example.com/32= is not an HBA address. PostgreSQL
+    does not load a =pg_hba.conf= that pairs a host name with a mask, so the
+    server does not start (at boot) or keeps its old rules (on reload).
+  - An IPv6 address rendered with =/32= admits a =/32= prefix, not one host.
+  - The =host= description says the value is not used for replication; it
+    is the replica's HBA address.
+
+  The dated review =docs/M13-SEC-Security-Review-Report.md= (2026-02-09)
+  quotes the same option (=replica-01=, Appendix C's =primary_slot_name =
+  'replica-01'=), notices that =/32= assumes an IP, and proposes validators
+  (=[a-zA-Z0-9_-]+= for names, a dotted-quad regex for hosts) that accept
+  =replica-01= and refuse IPv6 and CIDR. The VM test
+  (=nix/nixos-modules/tests/ah-postgresql-replication-test.nix=, lines
+  106-107) uses =replica_01= and IPv4 hosts, so it never meets either case.
+
+* Expected
+
+  =nix/nixos-modules/README.md= § "Streaming Replication" (the commit
+  that adds this record): the HBA rule's address is the replica's =host= in =pg_hba.conf=
+  form (an IPv4 address with =/32=, an IPv6 address with =/128=, a CIDR as
+  written, a host name as written with no mask), and a replica's =name= is a
+  valid slot name (lowercase letters, digits and underscores, at most 63
+  characters); evaluation fails, naming the replica, when it is not.
+
+* Evidence
+
+  Demonstrated with PostgreSQL 16.13 (=/nix/store/cb9scb64c055vi01vzxndkkqrvpn6w7a-postgresql-16.13=),
+  a throwaway =initdb= cluster on a Unix socket, 2026-12-05. The review read
+  the documents at =f75b7d7ab=; the module lines quoted are unchanged at
+  =41a48179e=.
+
+  The module's rendering of its own =host= example, appended to =pg_hba.conf=:
+
+  #+begin_example
+  $ printf 'host replication rep replica-01.internal.example.com/32 scram-sha-256\n' >> d/pg_hba.conf
+  $ pg_ctl -D d -l log -w start
+  pg_ctl: could not start server
+  $ tail -3 log
+  LOG:  specifying both host name and CIDR mask is invalid: "replica-01.internal.example.com/32"
+  CONTEXT:  line 127 of configuration file ".../d/pg_hba.conf"
+  FATAL:  could not load .../d/pg_hba.conf
+  #+end_example
+
+  With that line replaced by the host name without a mask (the control) and
+  an IPv4 =/32= line, the server starts and both lines load:
+
+  #+begin_example
+  $ psql -c "SELECT line_number, address, netmask, error FROM pg_hba_file_rules WHERE 'replication' = ANY(database)"
+   127 | replica-01.internal.example.com |                 |
+   128 | 10.0.0.5                        | 255.255.255.255 |
+  #+end_example
+
+  The module's slot call with its example name, an uppercase name the
+  description admits, and the test's name (the control):
+
+  #+begin_example
+  $ psql -c "SELECT slot_name FROM pg_create_physical_replication_slot('replica-01')"
+  ERROR:  replication slot name "replica-01" contains invalid character
+  HINT:  Replication slot names may only contain lower case letters, numbers, and the underscore character.
+  $ psql -c "SELECT slot_name FROM pg_create_physical_replication_slot('Replica_01')"
+  ERROR:  replication slot name "Replica_01" contains invalid character
+  $ psql -c "SELECT slot_name FROM pg_create_physical_replication_slot('replica_01')"
+   replica_01
+  #+end_example
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -G= for
+  =replica-01=, =slot name=, =/32=): no record of either defect.
+
+* Related
+
+  - =issues/2026-11-30-ah-postgresql-admits-replication-without-tls-because-its-replica-hba-rule-is-host-not-hostssl.org=
+    (same HBA line, the connection type, not the address).
+  - =issues/2026-11-30-ah-postgresql-never-retires-or-bounds-a-replication-slot-so-a-removed-replica-pins-wal-without-limit.org=
+    (same slot call, its lifetime, not its name).
+
+* Confirmation
+
+  The runs above demonstrate both PostgreSQL rules against the module's own
+  examples. The test the fix owes extends
+  =nix/nixos-modules/tests/ah-postgresql-replication-test.nix=: an
+  evaluation check that a replica named =replica-01= or =Replica_01= fails
+  an assertion naming it, that hosts =10.0.0.5=, =fd00::5=, =10.0.0.0/24= and
+  =replica.internal= render as =10.0.0.5/32=, =fd00::5/128=, =10.0.0.0/24=
+  and =replica.internal=, and, in the VM, that the primary starts with a
+  host-name replica listed. Today no assertion exists, and the rendering
+  fails on line 926. No test was
+  committed: it is a NixOS VM test, and its evaluation half has no
+  expected-failure marker.

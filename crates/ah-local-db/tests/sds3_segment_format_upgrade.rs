@@ -243,7 +243,10 @@ async fn found(store: &Fts5HistoryStore, conn: &mut sqlx::AnyConnection) -> Foun
     Found { index, history }
 }
 
-/// The ranks of a store's session-index hits per query (score and tier).
+/// The ranks of a store's session-index hits per query: their order and
+/// tiers. The scores are not compared: they are FTS5 `bm25()` sums
+/// (SDS-AREQ17), and the previous format's word rows (one per segment, no
+/// classes) give other statistics than the current format's.
 async fn ranks(
     store: &Fts5HistoryStore,
     conn: &mut sqlx::AnyConnection,
@@ -257,7 +260,7 @@ async fn ranks(
                 .map(|hit| {
                     (
                         hit.session_id.clone(),
-                        format!("{:?}/{}", hit.tier, hit.score),
+                        format!("{:?}/{}", hit.tier, hit.phrase),
                     )
                 })
                 .collect(),

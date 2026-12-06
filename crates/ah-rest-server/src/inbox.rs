@@ -172,6 +172,141 @@ pub struct Waiting {
     /// of the pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<ah_rest_api_contract::BudgetPauseState>,
+    /// For an ended turn, the agent's last message of the turn (its thinking
+    /// left out), bounded to [`LAST_MESSAGE_MAX_CHARS`]: the inbox page's
+    /// ended-turn card shows it (`lastMessage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+}
+
+/// Whether `thought` is the agent's thinking, not a message it said (the
+/// marker the session-file reader gives thinking, as the session index reads
+/// it).
+fn is_thinking(thought: &ah_rest_api_contract::SessionThoughtEvent) -> bool {
+    thought.reasoning.as_deref() == Some(b"session-file:thinking".as_slice())
+}
+
+/// The name of the activity observation a launcher's recorder appends once
+/// the broker answers a parked gate, or it expires
+/// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+pub const GATE_DECIDED: &str = "ah.gate.decided";
+
+/// The payload of a [`GATE_DECIDED`] observation: the gate's `request`.
+#[derive(serde::Deserialize)]
+struct GateDecided {
+    request: String,
+}
+
+/// A sudo or egress request a launcher's broker parked, as the session's
+/// `approval_required` event announced it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GateWait {
+    pub gate: ah_rest_api_contract::InboxSecurityGate,
+    /// The broker's request id, the `{requestId}` of the gate's decision
+    /// route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line.
+    pub summary: String,
+    /// When the broker parked it.
+    pub since: DateTime<Utc>,
+}
+
+/// A command the session's agent handed to a person and that is still with
+/// the person, as its `command_handed_to_person` event announced it
+/// (`specs/REST-Service/API.md` § Inbox, `interactive_command`). Its text is
+/// the agent's and the process's, bounded as it is kept
+/// ([`COMMAND_TEXT_MAX_CHARS`], [`COMMAND_OUTPUT_MAX_LINES`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandedCommand {
+    /// The `cmd-…` id.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    pub reason: String,
+    /// The last screen lines at the hand-over.
+    pub last_output: Vec<String>,
+    /// The path of the command's PTY stream.
+    pub pty: String,
+    /// When it was handed over: the item's `enteredAt`, and its id's
+    /// second half.
+    pub since: DateTime<Utc>,
+}
+
+/// How many characters of a handed-over command's line, reason and each
+/// output line the inbox keeps.
+pub const COMMAND_TEXT_MAX_CHARS: usize = 2000;
+
+/// How many of a handed-over command's last output lines the inbox keeps.
+pub const COMMAND_OUTPUT_MAX_LINES: usize = 40;
+
+/// The reason an item shows when the hand-over gave none (the spec's
+/// fallback when the command printed nothing).
+const NO_REASON: &str = "The agent asked for a person";
+
+impl HandedCommand {
+    /// The item's `command` block.
+    fn block(&self) -> ah_rest_api_contract::InboxInteractiveCommand {
+        ah_rest_api_contract::InboxInteractiveCommand {
+            id: self.id.clone(),
+            command_line: self.command_line.clone(),
+            classification: self.classification.clone(),
+            reason: self.reason.clone(),
+            last_output: self.last_output.clone(),
+            pty: self.pty.clone(),
+        }
+    }
+}
+
+/// `text` bounded to [`COMMAND_TEXT_MAX_CHARS`] characters, with `…` where
+/// it was cut.
+fn bounded_command_text(text: &str) -> String {
+    match text.char_indices().nth(COMMAND_TEXT_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// The gate and broker request id of an `approval_required` event that is a
+/// gate's: category `sudo` or `egress`, request `<category>:<id>`.
+fn gate_of(
+    approval: &ah_rest_api_contract::SessionApprovalRequiredEvent,
+) -> Option<(ah_rest_api_contract::InboxSecurityGate, u64)> {
+    use ah_rest_api_contract::InboxSecurityGate;
+    let gate = match approval.category.as_slice() {
+        b"sudo" => InboxSecurityGate::Sudo,
+        b"egress" => InboxSecurityGate::Egress,
+        _ => return None,
+    };
+    let request = std::str::from_utf8(&approval.request).ok()?;
+    let (prefix, id) = request.split_once(':')?;
+    (prefix.as_bytes() == approval.category.as_slice()).then_some(())?;
+    Some((gate, id.parse().ok()?))
+}
+
+/// Whether `status` starts a later execution (`queued`, `provisioning`),
+/// whose launcher and terminal replace the earlier one's. Not `resuming`: a
+/// paused session passes through it back to the same execution (`SIGCONT`),
+/// and a resume after a final status follows the final status, which ends
+/// the execution already.
+fn ends_launcher_execution(status: &ah_rest_api_contract::SessionStatus) -> bool {
+    matches!(
+        status,
+        ah_rest_api_contract::SessionStatus::Queued
+            | ah_rest_api_contract::SessionStatus::Provisioning
+    )
+}
+
+/// How many characters of the agent's last message an ended turn keeps.
+pub const LAST_MESSAGE_MAX_CHARS: usize = 2000;
+
+/// `text` bounded to [`LAST_MESSAGE_MAX_CHARS`] characters, with `…` where
+/// it was cut.
+fn bounded_message(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(LAST_MESSAGE_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
 }
 
 impl Waiting {
@@ -260,6 +395,24 @@ pub struct WaitFold {
     /// this one fold, so they agree on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
+    /// The agent's last message of the current turn (its thinking left out),
+    /// bounded: user input or a resume starts a new turn and clears it. An
+    /// ended turn's wait takes it as its `last_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_message: Option<String>,
+    /// The sudo and egress requests a launcher's broker parked and has not
+    /// answered, by their `request` (`sudo:<id>`, `egress:<id>`): each a
+    /// `security_approval` item beside the session's own wait
+    /// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport). A gate's
+    /// `approval_required` adds one, its `ah.gate.decided` observation takes
+    /// it out, and a final status (the broker ended with the session) takes
+    /// them all.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    gates: std::collections::BTreeMap<String, GateWait>,
+    /// The commands the session's agent handed to a person, by command id,
+    /// until each comes back ([`Self::commands`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    commands: std::collections::BTreeMap<String, HandedCommand>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -403,9 +556,105 @@ impl WaitFold {
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
-            SessionEvent::Status(status) => status.status.is_terminal(),
+            // The agent's message, which an ended turn carries.
+            SessionEvent::Thought(thought) => !is_thinking(thought),
+            // A final status, and a later execution's start, which voids the
+            // gates and commands of the execution before it.
+            SessionEvent::Status(status) => {
+                status.status.is_terminal() || ends_launcher_execution(&status.status)
+            }
             SessionEvent::SessionActivityObservation(observation) => {
                 observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
+                    || observation.name.as_slice() == GATE_DECIDED.as_bytes()
+            }
+            SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => true,
+            _ => false,
+        }
+    }
+
+    /// A gate's or a handed-over command's event, which changes only
+    /// [`Self::gates`] or [`Self::commands`]: `true` when `event` was one (a
+    /// final status, or a later execution's start, also clears both, and
+    /// goes on to the session's own wait).
+    fn apply_gate(&mut self, event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::CommandHandedToPerson(handed) => {
+                let Some(since) = crate::handlers::sessions::event_timestamp_to_datetime(handed.ts)
+                else {
+                    return true;
+                };
+                let text = |bytes: &[u8]| bounded_command_text(&String::from_utf8_lossy(bytes));
+                let command = &handed.command;
+                let reason = text(&command.reason);
+                let lines = command.last_output.len();
+                // The id is the key a return names: kept whole.
+                let id = String::from_utf8_lossy(&command.id).into_owned();
+                self.commands.entry(id.clone()).or_insert(HandedCommand {
+                    id,
+                    command_line: text(&command.command_line),
+                    classification: text(&command.classification),
+                    reason: if reason.trim().is_empty() {
+                        NO_REASON.to_string()
+                    } else {
+                        reason
+                    },
+                    // The last lines, the ones nearest the prompt.
+                    last_output: command.last_output
+                        [lines.saturating_sub(COMMAND_OUTPUT_MAX_LINES)..]
+                        .iter()
+                        .map(|line| text(line))
+                        .collect(),
+                    pty: text(&command.pty),
+                    since,
+                });
+                true
+            }
+            SessionEvent::CommandReturned(returned) => {
+                self.commands.remove(String::from_utf8_lossy(&returned.command_id).as_ref());
+                true
+            }
+            SessionEvent::ApprovalRequired(approval) => {
+                let Some((gate, request_id)) = gate_of(approval) else {
+                    return false;
+                };
+                let Some(since) =
+                    crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp())
+                else {
+                    return true;
+                };
+                let request = String::from_utf8_lossy(&approval.request).into_owned();
+                let summary = String::from_utf8_lossy(&approval.summary);
+                self.gates.entry(request).or_insert(GateWait {
+                    gate,
+                    request_id,
+                    summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                    since,
+                });
+                true
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice() == GATE_DECIDED.as_bytes() =>
+            {
+                if let Ok(decided) = serde_json::from_slice::<GateDecided>(&observation.payload) {
+                    self.gates.remove(&decided.request);
+                }
+                true
+            }
+            // The launcher's broker ends with its execution: a final status
+            // (a stop or an interruption included) voids every request it
+            // parked, and so does the start of a later execution (`queued`,
+            // `provisioning`), whose launcher has a broker of its own. A pause
+            // and its resume (`paused`, `resuming`) do not, nor does a
+            // `session_resumed` (an answered question, a released AREQ step):
+            // the same launcher, and its broker, keeps running.
+            // A command handed to a person runs in the execution's terminal,
+            // and ends with it too.
+            SessionEvent::Status(status)
+                if status.status.is_terminal() || ends_launcher_execution(&status.status) =>
+            {
+                self.gates.clear();
+                self.commands.clear();
+                false
             }
             _ => false,
         }
@@ -433,13 +682,59 @@ impl WaitFold {
                 | SessionEvent::SessionAwaitingInputKind(_)
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
-                | SessionEvent::ApprovalRequired(_)
                 | SessionEvent::BudgetCircuitBreakerTripped(_)
-        )
+        ) || matches!(event, SessionEvent::ApprovalRequired(approval) if gate_of(approval).is_none())
+    }
+
+    /// The gates the session's broker parked and has not answered.
+    pub fn gates(&self) -> impl Iterator<Item = &GateWait> {
+        self.gates.values()
+    }
+
+    /// The commands the session's agent handed to a person that are still
+    /// with the person.
+    pub fn commands(&self) -> impl Iterator<Item = &HandedCommand> {
+        self.commands.values()
+    }
+
+    /// Whether `event` is a gate's park or decision ([`Self::gates`]), or a
+    /// command's hand-over or return ([`Self::commands`]).
+    pub fn touches_gates(event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => true,
+            SessionEvent::ApprovalRequired(approval) => gate_of(approval).is_some(),
+            SessionEvent::SessionActivityObservation(observation) => {
+                observation.name.as_slice() == GATE_DECIDED.as_bytes()
+            }
+            _ => false,
+        }
     }
 
     /// Apply one event.
     pub fn apply(&mut self, event: &SessionEvent) {
+        if self.apply_gate(event) {
+            return;
+        }
+        match event {
+            SessionEvent::Thought(thought) if !is_thinking(thought) => {
+                let said = bounded_message(&String::from_utf8_lossy(&thought.thought));
+                if !said.is_empty() {
+                    // The agent's final message can be recorded after the
+                    // stop hook's park (the session-file tailer is behind it):
+                    // an open ended turn takes it too.
+                    if let Some(waiting) = self.waiting.as_mut() {
+                        if waiting.kind == ah_inbox::InboxItemKind::EndedTurn {
+                            waiting.last_message = Some(said.clone());
+                        }
+                    }
+                    self.turn_message = Some(said);
+                }
+            }
+            SessionEvent::UserInput(_) | SessionEvent::SessionResumed(_) => {
+                self.turn_message = None
+            }
+            _ => {}
+        }
         self.apply_wait(event);
         let request = match event {
             SessionEvent::SessionAwaitingInput(wait) => Some(&wait.request),
@@ -612,6 +907,7 @@ impl WaitFold {
                     question: None,
                     request_id: None,
                     budget: Some(trip.budget_pause()),
+                    last_message: None,
                 })
             }
         }
@@ -661,6 +957,9 @@ impl WaitFold {
                 if question.is_some() {
                     waiting.question = question;
                 }
+                if self.turn_message.is_some() {
+                    waiting.last_message = self.turn_message.clone();
+                }
             }
             None => {
                 self.waiting = Some(Waiting {
@@ -669,6 +968,7 @@ impl WaitFold {
                     question,
                     request_id,
                     budget: None,
+                    last_message: self.turn_message.clone(),
                 })
             }
         }
@@ -891,13 +1191,17 @@ impl SessionEventObserver for InboxTracker {
         // not freeze at its first read. A server that reads the rows hydrates
         // nothing here, so it keeps nothing.
         let rows = self.rows.load(std::sync::atomic::Ordering::SeqCst)
-            && !matches!(event, SessionEvent::ToolUse(_));
+            && !matches!(event, SessionEvent::ToolUse(_) | SessionEvent::Thought(_));
         let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
         let changed = match sessions.get_mut(session_id) {
             Some(tracked) if tracked.hydrated => {
                 let before = tracked.fold.waiting().cloned();
+                let gates_before = tracked.fold.gates().cloned().collect::<Vec<_>>();
+                let commands_before = tracked.fold.commands().cloned().collect::<Vec<_>>();
                 tracked.fold.apply(event);
                 tracked.fold.waiting() != before.as_ref()
+                    || !tracked.fold.gates().eq(gates_before.iter())
+                    || !tracked.fold.commands().eq(commands_before.iter())
             }
             Some(tracked) if tracked.loading > 0 => {
                 // A history load is in flight: it may have read the store
@@ -906,11 +1210,12 @@ impl SessionEventObserver for InboxTracker {
                     tracked.buffered.pop_front();
                 }
                 tracked.buffered.push_back(event.clone());
-                WaitFold::parks(event)
+                WaitFold::parks(event) || WaitFold::touches_gates(event)
             }
             // Not read yet and no load in flight: the history the first read
-            // loads holds this event. A park may still be a new item.
-            _ => WaitFold::parks(event),
+            // loads holds this event. A park, or a gate's park or decision,
+            // may still be a new item or one that left.
+            _ => WaitFold::parks(event) || WaitFold::touches_gates(event),
         };
         drop(sessions);
         // Only a change of what some session waits on wakes the notifier, not
@@ -1073,6 +1378,48 @@ impl InboxTracker {
             .remove(session_id);
     }
 
+    /// The gates a session's broker parked and has not answered
+    /// ([`WaitFold::gates`]): from the hydrated fold, else from `history`
+    /// (which a caller that just asked [`Self::waiting`] has loaded already).
+    pub async fn gates<F, Fut>(&self, session_id: &str, history: F) -> Vec<GateWait>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<SessionEvent>>,
+    {
+        let hydrated = {
+            let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+            sessions
+                .get(session_id)
+                .filter(|tracked| tracked.hydrated)
+                .map(|tracked| tracked.fold.gates().cloned().collect::<Vec<_>>())
+        };
+        match hydrated {
+            Some(gates) => gates,
+            None => WaitFold::of(&history().await).gates().cloned().collect(),
+        }
+    }
+
+    /// The commands `session_id`'s agent handed to a person that are still
+    /// with the person ([`WaitFold::commands`]): from the hydrated fold, else
+    /// from `history`.
+    pub async fn commands<F, Fut>(&self, session_id: &str, history: F) -> Vec<HandedCommand>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<SessionEvent>>,
+    {
+        let hydrated = {
+            let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+            sessions
+                .get(session_id)
+                .filter(|tracked| tracked.hydrated)
+                .map(|tracked| tracked.fold.commands().cloned().collect::<Vec<_>>())
+        };
+        match hydrated {
+            Some(commands) => commands,
+            None => WaitFold::of(&history().await).commands().cloned().collect(),
+        }
+    }
+
     /// What a hydrated `session_id` waits on, from its kept fold.
     fn hydrated_waiting(&self, session_id: &str) -> Option<Waiting> {
         let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1138,6 +1485,10 @@ struct ItemContext {
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
     /// The AREQ of an AREQ approval.
     areq: Option<ah_rest_api_contract::InboxAreqApproval>,
+    /// The command of an `interactive_command` item.
+    command: Option<ah_rest_api_contract::InboxInteractiveCommand>,
+    /// An ended turn's last agent message.
+    last_message: Option<String>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1155,6 +1506,7 @@ struct SideItem {
     request_id: Option<String>,
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
     areq: Option<ah_rest_api_contract::InboxAreqApproval>,
+    command: Option<ah_rest_api_contract::InboxInteractiveCommand>,
     since: DateTime<Utc>,
 }
 
@@ -1333,6 +1685,7 @@ async fn ranked_inbox(
         ))
         .await?;
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+        side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
         let mut ranked = rank_waiting_sessions(state, waiting, side).await;
         ranked.completeness = progress;
@@ -1347,11 +1700,137 @@ async fn ranked_inbox(
         crate::wait_state::catch_up_in_background(state.db.pool(), drifted);
         return Ok(ranked);
     }
-    let waiting =
+    let (waiting, gate_items) =
         waiting_sessions_from_history(state, filters, org_id, team, allow_unscoped).await?;
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+    side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
     Ok(rank_waiting_sessions(state, waiting, side).await)
+}
+
+/// A gate a session's broker parked, as a `security_approval` side item.
+fn gate_item(session: Session, gate: GateWait) -> SideItem {
+    SideItem {
+        priority: session.priority,
+        session,
+        kind: ah_inbox::InboxItemKind::SecurityApproval,
+        request_id: Some(gate.request_id.to_string()),
+        security: Some(ah_rest_api_contract::InboxSecurityApproval {
+            gate: gate.gate,
+            request_id: gate.request_id,
+            summary: gate.summary,
+        }),
+        areq: None,
+        command: None,
+        since: gate.since,
+    }
+}
+
+/// The `interactive_command` item of a command `session`'s agent handed to a
+/// person.
+fn command_item(session: Session, handed: HandedCommand) -> SideItem {
+    SideItem {
+        priority: session.priority,
+        session,
+        kind: ah_inbox::InboxItemKind::InteractiveCommand,
+        request_id: None,
+        security: None,
+        areq: None,
+        command: Some(handed.block()),
+        since: handed.since,
+    }
+}
+
+/// The side items the rows hold beside each session's own wait: the gates
+/// the caller's sessions' brokers parked
+/// ([`ah_local_db::SessionWaitStateStore::gated`], [`WaitFold::gates`]) and
+/// the commands their agents handed to a person
+/// ([`ah_local_db::SessionWaitStateStore::commanded`], [`WaitFold::commands`]).
+async fn side_items_from_rows(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<SideItem>> {
+    let pool = state.db.pool();
+    let gated = ah_local_db::SessionWaitStateStore::gated(pool, org_id, allow_unscoped).await?;
+    let commanded =
+        ah_local_db::SessionWaitStateStore::commanded(pool, org_id, allow_unscoped).await?;
+    if gated.is_empty() && commanded.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Each row's JSON array, by session.
+    enum Held {
+        Gate(GateWait),
+        Command(HandedCommand),
+    }
+    fn read<T: serde::de::DeserializeOwned>(
+        rows: Vec<(String, String)>,
+        what: &str,
+        held: fn(T) -> Held,
+        into: &mut Vec<(String, Held)>,
+    ) {
+        for (session_id, json) in rows {
+            match serde_json::from_str::<Vec<T>>(&json) {
+                Ok(values) => {
+                    into.extend(values.into_iter().map(|value| (session_id.clone(), held(value))));
+                }
+                Err(error) => {
+                    tracing::warn!(session_id = %session_id, "a row's {what} could not be read: {error}")
+                }
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    read(gated, "gates", Held::Gate, &mut pending);
+    read(commanded, "commands", Held::Command, &mut pending);
+    let mut ids: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    let mut sessions = state
+        .session_store
+        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
+        .await?;
+    // A session that exists only as a recording keeps a row too: read under
+    // the list's tenant and filter rules, as the rows path's own waits are.
+    let among = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !sessions.iter().any(|session| session.id == *id))
+        .collect::<std::collections::HashSet<_>>();
+    if !among.is_empty() {
+        let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
+            state,
+            org_id,
+            team,
+            allow_unscoped,
+            filters,
+            &sessions,
+            Some(&among),
+            |status| !status.is_terminal(),
+        )
+        .await?;
+        sessions.extend(recorded);
+    }
+    let sessions: HashMap<String, Session> = sessions
+        .into_iter()
+        .filter(|session| {
+            !session.status.is_terminal()
+                && !crate::manager_session::is_feed_session(&session.task.labels)
+        })
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    Ok(pending
+        .into_iter()
+        .filter_map(|(session_id, held)| {
+            let session = sessions.get(&session_id)?.clone();
+            Some(match held {
+                Held::Gate(gate) => gate_item(session, gate),
+                Held::Command(handed) => command_item(session, handed),
+            })
+        })
+        .collect())
 }
 
 /// The AREQs in the ledger's `proposed` stage, each an `areq_approval` item
@@ -1425,6 +1904,7 @@ async fn areq_approvals(
                 request_id: None,
                 security: None,
                 areq: Some(areq),
+                command: None,
                 since,
             })
         })
@@ -1503,6 +1983,7 @@ async fn security_gates(
                 request_id: Some(security.request_id.to_string()),
                 security: Some(security),
                 areq: None,
+                command: None,
                 since: DateTime::<Utc>::from(parked_at),
             })
         })
@@ -1703,7 +2184,7 @@ async fn waiting_sessions_from_history(
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
-) -> anyhow::Result<Vec<WaitingSession>> {
+) -> anyhow::Result<(Vec<WaitingSession>, Vec<SideItem>)> {
     let mut sessions = state
         .session_store
         .list_sessions_for_team(filters, org_id, team, allow_unscoped)
@@ -1725,6 +2206,7 @@ async fn waiting_sessions_from_history(
     .await?;
     sessions.extend(recorded);
     let mut waiting_sessions = Vec::new();
+    let mut gate_items = Vec::new();
     // A Manager baseline's own sessions (its start and its feeds) are the
     // Manager's machinery, answered by the proxy and ended by their host:
     // never inbox items (`specs/Manager-Agent.md` § the proxy-fed baseline
@@ -1749,11 +2231,18 @@ async fn waiting_sessions_from_history(
         };
         // The session's own status decides too: a store may hold a stop the
         // timeline has no event for (`WaitFold::waiting_in`).
-        let Some(waiting) = state
-            .inbox
-            .waiting(&session.id, load)
-            .await
-            .filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
+        let waiting = state.inbox.waiting(&session.id, load).await;
+        // A stopped, interrupted or ended session's broker ended with it.
+        if !session.status.is_terminal() {
+            for gate in state.inbox.gates(&session.id, load).await {
+                gate_items.push(gate_item(session.clone(), gate));
+            }
+            for handed in state.inbox.commands(&session.id, load).await {
+                gate_items.push(command_item(session.clone(), handed));
+            }
+        }
+        let Some(waiting) =
+            waiting.filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
         else {
             continue;
         };
@@ -1764,7 +2253,7 @@ async fn waiting_sessions_from_history(
             cache_warmth,
         });
     }
-    Ok(waiting_sessions)
+    Ok((waiting_sessions, gate_items))
 }
 
 /// Rank `waiting` at the server clock's now: one item per session, the
@@ -1834,6 +2323,10 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: None,
                 areq: None,
+                command: None,
+                last_message: (waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                    .then_some(waiting.last_message)
+                    .flatten(),
             },
         );
     }
@@ -1896,6 +2389,8 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: item.security,
                 areq: item.areq,
+                command: item.command,
+                last_message: None,
             },
         );
     }
@@ -1977,6 +2472,8 @@ fn budget_item(
         manager: None,
         security: None,
         areq: None,
+        command: None,
+        last_message: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -2114,8 +2611,8 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         manager_composing: None,
         security: context.security,
         areq: context.areq,
-        command: None,
-        last_message: None,
+        command: context.command,
+        last_message: context.last_message,
         manager_disposition: None,
     }
 }

@@ -2899,6 +2899,19 @@ pub(crate) async fn create_task_from_body(
         );
     }
 
+    // FM23 step 5 (Q3): a Manager session's installer is stored with its
+    // durable record before anything launches or dispatches it, so the
+    // credential its launch, dispatch or recovery mints names the installer
+    // even after a restart. Only the Manager's own launches carry it.
+    if origin.caller.kind == LaunchCallerKind::Manager {
+        crate::manager_consent::record_manager_session_installers(
+            &state,
+            &tenant_ctx,
+            &session_ids,
+        )
+        .await;
+    }
+
     // The placed sessions start only now, after their task is `running`: a
     // session that finished first would otherwise reconcile its task to a
     // final status that this handler then overwrote with `running`.

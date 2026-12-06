@@ -79,6 +79,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
     }
 }
 
@@ -2733,6 +2734,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
                             "SessionAccountHandoff".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::CommandHandedToPerson(_) => {
+                            "CommandHandedToPerson".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::CommandReturned(_) => {
+                            "CommandReturned".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3067,7 +3074,8 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::NativeFilesChanged(_)
                     | TaskManagerMessage::EventsAcknowledged(_)
                     | TaskManagerMessage::InterruptTurn(_)
-                    | TaskManagerMessage::RegisterTurnControl(_),
+                    | TaskManagerMessage::RegisterTurnControl(_)
+                    | TaskManagerMessage::GateDecision(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -4414,6 +4422,11 @@ fn convert_api_session_event(
         // A runner's report travels the same way (Agent Session Supervision
         // §3.3); never an event of its own.
         ApiSessionEvent::RunnerReport(_) => None,
+        // A command handed to a person and its return (ICH1 D0) feed the
+        // inbox's `interactive_command` item, which the REST server folds
+        // from the session's events; the in-process task model has no view
+        // of them yet, so they are not bridged.
+        ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

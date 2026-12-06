@@ -201,7 +201,8 @@ Before a JSONL-based parser starts, the input is sniffed. A SQLite header
 the command fail before parsing begins. The error says what the file is and,
 for AntiGravity, names the transcript that R1 resolves it to. Formats whose
 native store really is SQLite (OpenCode, Goose's `sessions.db`, Cursor's
-`store.db` and the Cursor IDE's `state.vscdb`) are exempt, as are the
+`store.db` and the Cursor IDE's `state.vscdb`, and ZCode's
+`.zcode/cli/db/db.sqlite`) are exempt, as are the
 formats read whole rather than line by line (a VS Code Copilot Chat session,
 flat or replayed from its log, a Windsurf Cascade's sealed `.pb`, and Zed's
 `threads.db`, legacy LMDB `data.mdb` and `*.zed.json` text threads).

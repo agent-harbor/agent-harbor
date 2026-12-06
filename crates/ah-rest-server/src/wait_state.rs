@@ -81,7 +81,18 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// (2026-12-05): a refold replays every session's history and keeps the
 /// inbox's backfill count on the hot path until it finishes, and the field
 /// is only shown; a stored row gains it at its session's next park.
-pub const WAIT_FOLD_VERSION: i64 = 2;
+///
+/// Not raised when the fold began keeping a broker's parked requests apart
+/// (`gates`, 2026-12-05): no recorder emitted an `approval_required` of
+/// category `sudo` or `egress` before, so no stored row holds one as the
+/// session's own wait, and a row gains `gates` at the session's next park.
+///
+/// Raised to 3 when the fold began keeping the commands an agent hands to
+/// a person (`commands`, 2026-12-06) and began applying a later execution's
+/// start live (it cleared a launcher's gates only on a refold before): a row
+/// folded before missed a command still with a person, and could keep the
+/// gates of an execution that ended.
+pub const WAIT_FOLD_VERSION: i64 = 3;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +186,17 @@ impl WaitStateRow {
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
             wait_source: self.activity.awaiting_input_source.clone(),
+            last_message: waiting
+                .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                .and_then(|waiting| waiting.last_message.clone()),
+            gates: {
+                let gates = self.fold.gates().collect::<Vec<_>>();
+                (!gates.is_empty()).then(|| serde_json::to_string(&gates)).transpose()?
+            },
+            commands: {
+                let commands = self.fold.commands().collect::<Vec<_>>();
+                (!commands.is_empty()).then(|| serde_json::to_string(&commands)).transpose()?
+            },
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -600,7 +622,9 @@ pub async fn advance_recording_reporting_in_tx(
 
 /// Whether going from `before` to `after` changes what the session waits on
 /// as the inbox lists it: whether it needs input, the item's kind, or the
-/// start of its wait (and so the item's id).
+/// start of its wait (and so the item's id), the commands its agent handed
+/// to a person (each an `interactive_command` item), or the gates its broker parked
+/// (each a `security_approval` item).
 pub fn wait_changed(
     before: Option<&SessionWaitStateRecord>,
     after: Option<&SessionWaitStateRecord>,
@@ -610,7 +634,12 @@ pub fn wait_changed(
             .filter(|record| record.needs_input)
             .map(|record| (record.kind.clone(), record.entered_at.clone()))
     };
+    let gates = |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.gates.clone());
+    let commands =
+        |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.commands.clone());
     key(before) != key(after)
+        || gates(before) != gates(after)
+        || commands(before) != commands(after)
 }
 
 /// Whether `session_id` has events in `session_events`.
@@ -1810,6 +1839,7 @@ pub fn waiting_of(record: &SessionWaitStateRecord) -> Option<Waiting> {
                 question: record.question.clone(),
                 request_id: record.request_id.clone(),
                 budget,
+                last_message: record.last_message.clone(),
             })
         };
     match read() {

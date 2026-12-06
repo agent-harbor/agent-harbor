@@ -361,10 +361,13 @@ impl PostAnswer {
         self.problem.as_ref()?.code.as_deref()
     }
 
-    /// A `400` whose body has no `code`: what a hub built before `seq`
-    /// answers to a batch carrying it.
-    fn is_codeless_400(&self) -> bool {
-        self.status == 400 && self.code().is_none()
+    /// A `400` or `422` whose body has no `code`: what a hub built before
+    /// `seq` answers to a batch carrying it. Production hub hff13 answers
+    /// `422` with a plain-text body (axum's `Json` extractor refusing the
+    /// unknown field), which has no `code` because it is not JSON
+    /// (`specs/LLM-Request-Capture.md`, "A hub that does not take `seq` yet").
+    fn is_codeless_refusal(&self) -> bool {
+        matches!(self.status, 400 | 422) && self.code().is_none()
     }
 }
 
@@ -1146,14 +1149,15 @@ impl Feed {
                 batch = without_seq(&batch);
             }
             let mut result = self.post(&batch).await;
-            if carries_seq(&batch) && result.as_ref().is_ok_and(PostAnswer::is_codeless_400) {
+            if carries_seq(&batch) && result.as_ref().is_ok_and(PostAnswer::is_codeless_refusal) {
                 // A hub built before `seq` refuses any batch carrying it with
-                // a `400` and no code: post the same items once more without
-                // it, so a mixed rollout loses no record.
+                // a `400` or `422` and no code: post the same items once more
+                // without it, so a mixed rollout loses no record.
                 tracing::info!(
                     count = batch.items.len(),
+                    status = result.as_ref().map_or(0, |answer| answer.status),
                     problem = %problem_text(&result),
-                    "the server answered 400 with no code to usage records carrying seq; \
+                    "the server refused usage records carrying seq with no code; \
                      posting them once more without it"
                 );
                 batch = without_seq(&batch);
@@ -2434,8 +2438,8 @@ mod tests {
     /// A refusal or a rejection is final: posted once, and the next item is
     /// posted afresh. A `400` is final too when its body has a code other
     /// than [`USAGE_ITEM_INVALID_CODE`] (`tests/usage_feed_seq.rs`,
-    /// `a_400_with_another_code_is_not_bisected`); a `400` with no code to a
-    /// batch carrying `seq` is first posted once more without it
+    /// `a_400_with_another_code_is_not_bisected`); a `400` or `422` with no
+    /// code to a batch carrying `seq` is first posted once more without it
     /// (`an_old_hub_gets_every_record_without_seq` there).
     #[tokio::test]
     async fn a_refused_or_rejected_post_is_not_posted_again() {
