@@ -236,9 +236,7 @@ path.
 `disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
-seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server hands over no history exposure (the block below
-says it does, through the account handoff of a leadership migration); and
+seeds into a repository whose policy is disjoint from the parent's); and
 a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
@@ -297,7 +295,6 @@ recording carried it, is no source of the exposure. A seed from it and a leaders
 migration of its session are refused, with an error that says the recording carries
 no account handoff, and the exposure is not derived from anything else (the
 parent's row in a daemon database, the account a server's session view names).
-☐ Not built yet (FM2 Spec Changes record 22, approved 2026-12-05 by ZK).
 _Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the

@@ -3371,6 +3371,11 @@ impl DaemonSessionClient {
         self.next_seq
     }
 
+    /// The session this client produces events for.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     /// Continue the numbering of a runner this one replaces: the next event
     /// takes `last_emitted + 1`, and everything up to `last_emitted` counts as
     /// delivered. The daemon drops a sequence it has already seen, so a new
@@ -3384,6 +3389,26 @@ impl DaemonSessionClient {
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
         self.enqueue(event);
+        self.flush_pending().await
+    }
+
+    /// [`Self::send`] with the session's account handoff numbered before or
+    /// after `event` when `event` is a refresh point and the handoff changed
+    /// ([`crate::producer_account_handoff`]).
+    pub async fn send_with_account_handoff(
+        &mut self,
+        account_handoff: &mut crate::producer_account_handoff::ProducerAccountHandoff,
+        event: SessionEvent,
+    ) -> Result<()> {
+        let pending = account_handoff.refresh(&event).await;
+        for (event, handoff) in
+            crate::producer_account_handoff::PendingHandoff::in_order(pending, event)
+        {
+            self.enqueue(event);
+            if let Some(handoff) = handoff {
+                account_handoff.numbered(handoff);
+            }
+        }
         self.flush_pending().await
     }
 
