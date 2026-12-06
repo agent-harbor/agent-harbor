@@ -189,3 +189,14 @@ last lines. The temporary folder's path is left as captured. Nothing was
 answered. `test_copilot_folder_trust_dialog_is_not_a_permission_gate` in
 `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
 those three options, not as a permission gate.
+
+## Codex CLI's command approval
+
+`codex_0_169_0_permission_prompt.screen` is a capture (`tmux capture-pane`,
+80×24) of Codex CLI 0.169.0 run with `-a on-request -s read-only` in a
+temporary Git repository and asked to `touch b.txt`. The read-only sandbox
+blocks the command and Codex asks "Would you like to run the following
+command?" with the reason, the command and three numbered options under its `›`
+cursor. Nothing was answered. `test_codex_command_approval_is_a_permission_gate`
+in `../agent_question_tui.rs` asserts the recognizer reads it as a permission
+gate with those three options.

@@ -1672,3 +1672,48 @@ fn test_copilot_folder_trust_dialog_is_not_a_permission_gate() {
         other => panic!("expected the dialog's three options, got {other:?}"),
     }
 }
+
+/// Codex CLI 0.169.0's command approval (`codex_0_169_0_permission_prompt`, captured
+/// with `tmux capture-pane` from the real binary run with `-a on-request -s
+/// read-only` and asked to `touch b.txt`): the read-only sandbox blocks the
+/// command, and Codex waits for approval before it runs it. That is a permission
+/// gate (`specs/Agent-Question-Automation.md` § "Answering a permission gate"),
+/// so only the `permissions` category may answer it. Its numbered menu uses the
+/// same `›` cursor as a Codex question, so it must not be read as a question.
+/// The operator's prompt-parity requirement (2026-12-03) asks that the browser
+/// recreate the dialog, so its three options are read as Codex words them.
+#[test]
+fn test_codex_command_approval_is_a_permission_gate() {
+    let parser = golden_parser("codex_0_169_0_permission_prompt");
+    let recognized = recognize(QuestionAgent::Codex, parser.screen())
+        .expect("the command approval waits on the operator and must be recognized");
+    assert!(
+        recognized.gate,
+        "a command approval is a permission gate: {recognized:?}"
+    );
+    assert_eq!(
+        recognized.prompt,
+        "Would you like to run the following command?"
+    );
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!(
+            "expected the approval's three options, got {:?}",
+            recognized.kind
+        );
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Yes, proceed (y)",
+            "Yes, and don't ask again for commands that start with `touch b.txt` (p)",
+            "No, and tell Codex what to do differently (esc)",
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+}
