@@ -72,14 +72,12 @@ fn last_error(what: &str, path: &Path) -> Error {
     ))
 }
 
-/// Set (`readonly = true`) or clear the read-only flag on the mount at `path`
-/// and every mount below it, in one `mount_setattr(AT_RECURSIVE)` call.
-///
-/// Only mount flags are touched: other (possibly locked) flags such as
-/// `nosuid`/`nodev` are preserved, which a classic `MS_REMOUNT` in a user
-/// namespace would have to reproduce exactly or fail with `EPERM`.
-pub fn set_readonly_recursive(path: &Path, readonly: bool) -> Result<()> {
-    let cpath = c_path(path)?;
+/// `mount_setattr(2)` setting (`readonly = true`) or clearing the read-only
+/// flag of the mount at `path`, and of every mount below it when `flags`
+/// holds `AT_RECURSIVE`. Returns the OS error as the kernel reported it.
+fn mount_setattr_readonly(path: &Path, readonly: bool, flags: libc::c_uint) -> std::io::Result<()> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let attr = MountAttr {
         attr_set: if readonly { MOUNT_ATTR_RDONLY } else { 0 },
         attr_clr: if readonly { 0 } else { MOUNT_ATTR_RDONLY },
@@ -92,20 +90,121 @@ pub fn set_readonly_recursive(path: &Path, readonly: bool) -> Result<()> {
             libc::SYS_mount_setattr,
             libc::AT_FDCWD,
             cpath.as_ptr(),
-            AT_RECURSIVE,
+            flags,
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )
     };
     if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Set (`readonly = true`) or clear the read-only flag on the mount at `path`
+/// and every mount below it, in one `mount_setattr(AT_RECURSIVE)` call.
+///
+/// Only mount flags are touched: other (possibly locked) flags such as
+/// `nosuid`/`nodev` are preserved, which a classic `MS_REMOUNT` in a user
+/// namespace would have to reproduce exactly or fail with `EPERM`.
+pub fn set_readonly_recursive(path: &Path, readonly: bool) -> Result<()> {
+    mount_setattr_readonly(path, readonly, AT_RECURSIVE).map_err(|e| {
         let what = if readonly {
             "mount_setattr(RDONLY) on"
         } else {
             "mount_setattr(clear RDONLY) on"
         };
-        return Err(last_error(what, path));
+        Error::Mount(format!("{what} {}: {e}", path.display()))
+    })
+}
+
+/// Make the mount at `path` and the mounts below it writable again, for a
+/// sandbox's writable area (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+/// §5.4.1 "Sealing", §31.2 "Locked mounts inside a writable area").
+///
+/// One recursive `mount_setattr` normally does it. It fails as a whole, and
+/// changes nothing, with `EPERM` when a mount below `path` arrived read-only
+/// and locked from an enclosing mount namespace (`MNT_LOCK_READONLY`, set
+/// when a mount namespace is copied into a less privileged user namespace;
+/// see mount_namespaces(7), "Restrictions on mount namespaces"). That is
+/// what a nested sandbox meets when the launcher one level up hid its own
+/// state directories inside the workspace it hands on. Such a mount can
+/// never be made writable here and is not the area's content, so in that
+/// case each mount point at or below `path` is re-opened on its own (its
+/// topmost mount, the one paths resolve to), and one the kernel refuses
+/// with `EPERM` stays read-only: the failure is in the safe direction. The
+/// mount at `path` itself must become writable, or this fails. Returns the
+/// mount points left read-only.
+pub fn reopen_writable(path: &Path) -> Result<Vec<PathBuf>> {
+    let fail = |e: std::io::Error, at: &Path| {
+        Error::Mount(format!(
+            "mount_setattr(clear RDONLY) on {}: {e}",
+            at.display()
+        ))
+    };
+    match mount_setattr_readonly(path, false, AT_RECURSIVE) {
+        Ok(()) => return Ok(Vec::new()),
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+        Err(e) => return Err(fail(e, path)),
     }
-    Ok(())
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| Error::Mount(format!("read /proc/self/mountinfo: {e}")))?;
+    let mut kept_read_only = Vec::new();
+    for mount_point in mount_points_at_or_below(&mountinfo, path) {
+        match mount_setattr_readonly(&mount_point, false, 0) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) && mount_point != path => {
+                kept_read_only.push(mount_point);
+            }
+            Err(e) => return Err(fail(e, &mount_point)),
+        }
+    }
+    Ok(kept_read_only)
+}
+
+/// The distinct mount points at or below `path` in `mountinfo` (the contents
+/// of `/proc/self/mountinfo`), outermost first, unescaped.
+pub(crate) fn mount_points_at_or_below(mountinfo: &str, path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut points: Vec<PathBuf> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some(raw) = line.split(' ').nth(4) else {
+            continue;
+        };
+        let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(raw)));
+        if point.starts_with(path) && !points.contains(&point) {
+            points.push(point);
+        }
+    }
+    points.sort_by_key(|point| point.components().count());
+    points
+}
+
+/// Undo the octal escapes (`\ooo`) the kernel writes in mountinfo for a
+/// space, tab, newline or backslash (`show_mountinfo`, `mangle`).
+fn unescape_mountinfo(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // `\ooo` with a first digit of at most 3, so the value fits a byte.
+        let escape = bytes.get(i + 1..i + 4).filter(|digits| {
+            bytes[i] == b'\\'
+                && (b'0'..=b'3').contains(&digits[0])
+                && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        });
+        match escape {
+            Some(digits) => {
+                out.push(digits.iter().fold(0u8, |value, digit| value * 8 + (digit - b'0')));
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Detach a recursive clone of the mount tree at `path`. The returned fd keeps
@@ -420,6 +519,35 @@ pub fn detach(target: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The mount points a writable area's re-opening walks: at or below the
+    /// area only, each once, outermost first, with mountinfo's octal escapes
+    /// undone.
+    #[test]
+    fn mount_points_below_an_area_are_listed_outermost_first_and_unescaped() {
+        let mountinfo = "\
+1 0 0:1 / / rw - ext4 /dev/root rw
+2 1 0:2 / /ws rw - ext4 /dev/root rw
+3 2 0:3 / /ws/a\\040b/state ro - tmpfs tmpfs rw
+4 2 0:4 / /ws/a\\040b ro - tmpfs tmpfs rw
+5 2 0:5 / /ws rw - ext4 /dev/root rw
+6 1 0:6 / /wsx rw - ext4 /dev/root rw
+";
+        assert_eq!(
+            super::mount_points_at_or_below(mountinfo, Path::new("/ws")),
+            vec![
+                PathBuf::from("/ws"),
+                PathBuf::from("/ws/a b"),
+                PathBuf::from("/ws/a b/state"),
+            ]
+        );
+        assert_eq!(
+            super::unescape_mountinfo("a\\134b\\011"),
+            b"a\\b\t".to_vec()
+        );
+        // Not an escape: kept as written.
+        assert_eq!(super::unescape_mountinfo("a\\9"), b"a\\9".to_vec());
+    }
+
     use super::*;
 
     /// A path overlayfs would split (',', ':' or '\') is refused before any

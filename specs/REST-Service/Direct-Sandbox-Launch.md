@@ -509,6 +509,13 @@ Signing rules:
   (`--no-escape`); dynamic mode is rejected. `[status:approved]` It gains
   `dockerApi` (`--docker-api`), and an omitted `allowKvm` means `false` for a
   job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved)).
+  `[status:proposed]` `allowNestedSandbox` (`--allow-nested-sandbox`, default
+  `false`) lets the job's workload start its own `ah sandbox`: the job
+  delegates a cgroup subtree below its own limits, which a nested `ah` uses in
+  place of the user manager it cannot reach
+  ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)).
+  This is what a CI runner that is itself a job needs for CI jobs that use
+  Agent Harbor sandboxes.
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
   `local-sandbox` and rejected (`422`) when set for it.
 - `startingPoint` (optional) — start the job's workspace from an existing

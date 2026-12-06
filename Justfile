@@ -3810,14 +3810,15 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`; and nested
+# sandboxes (`--allow-nested-sandbox`, Local-Sandboxing-on-Linux §31). These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_nested_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:

@@ -178,6 +178,7 @@ fn sandbox_command_child() {
         // The daemon directory a launcher names because its environment no
         // longer does (`ah agent start` after its scrub, a sandbox job).
         agent_harbor_daemon_dir: daemon_dir.as_deref(),
+        allow_nested_sandbox: false,
     })
     .unwrap()
     .with_process_config(ProcessConfig {
