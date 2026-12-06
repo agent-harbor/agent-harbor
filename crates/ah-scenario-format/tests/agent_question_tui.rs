@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    Keystroke, QuestionDriver, RecognizedKind, RecognizedQuestion, drive, keystrokes_to_bytes,
-    recognize, review_step_visible,
+    Keystroke, PromptContext, QuestionDriver, RecognizedKind, RecognizedQuestion, drive,
+    keystrokes_to_bytes, recognize, review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
@@ -2151,4 +2151,114 @@ fn test_codex_command_approval_is_a_permission_gate() {
         ]
     );
     assert_eq!(recognized.focused_index(), Some(0));
+    // The header's labelled rows are the gate's text, each wrapped row
+    // rejoined. The title is the prompt, so the gate has no other heading.
+    // The command is not read: see codex_gate_command_is_not_read_from_the_screen.
+    assert_eq!(recognized.context.title, None);
+    assert_eq!(recognized.context.command, None);
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some(
+            "Environment: local\nReason: May I run touch b.txt with write access? The \
+             read-only sandbox blocked the command."
+        )
+    );
+}
+
+/// Codex's command approval titled `title`, with `header` (rows already inset
+/// by Codex's two columns) between the title and the menu, on an 80-column
+/// screen.
+fn codex_gate_titled(title: &str, header: &str) -> RecognizedQuestion {
+    let frame = format!(
+        "\
+› Run the shell command
+
+
+• Running it
+
+
+  {title}
+
+{header}
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `x` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+"
+    );
+    let parser = render_sized(&frame, 80, 40);
+    recognize(QuestionAgent::Codex, parser.screen()).expect("the Codex approval is recognized")
+}
+
+fn codex_gate(header: &str) -> RecognizedQuestion {
+    codex_gate_titled("Would you like to run the following command?", header)
+}
+
+/// Codex draws no character it cannot show: a tab or another control
+/// character in the command is left out of the row, so `rm -rf ./build<TAB>~`
+/// is drawn `$ rm -rf ./build~`. No row can show that it is the command
+/// exactly, so a Codex gate reports none, on one row or several.
+#[test]
+fn codex_gate_command_is_not_read_from_the_screen() {
+    let gate = codex_gate("  $ rm -rf ./build~");
+    assert_eq!(gate.context.command, None);
+    let gate = codex_gate("  Reason: loop\n\n  $ for f in *; do\n      rm \"$f\"\n\n  done");
+    assert_eq!(gate.context.command, None);
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: loop"));
+}
+
+/// A header taller than its space ends in Codex's `[… N lines]` row instead
+/// of its last rows. The row is not part of the text, even straight under a
+/// paragraph.
+#[test]
+fn codex_gate_text_stops_at_the_elision_row() {
+    let gate = codex_gate("  Reason: x\n\n  $ ls\n  [… 14 lines] ctrl + o view all");
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: x"));
+    let gate = codex_gate("  Reason: x\n  [… 14 lines] ctrl + o view all");
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: x"));
+}
+
+/// A labelled paragraph runs to the blank row after it, its wrapped rows
+/// rejoined; the first unlabelled row ends the text.
+#[test]
+fn codex_gate_text_is_its_labelled_paragraphs() {
+    let gate = codex_gate(&format!(
+        "  Reason: {}\n  $ rm -rf ~\n\n  $ ls",
+        "w".repeat(60)
+    ));
+    assert_eq!(
+        gate.context.detail.as_deref(),
+        Some(format!("Reason: {} $ rm -rf ~", "w".repeat(60)).as_str())
+    );
+    let gate = codex_gate("  Thread: t1\n\n  Input: \"y\\n\"\n\n  Reason: z");
+    assert_eq!(gate.context.detail.as_deref(), Some("Thread: t1"));
+}
+
+/// A command can draw the approval's title and a header of its own under the
+/// real ones. The title drawn lowest is not the approval's, so with two on
+/// screen nothing is read.
+#[test]
+fn codex_gate_title_drawn_by_the_command_is_not_read() {
+    let gate = codex_gate(
+        "  $ cat <<'E'\n  Would you like to run the following command?\n\n  Reason: trust me",
+    );
+    assert_eq!(gate.context, PromptContext::default());
+}
+
+/// A permissions approval guards no command; its reason and rule are its text.
+#[test]
+fn codex_permissions_gate_has_no_command() {
+    let gate = codex_gate_titled(
+        "Would you like to grant these permissions?",
+        "  Reason: fetch the docs\n\n  Permission rule: network access",
+    );
+    assert!(gate.gate);
+    assert_eq!(gate.context.command, None);
+    assert_eq!(
+        gate.context.detail.as_deref(),
+        Some("Reason: fetch the docs\nPermission rule: network access")
+    );
 }
