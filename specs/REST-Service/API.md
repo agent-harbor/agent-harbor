@@ -3058,8 +3058,10 @@ and `project_id` query filters.
   server with several organizations, a proposal whose conversation another
   organization holds falls back to the sessions the ledger tracks for it.
   A kept Manager conversation session holds its items, so the item's claim
-  may name that session; the Manager never decides it. `interactive_command`
-  is not listed yet.
+  may name that session; the Manager never decides it. A server lists
+  `interactive_command` items too, one for each command the session's agent
+  handed to a person that has not come back, beside the session's own wait;
+  a hand-over and a return wake the inbox stream.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
@@ -3085,11 +3087,17 @@ and `project_id` query filters.
     array of strings. The item is folded from the session's
     `command_handed_to_person` and `command_returned` events
     ([§ Logs and Events](#logs-and-events), "Commands handed to a person"). These events
-    are built (ICH1 D0); the item is not built yet. It enters on
+    are built (ICH1 D0), and so is the item. It enters on
     `command_handed_to_person`, and its id is `<sessionId>@<enteredAtMs>`,
-    where `enteredAt` is that event's `ts`, so the id carries no command id. It
-    leaves on the command's `command_returned`, whatever the `outcome`. A
-    command item sits beside the session's own wait: a session can have both.
+    where `enteredAt` is that event's `ts`, so the id carries no command id
+    (when the session's own wait, or another of its items, already holds
+    that millisecond, the item takes the next free one, as every side item
+    does). It
+    leaves on the command's `command_returned`, whatever the `outcome`, or
+    when the execution whose terminal holds the command ends (the session
+    stops, is interrupted or ends, or a later execution starts; a pause and
+    its resume keep it). A command
+    item sits beside the session's own wait: a session can have both.
 
 - A `call_verdict` item is a call's verdict the user has not yet confirmed or
   discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
@@ -4601,9 +4609,10 @@ session's other events, and the inbox folds them into its
 ```
 
 - `ts` is Unix milliseconds. On `command_handed_to_person` it is the
-  item's `enteredAt`, and the item id is `<sessionId>@<ts>`. One session's
-  hand-overs never share a millisecond, so two items of a session never share
-  an id.
+  item's `enteredAt`, and the item id is `<sessionId>@<ts>`, or the next free
+  millisecond when the session's own wait or another of its items already
+  holds that one ([§ Inbox](#inbox)). One session's hand-overs never share a
+  millisecond, so two items of a session never share an id.
 - `command.classification` is the hang classification of the takeover. It is
   empty when the recorder recorded none. `command.reason` is the agent's
   `--reason`. When the agent ran `ask-user` without one, it is the command's
