@@ -1,0 +1,85 @@
+#+TITLE: The AgentHarborFS stress harness generates no advisory-lock operations, so Lock Correctness is never checked
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0d41ce5b3
+  :area: crates/agentharborfs-concurrency-stress-tests/src/lib.rs, crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r27d002), checked by an independent reader 2026-12-05
+  :END:
+
+* Observed
+
+  =FsOperation= in =crates/agentharborfs-concurrency-stress-tests/src/lib.rs=
+  has thirteen variants, from =CreateFile= to =Hardlink=. It has no =Open=,
+  =Close=, =Lock=, =Unlock= or =Readlink=, and the crate has no =LockKind=,
+  =LockState= or =fcntl= call. So no run takes an advisory lock, and the
+  "Lock Correctness" property of the stress test is never generated or
+  asserted.
+
+* Expected
+
+  =AgentHarborFS-Concurrency-Stress-Test.md=, § "Operation Mix": the
+  operation set includes =Open=, =Close=, =Lock= and =Unlock= with
+  =LockKind { Shared, Exclusive, OfdShared, OfdExclusive }=, and the model
+  releases locks as POSIX defines. A =Close= of any handle on a file
+  releases every =fcntl= lock the worker process holds on that file. An OFD
+  lock is released only through its own handle. A worker that exits releases
+  both kinds. The generator opens one file twice in a worker, locks through
+  one handle and closes the other. The property table says a property counts
+  as covered only when its generator produced at least one operation.
+
+* Evidence
+
+  Measured at =0d41ce5b3= (=agents=), a comparison of the spec's operation set
+  with the harness's:
+
+  #+begin_example
+  $ git grep -n -i -E '\bLock\b|fcntl|flock|OFD|LockKind' -- crates/agentharborfs-concurrency-stress-tests/src/
+  crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs:167:        let mut inner = self.inner.lock().unwrap();
+  crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs:437:        self.inner.lock().unwrap().setup.clone()
+  crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs:444:        let mut inner = self.inner.lock().unwrap();
+  crates/agentharborfs-concurrency-stress-tests/src/daemon_harness.rs:464:            if let Ok(mut guard) = child.lock() {
+  #+end_example
+
+  The four hits are mutex locks of the harness itself. The =FsOperation=
+  enum (=src/lib.rs=, from line 72) ends at =Hardlink=.
+
+  An independent reader checked the finding against the spec and the crate.
+  It narrowed it: the owner model of =LockState= (the process for =fcntl=,
+  the open file description for OFD) was already right. What the spec
+  lacked was the release rule on closing another descriptor, now stated, and
+  the harness lacks the operations altogether. Nothing in use depends on it
+  today, hence =low=.
+
+* Suggested direction
+
+  Add the five operations to =FsOperation= and the worker, model =LockState=
+  as § "Model Checking" of the spec gives it, and add the lock row's generator. Check
+  the oracle against a kernel filesystem (tmpfs or ext4) first, so a
+  disagreement on AgentHarborFS is the filesystem's and not the model's.
+
+
+  2026-12-06 (spec review r30d002): the spec now also constrains the
+  generator this record asks for. § "Operation Mix" issues a waiting =Lock=
+  only from a worker that holds no lock and releases every lock later in
+  its taker's sequence, so a waiting =Lock= that has gone the deadlock
+  timeout with no conflicting lock held is a daemon deadlock and not a
+  workload that waits on itself.
+
+* Related
+
+  - =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=
+  - =issues/2026-11-06-the-command-trace-shim-truncates-fcntl-pointer-arguments-so-file-locks-fail-with-efault.org=
+    (a different defect: =fcntl= locks under the trace shim).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence: the operations the spec
+  requires are absent. The regression test is the lock generator itself: a
+  run whose coverage report lists "Lock Correctness" as covered, including
+  the close-another-handle case for =fcntl= and OFD locks, on Linux FUSE and
+  macOS.

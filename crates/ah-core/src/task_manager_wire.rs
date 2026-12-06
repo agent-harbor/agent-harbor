@@ -369,6 +369,46 @@ pub enum TaskManagerMessage {
     /// registers it too. Appended last to keep every prior SSZ union selector
     /// stable.
     RegisterTurnControl(Vec<u8>),
+    /// Daemon → recorder: a person's decision on a sudo or egress request the
+    /// session's launcher parked (`specs/Sandboxing/Sudo-Broker.md`
+    /// § Approval transport). The recorder hands it to the launcher over the
+    /// gate link. Sent on the recorder's attested control link only, never
+    /// its session socket, which followers reach. Its credential is never
+    /// logged ([`GateDecisionPayload`]'s `Debug` hides it). A recorder that
+    /// predates it cannot decode it and drops its control link (which it then
+    /// reconnects), so a sender must not resend it to such a recorder.
+    /// Appended last to keep every prior SSZ union selector stable.
+    GateDecision(GateDecisionPayload),
+}
+
+/// Payload of [`TaskManagerMessage::GateDecision`].
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GateDecisionPayload {
+    /// `sudo` or `egress`, UTF-8.
+    pub gate: Vec<u8>,
+    /// The broker's request id.
+    pub request_id: u64,
+    /// 0 allow, 1 deny, 2 allow and persist, 3 deny and persist.
+    pub verdict: u8,
+    /// For a persisting verdict: 0 session, 1 user, 2 project, 3
+    /// organization.
+    pub scope: u8,
+    /// Whether [`Self::credential`] is set.
+    pub has_credential: bool,
+    /// The fallback backend's transient credential, UTF-8. Never logged.
+    pub credential: Vec<u8>,
+}
+
+impl std::fmt::Debug for GateDecisionPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateDecisionPayload")
+            .field("gate", &String::from_utf8_lossy(&self.gate))
+            .field("request_id", &self.request_id)
+            .field("verdict", &self.verdict)
+            .field("scope", &self.scope)
+            .field("credential", &self.has_credential.then_some("<redacted>"))
+            .finish()
+    }
 }
 
 /// The only version of [`TaskManagerMessage::InterruptTurn`] defined today.

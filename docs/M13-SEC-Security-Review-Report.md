@@ -23,6 +23,19 @@
 > `issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org`,
 > `issues/2026-11-30-postgresql-replication-setup-creates-a-passwordless-replication-role-under-scram-and-reports-success.org`,
 > `issues/2026-12-05-ah-postgresql-accepts-replica-names-that-are-not-slot-names-and-renders-a-host-name-replica-as-an-hba-address-postgresql-refuses.org`.
+>
+> The "FINAL SECURITY REVIEW" status and the system-wide "PRODUCTION-READY"
+> sign-off concern only the three components listed above. No review report
+> certifies the hosted system: its tenant-isolation posture, the checks that
+> hold it and its open gaps are the registry of
+> `specs/Hosted-Tenant-Isolation.md`.
+>
+> Tenant isolation is the forced row-level-security floor of that spec
+> (§ "The forced tenant floor"): `FORCE ROW LEVEL SECURITY`, a `USING` and an
+> equal `WITH CHECK` clause, and a tenant read from the HMAC-signed org
+> context (`ah_security.current_org_id()`, Platform-Commercial § 7). The RLS
+> policies recommended below, keyed on a plain `app.current_tenant_id`
+> setting, are not that design.
 
 ## Executive Summary
 

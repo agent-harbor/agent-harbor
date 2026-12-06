@@ -1701,7 +1701,8 @@ Transcript entries, rendered by `ClaudeTranscript` as the lines Claude Code
 2.1.312 writes: `userPrompt { origin }` (a meta line for origins other than
 `human` and `task-notification`), `metaPrompt { text }`, `localCommand
 { name }`, `interrupt {}`, `sendMessageResumed { agentId }`, `wakeupFires
-{}`, `compactSummary {}`, `apiError {}`, `toolResultInterrupted
+{}`, `compactSummary {}`, `apiError {}`, `turnDuration {}` (the `system`
+`turn_duration` line that ends a turn), `toolResultInterrupted
 { toolUseId }`, `asyncAgentLaunched { agentId,
 description }`, `toolCall { toolUseId, name }`, `toolResult { toolUseId }`,
 `backgroundCommand { taskId, command, auto }`, `monitor { taskId,

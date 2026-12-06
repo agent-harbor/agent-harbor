@@ -1370,7 +1370,16 @@ fn manager_feed_cli_args_in(
     // The proxy's feed stage, in the launcher's own options, then the Claude
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
-    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    let mut args = Vec::new();
+    // A baseline launched from the command line (its launch configuration,
+    // `ah manager tui`) keeps its conversation in the launching user's own
+    // home (`--home-isolation host`), so each fork of it runs there too, or
+    // Claude Code finds no conversation to resume. The host's own baseline
+    // and its forks stay in the AH-managed agent home they share.
+    if launch.launch_config.is_some() {
+        args.extend(["--home-isolation".to_string(), "host".to_string()]);
+    }
+    args.extend(["--manager-feed".to_string(), serde_json::to_string(&spec)?]);
     args.extend(
         launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
     );
@@ -5247,6 +5256,24 @@ impl TaskExecutor {
             TaskManagerMessage::DeliverManagerQuestionAnswer(answer.as_bytes().to_vec()),
         )
         .await
+    }
+
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// to the session's recorder, over its attested control connection only:
+    /// never the follower session socket, which followers reach and a
+    /// passthrough recorder ignores the frame on.
+    pub async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        let sender = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(sender) = sender else {
+            anyhow::bail!("no recorder control connection for session {session_id}");
+        };
+        sender.send(TaskManagerMessage::GateDecision(decision)).map_err(|_| {
+            anyhow::anyhow!("the recorder control connection for session {session_id} closed")
+        })
     }
 
     /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
@@ -11131,6 +11158,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -12187,7 +12215,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::NativeFilesChanged(_)
                 | TaskManagerMessage::EventsAcknowledged(_)
                 | TaskManagerMessage::InterruptTurn(_)
-                | TaskManagerMessage::RegisterTurnControl(_),
+                | TaskManagerMessage::RegisterTurnControl(_)
+                | TaskManagerMessage::GateDecision(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.
