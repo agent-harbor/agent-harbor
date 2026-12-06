@@ -190,7 +190,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-15** `N halts prevented` and `N changes recorded · S` have no
   symbol before N (TDP-AREQ24), are shown only when their condition holds
   (halts > 0; snapshots enabled, SVSB-AREQ1), and are buttons with a
-  tooltip naming what they open (Analytics; the recorded-changes browser).
+  tooltip naming what they open (the halts popup, SVSB-AREQ19; the
+  recorded-changes browser).
 
 ### 2.4 The popups and the model dialog
 

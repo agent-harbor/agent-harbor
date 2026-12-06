@@ -315,8 +315,8 @@ recommended for permission and project-picker guarantees but is not required whe
 | `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                      |
 | `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
 | `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
-| `--no-subagents`                           | Disable subagent spawning (deterministic smoke)       | Non-interactive headless default in adapter          |
-| `--no-memory`                              | Disable cross-session memory (deterministic smoke)    | Headless default unless `GROK_MEMORY` is set         |
+| `--no-subagents`                           | Disable subagent spawning                             | Only for `subagent-delegation = false` (SAC-M11)     |
+| `GROK_MEMORY=0` / `GROK_MEMORY=1`          | Cross-session memory off / on (`--no-memory` unused)  | `auto-memory = false` / `true`; unset: neither       |
 | `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
 | `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
 | `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |

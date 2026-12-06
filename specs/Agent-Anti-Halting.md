@@ -2371,7 +2371,10 @@ relays every trace notification to it, so no bridge shadows another.
   A command whose first standard-output message is JSON-RPC — a stdio MCP or language server the
   agent launched through a shell — is released at that message, long before any deadline. A
   command running Agent Harbor's own `ah agent monitor`, which waits for notifications by design,
-  is released too. User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
+  is released too. Agent Harbor's program is recognised as `ah`, as `ah.exe`, and as `.ah-wrapped`,
+  the binary a Nix install's `makeWrapper` script executes. A Nix-installed `ah` writes that name
+  into the commands it builds from its own `current_exe()` (the monitor bootstrap, the notification
+  hook). User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
   and the agents' sub-second internal probes (`/bin/sh -c 'ps -o ppid= -p N'`, `command -v git`)
   are monitored like commands: they are short-lived — hooks are bounded by the agents' own hook
   timeouts (Claude Code's default is 60 s) — and end long before the first deadline

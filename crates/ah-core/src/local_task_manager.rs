@@ -2689,6 +2689,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbedReason(_) => {
+                            "ProxyRateLimitAbsorbedReason".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumedKind(_) => {
+                            "SessionResumedKind".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
                             "SessionGitCommitAttributed".to_string()
                         }
@@ -4385,6 +4391,8 @@ fn convert_api_session_event(
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | ApiSessionEvent::SessionResumedKind(_)
         | ApiSessionEvent::InvestigationVerdict(_)
         // Badge attribution facts feed analytics, not the timeline.
         | ApiSessionEvent::SessionGitCommitAttributed(_)
@@ -4402,6 +4410,7 @@ fn convert_api_session_event(
         // and never recomputed here.
         ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
