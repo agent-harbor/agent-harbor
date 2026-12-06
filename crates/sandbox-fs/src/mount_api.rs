@@ -21,7 +21,7 @@
 
 use nix::mount::{MsFlags, mount};
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -130,11 +130,19 @@ pub fn set_readonly_recursive(path: &Path, readonly: bool) -> Result<()> {
 /// what a nested sandbox meets when the launcher one level up hid its own
 /// state directories inside the workspace it hands on. Such a mount can
 /// never be made writable here and is not the area's content, so in that
-/// case each mount point at or below `path` is re-opened on its own (its
-/// topmost mount, the one paths resolve to), and one the kernel refuses
-/// with `EPERM` stays read-only: the failure is in the safe direction. The
-/// mount at `path` itself must become writable, or this fails. Returns the
-/// mount points left read-only.
+/// case each mount listed at or below `path` is re-opened on its own, and
+/// one the kernel refuses with `EPERM` stays read-only: the failure is in
+/// the safe direction.
+///
+/// Each listed mount is reached by descriptor, never by a path the kernel
+/// resolves again ([`open_listed_mount`]): no symbolic link is followed in
+/// any component, so a process sharing the area cannot redirect the change
+/// by swapping a directory for a link, and the descriptor must be on the
+/// very mount the listing names. A mount that is not reachable that way (a
+/// link where its mount point was, a mount covered by a later one, a mount
+/// point that is gone) is skipped: nothing is changed through it. The
+/// area's own mount must be reachable and must become writable, or this
+/// fails. Returns the mount points left read-only.
 pub fn reopen_writable(path: &Path) -> Result<Vec<PathBuf>> {
     let fail = |e: std::io::Error, at: &Path| {
         Error::Mount(format!(
@@ -150,34 +158,174 @@ pub fn reopen_writable(path: &Path) -> Result<Vec<PathBuf>> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| Error::Mount(format!("read /proc/self/mountinfo: {e}")))?;
     let mut kept_read_only = Vec::new();
-    for mount_point in mount_points_at_or_below(&mountinfo, path) {
-        match mount_setattr_readonly(&mount_point, false, 0) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) && mount_point != path => {
+    let mut area_reopened = false;
+    for (mount_id, mount_point) in mounts_at_or_below(&mountinfo, path) {
+        let is_area = mount_point == path;
+        let fd =
+            match open_listed_mount(&mount_point, mount_id).map_err(|e| fail(e, &mount_point))? {
+                ListedMount::Reachable(fd) => fd,
+                // The area's own path lists every mount stacked on it; only the
+                // topmost is reachable, and the others are skipped like any
+                // covered mount.
+                ListedMount::Unreachable(why) => {
+                    tracing::debug!(
+                        mount_point = %mount_point.display(),
+                        mount_id,
+                        why,
+                        "listed mount not reachable by descriptor; left unchanged"
+                    );
+                    continue;
+                }
+            };
+        match mount_setattr_readonly_fd(fd.as_fd(), false) {
+            Ok(()) => area_reopened |= is_area,
+            Err(e) if !is_area && e.raw_os_error() == Some(libc::EPERM) => {
                 kept_read_only.push(mount_point);
             }
+            Err(e) if !is_area && e.raw_os_error() == Some(libc::EINVAL) => {}
             Err(e) => return Err(fail(e, &mount_point)),
         }
+    }
+    if !area_reopened {
+        return Err(Error::Mount(format!(
+            "re-open {} writable: none of the mounts listed at it is reachable without \
+             following a symbolic link",
+            path.display()
+        )));
     }
     Ok(kept_read_only)
 }
 
-/// The distinct mount points at or below `path` in `mountinfo` (the contents
-/// of `/proc/self/mountinfo`), outermost first, unescaped.
-pub(crate) fn mount_points_at_or_below(mountinfo: &str, path: &Path) -> Vec<PathBuf> {
+/// A mount listed in mountinfo, as this process can reach it.
+pub(crate) enum ListedMount {
+    /// An `O_PATH` descriptor on the listed mount's root.
+    Reachable(OwnedFd),
+    /// Not reachable without trusting a path: why.
+    Unreachable(&'static str),
+}
+
+/// `statx` mask bit for `stx_mnt_id` (<linux/stat.h>, Linux 5.8).
+const STATX_MNT_ID: libc::c_uint = 0x0000_1000;
+
+/// Open the mount `mount_id` at `mount_point` without following any
+/// symbolic link (`openat2` with `RESOLVE_NO_SYMLINKS`),
+/// and confirm by `statx(STATX_MNT_ID)` that the descriptor is on that very
+/// mount. Anything else is [`ListedMount::Unreachable`]: a link in any
+/// component (`ELOOP`), a vanished path, or another mount at the path (the
+/// listed one covered by a later mount, or swapped away).
+pub(crate) fn open_listed_mount(mount_point: &Path, mount_id: u64) -> std::io::Result<ListedMount> {
+    let cpath = CString::new(mount_point.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let how = OpenHow {
+        // No O_NOFOLLOW: with O_PATH it would return a descriptor on a
+        // trailing symbolic link itself (openat2(2), RESOLVE_NO_SYMLINKS),
+        // which sits on the listed mount and would pass the id check.
+        // RESOLVE_NO_SYMLINKS alone refuses a link in every component,
+        // the last included, with ELOOP.
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        resolve: RESOLVE_NO_SYMLINKS,
+        ..OpenHow::default()
+    };
+    // SAFETY: valid NUL-terminated path and a valid `open_how` of the size
+    // passed; returns a new descriptor or -1.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ELOOP) => Ok(ListedMount::Unreachable("a symbolic link is in its path")),
+            Some(libc::ENOENT | libc::ENOTDIR) => {
+                Ok(ListedMount::Unreachable("its mount point is gone"))
+            }
+            _ => Err(error),
+        };
+    }
+    // SAFETY: the kernel returned a fresh file descriptor we now own.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    // SAFETY: `stx` is valid storage for statx(2); the empty path with
+    // AT_EMPTY_PATH makes it describe `fd` itself.
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if stx.stx_mask & STATX_MNT_ID == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "statx did not report a mount id (Linux 5.8 or later is required)",
+        ));
+    }
+    if stx.stx_mnt_id != mount_id {
+        return Ok(ListedMount::Unreachable(
+            "another mount is at its path (covered or replaced)",
+        ));
+    }
+    Ok(ListedMount::Reachable(fd))
+}
+
+/// `mount_setattr(fd, "", AT_EMPTY_PATH)` setting or clearing the read-only
+/// flag of the one mount `fd` is on.
+fn mount_setattr_readonly_fd(fd: BorrowedFd<'_>, readonly: bool) -> std::io::Result<()> {
+    let attr = MountAttr {
+        attr_set: if readonly { MOUNT_ATTR_RDONLY } else { 0 },
+        attr_clr: if readonly { 0 } else { MOUNT_ATTR_RDONLY },
+        ..MountAttr::default()
+    };
+    // SAFETY: an empty NUL-terminated path with AT_EMPTY_PATH names `fd`
+    // itself; `attr` is a valid `mount_attr` of the size passed.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The mounts at or below `path` in `mountinfo` (the contents of
+/// `/proc/self/mountinfo`) as `(mount id, unescaped mount point)`, in
+/// mount order within each mount point and outermost mount point first.
+pub(crate) fn mounts_at_or_below(mountinfo: &str, path: &Path) -> Vec<(u64, PathBuf)> {
     use std::os::unix::ffi::OsStringExt as _;
-    let mut points: Vec<PathBuf> = Vec::new();
+    let mut mounts: Vec<(u64, PathBuf)> = Vec::new();
     for line in mountinfo.lines() {
-        let Some(raw) = line.split(' ').nth(4) else {
+        let mut fields = line.split(' ');
+        let (Some(id), Some(raw)) = (fields.next(), fields.nth(3)) else {
+            continue;
+        };
+        let Ok(id) = id.parse::<u64>() else {
             continue;
         };
         let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(raw)));
-        if point.starts_with(path) && !points.contains(&point) {
-            points.push(point);
+        if point.starts_with(path) {
+            mounts.push((id, point));
         }
     }
-    points.sort_by_key(|point| point.components().count());
-    points
+    // Stable: mounts stacked at one point keep their mount order.
+    mounts.sort_by_key(|(_, point)| point.components().count());
+    mounts
 }
 
 /// Undo the octal escapes (`\ooo`) the kernel writes in mountinfo for a
@@ -519,11 +667,13 @@ pub fn detach(target: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// The mount points a writable area's re-opening walks: at or below the
-    /// area only, each once, outermost first, with mountinfo's octal escapes
-    /// undone.
+    use super::*;
+
+    /// The mounts a writable area's re-opening walks: at or below the area
+    /// only, with their ids, outermost mount point first and stacked mounts
+    /// in mount order, with mountinfo's octal escapes undone.
     #[test]
-    fn mount_points_below_an_area_are_listed_outermost_first_and_unescaped() {
+    fn mounts_below_an_area_are_listed_with_ids_outermost_first_and_unescaped() {
         let mountinfo = "\
 1 0 0:1 / / rw - ext4 /dev/root rw
 2 1 0:2 / /ws rw - ext4 /dev/root rw
@@ -533,11 +683,12 @@ mod tests {
 6 1 0:6 / /wsx rw - ext4 /dev/root rw
 ";
         assert_eq!(
-            super::mount_points_at_or_below(mountinfo, Path::new("/ws")),
+            super::mounts_at_or_below(mountinfo, Path::new("/ws")),
             vec![
-                PathBuf::from("/ws"),
-                PathBuf::from("/ws/a b"),
-                PathBuf::from("/ws/a b/state"),
+                (2, PathBuf::from("/ws")),
+                (5, PathBuf::from("/ws")),
+                (4, PathBuf::from("/ws/a b")),
+                (3, PathBuf::from("/ws/a b/state")),
             ]
         );
         assert_eq!(
@@ -548,10 +699,75 @@ mod tests {
         assert_eq!(super::unescape_mountinfo("a\\9"), b"a\\9".to_vec());
     }
 
-    use super::*;
+    /// The mount id of the filesystem `path` is on, as statx reports it.
+    fn mount_id_of(path: &Path) -> u64 {
+        let fd = open_directory_no_symlinks(path).expect("open");
+        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::statx(
+                fd.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                super::STATX_MNT_ID,
+                &mut stx,
+            )
+        };
+        assert_eq!(rc, 0, "statx");
+        stx.stx_mnt_id
+    }
 
-    /// A path overlayfs would split (',', ':' or '\') is refused before any
-    /// mount is attempted, with an error naming the path.
+    /// A listed mount point that became a symbolic link, or that sits below
+    /// one, is not followed: it is unreachable, and the link's target (a
+    /// directory on the very mount the listing names, so a followed link
+    /// would pass the mount-id check) is never opened. Control: the target
+    /// itself is reachable under the same id.
+    #[test]
+    fn a_symlink_planted_at_a_listed_mount_point_is_not_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let target = root.join("real");
+        std::fs::create_dir_all(target.join("sub")).expect("target");
+        std::os::unix::fs::symlink(&target, root.join("link")).expect("symlink");
+        let id = mount_id_of(&root);
+        for planted in [root.join("link"), root.join("link/sub")] {
+            assert!(
+                matches!(
+                    super::open_listed_mount(&planted, id),
+                    Ok(super::ListedMount::Unreachable(why)) if why.contains("symbolic link")
+                ),
+                "{} was followed",
+                planted.display()
+            );
+        }
+        assert!(matches!(
+            super::open_listed_mount(&target, id),
+            Ok(super::ListedMount::Reachable(_))
+        ));
+    }
+
+    /// A listed mount that another mount now covers is skipped: the path
+    /// reaches a mount with another id. Simulated by naming an id the path
+    /// is not on; control, the right id is reachable. A vanished mount
+    /// point is skipped too.
+    #[test]
+    fn a_covered_or_vanished_listed_mount_is_unreachable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let id = mount_id_of(&root);
+        assert!(matches!(
+            super::open_listed_mount(&root, id.wrapping_add(1_000_000)),
+            Ok(super::ListedMount::Unreachable(why)) if why.contains("covered")
+        ));
+        assert!(matches!(
+            super::open_listed_mount(&root, id),
+            Ok(super::ListedMount::Reachable(_))
+        ));
+        assert!(matches!(
+            super::open_listed_mount(&root.join("gone"), id),
+            Ok(super::ListedMount::Unreachable(_))
+        ));
+    }
+
     #[test]
     fn overlay_rejects_option_string_separators() {
         let scratch = tempfile::tempdir().unwrap();

@@ -1393,8 +1393,13 @@ writable area (§5.4.1, "Sealing") fails as a whole with `EPERM`. A writable
 area is therefore re-opened like this (`mount_api::reopen_writable`):
 
 - the recursive call first;
-- on `EPERM`, each mount point at or below the area on its own (its topmost
-  mount, the one paths resolve to).
+- on `EPERM`, each mount listed at or below the area on its own, reached by
+  descriptor: opened with `openat2` and `RESOLVE_NO_SYMLINKS`, so no symbolic
+  link is followed in any component, and changed through that descriptor
+  only if `statx` reports the listed mount's id. A process sharing the area
+  therefore cannot redirect the change by swapping a directory for a link.
+  A listed mount not reachable that way (a link at or above its mount point,
+  a mount covered by a later one, a vanished mount point) is skipped.
 
 A mount the kernel still refuses stays read-only. That is the safe direction,
 and such a mount is never the area's content: it is an enclosing level's
