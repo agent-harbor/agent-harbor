@@ -121,7 +121,7 @@ that is not committed and published in its repository.
 _Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
 infra)._
 
-### SDS-AREQ16: Chat-history and coding-session search rank by one rule, read from the index
+### SDS-AREQ17: Chat-history and coding-session search rank by one rule, read from the index
 
 A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
 and the structured search) and a coding-session search (the session index
@@ -1680,7 +1680,7 @@ out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
 
 #### One ranking for chat-history and coding-session search
 
-Serves: SDS-AREQ16 (_Approved 2026-12-03 by ZK (one ranking for chat and
+Serves: SDS-AREQ17 (_Approved 2026-12-03 by ZK (one ranking for chat and
 coding-session search)._). Cited by the session index's ranking (§ "Search
 ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
 it replaces. Before it, the FTS5 store found a chat-history search's
@@ -2308,7 +2308,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         an entry row carries `index_updated_at` and `index_agent`, which
         the ranking orders and filters by.
       - **The rank** (`chat_history::session_index::index_rank`, shared).
-        **Replaced as the order by SDS-AREQ16 (approved 2026-12-03 and
+        **Replaced as the order by SDS-AREQ17 (approved 2026-12-03 and
         2026-12-05):** hits are ordered by the class-weighted score of
         [One ranking for chat-history and coding-session
         search](#one-ranking-for-chat-history-and-coding-session-search);

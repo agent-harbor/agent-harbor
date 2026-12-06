@@ -789,7 +789,7 @@ impl SessionIndexStore for PgSessionIndex {
                 phrase: phrase_classes.get(&candidate.session_id).copied().unwrap_or(0),
             });
         }
-        // The score (SDS-AREQ16, operator decision 2026-12-05): for each
+        // The score (SDS-AREQ17, operator decision 2026-12-05): for each
         // query word, each candidate's best class-weighted `ts_rank_cd`.
         let mut per_word = Vec::with_capacity(predicates.len());
         if !capped.is_empty() {
@@ -1218,7 +1218,7 @@ async fn class_masks(
 /// (a query word's alternatives) as a phrase of the word index, with its
 /// best row's `ts_rank_cd` times the row's class weight
 /// ([`crate::history::segments::TextClass::weight`]): a word's score on
-/// PostgreSQL (SDS-AREQ16; `ts_rank_cd`,
+/// PostgreSQL (SDS-AREQ17; `ts_rank_cd`,
 /// <https://www.postgresql.org/docs/current/textsearch-controls.html#TEXTSEARCH-RANKING>).
 /// It is PostgreSQL's own rank, not SQLite's `bm25()`: the two backends
 /// agree on the hits, not on their order (`specs/Encrypted-Chat-History-Database.md`

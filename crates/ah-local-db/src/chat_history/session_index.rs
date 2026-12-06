@@ -1899,7 +1899,7 @@ pub(crate) fn capped_candidates(
 }
 
 /// The candidates of `query` ranked from the index, best first
-/// (SDS-AREQ16, `specs/Encrypted-Chat-History-Database.md` § "One ranking
+/// (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md` § "One ranking
 /// for chat-history and coding-session search"): the agent filter, then the
 /// score each store read from its index (`scores`: on SQLite the sum over the
 /// query words of the best class-weighted FTS5 `bm25()`, on PostgreSQL of the
@@ -1988,7 +1988,7 @@ pub(crate) fn has_details(hit: &SessionIndexHit) -> bool {
 
 /// The rank a ranked hit was given, read back from its tier and phrase
 /// flag: where its details look for its turn. The score is the index's
-/// (SDS-AREQ16) and no longer says whether an observed match needed the URL
+/// (SDS-AREQ17) and no longer says whether an observed match needed the URL
 /// list, so an observed hit looks in every class but the URL list first
 /// ([`index_hit`] then falls back to the first turn holding the query's
 /// first word, which finds a URL-list match).
@@ -2630,7 +2630,7 @@ mod tests {
             candidate("s-a", "2026-02-01T00:00:00Z", "codex", Some(1)),
             candidate("s-scattered", "2026-04-01T00:00:00Z", "codex", None),
         ];
-        // The index's scores (SDS-AREQ16); the scattered candidate has
+        // The index's scores (SDS-AREQ17); the scattered candidate has
         // none, so 0. The older created candidate outscores the newer ones.
         let scores: BTreeMap<String, f64> = [
             ("s-old-created", 8.0),
