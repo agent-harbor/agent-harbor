@@ -5100,8 +5100,11 @@ limit when it has no usable `rolling_5h` reading (the replay fits no 5-hour rate
 it no `rolling_5h` row): its derived 5-hour state is then `unknown` with no window of 24 hours or
 less, which the weekly gate decides exactly as an `absent` one (`MAS-INV31`). The fail-safe cap is
 the agent's one configured `max-concurrent-per-account` (`OD-40`), so the 5-hour-limited accounts
-of the replay take it too. Measure (b) counts every new session bound to such an account, and a
-session still live when the series ends counts as ended before the limit; measure (c) is checked
+of the replay take it too. Measure (b) counts every new session bound to such an account that ended, or was
+interrupted at a weekly limit, within the series. A session still live when the series ends is
+censored: it is left out of (b) and counted, and the report gives (b) twice, with the censored
+sessions counted as ending before the limit and as interrupted, as its upper and lower bounds; the
+measure passes on the lower bound. Measure (c) is checked
 against the rule computed independently of the library from each candidate's reading. The live evidence comes first: which accounts report no
 5-hour window, since when, and how their live session count exceeds the configured cap of 25 (the
 proxy's Prometheus keeps 15 days).
