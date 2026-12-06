@@ -6,7 +6,8 @@
  * a recorded session under the default key script (WTA-AREQ15;
  * specs/Agent-Activity-TUI-PRD.md AAT-AREQ1, AAT-AREQ2). Each story is one
  * step of the script. The toolbar's "TUI theme" picks the theme the view is
- * captured in, "Palette" the terminal palette it is shown with; the Scenario
+ * captured in, "Card style" the card style (AAT-AREQ3: bands or outlined),
+ * "Palette" the terminal palette it is shown with; the Scenario
  * control picks the recording.
  */
 
@@ -40,6 +41,7 @@ const meta = {
   render: (args, context) => (
     <TuiCaptureView
       scenario={args.scenario}
+      cardStyle={String(context.globals['tuiCardStyle'] ?? 'bands')}
       theme={String(context.globals['tuiTheme'] ?? 'catppuccin-mocha')}
       palette={String(context.globals['terminalPalette'] ?? 'auto')}
       script="default"
