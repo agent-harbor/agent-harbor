@@ -1299,6 +1299,11 @@ async fn a_session_with_nothing_to_import_is_excluded_as_empty() {
             json!({"type": "permission-mode", "permissionMode": "default",
                    "sessionId": claude_id})
             .to_string(),
+            // Claude Code 2.1.300+ (m4, FSA8): the account a session belongs
+            // to, metadata like the records around it.
+            json!({"type": "session-owner", "accountUuid": "acct-1",
+                   "organizationUuid": "org-1", "sessionId": claude_id})
+            .to_string(),
             claude_record(
                 claude_id,
                 "/home/dev/fsa6",

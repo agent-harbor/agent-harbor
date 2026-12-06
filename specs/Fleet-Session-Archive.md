@@ -318,6 +318,15 @@ for each session file:
     and changes nothing, so a host running an older `ah` cannot undo a
     re-import made by a newer one. The body names the stored
     `converter_version`.
+  - `converter_version` is raised when the frames a native session converts
+    to change for the same input: a new mapping, a changed payload, a
+    record that used to be carried raw and is now mapped. The reason stored
+    with a record carried raw (`not_understood`, `no_session_event`,
+    `partially_mapped`) is diagnostic and not covered by the version: a
+    converter that learns a record type it carried raw, and still carries
+    it raw with another reason, keeps the version, and nothing is
+    re-uploaded. _Approved 2026-12-06 by ZK (session-owner records without
+    a converter-version bump)._
   - Registering an existing key whose recording is finalized reopens the
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
