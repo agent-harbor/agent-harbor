@@ -610,7 +610,11 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
     if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
         return None;
     }
-    let prompt = nearest_question_prompt(&lines[..start]);
+    // Codex's approval overlay draws the same `›` numbered menu as a question,
+    // so the title above the menu is what tells a permission gate apart.
+    let approval_title = codex_approval_title(&lines[..start]);
+    let gate = approval_title.is_some();
+    let prompt = approval_title.or_else(|| nearest_question_prompt(&lines[..start]));
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),
@@ -618,9 +622,58 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             options,
             multi_select: false,
         },
-        gate: false,
+        gate,
         review_step: false,
     })
+}
+
+/// How Codex CLI titles its approval overlay for each kind of request it holds
+/// until the operator approves: a command (or input to a running terminal, or
+/// network access for a command), extra permissions, and file edits. See
+/// `ApprovalOverlay::build_options` in Codex's
+/// `codex-rs/tui/src/bottom_pane/approval_overlay.rs`
+/// (<https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex's MCP elicitation ("<server> needs your approval.") is left out: Codex
+/// itself reports it as a question, not an approval.
+const CODEX_APPROVAL_TITLE_PREFIXES: &[&str] = &[
+    "Would you like to run the following command?",
+    "Would you like to send input to ",
+    "Do you want to approve network access to ",
+    "Would you like to grant these permissions?",
+    "Would you like to make the following edits?",
+];
+
+/// The title of the Codex approval overlay whose menu starts below `lines`, if
+/// the menu belongs to one.
+///
+/// The title is the overlay's first row; the reason, the command or the diff
+/// sit between it and the menu. Above the title is the transcript, whose cells
+/// begin with `•` (the agent) or `›` (the submitted prompt), so the search
+/// stops at the first such row: a title quoted in the transcript never turns a
+/// later question into a gate.
+fn codex_approval_title(lines: &[String]) -> Option<String> {
+    for (index, line) in lines.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('•') || trimmed.starts_with('›') {
+            return None;
+        }
+        if !CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            continue;
+        }
+        // Codex wraps a long title (a network host, a terminal id) onto the
+        // rows below it; the title ends at its question mark.
+        let mut title = trimmed.to_string();
+        for next in &lines[index + 1..] {
+            let next = next.trim();
+            if title.ends_with('?') || next.is_empty() {
+                break;
+            }
+            title.push(' ');
+            title.push_str(next);
+        }
+        return title.ends_with('?').then_some(title);
+    }
+    None
 }
 
 /// Claude Code `AskUserQuestion`: a header chip + prompt, an arrow-cursor option
@@ -1199,6 +1252,11 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     // shape). The generic last-line y/N heuristic below never matches this, so
     // recognize the numbered-Yes approval explicitly. Only Copilot uses this shape.
     if agent == QuestionAgent::Copilot {
+        // The folder-trust dialog shares the numbered shape but is not a gate,
+        // so it is recognized first.
+        if let Some(question) = recognize_copilot_folder_trust(lines) {
+            return Some(question);
+        }
         if let Some(prompt) = recognize_copilot_numbered_approval(lines) {
             return Some(RecognizedQuestion {
                 agent,
@@ -1254,6 +1312,55 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     } else {
         None
     }
+}
+
+/// The question GitHub Copilot CLI asks in its "Confirm folder trust" dialog.
+const COPILOT_FOLDER_TRUST_QUESTION: &str = "Do you trust the files in this folder?";
+
+/// Recognize GitHub Copilot CLI's folder-trust dialog (captured from 1.0.40 in a
+/// folder it had not seen): a boxed "Confirm folder trust" dialog whose question
+/// is [`COPILOT_FOLDER_TRUST_QUESTION`], above a numbered `❯` menu
+///   ❯ 1. Yes
+///     2. Yes, and remember this folder for future sessions
+///     3. No (Esc)
+///
+/// It asks whether to trust the working folder before any operation is pending,
+/// so it is a dialog, not a permission gate: a gate is an approval the agent
+/// waits on before it runs an operation (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). Its options are kept as Copilot words them
+/// so the browser can show the dialog whole (AQA-AREQ4).
+fn recognize_copilot_folder_trust(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<String> =
+        lines.iter().map(|line| strip_border(line.trim()).trim().to_string()).collect();
+    let question = rows.iter().rposition(|row| row == COPILOT_FOLDER_TRUST_QUESTION)?;
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, text) in rows.iter().enumerate().skip(question + 1) {
+        if text.is_empty() && options.is_empty() {
+            continue;
+        }
+        let Some((focused, label)) = parse_numbered_option(text, '❯') else {
+            break;
+        };
+        options.push(RecognizedOption {
+            row,
+            label,
+            focused,
+            selected: focused,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Copilot,
+        prompt: COPILOT_FOLDER_TRUST_QUESTION.to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+    })
 }
 
 /// Recognize GitHub Copilot CLI's numbered tool-approval dialog.
