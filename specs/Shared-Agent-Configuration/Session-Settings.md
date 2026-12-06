@@ -487,10 +487,11 @@ its value in every launch mode (interactive, headless, ACP): `auto-memory`
 alone decides the agent's memory, `subagent-delegation` alone its subagents,
 `telemetry` alone its telemetry, headless or not. A key that is unset leaves
 the agent's own default; no launcher sets a value of its own for a launch
-mode (Grok Build's headless launches pass neither `--no-memory` nor
-`--no-subagents` unless `auto-memory = false` or `subagent-delegation =
-false` asks for it). A launch mode can only limit which form a value can
-take, as an ACP stdio launch does below.
+mode. Grok Build's headless launches pass neither `--no-memory` nor
+`--no-subagents`: `auto-memory` reaches Grok as `GROK_MEMORY` (`0` or `1`)
+in every mode, and only `subagent-delegation = false` (SAC-M11) will pass
+`--no-subagents`. A launch mode can only limit which form a value can take,
+as an ACP stdio launch does below.
 
 Each value goes where the README's delivery rules allow, in this order:
 

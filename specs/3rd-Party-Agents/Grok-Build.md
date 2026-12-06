@@ -316,7 +316,7 @@ recommended for permission and project-picker guarantees but is not required whe
 | `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
 | `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
 | `--no-subagents`                           | Disable subagent spawning                             | Only for `subagent-delegation = false` (SAC-M11)     |
-| `--no-memory`, `GROK_MEMORY=0`             | Disable cross-session memory                          | `auto-memory = false` (`GROK_MEMORY`)                |
+| `GROK_MEMORY=0` / `GROK_MEMORY=1`          | Cross-session memory off / on (`--no-memory` unused)  | `auto-memory = false` / `true`; unset: neither       |
 | `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
 | `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
 | `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |
