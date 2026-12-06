@@ -55,21 +55,26 @@ pub const TEST_DAEMON_DB_KEYING_ENV: &str = "AH_TEST_DAEMON_DB_KEYING";
 
 /// Whether a release build of this platform keys `daemon.sqlite`
 /// (`specs/Encrypted-Chat-History-Database.md` § "Plan: switching keying on
-/// in release builds", step 6): Linux, since 2026-11-30, after steps 1 to 5
-/// were built and run there. macOS and Windows follow once SDS3's suites pass
-/// on them, each a separate change to this constant.
-pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool = cfg!(target_os = "linux");
+/// in release builds", step 6): Linux, since 2026-11-30; Windows, since
+/// 2026-12-01, after steps 1 to 5 were built and run there (the operator's
+/// decision to switch it on despite the Credential Manager reach gap,
+/// `issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`).
+/// macOS follows once SDS3's suites pass there, a separate change to this
+/// constant.
+pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool =
+    cfg!(any(target_os = "linux", target_os = "windows"));
 
 /// Whether a new `daemon.sqlite` is created encrypted: the daemon's start
 /// and an opener that creates the file create it under the daemon key (SDS3
 /// step 4, [`key_for_open`]). It never converts an existing plaintext file
 /// (SDS-AREQ14).
 ///
-/// **On in a release build on Linux** ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`],
-/// plan step 6), off in a release build elsewhere. It is a code decision,
-/// never a configuration setting, so no configuration scope can reach an
-/// encryption toggle. A debug build ignores the platform and reads only
-/// [`TEST_DAEMON_DB_KEYING_ENV`], so a test switches keying on explicitly
+/// **On in a release build on Linux and Windows**
+/// ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`], plan step 6), off in a release
+/// build elsewhere. It is a code decision, never a configuration setting, so
+/// no configuration scope can reach an encryption toggle. A debug build
+/// ignores the platform and reads only [`TEST_DAEMON_DB_KEYING_ENV`], so a
+/// test switches keying on explicitly
 /// (with injected keys) and every other test runs unkeyed, never reaching the
 /// OS keystore.
 pub fn keying_enabled() -> bool {

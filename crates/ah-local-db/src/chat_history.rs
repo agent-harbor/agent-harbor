@@ -2904,12 +2904,12 @@ pub(crate) fn add_word_scores<K: Ord>(
 }
 
 /// [`SearchProbes::rank_by_index_rule`] over `sessions`, already filtered:
-/// the index rule (SDS-AREQ16, `specs/Encrypted-Chat-History-Database.md`
+/// the index rule (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md`
 /// § "One ranking for chat-history and coding-session search") computed over
 /// an in-memory FTS5 index of them with the SQLite store's rows: each
 /// session's segments, rendered as the segment tables render them (a word
 /// row per text class of a segment, a trigram row per segment), with the
-/// same tokenizers and weights. Each word must be a stemmed word of some row
+/// same tokenizers, title weight and class weights. Each word must be a stemmed word of some row
 /// or, of three or more characters, a substring at half weight; a session's
 /// score is the sum over the words of its best row's `bm25()`. Only the
 /// statistics differ from the SQLite store's (these sessions' rows, not the
@@ -2925,7 +2925,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
     use crate::history::HistoryIndexFeatures;
     use crate::history::fts_segments::{SUBSTRING_SCORE_WEIGHT, TITLE_BM25_WEIGHT};
     use crate::history::query::fts_string;
-    use crate::history::segments::{all_ranges, render_segment, render_segment_words};
+    use crate::history::segments::{TextClass, all_ranges, render_segment, render_segment_words};
 
     if sessions.is_empty() {
         return Ok(Vec::new());
@@ -2943,14 +2943,16 @@ pub(crate) async fn rank_by_index_rule_in_memory(
     ] {
         sqlx::query(statement).execute(&mut conn).await?;
     }
-    // Each table's rowid indexes the session its row belongs to.
-    let mut word_rows: Vec<usize> = Vec::new();
-    let mut sub_rows: Vec<usize> = Vec::new();
+    // Each table's rowid indexes the session its row belongs to, with the
+    // row's class weight (`TextClass::weight`; the trigram table has no
+    // classes and weighs as authored text).
+    let mut word_rows: Vec<(usize, f64)> = Vec::new();
+    let mut sub_rows: Vec<(usize, f64)> = Vec::new();
     for (index, session) in sessions.iter().enumerate() {
         let payload = &session.payload;
         let kinds = session_index::payload_turn_kinds(payload);
         for range in all_ranges(&payload.turns) {
-            for (_, text) in
+            for (class, text) in
                 render_segment_words(&payload.title, &payload.turns, &kinds, range, features)
             {
                 sqlx::query("INSERT INTO words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
@@ -2960,7 +2962,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
                     .bind(&text.parts)
                     .execute(&mut conn)
                     .await?;
-                word_rows.push(index);
+                word_rows.push((index, class.weight()));
             }
             let text = render_segment(&payload.title, &payload.turns, range, features);
             sqlx::query("INSERT INTO subs (rowid, title, body) VALUES (?, ?, ?)")
@@ -2969,7 +2971,7 @@ pub(crate) async fn rank_by_index_rule_in_memory(
                 .bind(&text.body)
                 .execute(&mut conn)
                 .await?;
-            sub_rows.push(index);
+            sub_rows.push((index, TextClass::Authored.weight()));
         }
     }
     // A session's best score for `term` over its rows of `table`.
@@ -2990,11 +2992,12 @@ pub(crate) async fn rank_by_index_rule_in_memory(
         for row in &rows {
             let rowid: i64 = row.try_get("rowid")?;
             let rank: f64 = row.try_get("rank")?;
-            let Some(&session) = usize::try_from(rowid).ok().and_then(|row| rows_of.get(row))
+            let Some(&(session, class_weight)) =
+                usize::try_from(rowid).ok().and_then(|row| rows_of.get(row))
             else {
                 continue;
             };
-            let score = -rank * weight;
+            let score = -rank * class_weight * weight;
             out.entry(session).and_modify(|kept| *kept = kept.max(score)).or_insert(score);
         }
         ChatHistoryResult::Ok(out)
@@ -3503,7 +3506,7 @@ impl SearchProbes {
     }
 
     /// The hits among `candidates` that pass the query's filters, ranked by
-    /// the index rule (SDS-AREQ16) computed over them in memory
+    /// the index rule (SDS-AREQ17) computed over them in memory
     /// ([`rank_by_index_rule_in_memory`]): the PostgreSQL content store's
     /// ranking, which has no index of its own, so that it orders as the
     /// SQLite store does.

@@ -11140,6 +11140,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -12196,7 +12197,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::NativeFilesChanged(_)
                 | TaskManagerMessage::EventsAcknowledged(_)
                 | TaskManagerMessage::InterruptTurn(_)
-                | TaskManagerMessage::RegisterTurnControl(_),
+                | TaskManagerMessage::RegisterTurnControl(_)
+                | TaskManagerMessage::GateDecision(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

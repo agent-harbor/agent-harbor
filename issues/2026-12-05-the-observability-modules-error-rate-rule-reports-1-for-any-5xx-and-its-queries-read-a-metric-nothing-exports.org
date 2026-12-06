@@ -94,6 +94,13 @@
   =issues/= (=git log -i -G= for =ah_http_requests_total=,
   =histogram_quantile=, =error rate=): no record.
 
+  2026-12-06 (spec review r30d002, read at =agents= c396eaabe5a8, nothing
+  run): unchanged. The review met the defect again through
+  =docs/M12-SEC-Security-Review-Report.md=, whose Correction already cites
+  this record. =nix/nixos-modules/ah-observability.nix= line 147 still
+  divides the 5xx rate by the rate with no aggregation, and =git grep
+  ah_http_requests_total -- 'crates/*.rs'= still prints nothing.
+
 * Related
 
   - =issues/2026-11-30-ah-observability-binds-prometheus-loki-and-tempos-receivers-to-every-interface-so-only-the-firewall-keeps-tenant-telemetry-private.org=

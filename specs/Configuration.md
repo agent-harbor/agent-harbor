@@ -1,4 +1,4 @@
-<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota -->
 
 ## AH Configuration
 
@@ -3678,6 +3678,12 @@ Starting-point selection and warm-cache policy
 | `starting-point.cache`                   | table                             | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | —                                      |
 | `starting-point.tracked-refs`            | `[[...]]`                         | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention)     | —                                      |
 | `starting-point.local-vm-image-launcher` | table                             | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`)                                                   | disabled                               |
+
+`[status:approved]` A `tracked-refs` entry for a `local-host` /
+`filesystem-snapshot` environment gains `checkout`,
+`debounce`, `rebuild`, `build-timeout`, `build-limits` (`memory-max`,
+`pids-max`), `admission` (`wrapper`, `sandbox`, `env`, or `preset = "runquota"`; opt-in), `containers` and `fetch-credential`
+([Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
 
 ### `[fleetctl]` Section and `[[fleet-followers]]`
 
