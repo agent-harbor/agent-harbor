@@ -619,8 +619,10 @@ pub fn is_credentialed_connector(manifest: &ah_extensions::ExtensionManifest) ->
 /// C (a write-gated connector's credential is refused where it would reach
 /// the sandbox in cleartext, which is everywhere without a broker), decision
 /// G (a connector credential is never materialized in cleartext: without a
-/// broker a credentialed connector does not launch) and decision B (a
-/// write-gated connector needs a session).
+/// broker a credentialed connector does not launch) and decision B as
+/// § "Every connector call has a session" widens it (every connector needs a
+/// session; a launch with none obtains one first,
+/// [`crate::agent::connector_session::connector_launch_session`]).
 ///
 /// `brokered` says whether this launch runs the session's egress broker for
 /// its connectors. The launch calls this before it starts the broker, and
@@ -668,9 +670,9 @@ pub fn refuse_connectors_before_launch(
             );
         }
     }
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows.
-    ah_extensions::gateway_launch::require_session_for_write_gated(manifests(), session_id)?;
+    // Decision B, widened by § "Every connector call has a session": every
+    // connector call belongs to a session.
+    ah_extensions::gateway_launch::require_session_for_connectors(manifests(), session_id)?;
     Ok(())
 }
 
@@ -3260,6 +3262,61 @@ mod tests {
         );
     }
 
+    /// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", item 1: the CLI launch path refuses a read-only connector
+    /// (no write-gated tool, no credential) when the launch has no session id,
+    /// naming it, before anything is translated, written or injected. Before
+    /// the fix only a connector with write-gated tools needed one. Real
+    /// manifest on disk, real resolver and materializer; the injection step is
+    /// the caller's closure, and the claim is that it never runs.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_read_only_connector_without_a_session_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "mercury-brex-treasury",
+            ah_extensions::test_support::MERCURY_TREASURY_TOML,
+        );
+        let per_scope = vec![(Scope::User, v(&["mercury-brex-treasury"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        for session in [None, Some(""), Some("  ")] {
+            let root = temp.path().join(format!("workdir-{}", session.map_or(0, str::len)));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut config = AgentLaunchConfig::new(&root);
+            let injected = std::cell::Cell::new(false);
+            let err = materialize_apply_and_inject_with_options(
+                &resolved,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                &root,
+                &mut config,
+                &BTreeMap::new(),
+                session,
+                None,
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .expect_err("a read-only connector without a session is refused");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("'mercury-brex-treasury'")
+                    && message.contains("no Agent Harbor session id"),
+                "{session:?}: {message}"
+            );
+            assert!(!injected.get(), "{session:?}: nothing was injected");
+            assert_eq!(
+                std::fs::read_dir(&root).unwrap().count(),
+                0,
+                "{session:?}: nothing was materialized"
+            );
+        }
+    }
+
     /// Operator decision F3 (Department SaaS Connectors M7d): under a
     /// third-party grant (`AH_THIRD_PARTY_GRANT`, the session is
     /// `third_party_no_store`) the CLI launch path refuses a connector that
@@ -3397,16 +3454,17 @@ mod tests {
         // An executor credential requires a write-gated tool, which a
         // `forbidden_tools = ["*"]` policy rules out, so the wildcard becomes
         // one named tool. `[connector_policy]` is the manifest's last table,
-        // so the write-gated rule appended here lands in it.
+        // so the write-gated rule appended here lands in it. Its tool
+        // segment names a capability, which admits no `-`.
         let executor_only = format!(
-            "{}write_gated_tools = [{{ tool = \"ledger-executor.bills.categorize\", \
+            "{}write_gated_tools = [{{ tool = \"ledger_executor.bills.categorize\", \
              capability = \"ledger.categorize\", \
              artifact_dir = \"departments/finance/outbox/ledger\" }}]\n\
              \n[[executor_credentials]]\nname = \"ledger-write-key\"\nservice = \"ledger\"\n\
              kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
             shielded_connector("ledger-executor", &[]).replace(
                 "forbidden_tools = [\"*\"]",
-                "forbidden_tools = [\"ledger-executor.accounts.delete\"]"
+                "forbidden_tools = [\"ledger_executor.accounts.delete\"]"
             )
         );
         let resolved = resolve_from_store(temp.path(), &[("ledger-executor", executor_only)]);

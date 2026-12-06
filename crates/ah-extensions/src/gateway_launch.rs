@@ -23,9 +23,10 @@
 //! sandbox in cleartext, and there a connector with write-gated tools that
 //! declares a credential is refused outright
 //! ([`refuse_cleartext_write_gated_credentials`] with
-//! [`ConnectorCredentialDelivery::Cleartext`]); a connector with write-gated
-//! tools launched without a session is refused on every path
-//! ([`require_session_for_write_gated`]).
+//! [`ConnectorCredentialDelivery::Cleartext`]); a connector launched without
+//! a session is refused on every path ([`require_session_for_connectors`]),
+//! and no gateway is ever started without `--session`
+//! ([`wrap_connector_servers`]).
 //!
 //! The wrapper fails closed: a connector server the proxy cannot sit in front of
 //! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
@@ -130,14 +131,15 @@ pub enum GatewayLaunchError {
         /// The first credential it declares.
         credential: String,
     },
-    /// A connector with write-gated tools is launched without a session the
-    /// daemon knows ([`require_session_for_write_gated`]).
+    /// A connector is launched without a session
+    /// ([`require_session_for_connectors`], [`wrap_connector_servers`]).
     #[error(
-        "refusing to launch: connector '{extension}' has write-gated tools, and this launch has \
-         no Agent Harbor session id. A write-gated call is held as an approval proposal for the \
-         session that made it, and the daemon refuses a proposal without a session it knows. \
-         Launch through `ah <agent>` (which registers the session with the local daemon) or \
-         pass `--session-id` / AH_SESSION_ID naming a session the daemon knows"
+        "refusing to launch: connector '{extension}' needs an Agent Harbor session, and this \
+         launch has no Agent Harbor session id. Every connector call belongs to a session: the \
+         session's capability policy decides its reads, and a write-gated call is held as an \
+         approval proposal for it. Launch through `ah <agent>` (which registers the session with \
+         the local daemon) or pass `--session-id` / AH_SESSION_ID naming a session the daemon \
+         knows"
     )]
     NoSession {
         /// The connector Extension.
@@ -312,24 +314,27 @@ fn has_write_gated_tools(manifest: &ExtensionManifest) -> bool {
         .is_some_and(|policy| !policy.write_gated_tools.is_empty())
 }
 
-/// Refuse a launch of a connector with write-gated tools that has no session
-/// id (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
-/// workspace").
+/// Refuse a launch of any connector (an Extension with a `[connector_policy]`)
+/// that has no session id (`specs/Department-SaaS-Connectors.md` § "Every
+/// connector call has a session", item 1, which widens operator decision B
+/// from the connectors with write-gated tools to every connector).
 ///
-/// The server holds a write-gated call only for a session it knows, and takes
-/// the proposal's workspace from its own record of that session (operator
-/// decision B). A launch without a session could never hold a call, so it is
-/// refused up front with a clear reason instead of failing every write-gated
-/// call later. A blank id counts as none. Whether the id names a session the
-/// daemon knows is the server's check, at `POST /api/v1/proposals`.
-pub fn require_session_for_write_gated<'m>(
+/// A connector call always belongs to a session: the gateway decides a read
+/// from the session's effective capability policy (APR-AREQ11), and the
+/// server holds a write-gated call only for a session it knows, taking the
+/// proposal's workspace from its own record of it (decision B). A launch
+/// without a session is refused up front, naming the first connector, before
+/// anything is translated, written or injected. A blank id counts as none.
+/// Whether the id names a session the daemon knows is the server's check.
+/// A set with no connector needs no session.
+pub fn require_session_for_connectors<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     session: Option<&str>,
 ) -> Result<(), GatewayLaunchError> {
     if session.is_some_and(|id| !id.trim().is_empty()) {
         return Ok(());
     }
-    match manifests.into_iter().find(|(_, manifest)| has_write_gated_tools(manifest)) {
+    match manifests.into_iter().find(|(_, manifest)| manifest.connector_policy.is_some()) {
         Some((name, _)) => Err(GatewayLaunchError::NoSession {
             extension: name.to_string(),
         }),
@@ -497,12 +502,16 @@ pub fn connector_servers<'m>(
 ///
 /// `connectors` maps each connector Extension to the names of its declared MCP
 /// servers ([`connector_servers`]). A listed server in `servers` is rewritten to
-/// run `<ah> extensions connector-gateway --extension <ext> [--session <id>]
+/// run `<ah> extensions connector-gateway --extension <ext> --session <id>
 /// [--session-trust-class third-party-no-store] -- <its command> <its args>`,
-/// keeping its environment. The session id, when the launch has one, is what
-/// every proposal the gateway holds is bound to: the server takes the
-/// proposal's workspace from its record of that session, so no workspace is
-/// passed. A server that is not a connector's is left alone.
+/// keeping its environment. The session id is what the gateway reads the
+/// capability policy of and binds every proposal it holds to: the server
+/// takes the proposal's workspace from its record of that session, so no
+/// workspace is passed. A connector's server is never rewritten without a
+/// non-blank session: that refuses the launch with
+/// [`GatewayLaunchError::NoSession`] and leaves `servers` unchanged
+/// (§ "Every connector call has a session", items 1 and 2). A server that is
+/// not a connector's is left alone.
 ///
 /// `grant` is the launch's third-party grant marker. Under a grant the gateway
 /// is told the session is `third-party-no-store`, where it refuses a tool call
@@ -517,6 +526,7 @@ pub fn wrap_connector_servers(
     session: Option<&str>,
     grant: ThirdPartyGrantPresence,
 ) -> Result<(), GatewayLaunchError> {
+    let session = session.map(str::trim).filter(|id| !id.is_empty());
     for server in servers.iter_mut() {
         let Some((extension, _)) = connectors
             .iter()
@@ -528,10 +538,16 @@ pub fn wrap_connector_servers(
             (McpTransportType::Stdio | McpTransportType::Local, Some(command)) => {
                 let mut args: Vec<String> =
                     GATEWAY_SUBCOMMAND.iter().map(ToString::to_string).collect();
+                // No gateway without a session. The first connector server
+                // refuses it, so none was rewritten before (`servers` is
+                // unchanged).
+                let Some(session) = session else {
+                    return Err(GatewayLaunchError::NoSession {
+                        extension: extension.clone(),
+                    });
+                };
                 args.extend(["--extension".to_string(), extension.clone()]);
-                if let Some(session) = session {
-                    args.extend(["--session".to_string(), session.to_string()]);
-                }
+                args.extend(["--session".to_string(), session.to_string()]);
                 if grant == ThirdPartyGrantPresence::Present {
                     args.extend([
                         "--session-trust-class".to_string(),
@@ -858,14 +874,21 @@ mod tests {
         .expect("a connector with no credential of either kind launches under a grant");
     }
 
+    /// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", item 1: every connector, a read-only one included, is
+    /// refused without a session id, naming the first connector of the set;
+    /// a blank id counts as none. A set with no connector needs no session.
     #[test]
-    fn a_write_gated_connector_without_a_session_is_refused() {
+    fn every_connector_without_a_session_is_refused_naming_it() {
         use crate::test_support::MERCURY_TREASURY_TOML;
         let gated: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let read_only: ExtensionManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
+        let plain: ExtensionManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
         for session in [None, Some(""), Some("  ")] {
-            let err = require_session_for_write_gated(
+            let err = require_session_for_connectors(
                 [
+                    ("plain", &plain),
                     ("mercury-brex-treasury", &read_only),
                     ("stripe-finance", &gated),
                 ],
@@ -875,15 +898,69 @@ mod tests {
             assert_eq!(
                 err,
                 GatewayLaunchError::NoSession {
+                    extension: "mercury-brex-treasury".to_string()
+                },
+                "{session:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("mercury-brex-treasury")
+                    && message.contains("no Agent Harbor session id"),
+                "{message}"
+            );
+            let err =
+                require_session_for_connectors([("mercury-brex-treasury", &read_only)], session)
+                    .expect_err("a read-only connector alone needs a session too");
+            assert_eq!(
+                err,
+                GatewayLaunchError::NoSession {
+                    extension: "mercury-brex-treasury".to_string()
+                },
+                "{session:?}"
+            );
+            require_session_for_connectors([("plain", &plain)], session)
+                .expect("a set without a connector needs no session");
+        }
+        require_session_for_connectors(
+            [
+                ("mercury-brex-treasury", &read_only),
+                ("stripe-finance", &gated),
+            ],
+            Some("s-1"),
+        )
+        .expect("a session id");
+    }
+
+    /// Item 2 of the same section, on the launch side: a connector's server is
+    /// never rewritten into a gateway command without `--session`, whatever
+    /// the caller checked before.
+    #[test]
+    fn a_connector_server_is_never_wrapped_without_a_session() {
+        let connectors = vec![("stripe-finance".to_string(), vec!["stripe".to_string()])];
+        for session in [None, Some(""), Some(" ")] {
+            let mut servers = vec![server(
+                "stripe",
+                McpTransportType::Stdio,
+                Some("ah-mcp-connector"),
+            )];
+            let before = servers.clone();
+            let err = wrap_connector_servers(
+                &mut servers,
+                &connectors,
+                Path::new("/opt/ah"),
+                session,
+                ThirdPartyGrantPresence::Absent,
+            )
+            .expect_err("no session");
+            assert_eq!(
+                err,
+                GatewayLaunchError::NoSession {
                     extension: "stripe-finance".to_string()
                 },
                 "{session:?}"
             );
+            assert_eq!(servers, before, "nothing was rewritten: {session:?}");
         }
-        require_session_for_write_gated([("stripe-finance", &gated)], Some("s-1"))
-            .expect("a session id");
-        require_session_for_write_gated([("mercury-brex-treasury", &read_only)], None)
-            .expect("a read-only connector needs no session");
     }
 
     #[test]

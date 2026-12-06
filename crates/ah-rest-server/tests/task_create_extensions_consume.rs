@@ -22,7 +22,9 @@
 //! `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`
 //! and `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`
 //! drive the same seam with a connector Extension (Department SaaS Connectors
-//! operator decisions C, G and B; M7d).
+//! operator decisions C, G and B; M7d), and
+//! `a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one`
+//! with a read-only one (§ "Every connector call has a session").
 //!
 //! The M7f tests (`a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`,
 //! `a_rest_task_without_shield_patterns_is_not_refused_at_launch`,
@@ -547,6 +549,119 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
 }
 
+/// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+/// session", item 1, REST path: a read-only connector (no write-gated tool,
+/// no credential) is materialized at task launch with its server behind the
+/// Connector Tool Gateway and the task's session as `--session`, as before;
+/// without a session the same connector is refused, naming it, with nothing
+/// written. Before the fix only a connector with write-gated tools needed a
+/// session. Real manifests on disk, the real consumption seam and an
+/// in-memory database; the gateway's `ah` is the test binary, named in the
+/// wrapped command and never run.
+#[tokio::test]
+async fn a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one() {
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extensions_consume",
+        "a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    log.record(format_args!("fixture: {}", tmp.path().display()));
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: set before any other thread reads the environment; nextest runs
+    // each test in its own process.
+    unsafe {
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        )
+    };
+    let store_root = tmp.path().join("store");
+    let dir = store_root.join("mercury-brex-treasury");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        format!(
+            "{}\n[[mcp_servers]]\nname = \"mercury\"\ntype = \"stdio\"\ncommand = \"ah-mcp-connector\"\n\
+             args = [\"mercury-brex\"]\n",
+            ah_extensions::test_support::MERCURY_TREASURY_TOML
+        ),
+    )
+    .unwrap();
+    let db = Database::open_in_memory().await.expect("db");
+    let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let request = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("mercury-brex-treasury")],
+        ..ExtensionsRequest::default()
+    };
+
+    let workspace = tmp.path().join("launched");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let consumed = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &store,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+        Some("session-read-only"),
+    )
+    .await
+    .expect("a read-only connector with the task's session launches")
+    .expect("a set was consumed");
+    log.record(format_args!("consumed: {consumed:?}"));
+    let server = consumed
+        .launch_mcp_servers
+        .iter()
+        .find(|server| server.name == "mercury")
+        .expect("the connector's server is in the launch's MCP configuration");
+    let args = server.args.clone().unwrap_or_default();
+    assert_eq!(server.command.as_deref(), Some(gateway.to_str().unwrap()));
+    assert!(
+        args.windows(2).any(|pair| pair == ["--session", "session-read-only"]),
+        "{args:?}"
+    );
+
+    for (label, session) in [("no session", None), ("blank session", Some("  "))] {
+        let workspace = tmp.path().join(label.replace(' ', "-"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &store,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+            session,
+        )
+        .await
+        .expect_err("a read-only connector without a session is refused");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: {message}"));
+        assert!(
+            message.contains("'mercury-brex-treasury'")
+                && message.contains("no Agent Harbor session id"),
+            "{label}: {message}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&workspace).unwrap().count(),
+            0,
+            "{label}: nothing was written"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Department SaaS Connectors M7f (operator decision E): connector
 // `shield_patterns` run only in the session's LLM proxy, and no launch route of
@@ -779,7 +894,6 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         )
     };
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
         store_root.clone(),
     ]);
@@ -825,16 +939,19 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
 
         let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        let err = consume_task_extras(
+        let err = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .expect_err("consumption refuses it too");
@@ -866,16 +983,19 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         .unwrap_or_else(|err| panic!("{label}: a connector without patterns is allowed: {err:#}"));
         let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        let consumed = consume_task_extras(
+        let consumed = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
@@ -1013,13 +1133,17 @@ fn install_connector_with_credential(root: &Path, name: &str, credentials: Conne
             // `forbidden_tools = ["*"]` policy rules out, so the wildcard
             // becomes one named tool. `[connector_policy]` is the manifest's
             // last table, so a key appended before the credential's
-            // array-of-tables lands in it.
+            // array-of-tables lands in it. The tool names use the
+            // connector's name with `_` for `-`, as the read-only tool does
+            // ([`shield_connector_manifest`]): a connector's tool segment
+            // names a capability, which admits no `-`.
+            let tool = name.replace('-', "_");
             text = text.replace(
                 "forbidden_tools = [\"*\"]",
-                &format!("forbidden_tools = [\"{name}.accounts.delete\"]"),
+                &format!("forbidden_tools = [\"{tool}.accounts.delete\"]"),
             );
             text.push_str(&format!(
-                "write_gated_tools = [{{ tool = \"{name}.bills.categorize\", capability = \"ledger.categorize\", \
+                "write_gated_tools = [{{ tool = \"{tool}.bills.categorize\", capability = \"ledger.categorize\", \
                  artifact_dir = \"departments/finance/outbox/{name}\" }}]\n\
                  \n[[executor_credentials]]\nname = \"{name}-write-key\"\nservice = \"ledger\"\n\
                  kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
@@ -1063,7 +1187,6 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
     install_connector_with_credential(&store_root, "ledger-keyed", ConnectorCredentials::Session);
     install_connector_with_credential(&store_root, "ledger-open", ConnectorCredentials::None);
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
         store_root.clone(),
     ]);
@@ -1121,16 +1244,19 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
 
         let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        let err = consume_task_extras(
+        let err = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .expect_err("consumption refuses it too");
@@ -1164,16 +1290,19 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
         });
         let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        consume_task_extras(
+        ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
