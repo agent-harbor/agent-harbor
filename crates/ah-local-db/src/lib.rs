@@ -32,6 +32,7 @@ pub mod conversation_dispatches;
 pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_channels;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
@@ -698,6 +699,7 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
 
 /// Database leases with fencing terms for the jobs one hub replica runs at a
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
