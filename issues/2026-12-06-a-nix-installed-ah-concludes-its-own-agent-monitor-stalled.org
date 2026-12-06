@@ -1,0 +1,111 @@
+#+TITLE: A Nix-installed ah concludes its own =ah agent monitor= stalled
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-06
+  :resolved: 2026-12-06
+  :observed_in: agent-harbor 0.6.22 (installed from Nix); code checked at aea5fcfa7dc
+  :area: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (is_agent_harbor_monitor), crates/ah-command-trace-proto/src/command_selection.rs (is_agent_harbor_hook_command)
+  :kind: bug
+  :severity: medium
+  :END:
+
+* Observed
+
+  A Claude Code session launched by a Nix-installed =ah= gets its
+  notification monitor bootstrapped by the LLM API proxy. The Bash tool
+  runs the bootstrapped command as
+
+  #+begin_example
+  bash -c 'source <snapshot> … && eval '\''AH_SESSION_ID=<id> /nix/store/<hash>-agent-harbor-cli-0.6.22/bin/.ah-wrapped agent monitor --session=<id> --database=<home>/.local/share/agent-harbor/daemon.sqlite'\'' < /dev/null && pwd -P >| …'
+  #+end_example
+
+  Five minutes after it starts, the live Anti-Halting Monitor concludes
+  that command stalled and publishes the conclusion on the session's
+  queue, which is the queue the same monitor is streaming:
+
+  #+begin_example
+  {"kind":"stall.concluded","severity":"warning","source":"executor:<host>",
+   "summary":"command pid <n> in session <id> is stalled: lock contention or deadlock,
+   concluded at L1 (detailed) after 5m0s; evidence bundle <uuid>", …}
+  #+end_example
+
+  Every bundle for that session (three across two monitor runs, at L0
+  and L1) names a command that contains =.ah-wrapped agent monitor=.
+  The evidence classifies the monitor's idle tokio runtime (threads parked in
+  =futex_do_wait= plus one in =epoll_wait=) as =DeadlockOrContention= at
+  0.95 confidence.
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md= § "Live command execution", under the
+  helpers' shells:
+
+  #+begin_quote
+  A command running Agent Harbor's own =ah agent monitor=, which waits for
+  notifications by design, is released too.
+  #+end_quote
+
+  The spec does not care what the binary is called, so the Nix spelling
+  should be released as well.
+
+* Cause
+
+  =is_agent_harbor_monitor= (=live_anti_halting.rs=) recognises Agent
+  Harbor's program only by the base name =ah= or =ah.exe=. A Nix install
+  of =ah= is a =makeWrapper= script =bin/ah= that executes
+  =bin/.ah-wrapped=, and the monitor bootstrap's command names
+  =std::env::current_exe()= (=ah-cli/src/agent/start.rs=,
+  =monitor_bootstrap_for_launch=), which resolves to =.ah-wrapped=. The
+  shell's child therefore reports the executable and =argv[0]= as
+  =…/bin/.ah-wrapped=, neither matches, and the command stays monitored.
+
+  =is_agent_harbor_hook_command= (=ah-command-trace-proto=,
+  =command_selection.rs=) has the same base-name test for the hooks
+  Agent Harbor installs (=<ah> agent notification-hook=,
+  =<ah> agent fs snapshot=). The hook commands seen in this session name
+  =bin/ah=, so nothing was observed failing there. But the
+  notification-hook launch is also built from =current_exe()=, so a hook
+  spelled with =.ah-wrapped= would be monitored as a command too.
+
+* Resolution
+
+  The base-name test now lives in one place,
+  =command_selection::is_agent_harbor_program=, which accepts =ah=,
+  =ah.exe= and =.ah-wrapped=, and both matchers use it. A file named
+  =.ah-wrapped= is what =makeWrapper= makes of a program named =ah=, and
+  both matchers still require the =agent monitor= or hook subcommand
+  after it. =specs/Agent-Anti-Halting.md= § "Live command execution" now
+  names the three spellings.
+
+  Tests:
+  - =command_selection::tests=: the program names accepted and refused,
+    and the =.ah-wrapped= spelling of both hooks;
+  - =live_anti_halting.rs=, =is_agent_harbor_monitor='s cases: the
+    =.ah-wrapped agent monitor= argv;
+  - =live_anti_halting.rs=, the notification-monitor scenario: the
+    observed shape, a snapshot-sourcing =bash -c … eval …= whose child
+    runs =/nix/store/…/bin/.ah-wrapped agent monitor=, is monitored until
+    that child starts and released when it does;
+  - =command_placement.rs=: the =.ah-wrapped= spelling of both hooks
+    publishes no command.
+
+* Follow-ups
+
+  Other base-name tests for =ah= do not accept =.ah-wrapped=. They belong
+  to other features and were left alone here; each needs its own check
+  of whether a Nix install reaches it with that name:
+
+  - =ah-tui/src/record.rs= (=command_is_ah_agent_start=,
+    =command_is_ah_capture_launcher=): a recorded =.ah-wrapped claude …=
+    would not be treated as an =ah= launcher of a captured agent.
+    =record_directly_spawned_agent= also compares canonical paths with
+    =current_exe()=, so it covers this =ah= but not another Nix build.
+  - =ah-cli/src/server/in_vm_local_services.rs= (=is_ah_binary_arg=).
+  - =llm-api-proxy/src/main.rs= (=is_agent_harbor_wrapper=), which counts
+    wrapper levels for =LD_PRELOAD= hiding.
+  - =ah-core/src/agent_executor.rs= (=ah_full_path=) and
+    =ah-core/src/server_lifecycle.rs= (=find_ah_executable=) do not take
+    =.ah-wrapped= as the running =ah=, and look for another one
+    (=AH_PATH=, =PATH=) instead.
