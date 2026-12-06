@@ -46,6 +46,15 @@
 //! [`super::config_facet_records`]. [`config_facet_diff`] is the upkeep
 //! workflow's configuration-facet check (ACM-AREQ1 step (b)): it compares
 //! what a release was observed to do with the record.
+//!
+//! The session settings SAC-M7 delivers (effort, the per-agent model and
+//! effort, `env`, context exclusion, the behaviour switches and the
+//! user-scope `ui.*` keys) are recorded
+//! in [`session_settings`], measured, with the [`NativeForm::Session`] form
+//! the translator renders; they replace the seeded records of those pairs, so
+//! the table still holds one record per agent and key.
+
+pub mod session_settings;
 
 use ah_domain_types::AgentSoftware;
 
@@ -169,6 +178,10 @@ pub enum NativeForm {
         /// How the definition restricts the subagent's tools.
         tools: ToolRestriction,
     },
+    /// A session setting's flags, variables or settings keys and the native
+    /// value of each shared value ([`session_settings::SessionForm`]), as
+    /// measured for SAC-M7.
+    Session(session_settings::SessionForm),
 }
 
 impl NativeForm {
@@ -177,6 +190,7 @@ impl NativeForm {
     pub fn at(self) -> Option<&'static str> {
         match self {
             NativeForm::Native { at, .. } => Some(at),
+            NativeForm::Session(form) => Some(form.at()),
             NativeForm::Command { .. } | NativeForm::Subagent { .. } => None,
         }
     }
@@ -1111,12 +1125,13 @@ impl std::fmt::Debug for ConfigFacets {
 
 /// The authored configuration facet: the records every production reader
 /// uses. A `static`, so every copy of it compares equal.
-pub static CONFIG_FACETS: ConfigFacets =
-    ConfigFacets::new(&[
-        COMMAND_RECORDS,
-        SUBAGENT_RECORDS,
-        super::config_facet_records::RECORDS,
-    ]);
+pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
+    COMMAND_RECORDS,
+    SUBAGENT_RECORDS,
+    session_settings::SESSION_SETTINGS_FACETS,
+    session_settings::LAUNCHER_FACETS,
+    super::config_facet_records::RECORDS,
+]);
 
 /// What the model says of one key in one agent version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1509,6 +1524,45 @@ pub fn normalize_agent_version(output: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SAC-M7's measured session-settings records replace the seeded ones of
+    /// the same agent and key: no pair is recorded in both tables (a seeded
+    /// record left beside a measured one would still answer for the versions
+    /// before the measured one), and no record in the whole table repeats an
+    /// agent, key and version scope (the later one would never be read).
+    #[test]
+    fn each_agent_and_key_is_recorded_in_one_table_without_duplicates() {
+        let measured: Vec<&ConfigFacetEntry> = session_settings::SESSION_SETTINGS_FACETS
+            .iter()
+            .chain(session_settings::LAUNCHER_FACETS)
+            .collect();
+        assert!(!measured.is_empty());
+        for entry in &measured {
+            assert!(
+                !super::super::config_facet_records::RECORDS
+                    .iter()
+                    .chain(COMMAND_RECORDS)
+                    .any(|seeded| seeded.agent == entry.agent && seeded.key == entry.key),
+                "{:?} {} has a measured record and a seeded one",
+                entry.agent,
+                entry.key
+            );
+        }
+        let all: Vec<&ConfigFacetEntry> = CONFIG_FACETS.entries().collect();
+        for (index, entry) in all.iter().enumerate() {
+            for other in &all[index + 1..] {
+                assert!(
+                    !(entry.agent == other.agent
+                        && entry.key == other.key
+                        && format!("{:?}", entry.versions) == format!("{:?}", other.versions)),
+                    "duplicate record {:?} {} {:?}",
+                    entry.agent,
+                    entry.key,
+                    entry.versions
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_measured_version_and_later_ones_are_supported_and_earlier_ones_unverified() {

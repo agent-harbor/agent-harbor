@@ -1,0 +1,26 @@
+launch arguments:
+  --ah-agent-config-native-settings
+  {"customIgnoreFiles":["<root>/session/session-settings/qwen-ignore"],"memory":{"enableManagedAutoMemory":false},"telemetry":{"enabled":false},"ui":{"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}}
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+  -- <root>/session/session-settings/qwen-ignore (LaunchArgument)
+     # Agent Harbor agent-config context.ignore for this session
+     /secrets/
+     *.pem
+managed-home settings merged key by key:
+  -- <root>/home/.qwen/settings.json (Json, merged by the launcher's rewrite)
+     {"customIgnoreFiles":["<root>/session/session-settings/qwen-ignore"],"memory":{"enableManagedAutoMemory":false},"telemetry":{"enabled":false},"ui":{"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}}
+report:
+  effort | unsupported | Qwen Code has no effort setting
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | delivered | in a session-private ignore file listed in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  context.ignore *.pem | delivered | in a session-private ignore file listed in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | delivered | `telemetry.enabled` = false in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  auto-memory | delivered | `memory.enableManagedAutoMemory` = false in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
+  commit-attribution | unsupported | unverified: Session-Settings.md marks Qwen Code's attribution unverified
+  ui.theme | unsupported | unverified: Session-Settings.md does not list this agent
+  ui.notifications | unsupported | unverified: Session-Settings.md does not list this agent
+  ui.status-line | delivered | `ui.statusLine` = {"command":"ah agent status-line --format 'short line'","type":"command"} in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)
