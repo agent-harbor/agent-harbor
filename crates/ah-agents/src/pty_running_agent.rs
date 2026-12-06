@@ -1313,8 +1313,9 @@ impl RunningAgent for PtyRunningAgent {
             })?;
         }
 
-        // allow -> affirm; deny -> reject. The confirmation answer drives y/n (or
-        // an allow/reject option selection) through the same driver.
+        // allow -> affirm; deny -> reject. A yes/no prompt is driven as y/n; a
+        // gate that lists its options gets its allow-once or reject-once option
+        // (`answer_to_question_spec`), and a gate offering neither is not driven.
         let answer = if allow { "yes" } else { "no" };
         let confirmed = self.deliver_answer(answer, SessionDeliverer::Human).await?;
         if confirmed {
