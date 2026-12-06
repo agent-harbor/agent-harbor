@@ -685,7 +685,8 @@ async fn run() -> Result<()> {
         Some(Commands::Browser(_)) => true,
         // Server runs are long-lived services; harnesses and service managers
         // pass AH_LOG_FILE so startup and health evidence lands in a file.
-        Some(Commands::Server(_)) => true,
+        // `restore-barrier` is the exception: a one-shot hook command.
+        Some(Commands::Server(args)) => !args.logs_to_stderr(),
         Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
@@ -747,7 +748,7 @@ async fn run() -> Result<()> {
                     || matches!(s.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
-        || matches!(cli.command, Some(Commands::Server(_)))
+        || matches!(cli.command, Some(Commands::Server(ref args)) if !args.logs_to_stderr())
         || matches!(
             cli.command,
             Some(Commands::Agent { ref subcommand }) if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))

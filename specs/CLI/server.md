@@ -1124,7 +1124,11 @@ The durable restore barrier of a hub on PostgreSQL
 ([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
 § 3, "Database restore is a special, dangerous case", and "The barrier row and
 its lifecycle"). Each subcommand opens the hub's database from
-`AH_HUB_POSTGRES_URL` and holds no server running.
+`AH_HUB_POSTGRES_URL` and holds no server running. They log to stderr,
+not to the server's log file: the database manager runs `raise` under its
+own service user, whose home need not be writable, and records the hook's
+output in its own journal (`--log-file`, `--log-dir` or `AH_LOG_FILE` still
+select a file).
 
 - `raise`: the restore hook's command, run against the restored database
   before any replica serves (the database manager runs it on the restored,
@@ -1156,8 +1160,9 @@ its lifecycle"). Each subcommand opens the hub's database from
 - `approve`: the operator's step 5. Refused (exit **3**) unless
   `--restore-id` names a closed row that is reconciled. Records `--operator`
   and `--note` with the approval, advances the row's `deletion_enabled`
-  generation, and logs the approval as an audit event; destructive
-  reconciliation resumes on each worker's next claim.
+  generation, and logs the approval as an `ah_audit` event on stderr; the
+  row is the approval's durable audit record. Destructive reconciliation
+  resumes on each worker's next claim.
 
 `--json` prints the row (or rows) as JSON. A database that is not PostgreSQL
 is refused: a single node restores from its own backup with no replicas to

@@ -632,8 +632,11 @@ reconciled.
   replica restarted halfway resumes from the recorded progress.
 - **Approve.** `ah server restore-barrier approve` records the operator
   (step 5) with the `restore_id`, refuses while `reconciled_at` is unset, and
-  in one transaction sets `approved_by`, `approved_at` and advances
-  `deletion_enabled`. The approval is an audit event. Normal reaping resumes
+  in one transaction sets `approved_by`, `approved_at`, the note and
+  advances `deletion_enabled`. The row is the approval's durable audit
+  record (`approved_by`, `approved_at`, `approval_note`); the hub keeps no
+  separate audit table for operator approvals, and the command also logs
+  the approval as an `ah_audit` event on its stderr. Normal reaping resumes
   on each worker's next claim.
 - **Workers read it in the claim's transaction.** The reaper, the
   unknown-resource quarantine's deletion and the operations worker for a

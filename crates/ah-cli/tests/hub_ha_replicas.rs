@@ -1333,7 +1333,9 @@ async fn a_daemon_whose_replica_died_is_reached_through_the_survivor() -> Result
 }
 
 /// Run `ah server restore-barrier <args>` against `cluster`'s database, with
-/// an isolated home; returns the exit status and stderr.
+/// an isolated home; returns the exit status and stderr. The environment is
+/// the restore hook's: no `AH_LOG_FILE` (the test suite exports one) and the
+/// XDG data directory under `home`, where the standard log path lies.
 fn restore_barrier(
     cluster: &HubCluster,
     home: &std::path::Path,
@@ -1345,6 +1347,8 @@ fn restore_barrier(
         .env("HOME", home)
         .env("AH_HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env_remove("AH_LOG_FILE")
         .env("AH_HUB_POSTGRES_URL", cluster.database_url())
         .env_remove("AH_COORDINATION_MODE")
         .env_remove("DATABASE_URL")
@@ -1366,6 +1370,10 @@ fn restore_barrier(
 /// another restore is refused while one is closed; `status` reports a closed
 /// barrier with exit 4; and approval is refused before reconciliation.
 ///
+/// The hook runs as the database manager's service user, whose home is not
+/// writable: `raise` and `status` run here with a read-only home, and must
+/// neither need nor create a log directory in it.
+///
 /// The horizon is given as the module's hook passes it, the restore target in
 /// PostgreSQL's form with a non-UTC offset; the row records the instant in UTC,
 /// a rerun spelling it in RFC 3339 is the same horizon, and a value
@@ -1380,8 +1388,13 @@ async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
     let root = canonical_root(&tmp)?;
     let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
     let outcome = async {
-        let home = root.join("operator-home");
+        // A read-only home, as the database manager's service user has.
+        let home = root.join("hook-home");
         std::fs::create_dir_all(&home)?;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555))?;
+        }
         let pool = cluster.pool().await?;
         // Migrate fully (any command opens the database migrated).
         let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;

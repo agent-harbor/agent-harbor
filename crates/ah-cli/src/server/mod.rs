@@ -332,6 +332,17 @@ impl ServerArgs {
             .then(|| crate::daemon::resolve_pid_file_path(args.pid_file.as_deref()))
     }
 
+    /// Whether this command logs to stderr rather than to the server's log
+    /// file: `restore-barrier`. The database manager runs `raise` as its
+    /// restore hook, under its own service user, whose home need not be
+    /// writable; the hook's messages belong in the caller's log (the database
+    /// manager's journal), and an unwritable log directory must not fail a
+    /// restore. An explicit `--log-file`, `--log-dir` or `AH_LOG_FILE` still
+    /// selects a file.
+    pub fn logs_to_stderr(&self) -> bool {
+        matches!(self.command, Some(ServerCommands::RestoreBarrier(_)))
+    }
+
     /// Whether this is the per-user startup service: `ah server start
     /// --at-startup`, or the flat form with the same flag.
     pub fn is_startup_service(&self) -> bool {
