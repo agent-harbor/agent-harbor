@@ -849,13 +849,17 @@ test.skip('Claude projects (requires Pro/Max)', async () => {
 
   const claude = adapter as ClaudeService;
 
+  // The test account holds a project named `ah-test-project`
   const projects = await claude.listProjects(webview);
+  const project = projects.find(p => p.name === 'ah-test-project');
+  expect(project, "the test account's project is listed").toBeDefined();
 
-  if (projects.length > 0) {
-    const project = projects[0];
-    await claude.selectProject(webview, project.id);
-    console.log(`Selected project: ${JSON.stringify(project)}`);
-  }
+  await claude.selectProject(webview, project!.id);
+  expect(webview.url()).toContain(`/project/${project!.id}`);
+
+  await expect(claude.selectProject(webview, 'no-such-project')).rejects.toMatchObject({
+    code: 'ElementNotFound',
+  });
 
   await playwrightManager.shutdown();
 });
@@ -900,6 +904,12 @@ test('Claude export', async () => {
 
 ## Claude-Specific Service Interface
 
+Each operation does what
+[Claude-Adapter.md § Claude-Specific Interface](../../../../../../crates/cloud-providers/docs/Claude-Adapter.md#claude-specific-interface)
+specifies for its Rust counterpart, and fails with the `ChatError` code of the
+same name: no operation resolves without having acted, and an empty list means
+the page shows none.
+
 ```typescript
 export interface ClaudeService extends ChatServiceAdapter {
   /** Set extended thinking budget (1024-128000 tokens) */
@@ -925,79 +935,6 @@ export interface ClaudeService extends ChatServiceAdapter {
 
   /** Get MCP server status */
   mcpStatus(frame: Frame): Promise<McpServerInfo[]>;
-}
-
-// Implementation in ClaudeAdapter
-export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
-  async setThinkingBudget(frame: Frame, tokens: number): Promise<void> {
-    // Validate budget (1024 - 128000)
-    if (tokens < 1024 || tokens > 128000) {
-      throw new ChatError('ServiceError', 'Thinking budget must be 1024-128000', { tokens });
-    }
-    // Find thinking dropdown and set budget
-    // Implementation...
-  }
-
-  async getThinkingContent(frame: Frame): Promise<string | null> {
-    // Find and expand thinking section
-    const thinking = await frame.$(claudeThinkingSelectors.thinkingContent);
-    if (!thinking) return null;
-
-    // Expand if collapsed
-    const expandButton = await frame.$(claudeThinkingSelectors.thinkingExpandButton);
-    if (expandButton) await expandButton.click();
-
-    return await thinking.textContent();
-  }
-
-  async listArtifacts(frame: Frame): Promise<ArtifactInfo[]> {
-    const containers = await frame.$$(claudeArtifactSelectors.container);
-    const artifacts: ArtifactInfo[] = [];
-
-    for (const container of containers) {
-      const id = await container.getAttribute('data-artifact-id');
-      const typeAttr = await container.getAttribute('data-artifact-type');
-      const title = await container
-        .$eval('[data-testid="artifact-title"]', el => el.textContent)
-        .catch(() => undefined);
-
-      if (id && typeAttr) {
-        artifacts.push({
-          id,
-          artifactType: parseArtifactType(typeAttr),
-          title: title || undefined,
-        });
-      }
-    }
-
-    return artifacts;
-  }
-
-  async openArtifact(frame: Frame, artifactId: string): Promise<void> {
-    const artifact = await frame.$(`[data-artifact-id="${artifactId}"]`);
-    if (artifact) await artifact.click();
-  }
-
-  async runArtifact(frame: Frame, artifactId: string): Promise<void> {
-    await this.openArtifact(frame, artifactId);
-    const runButton = await frame.$(claudeArtifactSelectors.runButton);
-    if (runButton) await runButton.click();
-  }
-
-  async listProjects(frame: Frame): Promise<ProjectInfo[]> {
-    // Implementation...
-    return [];
-  }
-
-  async selectProject(frame: Frame, projectId: string): Promise<void> {
-    await frame.goto(`https://claude.ai/project/${projectId}`);
-    await frame.waitForLoadState('domcontentloaded');
-  }
-
-  async mcpStatus(frame: Frame): Promise<McpServerInfo[]> {
-    // Implementation...
-    return [];
-  }
 }
 
 function parseArtifactType(typeAttr: string): ArtifactType {

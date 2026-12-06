@@ -923,14 +923,14 @@ against (`crates/ah-agent-activity/tests/ledger_projection.rs`, and every
 session-state scenario). It is a JSON object
 with the line's `type`, `timestamp` and `isSidechain`, and:
 
-| Line                                  | Kept                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `assistant`                           | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
-| `user` with tool results              | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
-| `user` prompt                         | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
-| `queue-operation`                     | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
-| `system`                              | `subtype`                                                                                                                                                                                                                                                                                                       |
-| `attachment` of type `queued_command` | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
+| Line                                              | Kept                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant`                                       | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
+| `user` with tool results                          | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
+| `user` prompt                                     | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
+| `queue-operation`                                 | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
+| `system` (`scheduled_task_fire`, `turn_duration`) | `subtype`                                                                                                                                                                                                                                                                                                       |
+| `attachment` of type `queued_command`             | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
 
 A queue `content` or a queued command's `prompt` is reduced to one
 `<task-notification>` block per block that names a task, with only its
@@ -970,6 +970,16 @@ Turn ends without a `Stop`: an interrupt (`[Request interrupted by user`,
 as a prompt or inside a pending tool call's result) ends the turn and its
 pending tool executions, and a `<synthetic>` assistant message (an API
 error such as a rate limit, `isApiErrorMessage`) ends the turn.
+
+A main-transcript `system` line with subtype `turn_duration` ends the
+turn: Claude Code writes it once a turn is over and its `Stop` hooks have
+run. After an ordinary `Stop` it ends the turn again at its own, later
+time, and later evidence starts the next turn as usual. It is the only end of a
+turn whose `Stop` hook blocked it until Claude Code's block cap overrode
+the hook (the `/goal` feature's "Goal paused"): each block's `Stop hook
+feedback` line is written after the `Stop` hook reached the runner and
+continues the turn, and no `Stop` follows the last one. Without this
+rule the session stays `working` until the operator writes again.
 
 Every time is the line's own `timestamp`, never the time the runner read
 it, so a transcript read again after a restart gives the same deadlines.
@@ -1500,6 +1510,7 @@ The required scenarios:
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
 | `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
 | `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
+| `stop_hook_block_cap_ends_the_turn.yaml`       | a turn whose `Stop` hook blocked it until Claude Code's cap overrode the hook ("Goal paused") ends at `turn_duration`           |
 | `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
 | `local_command_and_interrupt.yaml`             | a local command is not a turn; an interrupt ends the turn and its pending tool calls                                            |
 | `subagent_revived_by_send_message.yaml`        | a finished sub-agent messaged again runs again, and the session waits on it until it notifies again                             |

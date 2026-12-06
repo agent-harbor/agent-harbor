@@ -1036,19 +1036,22 @@ that element's whole text with what has already been emitted:
 - **Which element.** Before submitting, the adapter marks the user turns
   (`message_selector(MessageRole::User)`) and the response containers already
   on the page (a per-submission attribute set on each). The submission's turn
-  is the last user turn in document order, and it must carry no mark. The
-  response element is the first `response_selector` match without a mark that
+  is the last user turn in document order; it carries no mark, and its text,
+  with whitespace collapsed, is the submitted prompt. Re-mounting strips the
+  mark, so the text tells the submission's turn from an earlier turn
+  re-mounted at the end before the new turn appears. The response element is the first `response_selector` match without a mark that
   follows that turn in document order. An unmarked element before the turn (an
   earlier turn re-mounted by virtualization) is never chosen. While the
-  submission's turn is missing or marked, the observer has no element and
+  last user turn is not the submission's, the observer has no element and
   emits nothing, so the stream ends with `Failed` at the timeout, never with
   another turn's text. Observation never starts on a match found by its
   position: earlier turns may be removed, inserted or virtualized while the
   response streams.
-- **Detachment.** When the observed element leaves the document (the page
-  re-rendered the turn), the observer resolves the response element again by
-  the same rule and re-reads its whole text, which the next rule then emits as
-  a `TextDelta` or a `TextReplace`.
+- **Re-resolution.** After every batch of mutations the observer resolves the
+  response element again by the same rule, not only when the observed element
+  leaves the document. When it resolves another element (the page re-rendered
+  the turn), it reads that element's whole text, which the next rule then
+  emits as a `TextDelta` or a `TextReplace`.
 - **What is emitted.** After each batch of mutations the observer reads the
   element's whole text (`innerText`, so added element subtrees count). When it
   extends the emitted text, the new suffix is a `TextDelta`. When it does not
@@ -1059,25 +1062,29 @@ that element's whole text with what has already been emitted:
   emitted text, the adapter emits a `TextReplace` with the extracted text before
   `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
   (or since `Started`) therefore always yields the final response.
-- **No generated source.** The selector and the mark are passed to the page
+- **No generated source.** The selectors, the mark and the prompt are passed to the page
   script as serialized arguments, never formatted into its source.
 
 ```rust
 /// Observe the response element of one submission and emit text events.
 /// `mark` names the attribute set on the user turns and response containers
-/// that existed before it.
+/// that existed before it; `prompt` is the submitted text.
 async fn observe_streaming(
     page: &Page,
     user_turn_selector: &str,
     response_selector: &str,
     mark: &str,
+    prompt: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
     const OBSERVE_JS: &str = r#"
-        ({ userSelector, selector, mark }) => {
+        ({ userSelector, selector, mark, prompt }) => {
+            const squash = (text) => text.replace(/\s+/g, ' ').trim();
+            const wanted = squash(prompt);
             const resolve = () => {
                 const turn = [...document.querySelectorAll(userSelector)].at(-1);
                 if (!turn || turn.hasAttribute(mark)) return null;
+                if (squash(turn.innerText) !== wanted) return null;
                 return [...document.querySelectorAll(selector)].find((el) =>
                     !el.hasAttribute(mark) &&
                     (turn.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
@@ -1085,7 +1092,7 @@ async fn observe_streaming(
             let target = null;
             let emitted = '';
             const flush = () => {
-                if (!target || !target.isConnected) target = resolve();
+                target = resolve();
                 if (!target) return;
                 const text = target.innerText;
                 if (text === emitted) return;
@@ -1104,7 +1111,12 @@ async fn observe_streaming(
     "#;
     page.evaluate(
         OBSERVE_JS,
-        json!({ "userSelector": user_turn_selector, "selector": response_selector, "mark": mark }),
+        json!({
+            "userSelector": user_turn_selector,
+            "selector": response_selector,
+            "mark": mark,
+            "prompt": prompt,
+        }),
     )
         .await?;
     // Forward callbacks as TextDelta / TextReplace
@@ -1113,6 +1125,13 @@ async fn observe_streaming(
 ```
 
 ## Error Handling
+
+An operation reports only what it observed or did. `Ok(())` means the action
+took effect, as the page shows afterwards. An empty list or `None` means the
+page was read and shows none. An element the operation needs that the page
+does not show is `ElementNotFound`, a feature the account or service lacks is
+`FeatureNotSupported`, and an operation the adapter does not perform is
+`NotImplemented`. No operation returns a success it did not observe.
 
 ```rust
 #[derive(Debug, Error)]
@@ -1188,6 +1207,9 @@ Each implementation must provide:
    - earlier turns removed or inserted while the response streams, including
      an earlier turn re-mounted without its mark before the new response
      element appears: only the new turn's text is emitted;
+   - the most recent earlier turn and its response re-mounted without their
+     marks after the submit and before the new user turn appears: nothing is
+     emitted until the new turn is on the page, then only its text;
    - navigation to another conversation, or a different signed-in account,
      during streaming: the stream ends with `ConversationMismatch`;
    - a signed-out page during streaming: `Failed`;

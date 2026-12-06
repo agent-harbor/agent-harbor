@@ -2931,6 +2931,12 @@
       EWS8; the account-limits snapshot holds none today, so this includes extending it).
     - [ ] Burn inputs above ladder rung 4: a measured per-session burn (rung 3 or better) fed to the
       gate at both sites, the piece EWS8 step 2 named as missing (moved from EWS8).
+    - [ ] =X15= treats a session still live when the replayed series ends as censored
+      (Credentials-Management.md § Experiments, =X15=): left out of measure (b), counted, with (b)
+      reported at both bounds and passing on the lower one; the counter of measure (b) in
+      =crates/ah-credentials/src/selection_sim.rs= today counts such a session as ended before the
+      limit. =X15= is
+      rerun under the rule and its numbers replace the ones reported in EWS9.
 
 *** Verification
     - The tests of the items above, as the specs name them; none is written yet.
