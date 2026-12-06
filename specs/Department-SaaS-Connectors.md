@@ -6494,7 +6494,7 @@ signed, versioned and content-addressed, with these additions:
 
 ### Auto-updated classification resources
 
-_Agent-proposed text, approval pending (operator design direction of 2026-12-05)._
+_Approved 2026-12-06 by ZK (auto-updated classification resources)._
 
 Agent Harbor has a class of **resources that update themselves to the latest
 version**, as a web app does, apart from the release of the binary. The per-tool
@@ -6510,8 +6510,9 @@ data of `[[gate_mcp_tools]]`, validated by the same code as a manifest, so a bun
 cannot say what a manifest could not. A bundle is data only: it carries no
 executable, host, credential, tier or operation. A record that maps a tool to an
 operation the installed `[connector_policy]` does not name is ignored and reported.
-A bundle classifies more tools into tiers the owner already approved and never widens
-what an Extension may reach. A record that only narrows (holds or forbids a tool)
+A bundle classifies the tools of built-in and third-party Extensions alike, and
+only into tiers the owner of that Extension already approved; it never widens what an
+Extension may reach. A record that only narrows (holds or forbids a tool)
 always applies; a record never moves an already classified tool to a looser tier,
 and places a tool read-only only with `risk = "read"`.
 
@@ -6519,9 +6520,8 @@ and places a tool read-only only with `risk = "read"`.
 at the active bundle, then treats the tool as unmapped (hidden, refused, reported).
 Where both describe a tool the stricter tier wins.
 
-**Origin.** Bundles are served from the release origin under a `resources/` path
-beside the signed downloads (`https://downloads.agent-harbor.com/resources/`, see
-[Packaging](Packaging.md)): `bundle.json`, its detached signature `bundle.sig`, and
+**Origin.** Bundles are served from `https://downloads.agent-harbor.com/resources/`,
+beside the signed downloads ([Packaging](Packaging.md)): `bundle.json`, its detached signature `bundle.sig`, and
 `index.json`, which names the current and previous bundles and their digests. An
 organization may point the client at its own mirror (a setting; the default is the
 origin) that serves the same signed files, so an air-gapped fleet re-hosts a bundle
@@ -6536,7 +6536,9 @@ unknown signer is refused. A bundle carries a strictly increasing `version`,
 `issued_at`, `expires_at` and the range of client versions it applies to. The client
 verifies the signature, then the schema, then every record, before anything is
 active; a failure at any step keeps the previous bundle. The key lives in CI secrets
-like the release key, and a bundle is published by a reviewed change.
+like the release key. A bundle is a change that one reviewer approves, like any change,
+and CI then signs and publishes it. A mirror re-hosts the project-signed bundles; an
+organization adds no signature of its own.
 
 **Fetching.** The client fetches in the background at most once per interval
 (default 6 hours), and when the gateway meets a tool with no entry or whose
@@ -6560,15 +6562,6 @@ version, age, signer and what it classified.
 back, and `ah resources status` and the first held call say the bundle is stale.
 Nothing loosens when the network is down. The binary carries a bundle, so a fresh
 install classifies the tools known at its release.
-
-**Other data.** The same mechanism can carry credential-matrix rows, OAuth profile
-endpoints and the version probe's scenario files; each kind has its own validator and
-its own approval.
-
-_Open questions for the operator: whether the origin is the downloads host or a
-separate one; how many reviewers approve a bundle; whether an organization can
-require its own signature on top of the project's; whether bundles classify third-party
-Extensions or only built-in ones and their wrapped upstreams._
 
 ### Threats the design must answer
 
