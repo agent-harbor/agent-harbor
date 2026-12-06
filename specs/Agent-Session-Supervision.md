@@ -770,7 +770,7 @@ The details below were settled in implementing these requirements (M4 P3,
   A daemon stores no report of a runner it refused to adopt (§4,
   "Validating a reconnecting runner"): a runner that is not the obligation's
   validated execution must not keep it looking alive. _Amendment (M4
-  deliverable 4, 2026-12-05), pending the operator's review._
+  deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -902,34 +902,64 @@ A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
 
+_Operator decision 2026-12-06._ These three are authoritative requirements
+for a runner that survives the loss of its daemon:
+
+1. **Finding a surviving runner.** The obligation's `runner_manifest_id`
+   records the path of its runner's manifest. The path is keyed by the
+   session and stable across daemon restarts: it never names a daemon's
+   process. A restarted daemon finds a surviving runner through the ledger
+   and reads its manifest at that path, and the fence keeps cross-checking
+   the ledger's identity against the manifest. The manifest stays the
+   runner's own write-ahead evidence (its baseline, its identity and the
+   result it collected) and is not removed when the runner exits;
+   rehydration removes it. Rationale: the ledger is what a supervisor that
+   lost its memory reads first, so it must lead to the evidence, and the
+   evidence must outlive the daemon and the runner until it is consumed.
+   Satisfaction is observed in a restarted daemon that reads the surviving
+   runner's manifest at the path its obligation records, and in a manifest
+   that remains after its runner exits until rehydration consumes it.
+2. **Reconnect address.** The daemon gives every supervised runner it
+   launches the address of its stable task-manager socket, whose path does not
+   depend on the daemon's process id, and the runner reconnects to that
+   address. Rationale: a restarted daemon listens at the same path, so a
+   surviving runner reaches it, and the runner's reports reach the socket the
+   daemon stores them from (§3.3). Satisfaction is observed in a runner that
+   survives the daemon's `SIGKILL` and whose next heartbeat the restarted
+   daemon stores.
+3. **Adoption record.** Adopting a surviving execution (step 3) appends the
+   `execution_adopted` event (§10.1) and records the adopting daemon's boot
+   identity as the obligation's `daemon_boot_id`, in one transaction.
+   Rationale: a supervisor that lost its memory reads from the ledger which
+   daemon owns the execution, and the event and that ownership never disagree.
+   Satisfaction is observed in the ledger after an adoption: the event and the
+   new `daemon_boot_id` are both present, or neither is.
+
 **Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
-deliverable 4, 2026-12-05), pending the operator's review._ A runner writes
-its manifest before its agent starts
-([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)):
-its PID, start time and host boot, the session, and the execution epoch and
-execution id the daemon's launch hands it (`--execution-epoch`,
-`--execution-id`). The daemon hands the runner its task executor's socket,
-whose path names the daemon's process and goes with it; the control link of
-a runner serving a supervised launch therefore also tries the daemon's own
-task-manager sockets (`task_manager_socket_candidates` of the runner's
-environment, which is the daemon's) whenever the socket it was handed does
-not answer, and so reaches a daemon that restarted after a crash. When a
-runner's recorder control link registers with a daemon that did not launch
-it (the obligation's published identity names another daemon boot id, or
-none is published for a session the daemon found at its start), the daemon
-validates the runner before treating it as the obligation's execution
-(`ah_session_supervision::runner_adoption`, called by the aggregator's
-`admit_runner`): the manifest is a regular, owner-only file of this user; it
-names the obligation's session, its current epoch and its published
-execution id; its PID and start time are the published `process_id` and
-`process_birth_identity`, the process holding that PID has that start time,
-and it is the process the kernel attests on the connection; the manifest's
-and the obligation's boot are this boot; the process runs the executable the
-manifest names; and the recorded agent execution, when there is one, is not
-outside its session cgroup or unreadable (§3.4). Adoption writes nothing:
-the epoch and identity stay as they are and no recovery instruction is made
-(§5, "Same current-epoch execution reconnects during salvage"); the daemon
-logs `execution_adopted`. A refused runner is logged
+deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._ A runner
+writes its manifest before its agent starts
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
+at the path its obligation records (requirement 1): its PID, start time and
+host boot, the session, and the execution epoch and execution id the
+daemon's launch hands it (`--execution-epoch`, `--execution-id`), with the
+daemon's stable task-manager socket as the address its control link
+reconnects to (requirement 2). When a runner's recorder control link
+registers with a daemon that did not launch it (the obligation's
+`daemon_boot_id` names another daemon boot, or none is published for a
+session the daemon found at its start), the daemon validates the runner
+before treating it as the obligation's execution
+(`ah_session_supervision::runner_adoption`): the manifest at the recorded
+path is a regular, owner-only file of this user; it names the obligation's
+session, its current epoch and its published execution id; its PID and
+start time are the published `process_id` and `process_birth_identity`, the
+process holding that PID has that start time, and it is the process the
+kernel attests on the connection; the manifest's and the obligation's boot
+are this boot; the process runs the executable the manifest names; and the
+recorded agent execution, when there is one, is not outside its session
+cgroup or unreadable (§3.4). Adoption keeps the epoch and the execution
+identity as they are and makes no recovery instruction (§5, "Same
+current-epoch execution reconnects during salvage"); it writes the adoption
+record of requirement 3. A refused runner is logged
 (`execution_not_adopted`), its reports are not stored (§3.3), and its
 connection is still served: fencing it is the reconciliation's decision
 (milestone M5). A runner of a hand-over's later generation is not the
