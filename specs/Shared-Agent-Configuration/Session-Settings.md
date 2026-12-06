@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration — Session Settings
 status: proposed
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -27,18 +27,35 @@ measured, and `unverified` until measured.
 
 ## Model and reasoning effort
 
-| Key                                           | Type                                            | Meaning                                                                                                                         |
-| --------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `agent-config.effort`                         | `low` \| `medium` \| `high` \| `xhigh` \| `max` | Reasoning effort for every agent that has a setting for it.                                                                     |
-| `agent-config.agents.<agent>.model`           | string                                          | Default model for that agent when the launch names none (a `default-agents` entry's `model` or `--model` wins).                 |
-| `agent-config.agents.<agent>.effort`          | effort level                                    | Overrides `agent-config.effort` for that agent.                                                                                 |
-| `agent-config.model-tiers.<tier>.<agent>`     | string                                          | What the tiers `fast`, `balanced`, `strongest` (used by commands and subagents) mean for each agent. Defaults ship in `ah-lib`. |
-| `agent-config.agents.<agent>.fallback-models` | array of up to 3 model names                    | Tried in order when the model is overloaded. Model names are the agent's, so this key has only the per-agent form.              |
-| `agent-config.agents.<agent>.secondary-model` | string                                          | The smaller model the agent uses for side tasks (titles, summaries, subagents). Per-agent form only.                            |
+| Key                                           | Type                                            | Meaning                                                                                                                                 |
+| --------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent-config.effort`                         | `low` \| `medium` \| `high` \| `xhigh` \| `max` | Reasoning effort for every agent that has a setting for it.                                                                             |
+| `agent-config.agents.<agent>.model`           | string                                          | Default model for that agent when the launch names none (a `default-agents` entry's `model` or `--model` wins).                         |
+| `agent-config.agents.<agent>.effort`          | effort level                                    | Overrides `agent-config.effort` for that agent.                                                                                         |
+| `agent-config.model-tiers.<tier>.<agent>`     | string                                          | What the tiers `fast`, `balanced`, `strongest` (used by commands and subagents) mean for each agent. Defaults ship in `ah-lib` (below). |
+| `agent-config.agents.<agent>.fallback-models` | array of up to 3 model names                    | Tried in order when the model is overloaded. Model names are the agent's, so this key has only the per-agent form.                      |
+| `agent-config.agents.<agent>.secondary-model` | string                                          | The smaller model the agent uses for side tasks (titles, summaries, subagents). Per-agent form only.                                    |
 
 `agent-config.agents.<agent>.effort` is the per-agent form of
 `agent-config.effort`; `model`, `fallback-models` and `secondary-model` have
 no shared form, because their values are model names of one agent.
+
+**Model tiers.** A command's or a subagent's `model` that names a tier
+resolves through `agent-config.model-tiers.<tier>.<agent>` (any `--agent`
+spelling of the agent), with one resolver for both; a tier with no model for
+the agent is a `partial` loss and the item runs on the session's model. The
+defaults ship in `ah-lib://agent-config/model-tiers.toml`, which may set
+`agent-config.model-tiers` and nothing else, merged as the built-in defaults
+layer ([Configuration.md](../Configuration.md#configuration-layers-and-precedence),
+layer 14), so every configured value overrides them. They name only models
+grounded in the agent's documentation or installed source, each cited in the
+file: Claude Code `haiku`, `sonnet`, `opus` and Gemini CLI
+`gemini-3.1-flash-lite`, `gemini-3.5-flash`, `gemini-2.5-pro` (0.68.0's
+flash-lite, flash and default models). Codex (no published tier order of its
+model presets), OpenCode (a model names a provider, which is the user's
+choice) and the agents whose subagent `model` is not measured have none. The
+launch report lists every configured `model-tiers` value, and a shipped one
+only when an item of the launch used it.
 
 Fallback models (documentation, 2026-12-04): Claude Code `fallbackModel`,
 Qwen `modelFallbacks` (comma-joined); `unverified` Gemini
