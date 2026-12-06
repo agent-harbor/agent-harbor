@@ -5021,6 +5021,23 @@ impl DefaultServerDependencies {
         Self::build_boxed(config, options)
     }
 
+    /// [`Self::new_read_only`] in the single-owner PostgreSQL mode
+    /// ([`ServerConfig::single_owner_postgres`]), with `per_host_database_path`
+    /// as the machine's per-host SQLite file (see
+    /// [`Self::new_single_owner_postgres`]). For tests that run several servers
+    /// over one PostgreSQL database and drive their sessions themselves, so no
+    /// task executor may pick the sessions up.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_single_owner_postgres(
+        config: ServerConfig,
+        per_host_database_path: String,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.per_host_database_path = Some(per_host_database_path);
+        Self::build_boxed(config, options)
+    }
+
     /// Build dependencies for read-only replay/inspection.
     ///
     /// This wires the same database and session-store stack as `new()`, but does
