@@ -13231,6 +13231,38 @@ pub struct CreateFeedbackRequest {
     /// Symmetry").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<crate::channels::ChannelOrigin>,
+
+    /// The waiting item a Manager's reframed question stands in for
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by
+    /// the caller; the server checks only that the named inbox item is an
+    /// item of the caller's organization, and refuses one that is not with
+    /// `400`. Reads carry it as stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
+}
+
+/// The original waiting item a reframed question stands in for
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`): the inbox item, the
+/// session that waits on it and, for a question or a permission gate, the
+/// request it waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeedbackReframes {
+    /// The original item's inbox id (`<sessionId>@<entered ms>`).
+    #[serde(rename = "inboxItemId", alias = "inbox_item_id")]
+    pub inbox_item_id: String,
+    /// The session that waits on the original item.
+    #[serde(rename = "sessionId", alias = "session_id")]
+    pub session_id: String,
+    /// The request the original item waits on, when it waits on one (a
+    /// blocked question or a permission gate; an ended turn has none).
+    #[serde(
+        rename = "requestId",
+        alias = "request_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_id: Option<String>,
 }
 
 impl CreateFeedbackRequest {
@@ -14314,6 +14346,10 @@ pub struct CreateFeedbackResponse {
     /// How the request was delivered on that channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::channels::FeedbackChannelDelivery>,
+    /// The item this request reframes, as stored
+    /// ([`CreateFeedbackRequest::reframes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
 }
 
 /// Links for feedback request resources.
@@ -14432,6 +14468,10 @@ pub struct FeedbackResponse {
     /// the request so it stays readable after the sessions it names exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploration: Option<crate::speculation::FeedbackExploration>,
+    /// The item this request reframes, as stored
+    /// ([`CreateFeedbackRequest::reframes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframes: Option<FeedbackReframes>,
 }
 
 /// Response body for listing feedback requests.

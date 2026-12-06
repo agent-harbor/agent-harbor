@@ -4,6 +4,15 @@ environment:
   SAC_M7_PROBE=on
 default model: (none)
 files:
+  -- <root>/workspace/.gemini/settings.json (Workspace)
+     {
+       "context": {
+         "fileName": [
+           "GEMINI.md",
+           "AGENTS.md"
+         ]
+       }
+     }
   -- <root>/session/session-settings/gemini-ignore (LaunchArgument)
      # Agent Harbor agent-config context.ignore for this session
      /secrets/
@@ -34,6 +43,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | partial | context.fileName in the workspace's .gemini/settings.json lists AGENTS.md in <root>/workspace/.gemini/settings.json (workspace, excluded from git for the session); Gemini CLI reads workspace settings only in a folder it trusts (a non-interactive launch trusts it, an interactive one asks)
   effort | unsupported | Gemini CLI has no effort setting (only a raw `thinkingConfig` model override)
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | delivered | in a session-private ignore file listed in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)

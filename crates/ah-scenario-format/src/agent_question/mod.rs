@@ -48,7 +48,7 @@ pub use capabilities::{
 pub use config_facet::{
     Basis, CONFIG_FACETS, CONFIG_KEYS, CheckExpectation, CommandFile, ConfigFacet, ConfigFacetDiff,
     ConfigFacetDiffKind, ConfigFacetEntry, ConfigFacets, ConfigKey, ConfigObservation,
-    ConfigSupport, NativeForm, Observed, SubagentFile, TemplateDialect, ToolRestriction,
+    ConfigSupport, NativeForm, Observed, RuleFile, SubagentFile, TemplateDialect, ToolRestriction,
     ValueMapping, Via, config_facet, config_facet_check_plan, config_facet_diff,
     normalize_agent_version,
 };

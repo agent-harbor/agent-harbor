@@ -171,6 +171,7 @@ fn plan_for(resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentCo
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(home),
         workspace,
+        first_turn: true,
     };
     let inputs = AgentConfigInputs {
         resolution,
@@ -311,7 +312,40 @@ fn sac_m10_translator_refuses_what_facet_does_not_support() {
     log.record("authored", &authored.report);
     let review = line(&authored.report, "command", "review");
     assert_eq!(review.result, ReportResult::Delivered, "{review:?}");
-    assert_eq!(authored.delivery.files.len(), 1, "{:?}", authored.delivery);
+    let style = line(&authored.report, "rule", "style");
+    assert_eq!(style.result, ReportResult::Delivered, "{style:?}");
+    // The command file and, since SAC-M3, the rule file.
+    assert_eq!(authored.delivery.files.len(), 2, "{:?}", authored.delivery);
+    let is_command = |path: &Path| path.ends_with(".claude/commands/review.md");
+    let is_rule = |path: &Path| path.ends_with(".claude/rules/style.md");
+    // A plan's files as (path below its temporary root, bytes): each plan
+    // gets its own root (`plan_for`), so only the part below it is
+    // comparable. The root is the parent of the plan's session directory.
+    let files_of = |plan: &AgentConfigPlan| {
+        let root = plan.delivery.session_dir.parent().expect("a temporary root").to_path_buf();
+        plan.delivery
+            .files
+            .iter()
+            .map(|file| {
+                let below_root = file.path.strip_prefix(&root).expect("under the root");
+                (below_root.to_path_buf(), file.contents.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    // The authored plan's files other than those `dropped` matches: what a
+    // plan with one key flipped must deliver, exactly.
+    let authored_without = |dropped: &dyn Fn(&Path) -> bool| {
+        files_of(&authored)
+            .into_iter()
+            .filter(|(path, _)| !dropped(path))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        authored.delivery.files.iter().any(|file| is_command(&file.path))
+            && authored.delivery.files.iter().any(|file| is_rule(&file.path)),
+        "{:?}",
+        authored.delivery
+    );
 
     const UNSUPPORTED: &str = "synthetic: this record was flipped to unsupported by the test";
     const UNVERIFIED: &str = "synthetic: this record was flipped to unverified by the test";
@@ -335,13 +369,20 @@ fn sac_m10_translator_refuses_what_facet_does_not_support() {
         assert_eq!(review.result, ReportResult::Unsupported, "{review:?}");
         assert_eq!(review.detail, detail, "the report gives the facet's reason");
         assert!(
-            refused.delivery.files.is_empty() && refused.delivery.launch_args.is_empty(),
-            "nothing is delivered: {:?}",
+            refused.delivery.launch_args.is_empty(),
+            "nothing is delivered for the command: {:?}",
             refused.delivery
         );
+        assert_eq!(
+            files_of(&refused),
+            authored_without(&is_command),
+            "only the command's file is gone; every other file is the authored plan's"
+        );
+        let style = line(&refused.report, "rule", "style");
+        assert_eq!(style.result, ReportResult::Delivered, "{style:?}");
     }
 
-    // A concept without an emitter reports the facet's reason as well.
+    // The rules emitter (SAC-M3) reads its record the same way.
     let target = TargetAgent {
         facets: flipped(agent, RULES, ConfigSupport::Unsupported(UNSUPPORTED)),
         ..TargetAgent::new(agent, version.clone())
@@ -351,6 +392,21 @@ fn sac_m10_translator_refuses_what_facet_does_not_support() {
     log.record("rules flipped", style);
     assert_eq!(style.result, ReportResult::Unsupported, "{style:?}");
     assert!(style.detail.starts_with(UNSUPPORTED), "{style:?}");
+    assert_eq!(
+        files_of(&refused),
+        authored_without(&is_rule),
+        "only the rule's file is gone; every other file is the authored plan's"
+    );
+    // The command's launch arguments stay (they name this plan's own
+    // session directory, so only their shape is comparable).
+    assert_eq!(
+        refused.delivery.launch_args.len(),
+        authored.delivery.launch_args.len(),
+        "{:?}",
+        refused.delivery
+    );
+    let review = line(&refused.report, "command", "review");
+    assert_eq!(review.result, ReportResult::Delivered, "{review:?}");
 
     // Flipped back: delivered again, byte for byte the same plan.
     let again = plan_for(&resolution, &TargetAgent::new(agent, version));

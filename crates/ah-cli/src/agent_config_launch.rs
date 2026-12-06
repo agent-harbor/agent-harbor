@@ -24,7 +24,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ah_agents::AgentLaunchConfig;
-use ah_agents::agent_config::delivery::{AgentHome, DeliveredAgentConfig, DeliveryContext};
+use ah_agents::agent_config::delivery::{
+    AgentHome, DeliveredAgentConfig, DeliveryContext, DeliveryPlan,
+};
 use ah_agents::agent_config::report::{LaunchReport, ReportResult};
 use ah_agents::agent_config::{AgentConfigInputs, AgentConfigPlan, ExtensionInput, TargetAgent};
 use ah_config_types::agent_config::{ConsentLookup, ConsentQuery};
@@ -338,6 +340,7 @@ pub async fn apply_to_launch(
         session_dir: session_dir(&facts.state_root),
         home,
         workspace: config.working_dir.clone(),
+        first_turn: config.prompt.is_some(),
     };
     let db = open_consent_store_if_needed(facts.layers).await;
     let session = SessionPolicy::from_env();
@@ -414,7 +417,37 @@ pub async fn apply_to_launch(
             config.model = Some(model.clone());
         }
     }
+    hand_text_to_launch(&plan.delivery, config);
     Ok(Some(AgentConfigSessionGuard { delivered }))
+}
+
+/// Hand the plan's text to the launch: the text appended to the system
+/// prompt (`lite`) and the text prepended to the initial user turn
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md` § Delivery).
+///
+/// A system prompt the launch already carries (a role prompt, in either
+/// mode) keeps its mode and gains the text after its own; otherwise the text
+/// becomes an appended (`lite`) system prompt. The planner prepends to the
+/// first turn only when the launch has one, so a launch without a prompt
+/// gets no first-turn text here.
+fn hand_text_to_launch(plan: &DeliveryPlan, config: &mut AgentLaunchConfig) {
+    if let Some(text) = &plan.system_prompt {
+        match &mut config.system_prompt {
+            Some(existing) => {
+                existing.text.push_str("\n\n");
+                existing.text.push_str(text);
+            }
+            None => {
+                config.system_prompt = Some(ah_agents::traits::AgentSystemPrompt {
+                    text: text.clone(),
+                    append: true,
+                });
+            }
+        }
+    }
+    if let (Some(text), Some(prompt)) = (&plan.first_turn, config.prompt.as_mut()) {
+        *prompt = format!("{text}\n\n{prompt}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -657,6 +690,9 @@ impl PreviewArgs {
             session_dir: session_dir(&state_root),
             home,
             workspace,
+            // A preview shows a launch given a prompt: instructions that can
+            // only travel in the first user turn are reported there.
+            first_turn: true,
         };
         let extensions = preview_effective_extensions(agent, root_text)?;
         let db = open_consent_store_if_needed(config.effective.layers()).await;
@@ -728,6 +764,33 @@ mod tests {
             required_failure(&remote).is_some(),
             "a required item fails a remote launch"
         );
+    }
+
+    #[test]
+    fn the_plans_text_reaches_the_launch() {
+        let plan = DeliveryPlan {
+            system_prompt: Some("INSTRUCTIONS".to_string()),
+            first_turn: Some("FIRST".to_string()),
+            ..DeliveryPlan::default()
+        };
+        // A role prompt in `full` mode keeps its mode and gains the text.
+        let mut config = AgentLaunchConfig::new("/home")
+            .prompt("do the task")
+            .system_prompt("ROLE", false);
+        hand_text_to_launch(&plan, &mut config);
+        let system = config.system_prompt.as_ref().expect("a system prompt");
+        assert_eq!(system.text, "ROLE\n\nINSTRUCTIONS");
+        assert!(!system.append, "the role prompt's mode is kept");
+        assert_eq!(config.prompt.as_deref(), Some("FIRST\n\ndo the task"));
+
+        // No system prompt yet: the text is appended (`lite`). No prompt: no
+        // first turn is invented.
+        let mut config = AgentLaunchConfig::new("/home");
+        hand_text_to_launch(&plan, &mut config);
+        let system = config.system_prompt.as_ref().expect("a system prompt");
+        assert_eq!(system.text, "INSTRUCTIONS");
+        assert!(system.append);
+        assert!(config.prompt.is_none());
     }
 
     #[test]

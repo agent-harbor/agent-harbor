@@ -13,6 +13,7 @@ managed-home settings merged key by key:
   -- <root>/home/.qwen/settings.json (Json, merged by the launcher's rewrite)
      {"customIgnoreFiles":["<root>/session/session-settings/qwen-ignore"],"memory":{"enableManagedAutoMemory":false},"telemetry":{"enabled":false},"ui":{"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"}}}
 report:
+  instructions.agents-md | unsupported | Qwen Code reads AGENTS.md only when its context.fileName setting lists it, and no settings document of the session's own is verified for it (its launcher owns the home's settings.json)
   effort | unsupported | Qwen Code has no effort setting
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | delivered | in a session-private ignore file listed in the managed home's ~/.qwen/settings.json (merged into the Qwen launcher's rewrite; removed at teardown)

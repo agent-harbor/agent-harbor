@@ -126,6 +126,9 @@ impl Launch {
             session_dir: self.root.path().join("session"),
             home: AgentHome::Managed(self.root.path().join("home")),
             workspace: self.root.path().join("workspace"),
+            // A launch given a prompt, as the other SAC tests plan (SAC-M3's
+            // first-turn fallback; subagents do not depend on it).
+            first_turn: true,
         }
     }
 
@@ -413,7 +416,18 @@ fn sac_m4_model_tiers_resolve_per_agent() {
         scout.detail.contains("the `fast` tier has no model for gemini"),
         "{scout:?}"
     );
-    let text = String::from_utf8(gemini.delivery.files[0].contents.clone()).unwrap();
+    // The subagent's own file: since SAC-M3 the plan may hold others (Gemini
+    // CLI's `agents-md` settings for the default `agents-md = true`).
+    let scout_file = |plan: &AgentConfigPlan| {
+        let file = plan
+            .delivery
+            .files
+            .iter()
+            .find(|file| file.path.file_stem().is_some_and(|stem| stem == "scout"))
+            .unwrap_or_else(|| panic!("scout's file: {:?}", plan.delivery.files));
+        String::from_utf8(file.contents.clone()).unwrap()
+    };
+    let text = scout_file(&gemini);
     assert!(!text.contains("model:"), "{text}");
     assert!(text.contains("- read_file"), "{text}");
     assert!(text.contains("max_turns: 5"), "{text}");
@@ -421,7 +435,7 @@ fn sac_m4_model_tiers_resolve_per_agent() {
     let launch = Launch::new();
     let opencode = launch.plan(&resolution, AgentSoftware::Opencode, "1.19.5");
     log.record("opencode", &opencode.report);
-    let text = String::from_utf8(opencode.delivery.files[0].contents.clone()).unwrap();
+    let text = scout_file(&opencode);
     assert!(text.contains("model: anthropic/claude-haiku-5-5"), "{text}");
     // OpenCode's `steps` is a soft limit: carried, and reported as a loss.
     assert!(text.contains("steps: 5"), "{text}");
