@@ -7170,10 +7170,84 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPreventedHaltsEvent {
-    /// Deduplicated prevented-halt episodes attributed to the session so far.
+    /// Deduplicated prevented-halt episodes attributed to the session so far:
+    /// the sum of the `leaves` counts.
     pub count: u64,
+    /// The non-zero leaves the episodes are counted in
+    /// (`specs/Prevented-Halts-Metric.md` § "Publication of the leaves"), in
+    /// the order of the leaf table (`ah_analytics::prevented_halts::leaf::LEAVES`,
+    /// the spec's § "Leaf counters and their names"), which is the order a
+    /// surface lists them in. Each key appears at most once.
+    ///
+    /// `PreventedHalts` shipped in no fleet pin before this field, so the
+    /// field is part of the variant's first shipped layout rather than a
+    /// refinement (`specs/Session-Events.md` § Wire compatibility of the SSZ
+    /// union, rule 2). In JSON it is optional on read: a publication written
+    /// without it decodes with no leaves, and a reader that predates it
+    /// ignores it and keeps the count.
+    #[serde(default)]
+    pub leaves: Vec<SessionPreventedHaltLeafCount>,
     /// Unix timestamp of the event whose fold produced this count.
     pub timestamp: u64,
+}
+
+/// One leaf of a [`SessionPreventedHaltsEvent`]: a leaf key and the episodes
+/// counted in it (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their
+/// names").
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPreventedHaltLeafCount {
+    /// The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`), as
+    /// the leaf table in `ah_analytics::prevented_halts::leaf` holds it.
+    /// UTF-8 encoded for SSZ; a JSON string.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "proxy.rate_limit"))]
+    pub leaf: Vec<u8>,
+    /// Episodes counted in the leaf; never zero in a publication.
+    pub count: u64,
+}
+
+impl SessionPreventedHaltLeafCount {
+    /// The leaf `leaf` with `count` episodes.
+    pub fn new(leaf: impl Into<String>, count: u64) -> Self {
+        Self {
+            leaf: leaf.into().into_bytes(),
+            count,
+        }
+    }
+
+    /// The leaf key as text.
+    pub fn leaf_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.leaf)
+    }
+}
+
+impl From<&SessionPreventedHaltLeafCount> for ah_domain_types::PreventedHaltLeafCount {
+    fn from(leaf: &SessionPreventedHaltLeafCount) -> Self {
+        Self {
+            leaf: leaf.leaf_str().into_owned(),
+            count: leaf.count,
+        }
+    }
+}
+
+impl From<&ah_domain_types::PreventedHaltLeafCount> for SessionPreventedHaltLeafCount {
+    fn from(leaf: &ah_domain_types::PreventedHaltLeafCount) -> Self {
+        Self::new(leaf.leaf.clone(), leaf.count)
+    }
 }
 
 /// The SSE event type of the frames that carry a session's timeline events,
@@ -9575,11 +9649,16 @@ impl SessionEvent {
         ]
     }
 
-    /// The publication of a session's prevented-halts count
-    /// ([`SessionPreventedHaltsEvent`]). Built only by the session's host, out
-    /// of `ah_analytics::SessionPreventedHalts`; never by a display layer.
-    pub fn prevented_halts(count: u64, timestamp: u64) -> Self {
-        Self::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })
+    /// The publication of a session's prevented-halts level
+    /// ([`SessionPreventedHaltsEvent`]): `leaves`, in the leaf table's order,
+    /// and their sum as the count. Built only by the session's host, out of
+    /// `ah_analytics::SessionPreventedHalts`; never by a display layer.
+    pub fn prevented_halts(leaves: Vec<SessionPreventedHaltLeafCount>, timestamp: u64) -> Self {
+        Self::PreventedHalts(SessionPreventedHaltsEvent {
+            count: leaves.iter().map(|leaf| leaf.count).sum(),
+            leaves,
+            timestamp,
+        })
     }
 
     /// Create a `DispatcherRestarted` objective event (the loop driver respawned

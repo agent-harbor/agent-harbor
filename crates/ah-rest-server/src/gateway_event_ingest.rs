@@ -471,9 +471,16 @@ mod derived_publication_ingest_tests {
         SessionEvent::status(SessionStatus::Running, ts)
     }
 
-    /// The derived publication the hosts send on the live stream.
+    /// The derived publication the hosts send on the live stream: `count`
+    /// episodes, all in one leaf.
     fn publication(count: u64, ts: u64) -> SessionEvent {
-        SessionEvent::prevented_halts(count, ts)
+        SessionEvent::prevented_halts(
+            vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                "stall.deadlock",
+                count,
+            )],
+            ts,
+        )
     }
 
     /// `ingest_durably` refuses the publication, appends no row, advances no

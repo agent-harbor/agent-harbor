@@ -300,8 +300,11 @@ pub async fn configure_replay_viewer(
     // and no recorder behind it: this process hosts the session, so it folds
     // the count here — with the one shared component, never a rule of its own
     // — and hands the view model the number to display.
-    if let ah_core::SessionEvent::PreventedHalts { count, .. } = recording_prevented_halts(events) {
+    if let ah_core::SessionEvent::PreventedHalts { count, leaves, .. } =
+        recording_prevented_halts(events)
+    {
         viewer.view_model_mut().set_halts_prevented(count as usize);
+        viewer.view_model_mut().set_halts_leaves(leaves);
     }
     let agent = recorded_agent(events);
     viewer.set_version_sources(crate::view_model::version_popup::VersionSources {

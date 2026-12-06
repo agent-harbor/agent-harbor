@@ -920,11 +920,12 @@ pub fn task_event_to_notification(
         // The session host's published prevented-halts count (PHM-AREQ1),
         // forwarded as the level it is so an ACP peer's own display layer can
         // show it without counting anything either.
-        CoreSessionEvent::PreventedHalts { count, ts } => (
+        CoreSessionEvent::PreventedHalts { count, leaves, ts } => (
             agent_chunk(&format!("[prevented_halts] {count}")),
             json!({
                 "type": "prevented_halts",
                 "count": count,
+                "leaves": leaves,
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
@@ -1368,6 +1369,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::PreventedHalts(evt) => json!({
             "type": "prevented_halts",
             "count": evt.count,
+            "leaves": evt.leaves,
             "timestamp": evt.timestamp,
         }),
         // Never served (Agent Session Supervision §3.3): its content (PIDs,

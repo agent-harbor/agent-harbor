@@ -436,7 +436,13 @@ fn test_prevented_halts_publication_levels_keep_the_episode_dedup() {
     let mut fresh = ah_analytics::SessionPreventedHalts::new("sess-pub-2");
     assert_eq!(
         fresh.publish_after(&SessionEvent::dispatcher_restarted("camp-1", 7, 99)),
-        Some(SessionEvent::prevented_halts(1, 99))
+        Some(SessionEvent::prevented_halts(
+            vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                "loop.dispatcher_restart",
+                1
+            )],
+            99
+        ))
     );
 }
 
@@ -463,8 +469,21 @@ fn test_prevented_halts_history_publication_matches_the_store_counters() {
     let publication = halts.publish_history(&events);
     assert_eq!(
         publication,
-        // Five episodes; stamped with the last folded event's timestamp.
-        SessionEvent::prevented_halts(5, 16)
+        // Five episodes, one per leaf, in the leaf table's order; stamped
+        // with the last folded event's timestamp.
+        SessionEvent::prevented_halts(
+            vec![
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("proxy.rate_limit", 1),
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("proxy.rotation", 1),
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                    "loop.dispatcher_restart",
+                    1
+                ),
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("manager.continue", 1),
+                ah_rest_api_contract::SessionPreventedHaltLeafCount::new("stall.interactive", 1),
+            ],
+            16
+        )
     );
 
     // The same number the analytics store holds for the same events.
@@ -482,6 +501,6 @@ fn test_prevented_halts_history_publication_matches_the_store_counters() {
     let mut empty = ah_analytics::SessionPreventedHalts::new("sess-history-2");
     assert_eq!(
         empty.publish_history(&[]),
-        SessionEvent::prevented_halts(0, 0)
+        SessionEvent::prevented_halts(Vec::new(), 0)
     );
 }

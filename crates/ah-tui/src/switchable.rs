@@ -1932,8 +1932,9 @@ impl SwitchableSession {
         // the Activity model adopted it above, and the native viewer — which
         // consumes no session events of its own, only PTY bytes and setters —
         // is told here. Neither counts anything (PHM-AREQ1).
-        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+        if let ah_core::SessionEvent::PreventedHalts { count, leaves, .. } = event {
             self.native.set_halts_prevented(*count as usize);
+            self.native.set_halts_leaves(leaves.clone());
         }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.

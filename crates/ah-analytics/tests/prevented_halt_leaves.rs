@@ -251,7 +251,13 @@ fn every_counted_source_event_maps_to_exactly_one_leaf() {
         SessionEvent::session_resumed(SessionDeliverer::Unknown, 92),
         SessionEvent::session_awaiting_input("fr-1", 93),
         SessionEvent::session_ended(SessionEndOutcome::Completed, 94),
-        SessionEvent::prevented_halts(7, 95),
+        SessionEvent::prevented_halts(
+            vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                "stall.deadlock",
+                7,
+            )],
+            95,
+        ),
     ]);
     for not_counted in &events[events.len() - 6..] {
         assert_eq!(

@@ -751,8 +751,14 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
         ),
         (
             "PreventedHalts",
+            // Not in the fixture (no fleet pin shipped it), so its sample
+            // follows the current layout: the nested leaves filled in.
             SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
                 count: 1022,
+                leaves: vec![SessionPreventedHaltLeafCount {
+                    leaf: b"leaf".to_vec(),
+                    count: 1022,
+                }],
                 timestamp: 1023,
             }),
         ),

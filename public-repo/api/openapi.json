@@ -29974,6 +29974,27 @@
           }
         }
       },
+      "SessionPreventedHaltLeafCount": {
+        "type": "object",
+        "description": "One leaf of a [`SessionPreventedHaltsEvent`]: a leaf key and the episodes\ncounted in it (`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their\nnames\").",
+        "required": [
+          "leaf",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Episodes counted in the leaf; never zero in a publication.",
+            "minimum": 0
+          },
+          "leaf": {
+            "type": "string",
+            "description": "The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`), as\nthe leaf table in `ah_analytics::prevented_halts::leaf` holds it.\nUTF-8 encoded for SSZ; a JSON string.",
+            "example": "proxy.rate_limit"
+          }
+        }
+      },
       "SessionPreventedHaltsEvent": {
         "type": "object",
         "description": "**Publication** of the session's prevented-halts count\n(`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number\n`ah_analytics::SessionPreventedHalts` has folded out of the session's\nqualifying objective events so far, as the daemon (or the process hosting\nthe session) computed it.\n\nThis is **not** a source event and not a counted one. The counted events\nare the five objective records of the Counted-Events table\n(`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,\n`AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this\ncarries the *derived level* over them, so a display layer can show the\nnumber without owning a second copy of the selection and dedup rule.\n\nIt is a `SessionEvent` variant rather than a separate SSE event type (the\n[`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces\nlive, and the TUI's session channel is typed as this enum\n(`ah_core::RestApiClient::stream_session_events`): a separate frame type\nwould be invisible to it. Like the warmth estimate it is derived server\nstate: it is published into a session's stream, never appended to the\ndurable timeline and never recorded, so it carries no SSE id and a reader\nthat does not know the variant drops it.\n\nBeing a level and not an increment, it is idempotent: a stream that\nrepublishes it (a reconnect, a second subscriber) is consistent, and the\ndisplay layer simply holds the last one it was given.",
@@ -29985,8 +30006,15 @@
           "count": {
             "type": "integer",
             "format": "int64",
-            "description": "Deduplicated prevented-halt episodes attributed to the session so far.",
+            "description": "Deduplicated prevented-halt episodes attributed to the session so far:\nthe sum of the `leaves` counts.",
             "minimum": 0
+          },
+          "leaves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionPreventedHaltLeafCount"
+            },
+            "description": "The non-zero leaves the episodes are counted in\n(`specs/Prevented-Halts-Metric.md` § \"Publication of the leaves\"), in\nthe order of the leaf table (`ah_analytics::prevented_halts::leaf::LEAVES`,\nthe spec's § \"Leaf counters and their names\"), which is the order a\nsurface lists them in. Each key appears at most once.\n\n`PreventedHalts` shipped in no fleet pin before this field, so the\nfield is part of the variant's first shipped layout rather than a\nrefinement (`specs/Session-Events.md` § Wire compatibility of the SSZ\nunion, rule 2). In JSON it is optional on read: a publication written\nwithout it decodes with no leaves, and a reader that predates it\nignores it and keeps the count."
           },
           "timestamp": {
             "type": "integer",

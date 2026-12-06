@@ -659,6 +659,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         // and the TUI holds no counting rule of its own.
         ah_rest_api_contract::SessionEvent::PreventedHalts(event) => SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         },
         ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {

@@ -44,7 +44,10 @@
 
 use crate::processor::{Derivation, SessionContext};
 use crate::store::{AnalyticsStore, Metric, Scope};
-use ah_rest_api_contract::{AwaitingInputKind, ProxyHoldReason, SessionDeliverer, SessionEvent};
+use ah_rest_api_contract::{
+    AwaitingInputKind, ProxyHoldReason, SessionDeliverer, SessionEvent,
+    SessionPreventedHaltLeafCount,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -743,26 +746,36 @@ impl Derivation for PreventedHaltsDerivation {
 ///
 /// # Publication
 ///
-/// The count is published as the derived
-/// [`SessionEvent::PreventedHalts`] level, which rides the session channel
-/// each surface already consumes. [`Self::publish_after`] is the one
-/// production publisher: a host pipes each of the session's events through it
-/// and forwards the publication it returns, which is `Some` exactly when the
-/// count changed. Because the publication is a level and not an increment, a
-/// surface that joins late, reconnects, or sees it twice still shows the right
-/// number, and a host may also publish the current count unprompted with
-/// [`Self::publication`] (the initial publication after a recorded session's
-/// history is replayed).
+/// The level is published as the derived [`SessionEvent::PreventedHalts`]
+/// event, which rides the session channel each surface already consumes: the
+/// non-zero leaves the episodes are counted in, in the order of the leaf table
+/// ([`leaf::LEAVES`]), and their sum as the count
+/// (`specs/Prevented-Halts-Metric.md` § "Publication of the leaves").
+/// [`Self::publish_after`] is the one production publisher: a host pipes each
+/// of the session's events through it and forwards the publication it
+/// returns, which is `Some` exactly when the level changed — a new episode, or
+/// a refinement that moved an episode counted earlier to another leaf (the
+/// count is then unchanged). Because the publication is a level and not an
+/// increment, a surface that joins late, reconnects, or sees it twice still
+/// shows the right numbers, and a host may also publish the current level
+/// unprompted with [`Self::publication`] (the initial publication after a
+/// recorded session's history is replayed).
 ///
 /// ```
 /// use ah_analytics::SessionPreventedHalts;
-/// use ah_rest_api_contract::SessionEvent;
+/// use ah_rest_api_contract::{SessionEvent, SessionPreventedHaltLeafCount};
 ///
 /// let mut halts = SessionPreventedHalts::new("sess-1");
 /// // One stall incident, recorded twice (the intervention was retried).
 /// let first = SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 10);
 /// let retry = SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 11);
-/// assert_eq!(halts.publish_after(&first), Some(SessionEvent::prevented_halts(1, 10)));
+/// assert_eq!(
+///     halts.publish_after(&first),
+///     Some(SessionEvent::prevented_halts(
+///         vec![SessionPreventedHaltLeafCount::new("stall.interactive", 1)],
+///         10,
+///     ))
+/// );
 /// // The retry is the same episode: nothing to publish.
 /// assert_eq!(halts.publish_after(&retry), None);
 /// assert_eq!(halts.count(), 1);
@@ -771,10 +784,11 @@ impl Derivation for PreventedHaltsDerivation {
 pub struct SessionPreventedHalts {
     /// The session the episodes are attributed to; part of every dedup key.
     ctx: SessionContext,
-    /// The one counting rule (selection + per-episode dedup).
+    /// The one counting rule (selection + per-episode dedup + leaf).
     derivation: PreventedHaltsDerivation,
-    /// Deduplicated episodes folded so far — the published level.
-    count: u64,
+    /// Episodes counted per leaf, indexed like [`leaf::LEAVES`] — the
+    /// published level. Their sum is the count.
+    per_leaf: Vec<u64>,
 }
 
 impl std::fmt::Debug for PreventedHaltsDerivation {
@@ -802,56 +816,93 @@ impl SessionPreventedHalts {
         Self {
             ctx,
             derivation: PreventedHaltsDerivation::new(),
-            count: 0,
+            per_leaf: vec![0; leaf::LEAVES.len()],
         }
     }
 
-    /// The session's prevented-halts count as folded so far.
+    /// The session's prevented-halts count as folded so far: the sum of
+    /// [`Self::leaves`].
     pub fn count(&self) -> u64 {
-        self.count
+        self.per_leaf.iter().sum()
     }
 
-    /// The publication of the current count, stamped `timestamp`. A host sends
-    /// this once it has folded a session's existing history, so a surface that
-    /// joins an already-running or already-finished session is told the count
-    /// without replaying anything itself.
+    /// The non-zero leaves folded so far, in the order of [`leaf::LEAVES`].
+    pub fn leaves(&self) -> Vec<(&'static leaf::Leaf, u64)> {
+        leaf::LEAVES
+            .iter()
+            .zip(&self.per_leaf)
+            .filter(|(_, count)| **count > 0)
+            .map(|(leaf, count)| (leaf, *count))
+            .collect()
+    }
+
+    /// The publication of the current level, stamped `timestamp`. A host
+    /// sends this once it has folded a session's existing history, so a
+    /// surface that joins an already-running or already-finished session is
+    /// told the level without replaying anything itself.
     pub fn publication(&self, timestamp: u64) -> SessionEvent {
-        SessionEvent::prevented_halts(self.count, timestamp)
+        SessionEvent::prevented_halts(
+            self.leaves()
+                .into_iter()
+                .map(|(leaf, count)| SessionPreventedHaltLeafCount::new(leaf.key, count))
+                .collect(),
+            timestamp,
+        )
     }
 
     /// Fold one of the session's recorded events and return the publication to
-    /// forward after it, or `None` when the count did not change (every event
-    /// that is not a prevented halt, and every retried record of an episode
-    /// already counted).
+    /// forward after it, or `None` when the level did not change (every event
+    /// that is not a prevented halt, every retried record of an episode
+    /// already counted, and a refinement that leaves its episode where it
+    /// was).
     ///
     /// This is the production publication path: a host that forwards what this
-    /// returns publishes exactly the derivation's count, and a host that drops
+    /// returns publishes exactly the derivation's level, and a host that drops
     /// it publishes nothing at all.
     pub fn publish_after(&mut self, event: &SessionEvent) -> Option<SessionEvent> {
-        self.observe(event)
-            .map(|count| SessionEvent::prevented_halts(count, event.timestamp()))
+        self.fold(event).then(|| self.publication(event.timestamp()))
     }
 
-    /// Fold one event; `Some(count)` with the new count when this event opened
-    /// a prevented-halt episode not yet counted, `None` otherwise.
-    pub fn observe(&mut self, event: &SessionEvent) -> Option<u64> {
-        self.derivation.first_sighting(&self.ctx, event)?;
-        self.count += 1;
-        Some(self.count)
+    /// Fold one event; `true` when it changed the level: it opened a
+    /// prevented-halt episode not yet counted, or a refinement moved an
+    /// episode counted earlier to another leaf.
+    pub fn fold(&mut self, event: &SessionEvent) -> bool {
+        match self.derivation.sight(&self.ctx, event) {
+            Some(Sighting::Counted { leaf, .. }) => {
+                self.add(leaf, 1);
+                true
+            }
+            Some(Sighting::Moved { from, to, .. }) => {
+                self.add(from, -1);
+                self.add(to, 1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move `leaf`'s count by `delta`. Every leaf the derivation names is a
+    /// row of [`leaf::LEAVES`] (`leaf::by_key` guarantees it), and a move
+    /// takes back only a count the same fold added, so neither the lookup nor
+    /// the subtraction can miss; both stay total anyway.
+    fn add(&mut self, leaf: &leaf::Leaf, delta: i64) {
+        if let Some(slot) = leaf::order_of(leaf.key).and_then(|at| self.per_leaf.get_mut(at)) {
+            *slot = slot.saturating_add_signed(delta);
+        }
     }
 
     /// Fold `events` (a session's history) and return the one publication that
     /// summarises them, stamped with the last folded event's timestamp.
     ///
     /// A host serving a recorded or already-running session publishes this
-    /// before the live tail: the surface starts from the right number instead
+    /// before the live tail: the surface starts from the right level instead
     /// of from zero. It is returned even when the count is zero, because
     /// "nothing was prevented" is a known fact a surface should show, distinct
     /// from "not yet told".
     pub fn publish_history(&mut self, events: &[SessionEvent]) -> SessionEvent {
         let mut timestamp = 0;
         for event in events {
-            self.observe(event);
+            self.fold(event);
             timestamp = timestamp.max(event.timestamp());
         }
         self.publication(timestamp)

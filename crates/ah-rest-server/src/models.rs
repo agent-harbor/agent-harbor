@@ -4449,7 +4449,46 @@ impl DatabaseSessionStore {
             return;
         };
         let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        self.seed_topic_prevented_halts(&topic, session_id, seq).await;
         topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// Seed `topic`'s prevented-halts level (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1) from the session's events this store holds before `seq`,
+    /// when the topic does not know it: a topic entered mid-session (after an
+    /// eviction or a restart, or by the roster or a follower) learns the
+    /// level of the whole session here, before its next event, so no
+    /// follower reads history for it
+    /// ([`crate::active_session::ActiveSession::seed_prevented_halts`]).
+    ///
+    /// Called under the session's append lock, before the event at `seq` is
+    /// published, so the store's events cache holds exactly the session's
+    /// events before it (its length numbers the appended event). A
+    /// producer-numbered (direct) session's uploads are not in that cache,
+    /// so its topic is never seeded from it.
+    async fn seed_topic_prevented_halts(
+        &self,
+        topic: &crate::active_session::ActiveSession,
+        session_id: &str,
+        seq: usize,
+    ) {
+        if seq <= 1
+            || topic.numbering() == Some(crate::active_session::Numbering::Producer)
+            || topic.knows_prevented_halts()
+        {
+            return;
+        }
+        let halts = {
+            // Folded under the cache's read lock rather than copying the
+            // events out: once per topic entry, and readers are not blocked.
+            let events = self.events.read().await;
+            let Some(before) = events.get(session_id).and_then(|events| events.get(..seq - 1))
+            else {
+                return;
+            };
+            crate::active_session::TopicPreventedHalts::of_history(session_id, before)
+        };
+        topic.seed_prevented_halts(seq as u64, halts);
     }
 
     /// The topic of `session_id`, entered from its cached row if it has none
@@ -4642,6 +4681,7 @@ impl DatabaseSessionStore {
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            self.seed_topic_prevented_halts(topic, session_id, seq).await;
             topic.publish_as(seq as u64, event.clone(), size_hint);
         }
 

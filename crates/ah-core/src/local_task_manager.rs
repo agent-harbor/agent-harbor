@@ -4396,6 +4396,7 @@ fn convert_api_session_event(
         // and never recomputed here.
         ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as

@@ -546,6 +546,12 @@ pub struct SessionViewerViewModel {
     /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
+    /// The leaves of [`Self::halts_prevented`], as the session's host
+    /// published them with it (`specs/Prevented-Halts-Metric.md` §
+    /// "Publication of the leaves"). Held for the halts popup; never derived
+    /// here.
+    pub halts_leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
+
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
     /// M2). Drives the "N changes recorded · S MB" indicator and updates live
     /// after a reclaim.
@@ -831,6 +837,7 @@ impl SessionViewerViewModel {
             search_state: None,
             current_snapshot_index: None,
             halts_prevented: 0,
+            halts_leaves: Vec::new(),
             snapshot_footprint: SessionSnapshotFootprint::default(),
             fs_snapshots: Vec::new(),
             changes_modal: None,
@@ -1913,6 +1920,12 @@ impl SessionViewerViewModel {
         self.halts_prevented = count;
     }
 
+    /// Set the leaves of the published prevented-halts level, alongside
+    /// [`Self::set_halts_prevented`] and from the same callers.
+    pub fn set_halts_leaves(&mut self, leaves: Vec<ah_domain_types::PreventedHaltLeafCount>) {
+        self.halts_leaves = leaves;
+    }
+
     /// Context-window usage percentage for the unified footer, or `None` to hide
     /// `N% ctx` (no usage source attached). Set by the switchable session
     /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
@@ -2079,6 +2092,7 @@ impl SessionViewerViewModel {
             self.changes_disk_bytes(),
             self.fs_snapshot_mode,
         )
+        .with_halts_leaves(self.halts_leaves.clone())
     }
 
     /// Activate the halts-prevented indicator: emit a deep-link into the

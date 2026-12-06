@@ -15029,6 +15029,11 @@ pub(crate) async fn build_session_event_sse(
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
+            // `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the follow also
+            // publishes the session's prevented-halts level, which it takes
+            // from the topic (`topic_event_stream::FollowHalts`), so a
+            // follower resuming after a cursor reads no history for it
+            // (HHP-M4: a reconnect is served from the ring).
             match super::topic_event_stream::follow_session_topic(
                 &state,
                 topic,
