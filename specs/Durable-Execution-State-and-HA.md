@@ -955,6 +955,22 @@ generation, lease_deadline)`: written when the stream opens, replacing the
   stays open; deleted when the stream closes if the row is still its
   generation. A row whose `lease_deadline` has passed in database time names
   no connection.
+- **Route rows name a session's executor.** A session that runs on an
+  executor is routed by the replica that terminates the executor's
+  connection, which records the route as an `executor_session_routes` row
+  `(session_id, org_id, executor_id, executor_session_id)`. The replica's
+  router writes the row whenever it routes the session to an executor,
+  replacing the session's earlier row (an executor that reconnects to
+  another replica re-registers its routes there, overwriting the rows a
+  dead replica left), and deletes it when the route is dropped; the
+  session's end and the reconciler's reap of its lease delete it too, so a
+  row never outlives its session. A route row names only the executor,
+  never a replica: which replica holds the executor is decided by the
+  executor's own live `executor_gateways` row, and a route row whose
+  executor has no live gateway row is answered `503 origin_unreachable` at
+  once, never forwarded to a replica that is gone. A replica serving a
+  forwarded pull RPC serves it only when the route row's `org_id` is the
+  forwarded caller's organization.
 - **Calls with a deadline are forwarded.** A request answered within the
   client's call (attaching to a session, its diff, logs, files,
   participants, snapshots, a prompt or a claim relayed to the daemon, and
