@@ -2653,7 +2653,7 @@ fn derive_arena_card_state(arena: &ArenaTaskViewModel, _settings: &Settings) -> 
 /// uses `"Bash"`, Codex uses `"shell"`, and other frameworks may use
 /// `"execute"`, `"terminal"`, or `"run_command"`. The match is
 /// case-insensitive so casing variations are handled uniformly.
-fn is_bash_like_tool(tool_name: &str) -> bool {
+pub(crate) fn is_bash_like_tool(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
     lower == "bash"
         || lower == "shell"
@@ -2663,28 +2663,51 @@ fn is_bash_like_tool(tool_name: &str) -> bool {
         || lower == "exec_command"
 }
 
-/// Extract the shell command line from a `tool_use` event's args, when the tool
-/// is a shell/bash-like tool.
+/// What a `tool_use` event's card names after its label: the command line a
+/// shell/bash-like tool ran, else the subject of another tool (the pattern
+/// it searched for, the file or path it touched, the URL or query, a
+/// sub-agent task's description), as the native clients show it
+/// (`Search(pattern: "pub fn")`, `Read(src/utils.rs)`; AAT-AREQ4).
 ///
 /// Agent frameworks carry the command a shell tool ran in the tool_use event
 /// args under the `"command"` key (Claude Code's `Bash` tool, Codex's shell
-/// call, etc.). This lifts that string into the `AgentActivityRow::ToolUse` so
-/// the RAN card can render the actual command (`$ echo …`) rather than the tool
-/// name (`$ Bash`). Returns `None` for non-shell tools or when no non-empty
-/// command string is present, in which case the card falls back to the tool name.
+/// call, etc.; Codex's `exec_command` names it `cmd`). This lifts that string
+/// into the `AgentActivityRow::ToolUse` so the RAN card can render the actual
+/// command (`$ echo …`) rather than the tool name (`$ Bash`). Returns `None`
+/// when no non-empty string is present, in which case the card falls back to
+/// the tool name.
 pub(crate) fn command_from_tool_args(
     tool_name: &str,
     tool_args: &serde_json::Value,
 ) -> Option<String> {
-    if !is_bash_like_tool(tool_name) {
-        return None;
+    let keys: &[&str] = if is_bash_like_tool(tool_name) {
+        &["command", "cmd"]
+    } else {
+        &[
+            "pattern",
+            "file_path",
+            "path",
+            "url",
+            "query",
+            "description",
+            "notebook_path",
+        ]
+    };
+    let (key, value) = keys.iter().find_map(|key| {
+        tool_args
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| (*key, s))
+    })?;
+    // An absolute path by its last two parts, so the file name survives a
+    // narrow header (`…/src/utils.rs`).
+    let is_path = matches!(key, "file_path" | "path" | "notebook_path");
+    let parts: Vec<&str> = value.split('/').filter(|p| !p.is_empty()).collect();
+    if is_path && value.starts_with('/') && parts.len() > 2 {
+        return Some(format!("…/{}", parts[parts.len() - 2..].join("/")));
     }
-    // Codex's `exec_command` names it `cmd`.
-    ["command", "cmd"]
-        .iter()
-        .find_map(|key| tool_args.get(*key).and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
+    Some(value.to_string())
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {

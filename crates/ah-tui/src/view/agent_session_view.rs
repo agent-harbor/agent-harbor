@@ -851,8 +851,14 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
                 let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
                 crate::view_model::task_execution::format_bytes(total_bytes)
             });
+            // A shell command after `$ `; another tool's subject (its
+            // pattern, path, URL or task) as it is.
+            let shell = command.is_none()
+                || crate::view_model::task_execution::is_bash_like_tool(tool_name);
             let mut summary = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
-            if pipeline.is_some() || *completed {
+            if !shell {
+                summary = vec![(display_command.to_string(), None)];
+            } else if pipeline.is_some() || *completed {
                 let formatted = format_command_line(
                     display_command,
                     theme,
@@ -2673,6 +2679,45 @@ mod tests {
         assert!(
             fb_rendered.contains("Bash"),
             "without a command, the RAN card falls back to the tool name, got: {fb_rendered:?}"
+        );
+    }
+
+    /// A tool that is not a shell names its subject after its label, as the
+    /// native clients do (`Search(pattern: "pub fn")`; AAT-AREQ4), without
+    /// the shell prompt.
+    #[test]
+    fn a_non_shell_tool_card_names_its_subject() {
+        let theme = Theme::default();
+        let now = std::time::Instant::now();
+        let args = serde_json::json!({"pattern": "pub fn", "path": "src"});
+        assert_eq!(
+            crate::view_model::task_execution::command_from_tool_args("Grep", &args).as_deref(),
+            Some("pub fn")
+        );
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "Grep".to_string(),
+            command: crate::view_model::task_execution::command_from_tool_args("Grep", &args),
+            tool_execution_id: "grep-1".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: None,
+            start_time: now,
+            end_time: Some(now),
+        };
+        let card = card_for(&row, &theme, false);
+        let summary: String = card.summary.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(summary, "pub fn");
+        assert_eq!(card.label, "RAN Grep");
+        let read = serde_json::json!({"file_path": "/work/project/src/utils.rs"});
+        assert_eq!(
+            crate::view_model::task_execution::command_from_tool_args("Read", &read).as_deref(),
+            Some("…/src/utils.rs")
+        );
+        let shell = serde_json::json!({"command": "cargo test", "description": "Run tests"});
+        assert_eq!(
+            crate::view_model::task_execution::command_from_tool_args("Bash", &shell).as_deref(),
+            Some("cargo test")
         );
     }
 

@@ -206,16 +206,43 @@ what the original client puts on screen information-wise."
   it is listed below with the reason it is left out.
 - The facts are drawn from the session's own events, one or more per event:
   the user's prompt; the agent's message; a tool's primary argument (the
-  command, the pattern, the URL or query, a path's file name); the first
-  line of its outcome (the agent's framing of a command's output skipped);
-  an edited file; a question and each of its options. A fact counts as on
-  the native screen when the native client's terminal (every line the
-  replay holds, scrollback and screen) contains it, compared without case,
-  whitespace and punctuation, by its first 40 characters; facts under 8
-  characters are not compared. Facts the native screen does not show are
+  command, the pattern, the URL or query, a path's file name, a sub-agent
+  task's description; else its first text argument, else its name); the
+  first line of its outcome (the
+  agent's framing of a command's output skipped); a file read, edited or
+  written (its file name) and an edit's description; a diff's first added
+  line; each plan entry; an error; a question and each of its options; a
+  sub-agent's inner event's facts. A fact counts as on the native screen
+  when the native client's terminal (every line the replay holds,
+  scrollback and screen) contains it, compared without case, whitespace and
+  punctuation, by its first 40 characters; a fact of 4 to 7 such characters
+  (a file name) counts only as a whole token of the raw screen; shorter
+  facts are not compared. Facts the native screen does not show are
   reported and not required. The native client's own chrome (spinners,
   status lines, key hints) is never a fact, as no event states it. What the
   native screen shows without an event stating it is outside this proof.
+- Every kind of session event the recording holds is covered: a kind a
+  native client draws as text (`user_input`, `thought`, `agent_message`,
+  `tool_use`, `tool_result`, `file_edit`, `file_read`, `file_write`, `diff`,
+  `plan`, `agent_question`, `error`, `sub_agent`) yields at least one fact,
+  and every other kind is listed here as not drawn, with why:
+  - `log`: the recorder's and importer's diagnostics and the importer's raw
+    transcript records; their content reaches the screen through the typed
+    events.
+  - `llm_request`, `llm_usage`, `llm_traffic`: the LLM proxy's capture,
+    token accounting and captured request and response bodies.
+  - `orchestration`: Agent Harbor's own session metadata (agent, model,
+    monitoring profile).
+  - `session_activity_observation`: Agent Harbor's activity heartbeat.
+  - `session_resumed`, `session_awaiting_input`,
+    `session_awaiting_input_kind`: Agent Harbor's lifecycle records.
+  - `agent_session_report`: the agent's native session id, reported to
+    Agent Harbor.
+
+  A kind in neither list, or a drawn kind that yields no fact, fails the
+  proof. The report lists every fact (its event kind, text, and whether
+  each screen shows it) and the per-kind counts.
+
 - Listed omissions (none today).
 - _Observed by:_ the parity proof of `tests/e2e-tests/acp-client-runs-scenario`
   (`tui_capture.rs`, `parity_report`;
@@ -241,6 +268,7 @@ what the original client puts on screen information-wise."
      - **Categories**: Uses specialized category labels.
      - **Tool Execution**:
        - **Title**: "RAN" label, colored by final exit code (`color:success` for 0, `color:failure` for non-zero).
+       - **Subject**: a shell tool's command line after the `$` prompt; any other tool's subject as it is: the pattern it searched for, the file or path it touched, the URL or query, a sub-agent task's description (as the native clients show `Search(pattern: "pub fn")`, `Read(src/utils.rs)`; AAT-AREQ4); the tool's name after the `$` prompt when its event carries none.
        - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines. The command is displayed exactly once.
          - **Command Name Coloring**: Each command name in the command line is colored by its exit status:
            - **Success**: `color:success` (green) if the command's exit code is 0.

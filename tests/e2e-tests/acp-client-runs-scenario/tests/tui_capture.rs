@@ -596,10 +596,13 @@ fn screens_serialize_as_sgr_rows() {
 // (specs/Agent-Activity-TUI-PRD.md AAT-AREQ4)
 // ---------------------------------------------------------------------------
 
-/// A fact the session's events state, with whether the native client's
-/// screen and our Agent Activity view show it.
+/// A fact the session's events state, with the kind of event that states it
+/// and whether the native client's screen and our Agent Activity view show
+/// it.
 #[derive(Debug, Serialize)]
 struct Fact {
+    /// The session event's `type`.
+    event: String,
     kind: &'static str,
     text: String,
     native: bool,
@@ -609,13 +612,34 @@ struct Fact {
     omitted: Option<&'static str>,
 }
 
+/// One kind of session event in the recording: how many there are, whether
+/// the native client draws it, and the facts it yields.
+#[derive(Debug, Serialize)]
+struct KindCoverage {
+    event: String,
+    events: usize,
+    drawn_by_native: bool,
+    /// Why the native client draws no text of its own for this kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_drawn: Option<&'static str>,
+    facts: usize,
+    facts_native: usize,
+    facts_ours: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct ParityReport {
     scenario: String,
+    facts_total: usize,
     facts_native: usize,
     facts_ours: usize,
     listed_omissions: usize,
     unlisted_omissions: usize,
+    /// Every kind of session event the recording holds (AAT-AREQ4 coverage).
+    kinds: Vec<KindCoverage>,
+    /// What the coverage check found wrong: a kind neither read for facts
+    /// nor listed as not drawn, or a drawn kind that yields no fact.
+    coverage_problems: Vec<String>,
     facts: Vec<Fact>,
 }
 
@@ -624,6 +648,58 @@ struct ParityReport {
 /// reason (the same list is in the PRD's AAT-AREQ4). Any other fact the
 /// native screen shows and ours does not fails the proof.
 const OMISSIONS: &[(&str, &str, &str)] = &[];
+
+/// The session event kinds `event_facts` reads facts from: what a native
+/// client draws as text of its own.
+const DRAWN_KINDS: &[&str] = &[
+    "user_input",
+    "thought",
+    "agent_message",
+    "tool_use",
+    "tool_result",
+    "file_edit",
+    "file_read",
+    "file_write",
+    "diff",
+    "plan",
+    "agent_question",
+    "error",
+    "sub_agent",
+];
+
+/// The session event kinds no native client draws as text of its own, with
+/// why (the same list is in the PRD's AAT-AREQ4). A kind in neither list
+/// fails the proof until it is classified.
+const NOT_DRAWN_KINDS: &[(&str, &str)] = &[
+    (
+        "log",
+        "the recorder's and importer's diagnostics and the importer's raw transcript records; their content reaches the screen through the typed events",
+    ),
+    ("llm_request", "the LLM proxy's capture of a request"),
+    ("llm_usage", "the LLM proxy's token accounting"),
+    (
+        "llm_traffic",
+        "the LLM proxy's captured request and response bodies",
+    ),
+    (
+        "orchestration",
+        "Agent Harbor's own session metadata (agent, model, monitoring profile)",
+    ),
+    (
+        "session_activity_observation",
+        "Agent Harbor's activity heartbeat for the idle detector",
+    ),
+    ("session_resumed", "Agent Harbor's lifecycle record"),
+    ("session_awaiting_input", "Agent Harbor's lifecycle record"),
+    (
+        "session_awaiting_input_kind",
+        "Agent Harbor's lifecycle record",
+    ),
+    (
+        "agent_session_report",
+        "the agent's native session id, reported to Agent Harbor",
+    ),
+];
 
 /// The words of `text`, lowercased, joined without separators: the form two
 /// screens are compared in, so wrapping, indentation, box drawing and
@@ -635,12 +711,50 @@ fn normalized(text: &str) -> String {
         .collect()
 }
 
-/// The key a fact is looked up by: the first 40 characters of its
-/// normalised text (screens cut long text), or `None` when it is too short
-/// to tell apart from incidental text (under 8).
-fn fact_key(text: &str) -> Option<String> {
+/// How a fact is looked up on a screen.
+enum FactKey {
+    /// The first 40 characters of its normalised text, looked up in the
+    /// normalised screen (screens wrap and cut long text).
+    Words(String),
+    /// A short fact (4 to 7 normalised characters, such as a file name),
+    /// looked up as a whole token in the raw screen, so it does not match
+    /// inside a longer word.
+    Token(regex::Regex),
+}
+
+impl FactKey {
+    fn id(&self) -> String {
+        match self {
+            Self::Words(words) => words.clone(),
+            Self::Token(re) => re.as_str().to_lowercase(),
+        }
+    }
+
+    fn found_in(&self, raw: &str, normalized: &str) -> bool {
+        match self {
+            Self::Words(words) => normalized.contains(words.as_str()),
+            Self::Token(re) => re.is_match(raw),
+        }
+    }
+}
+
+/// The key a fact is looked up by, or `None` when it is too short to tell
+/// apart from incidental text (under 4 normalised characters).
+fn fact_key(text: &str) -> Option<FactKey> {
     let norm = normalized(text);
-    (norm.chars().count() >= 8).then(|| norm.chars().take(40).collect())
+    let len = norm.chars().count();
+    if len >= 8 {
+        return Some(FactKey::Words(norm.chars().take(40).collect()));
+    }
+    if len < 4 {
+        return None;
+    }
+    let token = regex::escape(text.trim());
+    regex::Regex::new(&format!(
+        r"(?i)(?:^|[^\p{{L}}\p{{N}}_]){token}(?:$|[^\p{{L}}\p{{N}}_])"
+    ))
+    .ok()
+    .map(FactKey::Token)
 }
 
 /// The first line of a tool's output that says something, skipping the
@@ -663,63 +777,137 @@ fn first_output_line(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The facts the recording's session events state, by kind: what was asked,
-/// said, run (a tool's primary argument), what came of it, what was edited
-/// and what was asked of the user.
-fn event_facts(events: &[ah_recorder::AhrEvent]) -> Vec<(&'static str, String)> {
-    let mut facts = Vec::new();
+/// A path as a native client shows it at the least: its file name.
+fn shown_path(path: &str) -> String {
+    if path.contains('/') && !path.contains(' ') {
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// The facts one session event states, by fact kind: what was asked, said,
+/// run (a tool's primary argument), what came of it, what was read, edited
+/// or written, the plan, an error, and what was asked of the user. A
+/// sub-agent's event states its inner event's facts.
+fn payload_facts(value: &serde_json::Value, facts: &mut Vec<(&'static str, String)>) {
+    use serde_json::Value;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string)
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("user_input") => facts.extend(text("content").map(|t| ("prompt", t))),
+        // (A thought's `reasoning` names where it came from, such as
+        // `session-file:thinking`, not words the agent said.)
+        Some("thought") => facts.extend(text("thought").map(|t| ("message", t))),
+        Some("agent_message") => facts.extend(text("content").map(|t| ("message", t))),
+        Some("tool_use") => {
+            let args = value.get("tool_args");
+            const PRIMARY: &[&str] = &[
+                "command",
+                "cmd",
+                "pattern",
+                "url",
+                "query",
+                "file_path",
+                "path",
+                "description",
+                "prompt",
+            ];
+            let arg = |key: &str| {
+                args.and_then(|a| a.get(key))
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+            };
+            // The primary argument, else the first text argument there is.
+            let primary = PRIMARY.iter().find_map(|key| arg(key)).or_else(|| {
+                args.and_then(Value::as_object).and_then(|a| {
+                    a.values().find_map(|v| v.as_str().filter(|v| !v.trim().is_empty()))
+                })
+            });
+            match primary {
+                Some(primary) => facts.push(("tool", shown_path(primary))),
+                None => facts.extend(text("tool_name").map(|t| ("tool", t))),
+            }
+        }
+        Some("tool_result") => facts.extend(
+            text("tool_output").and_then(|o| first_output_line(&o)).map(|l| ("outcome", l)),
+        ),
+        Some("file_edit") => {
+            facts.extend(text("file_path").map(|t| ("edit", shown_path(&t))));
+            facts.extend(text("description").map(|t| ("edit", t)));
+        }
+        Some("file_read") => facts.extend(text("file_path").map(|t| ("read", shown_path(&t)))),
+        Some("file_write") => facts.extend(text("file_path").map(|t| ("write", shown_path(&t)))),
+        Some("diff") => {
+            facts.extend(text("path").map(|t| ("edit", shown_path(&t))));
+            let added = ["newText", "newTextHead", "new_text"]
+                .iter()
+                .find_map(|key| text(key))
+                .and_then(|t| first_output_line(&t));
+            facts.extend(added.map(|l| ("diff", l)));
+        }
+        Some("plan") => {
+            for entry in value.get("entries").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(content) = entry.get("content").and_then(Value::as_str) {
+                    facts.push(("plan", content.to_string()));
+                }
+            }
+        }
+        Some("error") => facts.extend(text("message").map(|t| ("error", t))),
+        Some("agent_question") => {
+            facts.extend(text("prompt").map(|t| ("question", t)));
+            // The options are an array, or (on the wire) its JSON text.
+            let options = match value.get("options") {
+                Some(Value::String(json)) => serde_json::from_str(json).ok(),
+                other => other.cloned(),
+            };
+            for option in options.as_ref().and_then(Value::as_array).into_iter().flatten() {
+                if let Some(label) = option.get("label").and_then(Value::as_str) {
+                    facts.push(("option", label.to_string()));
+                }
+            }
+        }
+        Some("sub_agent") => {
+            let inner = match value.get("event").or_else(|| value.get("innerEvent")) {
+                Some(Value::String(json)) => serde_json::from_str(json).ok(),
+                other => other.cloned(),
+            };
+            if let Some(inner) = inner {
+                payload_facts(&inner, facts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every session event of the recording as `(its type, the facts it
+/// states)`, in order. An event whose payload is not a JSON object with a
+/// `type` counts as `unparsed`.
+fn event_facts(events: &[ah_recorder::AhrEvent]) -> Vec<(String, Vec<(&'static str, String)>)> {
+    let mut out = Vec::new();
     for event in events {
         let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
-            continue;
-        };
-        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
-        match value.get("type").and_then(|t| t.as_str()) {
-            Some("user_input") => facts.extend(text("content").map(|t| ("prompt", t))),
-            Some("thought") => facts.extend(text("thought").map(|t| ("message", t))),
-            Some("tool_use") => {
-                let args = value.get("tool_args");
-                let primary = [
-                    "command",
-                    "cmd",
-                    "pattern",
-                    "url",
-                    "query",
-                    "file_path",
-                    "path",
-                ]
-                .iter()
-                .find_map(|key| args.and_then(|a| a.get(*key)).and_then(|v| v.as_str()));
-                if let Some(primary) = primary {
-                    // A path is shown by its file name; a command whole.
-                    let shown = if primary.contains('/') && !primary.contains(' ') {
-                        primary.rsplit('/').next().unwrap_or(primary)
-                    } else {
-                        primary
-                    };
-                    facts.push(("tool", shown.to_string()));
-                }
-            }
-            Some("tool_result") => facts.extend(
-                text("tool_output").and_then(|o| first_output_line(&o)).map(|l| ("outcome", l)),
-            ),
-            Some("file_edit") => facts.extend(text("file_path").map(|t| ("edit", t))),
-            Some("agent_question") => {
-                facts.extend(text("prompt").map(|t| ("question", t)));
-                if let Some(options) = value.get("options").and_then(|o| o.as_array()) {
-                    for option in options {
-                        if let Some(label) = option.get("label").and_then(|l| l.as_str()) {
-                            facts.push(("option", label.to_string()));
-                        }
-                    }
-                }
-            }
-            _ => {}
+        let value = serde_json::from_slice::<serde_json::Value>(payload).ok();
+        let kind = value
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("unparsed")
+            .to_string();
+        let mut facts = Vec::new();
+        if let Some(value) = &value {
+            payload_facts(value, &mut facts);
         }
+        out.push((kind, facts));
     }
-    facts
+    out
 }
 
 /// What the native client left on its screen: every line the replayed
@@ -787,45 +975,54 @@ fn our_text(replay: &ah_recorder::ReplayResult) -> Result<String> {
     Ok(text)
 }
 
-/// The parity of `facts` between the two screens' texts.
+/// The parity of the recording's facts between the two screens' texts,
+/// with the coverage of its session event kinds.
 fn parity(
     scenario: &str,
-    facts: Vec<(&'static str, String)>,
+    events: Vec<(String, Vec<(&'static str, String)>)>,
     native: &str,
     ours: &str,
 ) -> ParityReport {
+    let (native_raw, ours_raw) = (native, ours);
     let (native, ours) = (normalized(native), normalized(ours));
     let mut seen = std::collections::HashSet::new();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
-    for (kind, text) in facts {
-        let Some(key) = fact_key(&text) else { continue };
-        if !seen.insert((kind, key.clone())) {
-            continue;
-        }
-        let in_native = native.contains(&key);
-        let in_ours = ours.contains(&key);
-        let omitted = (in_native && !in_ours)
-            .then(|| {
-                OMISSIONS.iter().find(|(k, pattern, _)| {
-                    *k == kind && normalized(&text).contains(&normalized(pattern))
+    for (event, facts) in events {
+        *counts.entry(event.clone()).or_default() += 1;
+        for (kind, text) in facts {
+            let Some(key) = fact_key(&text) else { continue };
+            if !seen.insert((kind, key.id())) {
+                continue;
+            }
+            let in_native = key.found_in(native_raw, &native);
+            let in_ours = key.found_in(ours_raw, &ours);
+            let omitted = (in_native && !in_ours)
+                .then(|| {
+                    OMISSIONS.iter().find(|(k, pattern, _)| {
+                        *k == kind && normalized(&text).contains(&normalized(pattern))
+                    })
                 })
-            })
-            .flatten()
-            .map(|(_, _, reason)| *reason);
-        let mut shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if shown.chars().count() > 160 {
-            shown = shown.chars().take(160).collect::<String>() + "…";
+                .flatten()
+                .map(|(_, _, reason)| *reason);
+            let mut shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if shown.chars().count() > 160 {
+                shown = shown.chars().take(160).collect::<String>() + "…";
+            }
+            out.push(Fact {
+                event: event.clone(),
+                kind,
+                text: shown,
+                native: in_native,
+                ours: in_ours,
+                omitted,
+            });
         }
-        out.push(Fact {
-            kind,
-            text: shown,
-            native: in_native,
-            ours: in_ours,
-            omitted,
-        });
     }
+    let (kinds, coverage_problems) = coverage(&counts, &out);
     ParityReport {
         scenario: scenario.to_string(),
+        facts_total: out.len(),
         facts_native: out.iter().filter(|f| f.native).count(),
         facts_ours: out.iter().filter(|f| f.native && f.ours).count(),
         listed_omissions: out.iter().filter(|f| f.omitted.is_some()).count(),
@@ -833,12 +1030,50 @@ fn parity(
             .iter()
             .filter(|f| f.native && !f.ours && f.omitted.is_none())
             .count(),
+        kinds,
+        coverage_problems,
         facts: out,
     }
 }
 
+/// AAT-AREQ4's coverage: every kind of session event in the recording is
+/// either one the native client draws, and then yields at least one fact,
+/// or is listed in `NOT_DRAWN_KINDS` with why.
+fn coverage(
+    counts: &std::collections::BTreeMap<String, usize>,
+    facts: &[Fact],
+) -> (Vec<KindCoverage>, Vec<String>) {
+    let mut kinds = Vec::new();
+    let mut problems = Vec::new();
+    for (event, &events) in counts {
+        let of_kind = || facts.iter().filter(|f| &f.event == event);
+        let not_drawn =
+            NOT_DRAWN_KINDS.iter().find(|(k, _)| *k == event.as_str()).map(|(_, why)| *why);
+        let drawn = DRAWN_KINDS.contains(&event.as_str());
+        let coverage = KindCoverage {
+            event: event.clone(),
+            events,
+            drawn_by_native: drawn,
+            not_drawn,
+            facts: of_kind().count(),
+            facts_native: of_kind().filter(|f| f.native).count(),
+            facts_ours: of_kind().filter(|f| f.native && f.ours).count(),
+        };
+        if !drawn && not_drawn.is_none() {
+            problems.push(format!(
+                "{event} ({events} events) is neither read for facts nor listed as not drawn by the native client"
+            ));
+        } else if drawn && coverage.facts == 0 {
+            problems.push(format!("{event} ({events} events) yields no fact"));
+        }
+        kinds.push(coverage);
+    }
+    (kinds, problems)
+}
+
 /// AAT-AREQ4: every fact the native client put on screen is in our Activity
-/// view, or is a listed omission. Writes the report to `TUI_PARITY_OUT`.
+/// view, or is a listed omission, and every kind of session event the
+/// recording holds is covered. Writes the report to `TUI_PARITY_OUT`.
 #[test]
 #[ignore = "run by scripts/capture-tui-stories.sh --parity with TUI_PARITY_* set"]
 fn parity_report() -> Result<()> {
@@ -863,14 +1098,38 @@ fn parity_report() -> Result<()> {
     }
     std::fs::write(&out, serde_json::to_vec_pretty(&report)?)?;
     eprintln!(
-        "tui-parity: {scenario}: {} facts on the native screen, {} in ours, {} listed omissions, {} unlisted",
-        report.facts_native, report.facts_ours, report.listed_omissions, report.unlisted_omissions
+        "tui-parity: {scenario}: {} facts, {} on the native screen, {} of those in ours, {} listed omissions, {} unlisted",
+        report.facts_total,
+        report.facts_native,
+        report.facts_ours,
+        report.listed_omissions,
+        report.unlisted_omissions
+    );
+    for kind in &report.kinds {
+        eprintln!(
+            "tui-parity: {scenario}:   {:<30} {:>4} events  {}  {:>3} facts, {:>3} native, {:>3} ours",
+            kind.event,
+            kind.events,
+            if kind.drawn_by_native {
+                "drawn    "
+            } else {
+                "not drawn"
+            },
+            kind.facts,
+            kind.facts_native,
+            kind.facts_ours
+        );
+    }
+    anyhow::ensure!(
+        report.coverage_problems.is_empty(),
+        "AAT-AREQ4 coverage:\n{}",
+        report.coverage_problems.join("\n")
     );
     let unlisted: Vec<String> = report
         .facts
         .iter()
         .filter(|f| f.native && !f.ours && f.omitted.is_none())
-        .map(|f| format!("{}: {}", f.kind, f.text))
+        .map(|f| format!("{} ({}): {}", f.kind, f.event, f.text))
         .collect();
     anyhow::ensure!(
         unlisted.is_empty(),
@@ -881,12 +1140,16 @@ fn parity_report() -> Result<()> {
     Ok(())
 }
 
-/// The comparison form ignores wrapping and case, keys need 8 characters,
-/// and a fact only the native screen shows is an unlisted omission.
+/// The comparison form ignores wrapping and case, long keys need 8
+/// characters and short ones match whole tokens, and a fact only the native
+/// screen shows is an unlisted omission.
 #[test]
 fn parity_compares_normalised_facts() {
     assert_eq!(normalized("Read  src/\n  utils.rs │"), "readsrcutilsrs");
-    assert_eq!(fact_key("ok"), None);
+    assert!(fact_key("ok").is_none());
+    let short = fact_key("lib.rs").expect("a file name is a token");
+    assert!(short.found_in("Read(src/lib.rs)", ""));
+    assert!(!short.found_in("Read(src/mylib.rsx)", ""));
     assert_eq!(
         first_output_line("Chunk ID: 1\nWall time: 0.1 seconds\nOutput:\n[package]\n"),
         Some("[package]".to_string())
@@ -894,8 +1157,14 @@ fn parity_compares_normalised_facts() {
     let report = parity(
         "t",
         vec![
-            ("prompt", "Create a utils module".to_string()),
-            ("tool", "cargo test --all".to_string()),
+            (
+                "user_input".to_string(),
+                vec![("prompt", "Create a utils module".to_string())],
+            ),
+            (
+                "tool_use".to_string(),
+                vec![("tool", "cargo test --all".to_string())],
+            ),
         ],
         "> Create a utils\n  module\n$ cargo test --all",
         "YOU WROTE  Create a utils module",
@@ -904,4 +1173,63 @@ fn parity_compares_normalised_facts() {
     assert_eq!(report.facts_ours, 1);
     assert_eq!(report.unlisted_omissions, 1);
     assert!(!report.facts[1].ours);
+    assert!(
+        report.coverage_problems.is_empty(),
+        "{:?}",
+        report.coverage_problems
+    );
+}
+
+/// Every event kind is classified, and a drawn kind that yields no fact, or
+/// a kind in neither list, is a coverage problem.
+#[test]
+fn parity_coverage_fails_on_an_uncovered_kind() {
+    let facts_of = |json: &str| {
+        let mut facts = Vec::new();
+        payload_facts(&serde_json::from_str(json).unwrap(), &mut facts);
+        facts
+    };
+    assert_eq!(
+        facts_of(
+            r#"{"type":"tool_use","tool_name":"Task","tool_args":{"subagent_type":"x","description":"Write the tests"}}"#
+        ),
+        vec![("tool", "Write the tests".to_string())]
+    );
+    assert_eq!(
+        facts_of(r#"{"type":"sub_agent","event":{"type":"thought","thought":"Inner words here"}}"#),
+        vec![("message", "Inner words here".to_string())]
+    );
+    assert_eq!(
+        facts_of(
+            r#"{"type":"agent_question","prompt":"Which one?","options":"[{\"label\":\"First option\"}]"}"#
+        ),
+        vec![
+            ("question", "Which one?".to_string()),
+            ("option", "First option".to_string())
+        ]
+    );
+    let report = parity(
+        "t",
+        vec![
+            ("llm_usage".to_string(), vec![]),
+            ("tool_result".to_string(), vec![]),
+            ("brand_new_kind".to_string(), vec![]),
+        ],
+        "",
+        "",
+    );
+    assert_eq!(
+        report.coverage_problems.len(),
+        2,
+        "{:?}",
+        report.coverage_problems
+    );
+    assert!(report.coverage_problems[0].starts_with("brand_new_kind"));
+    assert!(report.coverage_problems[1].starts_with("tool_result"));
+    for kind in DRAWN_KINDS {
+        assert!(
+            !NOT_DRAWN_KINDS.iter().any(|(k, _)| k == kind),
+            "{kind} is in both lists"
+        );
+    }
 }
