@@ -643,6 +643,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
+        SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
+        SessionEvent::CommandReturned(_) => "CommandReturned",
     }
 }
 

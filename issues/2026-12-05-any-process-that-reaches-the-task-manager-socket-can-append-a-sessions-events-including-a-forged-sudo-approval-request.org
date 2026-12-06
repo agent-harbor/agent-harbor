@@ -1,0 +1,57 @@
+#+TITLE: Any process that reaches the task-manager socket can append a session's events, including a forged sudo approval request
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents @ d7c2849895, reading crates/ah-rest-server/src/executor.rs (task-manager registration), crates/ah-server/src/recorder.rs and crates/ah-cli/src/sandbox.rs; found by the review of the sudo and egress gate link (S2b steps 1-2)
+  :area: specs/Sandboxing/Sudo-Broker.md § Approval transport; crates/ah-rest-server/src/executor.rs, crates/ah-server/src/recorder.rs, crates/ah-cli/src/sandbox.rs (AH_ENDPOINT_ENV_VARS)
+  :END:
+
+* Observed
+
+  The recorder records a sudo or egress request's =approval_required= event
+  only from the launcher's gate link, which the agent cannot open
+  (Sudo-Broker.md § Approval transport, "The launcher's channel"). The same
+  event can reach a server another way:
+
+  - The sandbox hands the agent =AH_TASK_MANAGER_SOCKET=
+    (=AH_ENDPOINT_ENV_VARS=, =crates/ah-cli/src/sandbox.rs=).
+  - A connection to that socket that opens with =RegisterSession= (or the
+    legacy raw session id, or =RegisterRunner=) becomes an event producer for
+    the session it names. The executor says so itself: "It names a session
+    and proves nothing" (=crates/ah-rest-server/src/executor.rs=,
+    =serve_task_manager_connection=). The per-user daemon's aggregator takes
+    =RegisterSession= the same way (=crates/ah-server/src/recorder.rs=).
+  - So the agent can append =approval_required= with =category= =sudo= and
+    a summary of its choosing, and every server lists it as a
+    =security_approval= item, or append the =ah.gate.decided= observation
+    and take a real request's item out.
+
+  Only =RegisterRecorderControl= is attested
+  (=ah_core::recorder_control::authorize=). The recorders' own event
+  connections (=RegisterSession=, =RegisterRunner=) are not, so the daemon
+  cannot drop gate events from unattested producers without also dropping
+  the real recorder's.
+
+* Cause
+
+  Event producers on the task-manager socket are not attested, and the
+  socket is reachable from inside the session. This predates the gate link
+  and is not limited to gate events: any event kind can be appended this
+  way. A gate event is the most sensitive one, because it asks a person for
+  privilege.
+
+* What must be built
+
+  1. An attested event producer: a recorder's event connection proves it is
+     the recorder this session was launched with, not merely an =ah=
+     recorder (an agent can start its own =ah agent record= against the
+     same socket and session id, whose gate link is genuine), and the
+     daemon marks every event from an unattested producer as such.
+  2. The daemon accepts an =approval_required= of category =sudo= or
+     =egress=, and the =ah.gate.decided= observation, only from an attested
+     producer, and drops them (logged) from any other.
+  3. A test: a process inside a sandboxed session that opens the
+     task-manager socket and appends a sudo =approval_required= produces no
+     =security_approval= item.

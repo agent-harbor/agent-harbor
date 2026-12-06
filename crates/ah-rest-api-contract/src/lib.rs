@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_handoff;
 pub mod account_limits;
 pub mod account_picker;
 pub mod account_switch;
@@ -71,6 +72,7 @@ pub mod workflow_graph;
 pub mod workflow_run;
 pub mod workspace_index;
 
+pub use account_handoff::{AccountHandoffRefresh, AccountHandoffWrites};
 pub use account_limits::*;
 pub use account_picker::*;
 pub use account_switch::*;
@@ -294,6 +296,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionApprovalRequiredEvent,
+            SessionHandedOverCommand,
+            SessionCommandHandedToPersonEvent,
+            CommandReturnOutcome,
+            SessionCommandReturnedEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -509,6 +515,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackType,
             FeedbackStatus,
             CreateFeedbackRequest,
+            FeedbackReframes,
             FeedbackOption,
             FeedbackQuestion,
             FeedbackQuestionOption,
