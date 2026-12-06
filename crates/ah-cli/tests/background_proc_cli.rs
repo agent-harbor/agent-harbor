@@ -463,6 +463,8 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
         auto_terminate_in: Duration::from_secs(300),
         alternatives: Vec::new(),
         show_alternatives: false,
+        // On a terminal, so the block also names `ah agent ask-user`.
+        on_pseudo_terminal: true,
     }
     .render();
 
@@ -503,24 +505,30 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
 
     let mut named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for argv in &advertised {
-        // `ah agent <verb> …` — the verb and the flags are what must exist;
-        // the id and any text argument are values.
+        // `ah agent <verb> …` — the verb and the flags are what must exist.
+        // The whole line is parsed, with `--help` appended so nothing runs:
+        // the id and any text argument are values, and a flag that takes one
+        // (`ask-user --reason "<why a person is needed>"`) needs its value
+        // beside it to parse.
         let verb = argv.get(2).cloned().unwrap_or_default();
         named.insert(verb.clone());
-        let flags: Vec<&str> =
-            argv.iter().filter(|word| word.starts_with("--")).map(String::as_str).collect();
         let mut help = Command::new(env!("CARGO_BIN_EXE_ah"));
-        help.args(["agent", &verb]).args(&flags).arg("--help").stdin(Stdio::null());
+        help.args(&argv[1..]).arg("--help").stdin(Stdio::null());
         let output = help.reliable_output().expect("run ah --help");
         assert!(
             output.status.success(),
-            "`ah agent {verb} {flags:?} --help` must be accepted — the block or a follow-up \
-             names it: {}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-            argv.join(" ")
+            "`{} --help` must be accepted — the block or a follow-up names it: {}",
+            argv.join(" "),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    for verb in ["pty-snapshot", "send-keys", "kill", "list-background"] {
+    for verb in [
+        "pty-snapshot",
+        "send-keys",
+        "ask-user",
+        "kill",
+        "list-background",
+    ] {
         assert!(
             named.contains(verb),
             "the block and the follow-ups name `ah agent {verb}`: {named:?}"

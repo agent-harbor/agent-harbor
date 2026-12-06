@@ -2452,6 +2452,10 @@ impl LiveCommands {
             auto_terminate_in: settings.timeout,
             alternatives,
             show_alternatives: settings.show_alternatives,
+            // Not known until the transport has the command's I/O: the relay
+            // sets it when the keeper hands over a pseudo-terminal
+            // (`relay_takeover`).
+            on_pseudo_terminal: false,
         }
     }
 
@@ -7706,6 +7710,12 @@ mod tests {
             returned.contains("| Proceed? [y/N]"),
             "the block quotes what the command last printed: {log}"
         );
+        // A command on pipes cannot be handed to a person (`ask_user`
+        // refuses it), so the block does not offer it.
+        assert!(
+            !returned.contains("ASK THE USER") && !returned.contains("ah agent ask-user"),
+            "a pipe-backed command's block offers no hand-over: {log}"
+        );
 
         // The command keeps running, owned by the manager.
         assert!(
@@ -7874,6 +7884,18 @@ mod tests {
         assert!(
             shown.contains("[AH-ANTI-HALT] Command detached - still running, not a failure"),
             "the block reaches the agent on its terminal too: {log}"
+        );
+        // Taken over on a pseudo-terminal, it can be handed to a person, so
+        // the block offers `ask-user` for the id it printed.
+        let printed_id = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("COMMAND ID: "))
+            .map(|id| id.trim_end_matches('\r').to_owned())
+            .expect("the block prints the command id");
+        assert!(
+            shown.contains("ASK THE USER (secrets, trust confirmations, the user's own choices):")
+                && shown.contains(&format!("ah agent ask-user {printed_id} --reason ")),
+            "a command on a terminal is offered to a person: {log}"
         );
 
         // The takeover handed over a terminal, and its screen starts where the
@@ -8483,6 +8505,7 @@ mod tests {
             auto_terminate_in: Duration::from_secs(300),
             alternatives: Vec::new(),
             show_alternatives: false,
+            on_pseudo_terminal: false,
         };
 
         // (a) the reservation is refused: nothing may reach the agent.

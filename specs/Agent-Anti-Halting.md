@@ -1458,6 +1458,10 @@ SEND INPUT TO PROCESS:
   ah agent send-keys cmd-456 --ctrl-c             # Send Ctrl+C
   ah agent send-keys cmd-456 "y" --enter          # Send "y" then Enter
 
+ASK THE USER (secrets, trust confirmations, the user's own choices):
+  ah agent ask-user cmd-456 --reason "<why a person is needed>"
+  Never type a password, passphrase or one-time code yourself.
+
 TERMINATE PROCESS:
   ah agent kill cmd-456
 
@@ -1478,6 +1482,22 @@ RECOMMENDED ALTERNATIVES (to avoid non-terminating commands):
 
 Exit code: 119 (detached - still running, not a failure; do not re-run)
 ```
+
+**Asking the user is offered only where it can work.** The `ASK THE USER`
+section is AAH-AREQ5's input alternative, placed after `send-keys`
+([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+The block shows it only for a command taken over on a pseudo-terminal, the only
+kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
+person": a command on pipes, or taken over without a terminal, is refused with
+`no_terminal`). A pipe-backed command's block is the one above without that
+section. The takeover transport decides it, because only it knows whether the
+command's keeper handed over a pseudo-terminal or pipes
+(`AntiHaltBlock::on_pseudo_terminal`). The line names the block's own command
+id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
+for the agent to replace. It is not a fixed sentence, because the reason is the
+first line the person reads on the inbox card and the block is rendered for
+every command. AAH-AREQ5's `"npm asks for the package name"` is the reason an
+agent would write for this `npm init` example.
 
 **Text Agent Harbor did not write is framed.** The model reads the block as
 part of its own tool result. The process's last output is untrusted (a hung
@@ -1920,9 +1940,10 @@ holds that id — refused when more than one does.
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
 the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
-session events the recorder records for it (ICH1 D0) and `ah agent ask-user` itself (ICH1 D1,
-[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)). The inbox item, the
-monitor event and the REST routes are not.
+session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
+[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
+`ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
+Background)"). The inbox item, the monitor event and the REST routes are not.
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
