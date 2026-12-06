@@ -250,6 +250,7 @@ async fn test_session_commands_resolve_catalog_server() -> Result<()> {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--server",
             SERVER_NAME,
             "--agent",

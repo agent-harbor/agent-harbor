@@ -49,7 +49,7 @@ use crate::chat_history::session_index::{
     SessionIndexHit, SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent,
     capped_candidates, entry_payload, entry_summary, entry_times, excerpt_for_features,
     has_details, index_hit, map_in_parallel, payload_turn_kinds, rank_index_candidates,
-    rank_of_hit, rank_session_hits, ranked_hit,
+    rank_of_hit, rank_session_hits, ranked_hit, summed_word_scores,
 };
 use crate::chat_history::{
     ChatHistoryError, ChatHistoryResult, ChatSessionSummary, DecryptedChatSession, ImmediateTx,
@@ -909,9 +909,24 @@ impl Fts5HistoryStore {
         // At most the cap, the most recently updated first; `considered` is
         // at most the cap and one, which says there were more.
         let (candidates, considered, truncated) = capped_candidates(found, query);
-        let hits = rank_index_candidates(candidates, query)
+        // The score (SDS-AREQ17): for each query word, each entry's best
+        // class-weighted `bm25()`, read in the same snapshot.
+        let mut per_word = Vec::with_capacity(plan.words.len());
+        if !candidates.is_empty() {
+            let scope = fts_segments::ScoreScope {
+                sources: &[fts_segments::CODING_SOURCE],
+                org_id: Some(org_id),
+            };
+            for word in &plan.words {
+                per_word.push(
+                    fts_segments::word_scores(&mut conn, features, previous, scope, word).await?,
+                );
+            }
+        }
+        let scores = summed_word_scores(per_word);
+        let hits = rank_index_candidates(candidates, &scores, query)
             .into_iter()
-            .map(|(candidate, rank)| ranked_hit(&candidate.session_id, rank))
+            .map(|(candidate, rank, score)| ranked_hit(&candidate.session_id, rank, score))
             .collect();
         Ok(SessionIndexSearch {
             hits,
@@ -945,14 +960,16 @@ impl Fts5HistoryStore {
             let mut conn = self.pool.acquire().await?;
             entry_rows(&mut conn, org_id, &wanted).await?
         };
-        let ranks: BTreeMap<&str, _> =
-            hits.iter().map(|hit| (hit.session_id.as_str(), rank_of_hit(hit))).collect();
+        let ranks: BTreeMap<&str, _> = hits
+            .iter()
+            .map(|hit| (hit.session_id.as_str(), (rank_of_hit(hit), hit.score)))
+            .collect();
         let mut detailed: BTreeMap<String, SessionIndexHit> = BTreeMap::new();
         for hit in map_in_parallel(&rows, |row| -> ChatHistoryResult<Option<SessionIndexHit>> {
             let session = decode_entry(row)?;
             Ok(ranks
                 .get(session.session_id.as_str())
-                .map(|rank| index_hit(&session, &plan, *rank)))
+                .map(|(rank, score)| index_hit(&session, &plan, *rank, *score)))
         }) {
             if let Some(hit) = hit? {
                 detailed.insert(hit.session_id.clone(), hit);

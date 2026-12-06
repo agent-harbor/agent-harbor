@@ -1106,7 +1106,8 @@ impl AgentExecutor for ClaudeAgent {
         // `ah agent monitor` command, and Claude Code checks a `Monitor` command
         // against its **Bash** permission rules. In the default permission mode
         // that call would prompt — and under `--print`, be denied outright — so
-        // the session is allowed exactly that one command, by one exact rule.
+        // the session is allowed that command, alone or with further arguments
+        // (the proxy's re-arm appends `--since <id>`), by one prefix rule.
         //
         // The rule is passed for this process only (`--settings`) and never
         // written into a settings file, whichever HOME this is. An isolated
@@ -1154,12 +1155,35 @@ impl AgentExecutor for ClaudeAgent {
         // it; that one is handed to ours to run. An older Claude Code reports
         // nothing and is launched unchanged.
         let mut status_line_chain: Option<String> = None;
+        // Shared Agent Configuration's session settings arrive as one
+        // `--settings <json>` among the agent-config arguments
+        // (`crate::agent_config::session_settings`). Claude Code takes one
+        // `--settings`, so they are merged into the process settings here,
+        // under the launcher's own keys; a configured status line is the one
+        // the launcher's cache-reporting status line chains to.
+        let (agent_config_settings, agent_config_args) =
+            take_agent_config_settings(&config.agent_config_args);
+        let mut agent_config_settings = agent_config_settings;
+        let configured_status_line = agent_config_settings
+            .as_ref()
+            .and_then(|settings| settings.get("statusLine"))
+            .and_then(serde_json::Value::as_object)
+            .cloned();
         if let Some(status_line_cmd) = &config.status_line_cmd {
             if self.reports_prompt_cache().await {
                 // A tool allow-list launch loads no settings file
                 // (`--setting-sources ""`), so Claude Code would run no status
-                // line of the user's there, and none is chained.
-                let user = tool_allow_list.is_none().then(|| user_status_line(&config)).flatten();
+                // line of the user's there, and none is chained; a status
+                // line from agent-config travels in the flag settings and is
+                // chained either way.
+                let user = configured_status_line.clone().or_else(|| {
+                    tool_allow_list.is_none().then(|| user_status_line(&config)).flatten()
+                });
+                if let Some(settings) =
+                    agent_config_settings.as_mut().and_then(serde_json::Value::as_object_mut)
+                {
+                    settings.remove("statusLine");
+                }
                 let mut setting = serde_json::json!({
                     "type": "command",
                     "command": status_line_cmd,
@@ -1183,6 +1207,12 @@ impl AgentExecutor for ClaudeAgent {
         if config.credential_helpers_disabled {
             process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
                 serde_json::json!("");
+        }
+        if let Some(settings) = agent_config_settings {
+            merge_under(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                settings,
+            );
         }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
@@ -1502,6 +1532,12 @@ impl AgentExecutor for ClaudeAgent {
             Some(chain) => cmd.env(STATUS_LINE_CHAIN_ENV, chain),
             None => cmd.env_remove(STATUS_LINE_CHAIN_ENV),
         };
+
+        // Shared Agent Configuration's rule-1 delivery: the session directory
+        // whose `.claude/commands/` holds this launch's translated commands
+        // (`--add-dir`, `crate::agent_config`). Before the operator's own
+        // arguments, and like them before the `-- <prompt>` below.
+        cmd.args(&agent_config_args);
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` below, past which Claude parses nothing as an option.
@@ -2146,6 +2182,62 @@ impl ClaudeToolAllowList {
             }
         }
         Ok(())
+    }
+}
+
+/// Split the agent-config arguments into the session-settings document a
+/// `--settings <json>` pair carries (`crate::agent_config::session_settings`)
+/// and the remaining arguments (`--add-dir <dir>`, `--effort <level>`). The
+/// pairs' documents are merged in order; a value that is not a JSON object is
+/// kept as an ordinary argument, so nothing is dropped.
+fn take_agent_config_settings(args: &[String]) -> (Option<serde_json::Value>, Vec<String>) {
+    let mut settings: Option<serde_json::Value> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--settings" {
+            if let Some(document) = args
+                .get(index + 1)
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .filter(serde_json::Value::is_object)
+            {
+                match &mut settings {
+                    Some(existing) => merge_under(existing, document),
+                    None => settings = Some(document),
+                }
+                index += 2;
+                continue;
+            }
+        }
+        rest.push(args[index].clone());
+        index += 1;
+    }
+    (settings, rest)
+}
+
+/// Merge `extra` into `base` without replacing anything `base` sets: objects
+/// merge key by key, arrays gain the elements they lack (permission rules),
+/// and any other value already in `base` wins.
+fn merge_under(base: &mut serde_json::Value, extra: serde_json::Value) {
+    match (base, extra) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(extra)) => {
+            for (key, value) in extra {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_under(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (serde_json::Value::Array(base), serde_json::Value::Array(extra)) => {
+            for value in extra {
+                if !base.contains(&value) {
+                    base.push(value);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2841,6 +2933,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -2912,6 +3005,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3173,6 +3267,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3225,6 +3320,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3456,6 +3552,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3530,6 +3627,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3860,6 +3958,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3940,6 +4039,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4053,6 +4153,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4103,6 +4204,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4416,15 +4518,16 @@ mod tests {
     }
 
     /// Agent Notification Channel M9: a launch armed for the proxy's monitor
-    /// bootstrap starts the conversation under the pinned id and allows
-    /// **exactly** the bootstrapped `ah agent monitor` command — one exact
-    /// `Bash(<command>)` allow rule, the rule Claude Code checks a `Monitor`
-    /// command against — for this process only, through `--settings`, whether
-    /// the HOME is isolated (the AH-managed agent home every isolated session
-    /// shares, whose settings file keeps only the hooks) or the user's own; no
-    /// settings file ever holds the rule. No other permission changes, no
-    /// wildcard, no `Monitor` rule; and an unarmed launch gets neither the rule
-    /// nor `--session-id`.
+    /// bootstrap starts the conversation under the pinned id and allows the
+    /// bootstrapped `ah agent monitor` command, with any further arguments
+    /// (the re-arm's `--since <id>`) — one `Bash(<command>:*)` prefix rule,
+    /// the rule Claude Code checks a `Monitor` command against — for this
+    /// process only, through `--settings`, whether the HOME is isolated (the
+    /// AH-managed agent home every isolated session shares, whose settings
+    /// file keeps only the hooks) or the user's own; no settings file ever
+    /// holds the rule. No other permission changes, no wildcard but the
+    /// prefix rule's, no `Monitor` rule; and an unarmed launch gets neither
+    /// the rule nor `--session-id`.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serial_test::serial(env)]
@@ -4460,7 +4563,7 @@ mod tests {
         .expect("claude-code 2.1.272 is verified");
         let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
         let expected_rule = format!(
-            "Bash({})",
+            "Bash({}:*)",
             spec.command.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
         );
         let agent = ClaudeAgent {
@@ -4477,8 +4580,10 @@ mod tests {
             );
             let rule = settings["permissions"]["allow"][0].as_str().unwrap();
             assert!(
-                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ") && !rule.contains('*'),
-                "{variant}: an exact Bash rule for the bound command: {rule}"
+                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ")
+                    && rule.ends_with(":*)")
+                    && rule.matches('*').count() == 1,
+                "{variant}: a Bash prefix rule for the bound command, no other wildcard: {rule}"
             );
         };
         let assert_pinned = |args: &[String], variant: &str| {
@@ -5283,6 +5388,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5370,6 +5476,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: vec!["--strict-mcp-config".to_string()],
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5454,6 +5561,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5527,6 +5635,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5609,6 +5718,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5708,6 +5818,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5771,6 +5882,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5956,6 +6068,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,

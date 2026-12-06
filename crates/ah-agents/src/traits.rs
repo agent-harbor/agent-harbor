@@ -190,9 +190,10 @@ pub struct AgentLaunchConfig {
     ///
     /// Claude Code starts its conversation under the pinned id
     /// (`--session-id`), which is how the proxy recognises the session's own
-    /// top-level conversation, and is allowed to run exactly the bootstrapped
-    /// command under its Bash permission rules, which is what the harness
-    /// checks a `Monitor` command against — nothing broader. Every other
+    /// top-level conversation, and is allowed to run the bootstrapped command,
+    /// alone or with further arguments (the proxy's re-arm appends
+    /// `--since <id>`), under its Bash permission rules, which is what the
+    /// harness checks a `Monitor` command against — nothing broader. Every other
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
@@ -206,6 +207,15 @@ pub struct AgentLaunchConfig {
     /// each element reaches the agent as exactly one argv element. See
     /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
     pub passthrough_args: Vec<String>,
+
+    /// Arguments Shared Agent Configuration's delivery rule 1 adds to the
+    /// launch (`specs/Shared-Agent-Configuration/README.md` § "Delivery"):
+    /// the session-owned directory the agent reads translated artifacts from,
+    /// such as Claude Code's `--add-dir <session dir>`
+    /// ([`crate::agent_config::AgentConfigPlan::launch_args`]). An adapter
+    /// whose agent has a rule-1 location appends them where they parse as its
+    /// own options; every other adapter has none to receive.
+    pub agent_config_args: Vec<String>,
 
     /// The seeded session a resumed launch continues
     /// (`ah <agent> --resume-session-file`): the native session file the
@@ -647,6 +657,7 @@ impl AgentLaunchConfig {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
         }

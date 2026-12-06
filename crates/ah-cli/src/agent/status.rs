@@ -769,6 +769,32 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            // The account handoff a migration or a seed reads from the
+            // recording, not a timeline entry this listing prints.
+            SessionEvent::SessionAccountHandoff(_) => {}
+            // A command handed to a person and its return (ICH1 D0); `ts` is
+            // in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::CommandHandedToPerson(e) => {
+                println!(
+                    "[{}] COMMAND_HANDED_TO_PERSON {}: {}",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command.id),
+                    String::from_utf8_lossy(&e.command.reason)
+                );
+            }
+            SessionEvent::CommandReturned(e) => {
+                let outcome = match e.outcome {
+                    ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                    ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed_back",
+                    ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+                };
+                println!(
+                    "[{}] COMMAND_RETURNED {} ({})",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command_id),
+                    outcome
+                );
+            }
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

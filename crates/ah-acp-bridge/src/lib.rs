@@ -136,6 +136,25 @@ pub fn session_event_to_notification(
         // A runner's report to its daemon, never stored or served (Agent
         // Session Supervision §3.3); one that reaches a client is only noted.
         ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a client is only told it was written.
+        ApiSessionEvent::SessionAccountHandoff(_) => agent_chunk("[session_account_handoff]"),
+        // A command handed to a person and its return (ICH1 D0): noted, like
+        // the other waits on a person above.
+        ApiSessionEvent::CommandHandedToPerson(evt) => agent_chunk(&format!(
+            "[command handed to a person] {}: {}",
+            bytes_to_string(&evt.command.id),
+            bytes_to_string(&evt.command.reason)
+        )),
+        ApiSessionEvent::CommandReturned(evt) => agent_chunk(&format!(
+            "[command returned] {} ({})",
+            bytes_to_string(&evt.command_id),
+            match evt.outcome {
+                ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed back",
+                ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+            }
+        )),
         ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
             "[llm_usage] {} {} ({})",
             bytes_to_string(&evt.model),
@@ -1378,6 +1397,11 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "runner_report",
             "timestamp": evt.timestamp,
         }),
+        // The two hand-over events' own wire form is the metadata: it is what
+        // the inbox reads, and none of it is withheld.
+        ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => {
+            serde_json::to_value(event).unwrap_or(Value::Null)
+        }
         ApiSessionEvent::LlmUsage(evt) => json!({
             "type": "llm_usage",
             "requestId": bytes_to_string(&evt.request_id),
@@ -1421,7 +1445,8 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionStarted(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => {
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        | ApiSessionEvent::SessionAccountHandoff(_) => {
             serde_json::to_value(event).unwrap_or_else(|_| json!({}))
         }
         ApiSessionEvent::SessionAwaitingInput(evt) => json!({

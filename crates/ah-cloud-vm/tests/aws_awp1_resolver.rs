@@ -127,10 +127,9 @@ impl World {
 
     fn config(&self, credential: AwsCredentialConfig) -> AwsEc2Config {
         AwsEc2Config {
-            endpoint_override: Some(self.ec2.url().to_string()),
             credential,
             session: Some(AwsSessionContext::new(RUN_ID, SESSION_ID).unwrap()),
-            ..AwsEc2Config::default()
+            ..self.ec2.config()
         }
     }
 }

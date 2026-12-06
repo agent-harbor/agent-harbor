@@ -89,6 +89,13 @@ pub enum StatusPopupKind {
     /// indicator: the session's non-zero prevented-halt leaves by name with
     /// their counts, then `Open analytics`.
     Halts,
+    /// The confirmation before a popup a link from the operating system asked
+    /// for opens (`specs/Intents.md` § Deciding, "Asking";
+    /// [`crate::view::link_confirmation`]), at the status row's right end.
+    LinkConfirmation {
+        /// The popup that opens when it is confirmed.
+        popup: ah_core::dashboard_wire::ViewerPopup,
+    },
 }
 
 /// What a content key or a content click target does. The hosting viewer
@@ -109,6 +116,15 @@ pub enum PopupAction {
     /// Emit the Session Analytics deep-link (the halts popup's
     /// `Open analytics` row and its `Enter`, SVSB-AREQ19).
     OpenAnalytics,
+    /// Confirm a link's popup (the link confirmation's `o` and its confirm
+    /// row); ignored for the first 500 ms.
+    ConfirmLink,
+    /// Cancel a link's popup (the link confirmation's `Enter`, the default,
+    /// and its Cancel row).
+    CancelLink,
+    /// Open the account popup in place of this one (the cost popup's
+    /// `Account` row, SVSB-AREQ17).
+    OpenAccountPopup,
 }
 
 /// A key a popup's content acts on besides the shared ones.
@@ -683,6 +699,9 @@ pub fn status_popup_content(
         }
         StatusPopupKind::Halts => {
             crate::view::halts_popup::halts_popup_content(models.halts_leaves, screen_width, theme)
+        }
+        StatusPopupKind::LinkConfirmation { popup } => {
+            crate::view::link_confirmation::link_confirmation_content(*popup, theme)
         }
     }
 }

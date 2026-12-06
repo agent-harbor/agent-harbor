@@ -1836,7 +1836,7 @@ exit 0
 }
 
 /// SDS3 plan step 2 on macOS, the measurement the operator approved on
-/// 2026-12-01 (`issues/2026-11-27-the-keychain-items-reach-from-a-sandboxed-macos-agent-is-not-measured.org`):
+/// 2026-12-01 (`specs/Sensitive-Data-Sources.md`, SDS-AREQ16):
 /// can a workload under the macOS profiles read a Keychain item of the
 /// user's? It makes a throw-away `-dev` Keychain beside the login Keychain
 /// and an item in it ([`ThrowAwayKeychainItem`]), reads the item unsandboxed

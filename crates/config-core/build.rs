@@ -910,6 +910,14 @@ mod schema {
         /// Allow requesting a device or service proxy token from a server whose
         /// URL is plain http:// to a non-loopback host (default false).
         pub allow_plain_http: Option<bool>,
+        /// For a hub `ah server start` runs: commit each usage record the
+        /// remote proxy posts as a database row before answering (default
+        /// false). Taken only from the layers the server's operator controls.
+        pub persist_usage: Option<bool>,
+        /// With persist-usage on, the days a stored usage record is kept after
+        /// it was written (at least 1; default 30).
+        #[schemars(range(min = 1))]
+        pub usage_retention_days: Option<u32>,
         /// Agents (names as --agent takes them) that launch directly with the
         /// device's own login even when remote mode is on (default none).
         pub direct_agents: Option<Vec<String>>,

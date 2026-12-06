@@ -30,7 +30,9 @@
   and its digest. Audit and `ah session show` report what a session actually
   ran under."
 
-* Measured (2026-11-19)
+* Evidence
+
+  Measured 2026-11-19:
 
   =crates/ah-cli/tests/agent_start_configured_limits_linux.rs=
   (=agent_start_takes_its_configured_limits=), run with =--run-ignored only= at
@@ -51,10 +53,41 @@
   A task that sets no =limits= and no =tmpfs-size= is not affected: its
   sandbox runs under the host-relative defaults either way.
 
-* Next step
+* Suggested direction
 
-  Sandbox Profiles SBP-M3: `ah agent start` reduces through
-  `resolve_sandbox_spec` (with `SandboxRequest::host =
-  SandboxHostCapacity::detect()`), and `ah-core` passes the parent's resolved
-  spec with `--resolved-sandbox-spec`; the cgroup and `/tmp` size are then
-  lowered from `SandboxSpec::limits` / `filesystem.tmpfs_size`.
+  The =ah agent start= half was fixed by Sandbox Profiles SBP-M3 (below). For
+  the REST half: =AgentExecutor::sandbox_config_to_cli_args= can now forward a
+  task's =sandbox.limits= and =tmpfs-size= as the shared override flags every
+  launching command takes (=--pids-max=, =--memory-max=, =--memory-high=,
+  =--cpu-max=, =--tmpfs-size=), or the REST server can resolve a spec of its
+  own and hand it over with =--resolved-sandbox-spec=.
+
+* Related
+
+  - [[file:../milestones/2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles milestones]], SBP-M3 (fixed the =ah agent start= half) and SBP-M8.
+  - [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]].
+
+* Partly fixed (2026-11-29, Sandbox Profiles SBP-M3)
+
+  =ah agent start= (and every direct launcher, which launches through it)
+  reduces its flags, =AH_SANDBOX_*= and the configuration through
+  =resolve_sandbox_spec= before any side effect
+  (=AgentStartArgs::resolve_sandbox=, =crates/ah-cli/src/sandbox_selection.rs=).
+  The resolved spec is lowered onto the =[sandbox]= settings its launch paths
+  read (=lower_to_sandbox_config=), and the Linux local sandbox takes its
+  cgroup limits and =/tmp= size from them
+  (=create_sandbox_from_args_with_cgroup_root= now takes the lowered settings;
+  =host_default_resources= is gone). The host-relative defaults apply only to
+  keys nothing sets, inside the resolver. =ah-core= hands a task's resolved
+  spec to the agent process with =--resolved-sandbox-spec= (a file in the
+  session directory), and the child does not resolve again; the session row's
+  runtime configuration records =sandboxSpec= and =sandboxSpecDigest=.
+
+  =agent_start_takes_its_configured_limits= is no longer ignored, and
+  =e2e_child_agent_runs_the_parent_resolved_spec=
+  (=crates/ah-cli/tests/sandbox_selection_parity.rs=) checks the hand-over.
+
+  Still open (the reason this file stays): a REST task's =sandbox.limits= still reach the agent only
+  as far as =AgentExecutor::sandbox_config_to_cli_args= forwards them; the REST
+  server resolving a spec of its own is not part of SBP-M3 (its projection is
+  SBP-M8).

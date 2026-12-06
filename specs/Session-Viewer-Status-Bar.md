@@ -1162,7 +1162,8 @@ tier` when the plan-tier mapping is not confirmed and `unrescaled` when the
   [Configuration](#configuration)), and is also a command-palette entry.
 - **The account in use, its limits and their resets** (SVSB-AREQ17, operator
   2026-12-02): two rows right below the checkbox, so they are in view when
-  the popup opens. ☐ Planned (milestone M16 of the status-row plan).
+  the popup opens. Implemented in milestone M16 of the status-row plan
+  (2026-12-04), in the TUI and the WebUI.
   - `Account` and, right-aligned, the account that served the session's
     latest request (the usage record's `account`, as the runway reads it,
     § Label details), followed by its plan when the hub lists one
@@ -1173,7 +1174,9 @@ tier` when the plan-tier mapping is not confirmed and `unrescaled` when the
 resets 3d 4h`), the durations in the account limits page's form; a
     window that is limited reads `<window> limited, resets <duration>` in
     `color:error`. The daily and monthly windows are left to the account
-    popup. While the hub's first answer is awaited the value is `checking…`;
+    popup. A value too wide for the popup's row puts each window on its own
+    row, right-aligned, the later ones without a label. While the hub's first
+    answer is awaited the value is `checking…`;
     when the hub has not answered and holds no earlier answer it is
     `unknown`; a later failure keeps the last answer, as the runway does.
   - Before a request names the account there are no account rows. With no
@@ -1640,7 +1643,8 @@ file and the widget, which `ah config` prints like every layer fault
 value, as a fault of its layer whose problem names the replacement,
 `tui.status-bar.<key> is no longer read: give each widget a priority in the
 template instead, e.g. {tools:10} (a higher priority is kept longer)`, and the
-viewer ignores both. ☐ Planned (milestone M16 of the status-row plan).
+viewer ignores both. Implemented in milestone M16 of the status-row plan
+(2026-12-03).
 Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
 viewer learns from the plugin host's `hello`
 ([Contributed widgets](#contributed-widgets)), so the viewer rejects a

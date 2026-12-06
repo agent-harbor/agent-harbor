@@ -165,8 +165,10 @@ pub struct AcpHostConfig {
     pub args: Vec<String>,
     /// Environment variables to set.
     pub env: Vec<(String, String)>,
-    /// Environment variables to remove from the inherited environment.
-    pub env_remove: Vec<String>,
+    /// Environment variables to remove from the inherited environment, before
+    /// [`Self::env`] is set. Names, not strings: a server's launch removes
+    /// every name its allow-list refuses, one that is not UTF-8 too.
+    pub env_remove: Vec<std::ffi::OsString>,
     /// The process working directory (the parent's working directory).
     pub working_dir: PathBuf,
     /// Where the agent's stderr is appended.

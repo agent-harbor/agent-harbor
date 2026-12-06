@@ -101,3 +101,12 @@
   =f1_interpose_branches_of_two_repositories_keep_their_sessions=, passed in
   the first session and timed out in the third; it is tracked in the
   milestone, not here.
+
+* Follow-up (2026-11-27, slice 10)
+
+  A nested =ah= no longer crashed, but read directory names wrong: the
+  shim filled macOS =dirent=s without =d_namlen=, and Rust takes a name's
+  length from it on Apple platforms. =ah agent workspace finish-subset= in a
+  bound branch then found the parked repository "not parked". Fixed
+  (=fill_dirent_from_daemon_entry=, test =a_filled_dirent_carries_the_name_length=);
+  on m3 all 9 =branch_exec_interpose= cells pass in two whole-binary runs.

@@ -509,6 +509,11 @@
           pkgs.apk-tools # Alpine APK repository management (apk index command)
           pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
+          # osslsigncode verifies the Windows MSIs' Authenticode signatures on
+          # Linux before the release publishes them, and openssl makes the test
+          # certificates of its test (scripts/verify-windows-msi-authenticode.sh)
+          pkgs.osslsigncode
+          pkgs.openssl.bin
           pkgs.p7zip # 7za for electron-builder (ELECTRON_BUILDER_7ZIP_PATH in the Linux recipes; its own 7-Zip is dynamically linked)
           pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)

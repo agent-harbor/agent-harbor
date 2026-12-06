@@ -69,10 +69,12 @@ fn pinned_absorbed_hold_and_resume_bytes_are_unchanged() {
     }
 }
 
-/// The SSZ selector of the last variant a fleet pin shipped before the
-/// refinements (`RunnerReport`): the refinements come right after it.
-fn runner_report_selector() -> u8 {
-    SessionEvent::RunnerReport(ah_rest_api_contract::SessionRunnerReportEvent::default())
+/// The SSZ selector of the last variant published before the refinements
+/// (`CommandReturned`, appended after `RunnerReport` together with
+/// `SessionAccountHandoff` and `CommandHandedToPerson`): the refinements come
+/// right after it, at selectors 65 and 66.
+fn command_returned_selector() -> u8 {
+    SessionEvent::CommandReturned(ah_rest_api_contract::SessionCommandReturnedEvent::default())
         .as_ssz_bytes()[0]
 }
 
@@ -85,7 +87,12 @@ fn runner_report_selector() -> u8 {
 fn refinement_bytes_are_pinned() {
     let reason =
         SessionEvent::proxy_rate_limit_absorbed_reason("req-1", ProxyHoldReason::Overload, 0x0102);
-    let mut expected = vec![runner_report_selector() + 1];
+    assert_eq!(
+        command_returned_selector(),
+        64,
+        "CommandReturned's selector"
+    );
+    let mut expected = vec![command_returned_selector() + 1];
     // Fixed part: offset of `upstream_request_id` (13 = 4 + 1 + 8), the
     // reason's tag (`Overload` = 1), the timestamp.
     expected.extend([13, 0, 0, 0]);
@@ -103,7 +110,7 @@ fn refinement_bytes_are_pinned() {
     );
 
     let kind = SessionEvent::session_resumed_kind(AwaitingInputKind::QuestionPending, 0x0304);
-    let mut expected = vec![runner_report_selector() + 2];
+    let mut expected = vec![command_returned_selector() + 2];
     // `AwaitingInputKind::QuestionPending` is tag 1.
     expected.push(1);
     expected.extend(0x0304u64.to_le_bytes());

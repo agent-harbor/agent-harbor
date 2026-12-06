@@ -253,6 +253,16 @@ export interface TaskBudget {
   unit?: BudgetUnit;
 }
 
+/**
+ * The part of a task's `sandbox` request this client sends: the profile
+ * selection. The server accepts the other `sandbox` keys too
+ * (`specs/REST-Service/API.md`).
+ */
+export interface TaskSandboxRequest {
+  /** `disabled` runs the task's agents without a sandbox. */
+  profile?: string;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -272,6 +282,12 @@ export interface CreateTaskRequest {
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
   working_copy_mode?: string;
+  /**
+   * The sandbox the task's agents run in. Omitted, they run under the
+   * launcher's default profile, `local`; `{ profile: 'disabled' }` runs them
+   * without a sandbox (`specs/REST-Service/API.md`, `sandbox`).
+   */
+  sandbox?: TaskSandboxRequest;
   /** Delivery configuration */
   delivery?: Delivery;
   /** Output configuration */
@@ -1522,6 +1538,8 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
   /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
   security?: InboxSecurityApproval;
   /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
@@ -1719,6 +1737,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**
@@ -11384,6 +11409,8 @@ export interface ApprovalAuditEntry {
   actorKind: ApprovalActorKind;
   grant?: string;
   detail?: string;
+  /** For a `policy_changed` entry: what changed (APR-AREQ10). */
+  policyChange?: PolicyChangeRecord;
 }
 
 /** How a request was answered. */
@@ -11636,7 +11663,7 @@ export interface CapabilityPolicy {
   preset: PolicyPreset;
   effects: Record<string, PolicyEntry>;
   cap: Record<string, PolicyCapEntry>;
-  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+  audit: ApprovalAuditEntry[];
 }
 
 /** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */

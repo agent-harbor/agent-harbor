@@ -29,8 +29,11 @@
 
 mod answer;
 pub mod capabilities;
+pub mod config_facet;
+pub mod config_facet_records;
 mod launch;
 pub mod modes;
+pub mod screen_facts;
 mod translation;
 pub mod tui;
 pub mod upkeep;
@@ -42,10 +45,21 @@ pub use capabilities::{
     capability_for, classify, classify_native, classify_question, genuine_question_tool_names,
     resolve_mode_entry, resolve_version_scoped, version_at_or_above,
 };
+pub use config_facet::{
+    Basis, CONFIG_FACETS, CONFIG_KEYS, CheckExpectation, CommandFile, ConfigFacet, ConfigFacetDiff,
+    ConfigFacetDiffKind, ConfigFacetEntry, ConfigFacets, ConfigKey, ConfigObservation,
+    ConfigSupport, NativeForm, Observed, RuleFile, SubagentFile, TemplateDialect, ToolRestriction,
+    ValueMapping, Via, config_facet, config_facet_check_plan, config_facet_diff,
+    normalize_agent_version,
+};
 pub use launch::question_agent_from_software;
 pub use modes::{
     AgentModeDescriptor, ApprovalBehavior, FeatureResolution, MODES, ModeFacets, mode_descriptor,
     mode_offers_tool, modes_for, question_available_in_mode, resolve_feature,
+};
+pub use screen_facts::{
+    SCREEN_FACTS, ScreenFact, ScreenFactsEntry, recognize_screen_facts, screen_facts,
+    screen_facts_diff, screen_footer,
 };
 pub use translation::{ShapedOption, ShapedQuestion, ToolCall, build_tool_call};
 pub use upkeep::{

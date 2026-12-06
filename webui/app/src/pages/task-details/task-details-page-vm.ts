@@ -1079,6 +1079,7 @@ export function createTaskDetailsPageVM(
     available: accountPopupVm !== null,
     segment: trackAccount(vm => vm.segment()),
     rows: trackAccount(vm => vm.rows()),
+    costRows: trackAccount(vm => vm.costRows()),
     button: trackAccount(vm => vm.switchButton()),
     notes: trackAccount(vm => vm.notes()),
     picker: trackAccount(vm => vm.switchPicker),

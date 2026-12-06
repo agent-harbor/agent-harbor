@@ -5,6 +5,13 @@
 **Module:** `nix/nixos-modules/ah-autoscaler.nix`
 **Status:** CONDITIONAL PASS ⚠️
 
+> **Correction.** The reviewed module is retired. The project builds no node or VM
+> autoscaler: node count is left to the substrate's own autoscaler, and Agent
+> Harbor owns session placement and a warm pool
+> (`specs/Durable-Execution-State-and-HA.md` § 7 "Autoscaling decision").
+> `ah-autoscaler.nix` is gone, so its draining, cooldown and privilege findings
+> below describe no code that is built.
+
 ## Executive Summary
 
 This security review evaluates the NixOS module for Agent Harbor Auto-Scaler, which provides automatic scaling of access point instances based on Prometheus metrics. The module demonstrates **good security practices** overall with appropriate systemd hardening, audit logging, and graceful shutdown mechanisms. However, there are **critical security concerns** that must be addressed before production deployment.

@@ -2048,9 +2048,8 @@ async fn get_budget_issues_a_bounded_number_of_event_log_reads() -> anyhow::Resu
 /// mutex belonging to loop-state, and `spawnSession` took no lock at all.
 ///
 /// M27 gives admission its own per-task lock, so within one daemon the answer is
-/// exactly one. The bound that remains is stated at `admission_lock`: across
-/// PROCESSES an in-process mutex does not span, and the over-admission is one
-/// reservation per racing process.
+/// exactly one. M9 puts the lock in the database on PostgreSQL, so across
+/// server processes too; `spend_admission_across_servers.rs` races two servers.
 #[tokio::test]
 async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -6585,7 +6584,18 @@ async fn the_trip_pages_the_chain_once(s: &TripScenario) -> anyhow::Result<()> {
         "{extras}"
     );
     assert_eq!(extras["trippedAtMs"], tripped.measured_at_ms, "{extras}");
-    assert!(!page.expect_response, "the page carries no approval");
+    // M7 part 2 (spec item 11): the page offers the approval of its window,
+    // which is a route, not an answer to the page.
+    assert!(
+        !page.expect_response,
+        "the approval is a route, not a response"
+    );
+    assert_eq!(
+        extras["approval"]["route"],
+        format!("/api/v1/workspaces/{}/breaker/approve", s.workspace),
+        "{extras}"
+    );
+    assert_eq!(extras["approval"]["window"], "monthly", "{extras}");
     assert!(
         trip_pages_for(&s.db_path, FOUNDER_ACCOUNT).await?.is_empty(),
         "the human of last resort is not paged while an earlier person is reachable"
@@ -7099,4 +7109,701 @@ async fn an_acknowledged_page_does_not_escalate(
         "an acknowledged page does not escalate: {paged:?}"
     );
     assert_trip_pages_stay(&s.db_path, 3, "after an acknowledged page's timeout").await
+}
+
+// ---------------------------------------------------------------------------
+// M7 part 2: the trip's approval (spec § "Workspace-Template Circuit
+// Breaker", item 11).
+//
+// Mocks: none. A real server over SQLite: the workspace is a catalog row and a
+// configuration layer written as their production writers write them, the
+// spend is ledger turns as the proxies' settlement stores them, the breaker is
+// measured as a dispatch measures it
+// (`ah_rest_server::test_harness::measure_workspace_breaker_at`, at the wall
+// clock), and the approvals go through the real route, authenticated by
+// per-user API keys (the server's own account binding).
+// ---------------------------------------------------------------------------
+
+/// The shared key of the approval scenarios' server: an authenticated caller
+/// who is no person of the organization.
+const BREAKER_OPERATOR_KEY: &str = "m7i-operator-key";
+/// Fiona's per-user key: the finance owner, first of the `spend.approve`
+/// chain, with a $2,500 monthly envelope.
+const FIONA_KEY: &str = "m7i-fiona-key";
+/// Zahary's per-user key: the founder, the human of last resort, with a
+/// $2,500 monthly envelope.
+const ZAHARY_KEY: &str = "m7i-zahary-key";
+/// Mark's per-user key: the marketing owner, who does not hold
+/// `spend.approve`.
+const MARK_KEY: &str = "m7i-mark-key";
+/// Mark's account.
+const MARKETING_OWNER_ACCOUNT: &str = "88888888-8888-4888-8888-888888888888";
+
+/// The per-user keys of the approval scenarios, key to account.
+fn breaker_approver_keys() -> HashMap<String, String> {
+    HashMap::from([
+        (FIONA_KEY.to_string(), FINANCE_OWNER_ACCOUNT.to_string()),
+        (ZAHARY_KEY.to_string(), FOUNDER_ACCOUNT.to_string()),
+        (MARK_KEY.to_string(), MARKETING_OWNER_ACCOUNT.to_string()),
+    ])
+}
+
+/// A client presenting `key` on every request.
+fn keyed_client(key: &str) -> anyhow::Result<Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("ApiKey {key}").parse()?,
+    );
+    Ok(Client::builder().default_headers(headers).no_proxy().build()?)
+}
+
+/// The M7 configuration (fiona, then zahary, in the `spend.approve` chain)
+/// with mark, who holds no `spend.approve`, and, when `daily` is given, a
+/// daily ceiling beside the template's $2,500 monthly one.
+fn breaker_approval_config(daily: Option<f64>) -> anyhow::Result<Value> {
+    let (mut config, _) = m7_workspace_config()?;
+    config["org"]["people"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("the M7 configuration lists people"))?
+        .push(json!({
+            "id": "mark",
+            "roles": ["marketing_owner"],
+            "ah-user-ids": [MARKETING_OWNER_ACCOUNT]
+        }));
+    if let Some(daily) = daily {
+        config["extensions"]["solo-full-company"]["options"]["daily_spend_cap_usd"] = json!(daily);
+    }
+    Ok(config)
+}
+
+/// Register catalog workspace `uid` in the default tenant, as
+/// `POST /api/v1/workspaces` does.
+async fn register_catalog_workspace(server: &RunningServer, uid: &str) -> anyhow::Result<()> {
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let mut tx = server.state.db.begin_tenant_tx(&org).await?;
+    let created = ah_local_db::WorkspaceCatalog::create(tx.as_mut(), &org, None, uid, uid).await?;
+    tx.commit().await?;
+    anyhow::ensure!(
+        matches!(created, ah_local_db::CreateOutcome::Created(_)),
+        "workspace {uid} is created: {created:?}"
+    );
+    Ok(())
+}
+
+/// A server whose per-user keys authenticate fiona, zahary and mark, and a
+/// catalog workspace configured by [`breaker_approval_config`].
+struct ApprovalScenario {
+    _temp: tempfile::TempDir,
+    server: RunningServer,
+    db_path: std::path::PathBuf,
+    db: ah_local_db::Database,
+    workspace: String,
+}
+
+async fn approval_scenario(daily: Option<f64>) -> anyhow::Result<ApprovalScenario> {
+    let temp = tempfile::tempdir()?;
+    let server = Box::pin(start_server_with_keys(
+        temp.path(),
+        Some(BREAKER_OPERATOR_KEY),
+        Some(breaker_approver_keys()),
+    ))
+    .await?;
+    let db_path = temp.path().join("rest.sqlite");
+    let workspace = ah_core::workspace::WorkspaceUid::generate().as_str().to_string();
+    register_catalog_workspace(&server, &workspace).await?;
+    put_workspace_layer(&db_path, &workspace, breaker_approval_config(daily)?).await?;
+    let db = open_server_db(&db_path).await?;
+    Ok(ApprovalScenario {
+        _temp: temp,
+        server,
+        db_path,
+        db,
+        workspace,
+    })
+}
+
+/// `POST /api/v1/workspaces/{workspace}/breaker/approve` with `body`: the
+/// status and the response body.
+async fn approve_breaker(
+    http: &Client,
+    server: &RunningServer,
+    workspace: &str,
+    body: Value,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let response = http
+        .post(server.api_url(&format!("/workspaces/{workspace}/breaker/approve")))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// Measure the workspace's breaker now, as a dispatch does: each window's
+/// state, `(daily, monthly)`.
+async fn breaker_states_now(
+    server: &RunningServer,
+    workspace: &str,
+) -> anyhow::Result<(
+    ah_local_db::WorkspaceBreakerState,
+    ah_local_db::WorkspaceBreakerState,
+)> {
+    use ah_domain_types::spend::SpendWindowKind;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let readings = ah_rest_server::test_harness::measure_workspace_breaker_at(
+        &server.state,
+        &org,
+        workspace,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let state_of = |kind: SpendWindowKind| {
+        readings
+            .iter()
+            .find(|reading| reading.window_kind == kind)
+            .map(|reading| reading.state)
+            .ok_or_else(|| anyhow::anyhow!("the {} window is measured", kind.as_str()))
+    };
+    Ok((
+        state_of(SpendWindowKind::Daily)?,
+        state_of(SpendWindowKind::Monthly)?,
+    ))
+}
+
+/// The `spend_budget_overrides` rows in the order they were written:
+/// `(scope kind, window, delta, approver, approval id)`.
+async fn breaker_overrides(
+    db: &ah_local_db::Database,
+) -> anyhow::Result<Vec<(String, String, Option<i64>, Option<String>, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT scope_kind, window_kind, delta_microdollars, approved_by_person_id, approval_id \
+         FROM spend_budget_overrides ORDER BY created_at_ms, override_id",
+    )
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// What `person` approved this month, as the envelope check sums it.
+async fn envelope_used(db: &ah_local_db::Database, person: &str) -> anyhow::Result<u64> {
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let month_start = ah_domain_types::spend::SpendWindowKind::Monthly
+        .window_start_ms(chrono::Utc::now().timestamp_millis());
+    Ok(ah_local_db::SpendLedgerStore::new(db.pool())
+        .approved_usd_microdollars_since(&org, person, month_start)
+        .await?)
+}
+
+/// The organization's ledger turn of `microdollars` now (no proxy runs here).
+async fn org_turn(s: &ApprovalScenario, microdollars: u64) -> anyhow::Result<()> {
+    record_priced_turn(&s.db_path, "breaker-campaign", "ledger-turns", microdollars).await
+}
+
+/// M7 part 2 Verification `test_a_trip_is_approved_through_the_override_store_and_re_arms_the_breaker`:
+/// the trip page offers the approval of its window; a `spend.approve`
+/// holder's approval of it is an M5 override of the organization's window,
+/// refused for anyone without the authority, for a top-up that would not
+/// clear the window or would not raise it, for a window that is not tripped
+/// and beyond the approver's envelope, each refusal writing nothing; a
+/// recorded approval raises the ceiling in force, re-arms the breaker at
+/// once (the escalation no longer lists the trip), and a later spend that
+/// reaches the raised ceiling trips and pages again. An absolute top-up is
+/// recorded as its difference from the ceiling in force.
+///
+/// Each phase is its own boxed future (the debug build's 2 MiB test-thread
+/// stack, as in M6).
+#[tokio::test]
+async fn test_a_trip_is_approved_through_the_override_store_and_re_arms_the_breaker()
+-> anyhow::Result<()> {
+    let s = Box::pin(approval_scenario(None)).await?;
+    Box::pin(an_armed_breaker_is_not_approved(&s)).await?;
+    Box::pin(the_trip_page_offers_the_approval(&s)).await?;
+    Box::pin(refused_approvals_write_nothing(&s)).await?;
+    Box::pin(an_approval_raises_and_re_arms(&s)).await?;
+    Box::pin(a_re_trip_is_paged_and_set_as_a_difference(&s)).await?;
+    Box::pin(the_envelope_bounds_the_approval(&s)).await?;
+    stop(s.server).await;
+    Ok(())
+}
+
+/// Negative control: at 99% of the ceiling the breaker is armed, and an
+/// approval of it is `409 breaker_not_tripped`, writing nothing.
+async fn an_armed_breaker_is_not_approved(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Unlimited};
+    org_turn(s, 2_475_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "breaker_not_tripped", "{body}");
+    assert!(breaker_overrides(&s.db).await?.is_empty());
+    Ok(())
+}
+
+/// The turn that reaches the ceiling trips the breaker; its page, to fiona,
+/// names the approval of the monthly window and quotes no dollar amount.
+async fn the_trip_page_offers_the_approval(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Tripped, Unlimited};
+    org_turn(s, 50_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let pages = trip_pages_eventually(&s.db_path, 1).await?;
+    assert_eq!(pages.len(), 1, "{pages:#?}");
+    let page = &pages[0];
+    let approval = &page.payload.extras["approval"];
+    assert_eq!(approval["method"], "POST", "{approval}");
+    assert_eq!(
+        approval["route"],
+        format!("/api/v1/workspaces/{}/breaker/approve", s.workspace),
+        "{approval}"
+    );
+    assert_eq!(approval["window"], "monthly", "{approval}");
+    let command = format!(
+        "ah workspace approve-breaker {} --window monthly --approve-budget <delta>",
+        s.workspace
+    );
+    assert_eq!(approval["command"], command.as_str(), "{approval}");
+    let body = page.payload.body.as_deref().unwrap_or_default();
+    assert!(
+        body.contains(&command),
+        "the text says how to approve: {body}"
+    );
+    assert!(!body.contains('$'), "no dollar figure (WUI-AREQ1): {body}");
+    Ok(())
+}
+
+/// Every refused approval writes nothing and leaves the breaker tripped:
+/// mark (no `spend.approve`) and the operator's shared key (no person of
+/// the organization) are forbidden; a token top-up, a new ceiling that is
+/// not above the spend, an addition that leaves the window reached, a
+/// top-up of a window the breaker does not have and an unknown window are
+/// refused.
+async fn refused_approvals_write_nothing(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Tripped, Unlimited};
+    let monthly_add = |amount: u64| json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": amount });
+    let (status, body) = approve_breaker(
+        &keyed_client(MARK_KEY)?,
+        &s.server,
+        &s.workspace,
+        monthly_add(100_000_000),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_approval_forbidden", "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("mark"),
+        "{body}"
+    );
+    let (status, body) = approve_breaker(
+        &keyed_client(BREAKER_OPERATOR_KEY)?,
+        &s.server,
+        &s.workspace,
+        monthly_add(100_000_000),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_approval_forbidden", "{body}");
+    assert_eq!(body["nextApprover"]["people"], json!(["fiona"]), "{body}");
+
+    let fiona = keyed_client(FIONA_KEY)?;
+    for (request, status_expected, code, why) in [
+        (
+            json!({ "window": "monthly", "unit": "tokens", "mode": "add", "amount": 1_000 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "a token top-up",
+        ),
+        (
+            json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 2_525_000_000u64 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "a new ceiling equal to the spend",
+        ),
+        (
+            monthly_add(10_000_000),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_invalid",
+            "an addition that leaves the window reached",
+        ),
+        (
+            json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000,
+                    "topUps": [{ "level": "org", "unit": "usd", "amount": 5_000_000 }] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "spend_top_up_not_required",
+            "a top-up of a daily window the breaker does not have",
+        ),
+    ] {
+        let (status, body) = approve_breaker(&fiona, &s.server, &s.workspace, request).await?;
+        assert_eq!(status, status_expected, "{why}: {body}");
+        assert_eq!(body["error"], code, "{why}: {body}");
+    }
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "weekly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an unknown window: {body}");
+    assert!(
+        breaker_overrides(&s.db).await?.is_empty(),
+        "nothing was written"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    Ok(())
+}
+
+/// A top-up of the organization's monthly window that does not clear the
+/// breaker ($5, an M5 approval of that window) leaves it tripped, and does
+/// not stop the breaker's own approval. Fiona's +$100 is then recorded: one
+/// more override of the organization's window, the ceiling in force $2,605
+/// ($2,500 + $5 + $100), the breaker recorded `armed` by the approval
+/// itself (so the trip escalation no longer lists it), and a second
+/// approval finds nothing to approve.
+async fn an_approval_raises_and_re_arms(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_domain_types::spend::SpendWindowKind;
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    sqlx::query(
+        "INSERT INTO spend_budget_overrides (override_id, org_id, scope_kind, scope_id, \
+         window_kind, window_id, window_start_ms, unit, delta_microdollars, \
+         approved_by_person_id, created_at_ms) \
+         VALUES (?, ?, 'org', ?, 'monthly', '', ?, 'usd', 5000000, 'zahary', ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&org)
+    .bind(&org)
+    .bind(SpendWindowKind::Monthly.window_start_ms(now))
+    .bind(now)
+    .execute(s.db.pool())
+    .await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped),
+        "a $5 top-up leaves the breaker tripped at $2,525 of $2,505"
+    );
+
+    let fiona = keyed_client(FIONA_KEY)?;
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000,
+                "reason": "launch week" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["workspaceId"], s.workspace.as_str(), "{body}");
+    assert_eq!(body["window"], "monthly", "{body}");
+    assert_eq!(body["delta"], 100_000_000u64, "{body}");
+    assert_eq!(body["newLimit"], 2_605_000_000u64, "{body}");
+    assert_eq!(body["spent"], 2_525_000_000u64, "{body}");
+    assert_eq!(body["approvedBy"], "fiona", "{body}");
+    assert_eq!(
+        body["state"], "armed",
+        "the approval re-arms the breaker: {body}"
+    );
+    let rows = breaker_overrides(&s.db).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (
+            rows[1].0.as_str(),
+            rows[1].1.as_str(),
+            rows[1].2,
+            rows[1].3.as_deref()
+        ),
+        ("org", "monthly", Some(100_000_000), Some("fiona")),
+        "an override of the organization's monthly window: {rows:?}"
+    );
+    // The recorded state, which the escalation and the Org-Chart read, is
+    // already armed at the raised ceiling, before any dispatch.
+    let records = recorded_breaker(&s.db_path, &s.workspace).await?;
+    let monthly = recorded_monthly(&records).expect("the monthly epoch is recorded");
+    assert_eq!(monthly.state, Armed, "{records:?}");
+    assert_eq!(
+        monthly.ceiling_microdollars,
+        Some(2_605_000_000),
+        "{records:?}"
+    );
+    let current = ah_local_db::WorkspaceBreakerStore::new(s.db.pool())
+        .list_tripped_since(SpendWindowKind::Monthly.window_start_ms(now))
+        .await?;
+    assert!(
+        current.iter().all(|trip| trip.reading.workspace_uid != s.workspace),
+        "the trip escalation no longer lists the approved trip: {current:?}"
+    );
+    assert_eq!(envelope_used(&s.db, "fiona").await?, 100_000_000);
+
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 100_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "breaker_not_tripped", "{body}");
+    assert_eq!(breaker_overrides(&s.db).await?.len(), 2);
+    Ok(())
+}
+
+/// Spend that reaches the raised ceiling trips the breaker again, a new
+/// transition paged under a new key; an absolute top-up to $2,700 is
+/// recorded as its $95 difference from the ceiling in force.
+async fn a_re_trip_is_paged_and_set_as_a_difference(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    org_turn(s, 80_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let pages = trip_pages_eventually(&s.db_path, 2).await?;
+    assert_eq!(pages.len(), 2, "the re-trip is paged: {pages:#?}");
+    let ceilings: HashSet<u64> = pages
+        .iter()
+        .filter_map(|page| page.payload.extras["ceilingMicrodollars"].as_u64())
+        .collect();
+    assert_eq!(ceilings, HashSet::from([2_500_000_000, 2_605_000_000]));
+
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 2_700_000_000u64 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["delta"], 95_000_000u64,
+        "a new ceiling is its difference: {body}"
+    );
+    assert_eq!(body["newLimit"], 2_700_000_000u64, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    assert_eq!(envelope_used(&s.db, "fiona").await?, 195_000_000);
+    Ok(())
+}
+
+/// Fiona has $2,305 of her $2,500 envelope left: a new ceiling of $5,100
+/// ($2,400 more) is `403 spend_envelope_exceeded` naming the next role
+/// (zahary's), writing nothing; zahary then approves.
+async fn the_envelope_bounds_the_approval(s: &ApprovalScenario) -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped, Unlimited};
+    org_turn(s, 95_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Tripped)
+    );
+    let before = breaker_overrides(&s.db).await?;
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "set", "amount": 5_100_000_000u64 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "spend_envelope_exceeded", "{body}");
+    assert_eq!(body["nextApprover"]["role"], "founder_owner", "{body}");
+    assert_eq!(body["nextApprover"]["people"], json!(["zahary"]), "{body}");
+    assert_eq!(
+        breaker_overrides(&s.db).await?,
+        before,
+        "nothing was written"
+    );
+
+    let (status, body) = approve_breaker(
+        &keyed_client(ZAHARY_KEY)?,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["approvedBy"], "zahary", "{body}");
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Unlimited, Armed)
+    );
+    Ok(())
+}
+
+/// The breaker's other window: with a $100 daily ceiling beside the $2,500
+/// monthly one, $2,500 of spend today trips both. Approving the monthly
+/// window alone would leave the breaker tripped, so it is refused naming the
+/// daily window's minimum (an addition below it too), writing nothing; with
+/// an absolute top-up of the daily window to $2,500.01 the approval raises
+/// both windows, each with its own row of one approval, the envelope charged
+/// the larger, and both windows re-arm.
+#[tokio::test]
+async fn test_a_breaker_approval_needs_its_other_tripped_window_topped_up() -> anyhow::Result<()> {
+    Box::pin(other_window_needs_a_top_up()).await
+}
+
+async fn other_window_needs_a_top_up() -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::{Armed, Tripped};
+    let s = Box::pin(approval_scenario(Some(100.0))).await?;
+    org_turn(&s, 2_500_000_000).await?;
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Tripped, Tripped)
+    );
+    let fiona = keyed_client(FIONA_KEY)?;
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "spend_ancestor_top_up_required", "{body}");
+    assert_eq!(
+        body["topUpGaps"],
+        json!([{ "level": "org", "unit": "usd", "minimum": 2_400_000_001u64 }]),
+        "{body}"
+    );
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains("--top-up org=+$2400.01"),
+        "{body}"
+    );
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000,
+                "topUps": [{ "level": "org", "unit": "usd", "amount": 5_000_000 }] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "below the minimum: {body}");
+    assert!(
+        breaker_overrides(&s.db).await?.is_empty(),
+        "nothing was written"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Tripped, Tripped)
+    );
+
+    let (status, body) = approve_breaker(
+        &fiona,
+        &s.server,
+        &s.workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 10_000_000,
+                "topUps": [{ "level": "org", "unit": "usd", "mode": "set",
+                             "amount": 2_500_010_000u64 }] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["newLimit"], 2_510_000_000u64, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    let ancestors = body["ancestors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(ancestors.len(), 1, "{body}");
+    assert_eq!(ancestors[0]["window"], "daily", "{body}");
+    assert_eq!(ancestors[0]["scope"], "org", "{body}");
+    assert_eq!(ancestors[0]["delta"], 2_400_010_000u64, "{body}");
+    assert_eq!(ancestors[0]["newLimit"], 2_500_010_000u64, "{body}");
+    let rows = breaker_overrides(&s.db).await?;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| row.4.is_some() && row.4 == rows[0].4),
+        "one approval: {rows:?}"
+    );
+    assert_eq!(
+        envelope_used(&s.db, "fiona").await?,
+        2_400_010_000,
+        "charged the larger row"
+    );
+    assert_eq!(
+        breaker_states_now(&s.server, &s.workspace).await?,
+        (Armed, Armed)
+    );
+    stop(s.server).await;
+    Ok(())
+}
+
+/// A session paused by budget on the organization's `[spend]` monthly cap of
+/// the window the breaker's approval raises is resumed with it (its own
+/// approval would now be refused as already approved), told which window
+/// was raised and by whom.
+#[tokio::test]
+async fn test_a_breaker_approval_resumes_sessions_paused_on_its_organization_window()
+-> anyhow::Result<()> {
+    Box::pin(paused_sessions_resume_with_the_breaker()).await
+}
+
+async fn paused_sessions_resume_with_the_breaker() -> anyhow::Result<()> {
+    use ah_local_db::WorkspaceBreakerState::Tripped;
+    let temp = tempfile::tempdir()?;
+    // The session's $10.04 turn reaches the organization's $10 monthly cap.
+    let SoloPausedCampaign {
+        server,
+        db_path,
+        session_id,
+        ..
+    } = paused_on(
+        temp.path(),
+        json!({ "spend": { "monthly_usd": 10.0 } }),
+        Some(breaker_approver_keys()),
+        ("org", "monthly", 10_000_000),
+    )
+    .await?;
+    let workspace = ah_core::workspace::WorkspaceUid::generate().as_str().to_string();
+    register_catalog_workspace(&server, &workspace).await?;
+    let mut config = breaker_approval_config(None)?;
+    config["extensions"]["solo-full-company"]["options"]["monthly_spend_cap_usd"] = json!(10.0);
+    put_workspace_layer(&db_path, &workspace, config).await?;
+    assert_eq!(breaker_states_now(&server, &workspace).await?.1, Tripped);
+    // Vacuity guard: the session is paused on that cap before the approval.
+    assert_eq!(server.session_status(&session_id).await, "paused_by_budget");
+
+    let (status, body) = approve_breaker(
+        &keyed_client(FIONA_KEY)?,
+        &server,
+        &workspace,
+        json!({ "window": "monthly", "unit": "usd", "mode": "add", "amount": 1_000_000 }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "armed", "{body}");
+    let resumed = body["resumed"].as_array().cloned().unwrap_or_default();
+    assert_eq!(resumed.len(), 1, "{body}");
+    assert_eq!(resumed[0]["sessionId"], session_id.as_str(), "{body}");
+    assert_ne!(server.session_status(&session_id).await, "paused_by_budget");
+    let events = server.session_store.get_session_events(&session_id).await?;
+    let approved = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::BudgetOverrideApproved(approved) => Some(approved.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("the session is told of the approval: {events:?}"))?;
+    assert_eq!(String::from_utf8_lossy(&approved.scope), "org");
+    assert_eq!(String::from_utf8_lossy(&approved.window), "monthly");
+    assert_eq!(approved.delta, 1_000_000);
+    assert_eq!(
+        approved.new_limit, 11_000_000,
+        "the [spend] cap plus the top-up"
+    );
+    assert_eq!(String::from_utf8_lossy(&approved.approved_by), "fiona");
+    stop(server).await;
+    Ok(())
 }

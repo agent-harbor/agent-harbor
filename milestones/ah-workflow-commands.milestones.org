@@ -8450,3 +8450,35 @@ The native loop driver already appends it only after the gate accepted (M10).
 - test_name: sdk_append_refuses_milestone_completed_before_the_gate
   description: A manager-role append of =milestone_completed= for a milestone still =in_progress= is refused with =409 milestone-not-completed= and the file is byte-identical afterwards; after =ah milestone complete= closes it, the same append succeeds. Control: a =supervisor_decision= append on the open milestone succeeds.
   status: pending
+
+** M45: =:external_prereqs:= gates admission
+:PROPERTIES:
+:status: planned
+:END:
+
+=ah-lib/specs/Milestones-Files.md= § Ordered Milestone Extraction (dependency
+gating) and the property table: a milestone starts only when every
+=:external_prereqs:= entry, a =<file>#<ID>= reference resolved relative to the
+directory of the plan that names it, names a milestone that is =completed= or
+=done=; an entry that does not resolve blocks admission. Today only
+=:depends_on:= gates: =ah implement='s selection and =ah milestone check= in
+=crates/ah-cli/src/milestone.rs= never read =:external_prereqs:=, and the
+property is written in many forms across =milestones/= (=<file>#<ID>=,
+=<plan>/<ID>=, a spec name such as =Fleet-Balance.md=, another repository's
+plan, free text, =none=), so =Fleet-and-Campaign-Manager= FM9 is not held
+back by =Task-Details-Review-Sidebar.milestones.org#RS2=.
+
+*** Deliverables
+- [ ] Parse =:external_prereqs:= (space- or comma-separated) into =<file>#<ID>= references, resolve each file against the plan's directory, and read the named milestone's status from that plan, in the inline and the split layouts.
+- [ ] =ah implement='s selection skips a milestone with an external prerequisite that is not =completed= or =done=, or that does not resolve, and says which entry holds it back.
+- [ ] =ah milestone check= reports each such entry as blocking, with the file and ID it could not resolve or the status it found; =ah lint= rejects an entry that is not of the form =<file>#<ID>=.
+- [ ] Rewrite the existing =:external_prereqs:= values under =milestones/= to =<file>#<ID>= references; a prerequisite that is a specification, an initiative or another repository's work either becomes a milestone reference or moves to the plan's prose or =:related_specs:=.
+
+*** Verification
+- test_name: external_prereqs_hold_back_admission_until_completed
+  description: Two plan files in a temporary repository; plan A's M2 names =B.milestones.org#M1= in =:external_prereqs:=. With B's M1 =in_progress=, =ah implement='s selection over A skips M2 and =ah milestone check= on A reports the entry as blocking; after B's M1 is =completed=, M2 is selected and the check passes. An entry naming =B.milestones.org#M9= (absent) blocks M2 and is reported as unresolved. Both in the inline and the split layout.
+  status: pending
+  vacuity_guard: A's M2 is selected when its =:external_prereqs:= is empty, so the skip is caused by the entry.
+  negative_control: A's M3, with no external prerequisites and its =:depends_on:= met, is selected in every case.
+  falsifying_mutation: Ignoring =:external_prereqs:= in the selection selects M2 while B's M1 is =in_progress=.
+  allowed_mocks: None.

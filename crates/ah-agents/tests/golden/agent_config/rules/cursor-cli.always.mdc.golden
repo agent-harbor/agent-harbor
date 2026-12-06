@@ -1,0 +1,4 @@
+---
+alwaysApply: true
+---
+RULE-ALWAYS: prefer small functions.

@@ -9,6 +9,10 @@ use crate::config::AcpConfig;
 use crate::dependencies::DefaultServerDependencies;
 use crate::error::ServerResult;
 use crate::handlers;
+use crate::middleware::session_import_rate_limit::{
+    SessionImportRateLimiter, SessionImportRoute, SessionImportRouteLimit,
+    session_import_rate_limit,
+};
 use crate::middleware::{
     RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware,
     tenant_middleware,
@@ -24,6 +28,7 @@ use axum::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::{
     compression::CompressionLayer,
@@ -120,6 +125,7 @@ mod task_names {
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
+    pub(super) const USAGE_RETENTION_SWEEP: &str = "remote-proxy usage retention sweep";
 }
 
 /// Start the budget-pause workers (`crate::budget_pause`, Spend
@@ -246,8 +252,7 @@ pub struct BoundServer {
         Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
     dependency_tasks: DependencyTaskGuard,
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_request_pool: sqlx::AnyPool,
-    product_worker_pool: sqlx::AnyPool,
+    product_pools: ProductPools,
     /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
     metrics_listen: Option<SocketAddr>,
 }
@@ -374,6 +379,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // A sudo or egress gate a person must decide is an inbox item: its
+        // park and its decision wake the inbox's readers.
+        state.sudo_approvals.wake_on_change(state.inbox.change_signal());
+        state.domain_approvals.wake_on_change(state.inbox.change_signal());
+        // So does an AREQ that comes to await approval, or stops awaiting it.
+        state.config.areq_ledger.wake_on_change(state.inbox.change_signal());
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).
@@ -473,6 +484,16 @@ impl Server {
                 state.db.pool().clone(),
             ));
             dependency_tasks.push(task_names::USAGE_BINDING_WRITER, writer.abort_handle());
+            // LRC-AREQ7, "A retention bound": a hub that stores the proxy's
+            // usage records deletes each one its retention after it was
+            // written.
+            if config.llm_proxy_persist_usage {
+                let sweep = tokio::spawn(crate::proxy_usage::run_usage_retention_sweep(
+                    state.db.pool().clone(),
+                    config.llm_proxy_usage_retention_days,
+                ));
+                dependency_tasks.push(task_names::USAGE_RETENTION_SWEEP, sweep.abort_handle());
+            }
         }
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
@@ -1039,7 +1060,7 @@ impl Server {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(
                     hosted_cell,
-                    Some((state.db.pool().clone(), state.background_db.pool().clone())),
+                    Some(ProductPools::of(&state)),
                     "ACP gateway bind",
                     error.into(),
                 )
@@ -1096,6 +1117,46 @@ impl Server {
     ) -> Self {
         self.pending_handler = Some(handler);
         self
+    }
+
+    /// Serve `state`'s application on `listener` as a **session listener**
+    /// alone, behind the same token-only gate
+    /// ([`crate::data_auth::session_listener_gate`]) and with the same plain
+    /// loopback transport as [`BoundServer::with_session_listener`], for a
+    /// process that runs sessions but serves no REST port of its own: `ah acp
+    /// server`'s inline access point, which serves ACP over stdio. A session
+    /// its executor launches in the Linux or macOS local sandbox reaches the
+    /// daemon only through this listener (`AH_DAEMON_SESSION_URL`), so `state`
+    /// must have been built from a configuration whose `session_listener_addr`
+    /// is `listener`'s address. Serves until the returned task is aborted.
+    pub fn spawn_session_listener(
+        state: AppState,
+        config: &ServerConfig,
+        listener: TcpListener,
+    ) -> tokio::task::JoinHandle<()> {
+        let session_tokens = std::sync::Arc::clone(&state.sdk_tokens);
+        let gated = Self::build_app(state, config, None)
+            .layer(axum::middleware::from_fn(
+                crate::tls_serve::strip_tls_marker,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                session_tokens,
+                crate::data_auth::session_listener_gate,
+            ));
+        if let Ok(addr) = listener.local_addr() {
+            info!("Serving the token-only session listener on {addr}");
+        }
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                gated.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .tcp_nodelay(true)
+            .await
+            {
+                warn!(%error, "the session listener stopped");
+            }
+        })
     }
 
     /// Build the Axum application with routes and middleware.
@@ -1168,7 +1229,7 @@ impl Server {
                 )
             },
         );
-        let compression = CompressionLayer::new();
+        let compression = compression_layer();
         let cors = {
             if config.enable_cors {
                 CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
@@ -1381,6 +1442,11 @@ impl Server {
         config: &ServerConfig,
         hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
     ) -> (Router, AppState, AppState) {
+        // The per-credential limits of the two session-import routes, shared
+        // by their route layers.
+        let import_limiter = Arc::new(SessionImportRateLimiter::new(
+            config.session_import_rate_limit.clone(),
+        ));
         // API routes
         let api_routes = Router::new()
             // Health and status endpoints
@@ -1491,6 +1557,14 @@ impl Server {
             .route(
                 "/voice/calls/:call_id/hangup",
                 post(handlers::voice_engine_calls::hang_up_call),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts",
+                get(handlers::voice_engine_calls::list_verdicts),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts/:n",
+                post(handlers::voice_engine_calls::answer_verdict),
             )
             .route(
                 "/manager/context-snapshot",
@@ -1825,7 +1899,7 @@ impl Server {
             // POST /tasks/{id}/feedback - create feedback request
             .route(
                 "/tasks/:id/feedback",
-                post(handlers::feedback::create_feedback_for_task),
+                post(crate::manager_consent::guarded::create_feedback_for_task),
             )
             // GET /tasks/{id}/feedback - list feedback requests
             .route(
@@ -2029,6 +2103,21 @@ impl Server {
             .route(
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
+            )
+            // An operator-trusted front-end decides requests itself
+            // (APR-AREQ12): enrolled once, it signs a decision challenge.
+            .route(
+                "/approval-requests/:id/decision-challenge",
+                post(handlers::approval_front_ends::decision_challenge),
+            )
+            .route(
+                "/approval-front-ends",
+                post(handlers::approval_front_ends::enrol_front_end)
+                    .get(handlers::approval_front_ends::list_front_ends),
+            )
+            .route(
+                "/approval-front-ends/:name",
+                delete(handlers::approval_front_ends::revoke_front_end),
             )
             // The hosted person credential (APR-AREQ6): a passkey assertion
             // with user verification confirms the person on a multi-tenant
@@ -2410,6 +2499,13 @@ impl Server {
                 post(handlers::inbox::claim_inbox_item)
                     .delete(handlers::inbox::release_inbox_item_claim),
             )
+            // POST /inbox/items/:itemId/stop-manager - the user stops the
+            // Manager's activity on a waiting item (specs/REST-Service/API.md
+            // § Stop the Manager's activity on an item; FM25 S7, B35)
+            .route(
+                "/inbox/items/:item_id/stop-manager",
+                post(handlers::inbox::stop_inbox_item_manager),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -2493,6 +2589,23 @@ impl Server {
             .route(
                 "/telemetry/otel/test-export",
                 post(handlers::telemetry_otel::post_otel_test_export),
+            )
+            // The session telemetry ingest: OTLP/HTTP a sandboxed session's
+            // processes export through the session listener, forwarded to
+            // the session's collector. Session capability token only
+            // (`data_auth::is_session_telemetry_route`). See
+            // handlers/telemetry_ingest.rs.
+            .route(
+                "/telemetry/otel/ingest/v1/traces",
+                post(handlers::telemetry_ingest::post_traces).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
+            )
+            .route(
+                "/telemetry/otel/ingest/v1/metrics",
+                post(handlers::telemetry_ingest::post_metrics).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/moments",
@@ -2765,15 +2878,35 @@ impl Server {
             )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
+            // Both import routes are limited per credential (§3 "Request
+            // limits of the import routes").
             .route(
                 "/sessions/import",
-                post(handlers::session_import::import_session),
+                post(handlers::session_import::import_session).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Register,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive §3 "Which of a host's sessions the server
             // holds" (HSS1) — read-only, bounded per request.
             .route(
                 "/sessions/import/held",
-                post(handlers::session_import::held_sessions),
+                post(handlers::session_import::held_sessions).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Held,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording
@@ -4441,8 +4574,7 @@ impl Server {
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
             self.pending_state.branch_maintenance_shutdown_tx.clone();
-        let product_request_pool = self.pending_state.db.pool().clone();
-        let product_worker_pool = self.pending_state.background_db.pool().clone();
+        let product_pools = ProductPools::of(&self.pending_state);
         // HHP-M1: the pools' occupancy, sampled at each scrape.
         crate::perf::register_database_pools(
             &self.pending_state.db,
@@ -4461,20 +4593,16 @@ impl Server {
             plugin_host_supervisor: self.plugin_host_supervisor,
             dependency_tasks: self.dependency_tasks,
             hosted_cell: self.hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen: self.config.metrics_listen,
         })
     }
 
-    fn stop_product_tasks_and_pools(&mut self) -> (sqlx::AnyPool, sqlx::AnyPool) {
+    fn stop_product_tasks_and_pools(&mut self) -> ProductPools {
         shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
         shutdown_branch_maintenance_worker_from_state(&self.pending_state);
         drop(std::mem::take(&mut self.dependency_tasks));
-        (
-            self.pending_state.db.pool().clone(),
-            self.pending_state.background_db.pool().clone(),
-        )
+        ProductPools::of(&self.pending_state)
     }
 
     /// Run the server (convenience method that calls `bind()` then `serve()`).
@@ -4554,6 +4682,44 @@ impl Server {
             org_id,
             session_id,
             events,
+        )
+        .await
+    }
+
+    /// A reader of the included-organizations list of the badge settings
+    /// on this instance ([`BadgeOrgInclusionsReader`]), which keeps working
+    /// after the server is bound and serving.
+    pub fn badge_org_inclusions_reader(&self) -> BadgeOrgInclusionsReader {
+        BadgeOrgInclusionsReader {
+            state: self.pending_state.clone(),
+        }
+    }
+}
+
+/// Reads the included-organizations list of a user's badge settings exactly
+/// as `GET /api/v1/user/telemetry-badge-config` answers it
+/// ([`crate::telemetry_badges::badge_org_inclusions_on`]), without a signed-in
+/// request: on the real-hosted plane the owner's badge projection and ledger
+/// organizations, a former membership marked as such. It holds a clone of the
+/// server's state, so it outlives [`Server::bind`].
+#[derive(Clone)]
+pub struct BadgeOrgInclusionsReader {
+    state: AppState,
+}
+
+impl BadgeOrgInclusionsReader {
+    /// The list of `user_id`'s badge settings.
+    pub async fn read(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<ah_domain_types::telemetry_badge::BadgeOrgInclusion>> {
+        let owner = crate::telemetry_badges::BadgeOwner::for_user(
+            self.state.config.deployment_mode,
+            user_id,
+        );
+        crate::telemetry_badges::badge_org_inclusions_on(
+            crate::telemetry_badges::BadgeService::of(&self.state),
+            &owner,
         )
         .await
     }
@@ -4641,19 +4807,51 @@ fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
     }
 }
 
+/// The database pools a server opens for its product: the request pool, the
+/// background worker pool and, on the real-hosted plane, the badge service's
+/// own pool (`AppState::badge_service_pool`). Shutdown closes every one, so no
+/// backend of a restricted login outlives the server, whoever still holds a
+/// clone of the state.
+struct ProductPools {
+    request: sqlx::AnyPool,
+    worker: sqlx::AnyPool,
+    badge_service: Option<sqlx::AnyPool>,
+}
+
+impl ProductPools {
+    fn of(state: &AppState) -> Self {
+        Self {
+            request: state.db.pool().clone(),
+            worker: state.background_db.pool().clone(),
+            badge_service: state.badge_service_pool.clone(),
+        }
+    }
+
+    async fn close(self) {
+        let close_badge_service = async {
+            if let Some(badge_service) = &self.badge_service {
+                badge_service.close().await;
+            }
+        };
+        tokio::join!(
+            self.request.close(),
+            self.worker.close(),
+            close_badge_service
+        );
+    }
+}
+
 /// Preserve the primary startup error while deterministically releasing a cell
 /// that was already composed before a later server step failed.
 async fn shutdown_hosted_cell_after_failure(
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_pools: Option<(sqlx::AnyPool, sqlx::AnyPool)>,
+    product_pools: Option<ProductPools>,
     operation: &'static str,
     primary: ServerError,
 ) -> ServerError {
     let close_product_pools = async {
-        if let Some((request_pool, worker_pool)) = product_pools {
-            let request_close = request_pool.close();
-            let worker_close = worker_pool.close();
-            tokio::join!(request_close, worker_close);
+        if let Some(product_pools) = product_pools {
+            product_pools.close().await;
         }
     };
     let close_hosted_cell = async {
@@ -5309,7 +5507,9 @@ fn capability_policy_routes() -> Router<AppState> {
 }
 
 /// The budget-approval routes, relative to `/api/v1`
-/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
+/// and the workspace breaker's approval, § "Workspace-Template Circuit
+/// Breaker" item 11).
 /// Built here, not in `build_app`'s route chain, whose frame in an
 /// unoptimized build is already close to a test thread's stack (see
 /// [`ServerFuture`]).
@@ -5323,6 +5523,12 @@ fn budget_approval_routes() -> Router<AppState> {
         .route(
             "/tasks/:id/approve-budget",
             post(crate::budget_approval::approve_task_budget),
+        )
+        // The approval of a tripped workspace circuit breaker's window
+        // (§ "Workspace-Template Circuit Breaker", item 11).
+        .route(
+            "/workspaces/:id/breaker/approve",
+            post(crate::workspace_breaker_approval::approve_workspace_breaker),
         )
 }
 
@@ -5763,8 +5969,7 @@ impl BoundServer {
             plugin_host_supervisor,
             dependency_tasks,
             hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen,
         } = self;
 
@@ -5891,11 +6096,7 @@ impl BoundServer {
         drop(plugin_host_guard);
         drop(dependency_task_guard);
 
-        let close_product_pools = async {
-            let request_close = product_request_pool.close();
-            let worker_close = product_worker_pool.close();
-            tokio::join!(request_close, worker_close);
-        };
+        let close_product_pools = product_pools.close();
         let shutdown_hosted_cell = async {
             match hosted_cell {
                 Some(cell) => cell.shutdown().await.map_err(|error| error.to_string()),
@@ -7017,5 +7218,108 @@ mod tests {
             !is_real_hosted(&fixtures),
             "the fixtures path must not select the real-hosted surface"
         );
+    }
+}
+
+/// The response compression of every route (HHP-M2 X6,
+/// `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`): brotli,
+/// gzip or zstd at the codecs' fastest level, not their defaults (brotli's
+/// default compresses a large JSON list for many milliseconds on the async
+/// worker), and never for what is already compressed or must not be
+/// buffered: tower-http's default predicate skips small bodies, images, gRPC
+/// and `text/event-stream` (SSE), and the AHR download
+/// (`application/vnd.ah.ahr`) is skipped too, since a recording's blocks are
+/// brotli already.
+pub(crate) fn compression_layer() -> CompressionLayer<
+    tower_http::compression::predicate::And<
+        tower_http::compression::predicate::DefaultPredicate,
+        tower_http::compression::predicate::NotForContentType,
+    >,
+> {
+    use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
+    CompressionLayer::new()
+        .quality(tower_http::CompressionLevel::Fastest)
+        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new(
+            ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+        )))
+}
+
+#[cfg(test)]
+mod compression_tests {
+    use axum::{Router, body::Body, http::Request, response::IntoResponse, routing::get};
+    use tower::ServiceExt as _;
+
+    async fn encoding_of(app: Router, path: &str) -> Option<String> {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header("accept-encoding", "br, gzip")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        response
+            .headers()
+            .get("content-encoding")
+            .map(|value| value.to_str().expect("header").to_string())
+    }
+
+    /// HHP-M2 X6: a large JSON body is compressed; the AHR download and an SSE
+    /// stream are not.
+    #[tokio::test]
+    async fn json_is_compressed_and_ahr_and_sse_are_not() {
+        let big = "x".repeat(64 * 1024);
+        let app = Router::new()
+            .route(
+                "/json",
+                get({
+                    let big = big.clone();
+                    move || async move {
+                        (
+                            [("content-type", "application/json")],
+                            format!("{{\"a\":\"{big}\"}}"),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/ahr",
+                get({
+                    let big = big.clone();
+                    move || async move {
+                        (
+                            [(
+                                "content-type",
+                                ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+                            )],
+                            big,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/sse",
+                get(move || async move {
+                    (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {big}\n\n"),
+                    )
+                        .into_response()
+                }),
+            )
+            .layer(super::compression_layer());
+        assert!(
+            encoding_of(app.clone(), "/json").await.is_some(),
+            "JSON is compressed"
+        );
+        assert_eq!(
+            encoding_of(app.clone(), "/ahr").await,
+            None,
+            "the AHR download is not"
+        );
+        assert_eq!(encoding_of(app, "/sse").await, None, "SSE is not");
     }
 }

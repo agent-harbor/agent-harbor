@@ -17,6 +17,7 @@ import {
   emitDryRunPrompt,
   flagBool,
   flagList,
+  flagNumber,
   flagOptional,
   flagString,
   goalOf,
@@ -28,6 +29,13 @@ import {
 } from '../utils.js';
 import { designTarget } from '../design-targets.js';
 
+/**
+ * Review rounds per concept before the campaign presents it as it stands.
+ * The stall rule is the normal end; this cap ends a concept whose reviewer
+ * never converges. The same default as the rigid loop's.
+ */
+const DEFAULT_MAX_ROUNDS = 3;
+
 async function executeLoop(): Promise<void> {
   const args = parseArgs();
 
@@ -38,6 +46,7 @@ async function executeLoop(): Promise<void> {
   const brief = flagOptional(args, 'prompt') ?? goalOf(args);
   const conventions = designTarget(target);
   const contentDir = flagString(args, 'content-dir', 'previews');
+  const maxRounds = flagNumber(args, 'max-rounds', DEFAULT_MAX_ROUNDS);
 
   // The per-target Manager playbook — the same overridable asset the Rust
   // `AhLib` loader serves as `manager_agent("design/<target>")`. Its absence is
@@ -73,6 +82,7 @@ async function executeLoop(): Promise<void> {
         ? `The developer asked for these implementation agents: ${agents.join(', ')}.`
         : 'Choose implementation agents yourself; spawn one per direction so the explorations stay independent.',
     SKILL: skill,
+    MAX_ROUNDS: String(maxRounds),
   });
 
   if (flagBool(args, 'dry-run')) {

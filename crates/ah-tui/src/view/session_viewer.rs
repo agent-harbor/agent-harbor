@@ -1009,6 +1009,16 @@ fn native_status_row(
         theme,
         SessionViewerMouseAction::ContributedWidget,
     ));
+    // A built-in indicator whose fact the session's agent already shows on
+    // its own screen, above this row, takes no space here, whatever the
+    // template names (SVSB-AREQ16; the record is the capability model's,
+    // ACM-AREQ2, never a case of this view's).
+    let available = available.into_iter().map(|widget| {
+        widget.filter(|widget| {
+            widget.name().is_some()
+                || !widget.kind().name().is_some_and(|name| view_model.agent_shows(name))
+        })
+    });
     StatusRow::from_template(gutter, template, available)
 }
 

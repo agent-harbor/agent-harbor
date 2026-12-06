@@ -530,9 +530,13 @@ impl ViewerContextBreakdown {
         match action {
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::RefreshContextBreakdown => {}
-            // The replay viewer opens no account popup (it has no hub) and
-            // has no inbox to list.
-            PopupAction::SwitchAccount | PopupAction::OpenInboxItem(_) => {}
+            // The replay viewer has no hub, so no account popup to open (nor
+            // one to replace the cost popup with), and has no inbox to list.
+            PopupAction::SwitchAccount
+            | PopupAction::OpenInboxItem(_)
+            | PopupAction::OpenAccountPopup
+            | PopupAction::ConfirmLink
+            | PopupAction::CancelLink => {}
             // The halts popup's `Open analytics`: it closes, and the host
             // emits the deep-link on the view model it owns.
             PopupAction::OpenAnalytics => {
