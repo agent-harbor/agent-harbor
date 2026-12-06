@@ -26,7 +26,8 @@
 //!    account, exactly as an `ExecuteAgent` is checked;
 //! 4. write the native session into the agent's own store
 //!    ([`write_resumable_session`]) and run one non-interactive turn of the
-//!    agent's resume under `ah agent record` ([`run_under_record`]), which
+//!    agent's resume under `ah agent record` ([`run_under_record_with_env`],
+//!    with the credentials the hub sent, FM23 step 5), which
 //!    follows the installed transcript so the new turns become conversation
 //!    events;
 //! 5. upload the recording to the continuation ([`upload_recording`]).
@@ -72,7 +73,7 @@ use crate::server::recording_credentials::RecordingCredentialSource;
 use crate::session_file_cmd::SessionFileAgent;
 use crate::session_resume_archived::{
     ARCHIVED_RESUME_AGENTS, ArchivedResumeResult, DownloadFailure, LaunchOptions, RecordOutput,
-    download_recording_classified, resume_cwd, run_under_record, upload_recording,
+    download_recording_classified, resume_cwd, run_under_record_with_env, upload_recording,
     write_resumable_session,
 };
 
@@ -219,9 +220,16 @@ async fn resume_archived_here(
     );
     let recording = workdir.path().join("continuation.ahr");
     let output_log = workdir.path().join("agent-output.log");
-    let run = run_under_record(&resumed, &recording, RecordOutput::File(output_log.clone()))
-        .await
-        .map_err(|error| PullRpcError::internal(format!("{error:#}")))?;
+    // A resumed Manager session's credentials (FM23 step 5): the hub's
+    // `AH_JWT` and `AH_API_BASE_URL`, redeemed before this ran.
+    let run = run_under_record_with_env(
+        &resumed,
+        &recording,
+        RecordOutput::File(output_log.clone()),
+        &resume_credential_env(request),
+    )
+    .await
+    .map_err(|error| PullRpcError::internal(format!("{error:#}")))?;
     let uploaded_frames =
         upload_continuation(&target, continuation, executor, workdir, &recording).await?;
     let native_session_id = resumed.native_session_id.clone();
@@ -440,6 +448,19 @@ pub(crate) async fn upload_continuation(
     }
 }
 
+/// The credential variables a resume gives the resumed agent: the request's
+/// `credential_env` (redeemed from its credential reference before the
+/// resume runs; a resumed Manager session's `AH_JWT` and `AH_API_BASE_URL`,
+/// FM23 step 5), without an entry that names no variable.
+pub(crate) fn resume_credential_env(request: &ResumeAgentRequest) -> Vec<(String, String)> {
+    request
+        .credential_env
+        .iter()
+        .filter(|entry| !entry.name.trim().is_empty())
+        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .collect()
+}
+
 /// The capability this executor advertises in its `Hello` because it answers
 /// `ResumeAgent` (`sessions.resume`, Executor-Enrollment.md §6.8): the hub
 /// places a continuation only on an executor that advertises it, `Available`,
@@ -512,6 +533,8 @@ mod tests {
             prompt: prompt.to_string(),
             cwd: None,
             prompt_snapshot: None,
+            credential_env: Vec::new(),
+            credential_reference: None,
         }
     }
 

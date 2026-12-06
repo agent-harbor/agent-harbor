@@ -31,16 +31,19 @@ else if ($ instanceof ArrayBuffer) this.onRawMessage(new TextDecoder().decode($)
 
 => **Every thread-actor frame is UTF-8 JSON text.** App-level keepalive is the literal
 string `"ping"` (client→server) answered by literal `"pong"` (server→client), NOT WS
-control frames. `onRawMessage` parses JSON three ways (functions `cc$`/`Sc$`/`BS$`):
+control frames. `onRawMessage` tries the JSON-RPC response parser `cc$` first, so the
+server sends exactly two shapes, both carrying `jsonrpc:"2.0"`:
 
-1. JSON-RPC response: `{ id, result?, error? }` (no `method`).
-2. JSON-RPC notification: `{ method, params }` → normalized to `{ type: method, ...params }`.
-3. Direct object: `{ type, ... }` (also accepts arrays of these).
+1. A response to a client request: `{ jsonrpc:"2.0", id, result?, error? }`. Without
+   `jsonrpc` amp drops it and the executor bootstrap stalls
+   ([Live wire contract](#live-wire-contract-build-g64087b), item 5).
+2. An event, as a JSON-RPC notification `{ jsonrpc:"2.0", method:"<type>", params:{…} }`,
+   which `Sc$` normalizes to `{ type: method, ...params }`. A direct `{type:…}` object
+   has no `method`, so `cc$` takes it for a response and drops it
+   ([Approval round-trip](#approval-round-trip-verified-live), item 2).
 
-So the server may send server→client events either as `{type:"delta",...}` directly
-or `{method:"delta", params:{...}}`. Client→server messages are sent as JSON-RPC
-requests `{ jsonrpc:"2.0"? , id, method, params }` when `request()` is used (needs a
-response), or plain notifications otherwise.
+Client→server messages are JSON-RPC requests `{ jsonrpc:"2.0", id, method, params }`
+when `request()` is used (needs a response), or notifications otherwise.
 
 ## HTTP bootstrap (all under AMP_URL; Authorization: Bearer <any>)
 
@@ -110,9 +113,9 @@ Server→client events (union `Nl`), examples we care about:
 The client's approval-answer path once the local TUI resolves is
 `client_tool_approval_response { toolCallId, accepted, input:{askAnswers?, denyFeedback?} }`.
 
-## UPDATE — findings from live iteration against real amp (build g64087b)
+## Live wire contract (build g64087b)
 
-This amp build is NEWER than the earlier probe and adds a **userActor** gate:
+Before any thread actor, amp passes a **userActor** gate:
 
 1. **Two-actor architecture.** Before any thread actor, amp connects to a
    per-user **userActor** via the RivetKit engine **`.connect()`** path
@@ -141,7 +144,7 @@ threadStatusUpdated` and `ActionRequest getRecentThreads` — reply with
 3. **First-run welcome.** Interactive amp shows a "Welcome to Amp / Space to
    continue" splash that must be dismissed (Space) before the prompt is usable.
 
-4. **Thread actor = raw JSON** (as originally decoded): amp creates it via
+4. **Thread actor = raw JSON**: amp creates it via
    `POST /api/thread-actors` (still present) then `threadActor.get([tid],{params}).webSocket("/")`
    with `transport:"json-rpc"`. Frames are UTF-8 JSON. Confirmed live: amp sends
    `executor_connect` (JSON-RPC request), `client_update_thread_settings`,

@@ -863,6 +863,35 @@ fn remote_rest_create_task_request_for_session(
     })
 }
 
+/// Department SaaS Connectors M7f S2: refuse an image launch that may run
+/// the session in a delegated VM
+/// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]) when the
+/// connector check before provisioning did not assume that route
+/// (`delegated_vm_checked` is false), so did not refuse the task's
+/// pattern-declaring connectors for it. Reached only when the starting point
+/// resolved differently at the launch than at the check.
+fn refuse_unchecked_delegated_vm_launch(
+    launcher: &dyn ProviderNativeImageLauncher,
+    delegated_vm_checked: bool,
+    session_id: &str,
+    runtime_type: &RuntimeType,
+    artifact_kind: StartingPointArtifactKind,
+    provider: &str,
+    starting_point_id: &str,
+) -> Result<()> {
+    if delegated_vm_checked
+        || !launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
+    {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to launch session {session_id}: its image starting point '{starting_point_id}' \
+         ({provider}) may run the session in a cloud VM, which is not delivered the task's \
+         Extension selection, and the connector check before provisioning assumed a launch \
+         that does not (the starting point resolved differently since)"
+    )
+}
+
 fn task_status_is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
@@ -1143,6 +1172,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
     }
 }
 
@@ -3130,7 +3161,8 @@ impl TaskExecutor {
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
         let mut env = Vec::new();
-        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref());
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref())
+            .await;
         Ok(env)
     }
 
@@ -3142,9 +3174,12 @@ impl TaskExecutor {
     /// cannot be given them (no URL a session reaches the server by, no
     /// signing key, no installer) goes without and logs why; the credential
     /// itself is never logged. The credential lives as long as the session's
-    /// capability token and is minted anew by every launch, relaunch
-    /// included.
-    fn push_manager_credential_env(
+    /// capability token from this launch (FM23 step 5, Q4,
+    /// [`crate::manager_consent::ManagerCredentials::for_session_tokens`])
+    /// and is minted anew by every launch, relaunch included: the launch is
+    /// the session's renewal point. Its `sub` is the installer stored with the
+    /// session's durable record, so a restarted server still names it.
+    async fn push_manager_credential_env(
         &self,
         env_vars: &mut Vec<(String, String)>,
         session_id: &str,
@@ -3168,7 +3203,12 @@ impl TaskExecutor {
                 && key != crate::manager_consent::API_BASE_URL_ENV
         });
         let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
-        match credentials.environment(session_id, org_id, principal) {
+        // The installer stored with the session is read through the database
+        // admission writes with (the request login on a hosted server).
+        match credentials
+            .environment(self.admission_database(), session_id, org_id, principal)
+            .await
+        {
             Ok(entries) => {
                 // The session and organization only: the credential is a
                 // secret and is never logged, nor is its payload.
@@ -5059,7 +5099,8 @@ impl TaskExecutor {
             session_id,
             session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
             launch_context.contract.as_ref(),
-        );
+        )
+        .await;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -5256,6 +5297,24 @@ impl TaskExecutor {
             TaskManagerMessage::DeliverManagerQuestionAnswer(answer.as_bytes().to_vec()),
         )
         .await
+    }
+
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// to the session's recorder, over its attested control connection only:
+    /// never the follower session socket, which followers reach and a
+    /// passthrough recorder ignores the frame on.
+    pub async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        let sender = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(sender) = sender else {
+            anyhow::bail!("no recorder control connection for session {session_id}");
+        };
+        sender.send(TaskManagerMessage::GateDecision(decision)).map_err(|_| {
+            anyhow::anyhow!("the recorder control connection for session {session_id} closed")
+        })
     }
 
     /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
@@ -5844,25 +5903,30 @@ impl TaskExecutor {
     /// refuse, before its workspace is provisioned and before its launch is
     /// routed, a session whose task's Extension set has a connector declaring
     /// an unknown shield pattern; a connector declaring `shield_patterns` in a
-    /// role's set, or in the task's set when the task may be handed off
-    /// ([`Self::connector_check_route`]); or, under a third-party grant, a
+    /// role's set, or in the task's set when the task may run in a delegated
+    /// VM ([`Self::connector_check_route`]); or, under a third-party grant, a
     /// connector declaring a credential
     /// ([`crate::extensions_consume::refuse_unlaunchable_connector_set`]). A task
     /// this server launches itself hands its pattern-declaring connectors to
-    /// the launcher, which runs their patterns in the session's LLM proxy; a
-    /// hand-off does not deliver the selection yet
-    /// ([`crate::extensions_consume::HANDOFF_UNSHIELDED_WHY`]); and no broker may
-    /// hold a third-party session's connector credential until M8. A session
-    /// whose task named no Extensions is not consumed and so not checked.
+    /// the launcher, which runs their patterns in the session's LLM proxy (S1);
+    /// a remote REST hand-off delivers the selection to a server that does
+    /// the same (S2); a delegated VM's guest is delivered no selection yet
+    /// ([`crate::extensions_consume::DELEGATED_VM_UNSHIELDED_WHY`]; S3); and no
+    /// broker may hold a third-party session's connector credential until M8.
+    ///
+    /// Returns the route the check assumed, which provisioning holds the
+    /// launch to ([`Self::provision_workspace_on_checked_route`]), or `None`
+    /// when nothing was checked: a session whose task named no Extensions is
+    /// not consumed, and an unreadable request is refused by consumption.
     async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         from_named_view: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::extensions_consume::ServerLaunchRoute>> {
         let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
-            return Ok(());
+            return Ok(None);
         };
         let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
@@ -5878,7 +5942,8 @@ impl TaskExecutor {
             route,
         )
         .await
-        .with_context(|| format!("refusing to launch session {session_id}"))
+        .with_context(|| format!("refusing to launch session {session_id}"))?;
+        Ok(Some(route))
     }
 
     /// Where `session`'s agent runs, for the connector checks that run before
@@ -5892,11 +5957,19 @@ impl TaskExecutor {
     /// launches as a repository branch), runs here. The resolution is
     /// `provision_workspace`'s own; it is repeated here because the image
     /// launch it leads to runs inside provisioning, and a delegated VM runs
-    /// the agent there. An image starting point counts as a possible hand-off
-    /// even when its launcher would return a local workspace, which cannot be
-    /// known before the launch; and a resolution that fails counts as one too,
-    /// failing closed (provisioning reports the failure itself when the
-    /// connectors declare no pattern).
+    /// the agent there.
+    ///
+    /// An image starting point (for a dirty source-only delta, the clean one
+    /// that is launched) is told apart by the launcher it is routed to
+    /// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]): one that
+    /// only returns a local workspace or a remote REST access point, which
+    /// delivers the task's Extension selection, is
+    /// [`MayHandOffOverRest`](crate::extensions_consume::ServerLaunchRoute::MayHandOffOverRest);
+    /// one that may run the session in a cloud VM is
+    /// [`MayRunInDelegatedVm`](crate::extensions_consume::ServerLaunchRoute::MayRunInDelegatedVm).
+    /// With no launcher, or a resolution that fails, the route cannot be
+    /// told and counts as a delegated VM, failing closed (provisioning reports
+    /// the failure itself when the connectors declare no pattern).
     async fn connector_check_route(
         &self,
         session: &Session,
@@ -5906,7 +5979,7 @@ impl TaskExecutor {
         if from_named_view {
             return ServerLaunchRoute::ThisServer;
         }
-        match self.resolve_session_starting_point_launch(session).await {
+        let launched_image = match self.resolve_session_starting_point_launch(session).await {
             Ok(
                 ResolvedStartingPointLaunch::RepositoryBranch { .. }
                 | ResolvedStartingPointLaunch::FilesystemSnapshot { .. }
@@ -5914,13 +5987,44 @@ impl TaskExecutor {
                 | ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
                     ..
                 },
-            ) => ServerLaunchRoute::ThisServer,
-            Ok(
-                ResolvedStartingPointLaunch::ImageArtifact { .. }
-                | ResolvedStartingPointLaunch::DirtySourceOnlyDelta { .. },
-            )
-            | Err(_) => ServerLaunchRoute::MayHandOff,
+            ) => return ServerLaunchRoute::ThisServer,
+            Ok(ResolvedStartingPointLaunch::ImageArtifact {
+                artifact_kind,
+                provider_ref,
+                ..
+            }) => (artifact_kind, provider_ref),
+            Ok(ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+                clean_artifact_kind,
+                clean_provider_ref,
+                ..
+            }) => (clean_artifact_kind, clean_provider_ref),
+            Err(_) => return ServerLaunchRoute::MayRunInDelegatedVm,
+        };
+        let (artifact_kind, provider_ref) = launched_image;
+        if self.image_launch_may_run_in_delegated_vm(
+            &session.runtime.runtime_type,
+            artifact_kind,
+            &provider_ref.provider,
+        ) {
+            ServerLaunchRoute::MayRunInDelegatedVm
+        } else {
+            ServerLaunchRoute::MayHandOffOverRest
         }
+    }
+
+    /// Whether the image launch of an artifact of this shape may run the
+    /// session in a delegated VM: the answer of the launcher it is routed to,
+    /// and `true` when this executor has none (fail closed; such a launch
+    /// fails before anything runs).
+    fn image_launch_may_run_in_delegated_vm(
+        &self,
+        runtime_type: &RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+    ) -> bool {
+        self.provider_native_image_launcher.as_ref().is_none_or(|launcher| {
+            launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
+        })
     }
 
     /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
@@ -6738,38 +6842,42 @@ impl TaskExecutor {
 
         // Department SaaS Connectors M7f (decision E) and decision F3: a task
         // whose connectors declare `shield_patterns` it cannot run shielded
-        // on the route below (a role's set, or a hand-off that does not
-        // deliver the selection), or a third-party task whose connectors
+        // on the route below (a role's set, or a delegated VM, which is not
+        // delivered the selection), or a third-party task whose connectors
         // declare credentials, is refused before its workspace is provisioned,
         // and its own record says why. A task this server launches itself
-        // hands its pattern-declaring connectors to the launcher.
+        // hands its pattern-declaring connectors to the launcher; a remote
+        // REST hand-off delivers the selection to a server that does.
         let from_named_view =
             launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
-        if let Err(error) = self
+        let checked_route = match self
             .refuse_unlaunchable_connector_set(session_id, &internal_session, from_named_view)
             .await
         {
-            error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
-            let _ = self
-                .session_store
-                .add_session_event(
+            Ok(route) => route,
+            Err(error) => {
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
                     session_id,
-                    SessionEvent::error(
-                        format!("{error:#}"),
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
                 )
-                .await;
-            self.fail_task_start_after_workspace_error(
-                session_id,
-                &mut internal_session,
-                &working_copy_mode_str,
-                false,
-                &error,
-            )
-            .await?;
-            return Err(error);
-        }
+                .await?;
+                return Err(error);
+            }
+        };
 
         if let Some(contract) = &launch_context.contract {
             info!(
@@ -6849,61 +6957,67 @@ impl TaskExecutor {
         // top of it (`provision_workspace`'s `from_named_view`).
         let from_named_view =
             launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
-        let (provisioned_workspace, provisioned_cleanup) =
-            match self.provision_workspace(&mut internal_session.session, from_named_view).await {
-                Ok(WorkspaceProvisioningOutcome::LocalExecution {
-                    provisioned_workspace,
-                    cleanup,
-                }) => (provisioned_workspace, cleanup),
-                Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+        let (provisioned_workspace, provisioned_cleanup) = match self
+            .provision_workspace_on_checked_route(
+                &mut internal_session.session,
+                from_named_view,
+                checked_route,
+            )
+            .await
+        {
+            Ok(WorkspaceProvisioningOutcome::LocalExecution {
+                provisioned_workspace,
+                cleanup,
+            }) => (provisioned_workspace, cleanup),
+            Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+                target_rest_url,
+                target_workspace_identity,
+            }) => {
+                self.dispatch_remote_rest_task(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    needs_async_provisioning,
                     target_rest_url,
                     target_workspace_identity,
-                }) => {
-                    self.dispatch_remote_rest_task(
-                        session_id,
-                        &mut internal_session,
-                        &working_copy_mode_str,
-                        needs_async_provisioning,
-                        target_rest_url,
-                        target_workspace_identity,
-                        launch_context.plan.is_some(),
-                    )
+                    launch_context.plan.is_some(),
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
+                self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
                     .await?;
-                    return Ok(());
-                }
-                Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
-                    self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
-                        .await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    error!(
-                        "Workspace provisioning failed for task {}: {}",
-                        session_id, e
+                return Ok(());
+            }
+            Err(e) => {
+                error!(
+                    "Workspace provisioning failed for task {}: {}",
+                    session_id, e
+                );
+                // A sub-session that asked for a workspace of its own learns
+                // why it did not get one from its own record.
+                if internal_session
+                    .session
+                    .task
+                    .labels
+                    .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
+                {
+                    internal_session.session.task.labels.extend(
+                        crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
                     );
-                    // A sub-session that asked for a workspace of its own learns
-                    // why it did not get one from its own record.
-                    if internal_session
-                        .session
-                        .task
-                        .labels
-                        .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
-                    {
-                        internal_session.session.task.labels.extend(
-                            crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
-                        );
-                    }
-                    self.fail_task_start_after_workspace_error(
-                        session_id,
-                        &mut internal_session,
-                        &working_copy_mode_str,
-                        needs_async_provisioning,
-                        &e,
-                    )
-                    .await?;
-                    return Err(e);
                 }
-            };
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    needs_async_provisioning,
+                    &e,
+                )
+                .await?;
+                return Err(e);
+            }
+        };
 
         // A workspace a SUB-SESSION asked for (`crate::sub_session_workspace`)
         // outlives the session: the loop that asked for it collects the work
@@ -7221,7 +7335,8 @@ impl TaskExecutor {
                 .as_deref()
                 .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
             launch_context.contract.as_ref(),
-        );
+        )
+        .await;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -8669,11 +8784,40 @@ impl TaskExecutor {
     /// still carries one here is refused too.
     ///
     /// Returns where the task should execute after workspace provisioning.
+    ///
+    /// The launch itself calls [`Self::provision_workspace_on_checked_route`];
+    /// this unchecked form is the tests'.
+    #[cfg(test)]
     async fn provision_workspace(
         &self,
         session: &mut Session,
         from_named_view: bool,
     ) -> Result<WorkspaceProvisioningOutcome> {
+        self.provision_workspace_on_checked_route(session, from_named_view, None).await
+    }
+
+    /// [`Self::provision_workspace`], held to the route the connector check
+    /// before provisioning assumed (`checked_route`, from
+    /// [`Self::refuse_unlaunchable_connector_set`]; `None` when nothing was
+    /// checked).
+    ///
+    /// Department SaaS Connectors M7f S2: an image launch that may run the
+    /// session in a delegated VM, whose guest is delivered no Extension
+    /// selection, is refused right before the launcher is called unless the
+    /// check assumed that route (and so already refused every connector
+    /// declaring `shield_patterns`). The starting point is resolved again
+    /// here, so a selection that changed after the check (a starting point
+    /// recorded meanwhile) cannot start a pattern-declaring connector's
+    /// session in a VM that cannot shield it.
+    async fn provision_workspace_on_checked_route(
+        &self,
+        session: &mut Session,
+        from_named_view: bool,
+        checked_route: Option<crate::extensions_consume::ServerLaunchRoute>,
+    ) -> Result<WorkspaceProvisioningOutcome> {
+        let delegated_vm_checked = checked_route.is_none_or(|route| {
+            route == crate::extensions_consume::ServerLaunchRoute::MayRunInDelegatedVm
+        });
         let working_copy_mode = session.workspace.snapshot_provider.clone();
         let source_path = session.workspace.mount_path.clone();
         let launch_starting_point = if from_named_view {
@@ -8761,6 +8905,15 @@ impl TaskExecutor {
                     format!("record starting point usage for {selected_starting_point_id}")
                 })?;
                 if let Some(launcher) = self.provider_native_image_launcher.as_ref() {
+                    refuse_unchecked_delegated_vm_launch(
+                        launcher.as_ref(),
+                        delegated_vm_checked,
+                        &session.id,
+                        &session.runtime.runtime_type,
+                        *artifact_kind,
+                        &provider_ref.provider,
+                        selected_starting_point_id,
+                    )?;
                     let request = ProviderNativeImageLaunchRequest {
                         session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
                         tenant,
@@ -8937,6 +9090,15 @@ impl TaskExecutor {
                     )
                 })?;
 
+                refuse_unchecked_delegated_vm_launch(
+                    launcher.as_ref(),
+                    delegated_vm_checked,
+                    &session.id,
+                    &session.runtime.runtime_type,
+                    *clean_artifact_kind,
+                    &clean_provider_ref.provider,
+                    selected_clean_starting_point_id,
+                )?;
                 let request = ProviderNativeImageLaunchRequest {
                     session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
                     tenant: tenant.clone(),
@@ -11140,6 +11302,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -12196,7 +12359,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::NativeFilesChanged(_)
                 | TaskManagerMessage::EventsAcknowledged(_)
                 | TaskManagerMessage::InterruptTurn(_)
-                | TaskManagerMessage::RegisterTurnControl(_),
+                | TaskManagerMessage::RegisterTurnControl(_)
+                | TaskManagerMessage::GateDecision(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

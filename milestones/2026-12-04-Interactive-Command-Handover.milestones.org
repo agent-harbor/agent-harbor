@@ -1,0 +1,71 @@
+#+TITLE: Interactive Command Hand-over Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @anti-halting-mgr
+  :landing_branch: ask-user
+  :current_milestone: ICH1
+  :last_updated: 2026-12-04
+  :executive_summary: The Rust half of AAH-AREQ5: an agent (or the fallback) hands a stuck interactive command to a person as an inbox item with a live terminal; the person answers, kills or hands it back, and the agent's monitor reports the outcome.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build `ah agent ask-user`, the recorder's suspended auto-termination and fallback routing, the AntiHaltBlock "ASK THE USER" text, the monitor event, and the REST routes and PTY stream reference the WebUI's inbox card (landed on ux-home at 058b3eef53) needs.
+  :related_specs: [[file:../specs/Agent-Anti-Halting.md][Agent Anti-Halting]] (AAH-AREQ5, AAH-AREQ2), [[file:../specs/CLI/server.md][CLI/server.md § Proposed: handing a command to a person]], [[file:../specs/Inbox-Prioritization.md][Inbox Prioritization § Inbox Items]], [[file:../specs/REST-Service/API.md][REST API § Inbox]], [[file:../specs/WebUI-PRD.md][WebUI PRD]] (WINBOX-AREQ2), [[file:../specs/Agent-Notification-Channel.md][Agent Notification Channel]]
+  :END:
+
+  Handed over by agent-upgrades on 2026-12-04 (the WebUI side of the inbox page is on
+  =ux-home= at 058b3eef53, built over a recorded terminal in its stand-in). The inbox side
+  — the =interactive_command= item kind in =crates/ah-inbox= (selector) and the REST
+  server's =WaitFold= — belongs to the =tmux-ah-buttons= lane on nixos-ci-bare-002 under
+  fm-mgr. This milestone produces what that fold consumes; the item's shape is
+  =command {id, commandLine, classification, reason, lastOutput, pty}= and is agreed
+  with that lane before either side builds against it.
+
+* Campaign Executor Table
+
+| Milestone | Host               | Window                     | Workspace                        | Status  |
+|-----------+--------------------+----------------------------+----------------------------------+---------|
+| ICH1      | =nixos-ci-bare-001= | =ask-user@anti-halting-mgr= | =~/ah/fixes/ask-user/agent-harbor= | planned |
+
+* Milestones
+
+** ICH1: A stuck interactive command is handed to a person and back
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] D0 Item shape agreed with =tmux-ah-buttons= (bare-002, fm-mgr): the event(s) the recorder emits when a command is handed to a person, handed back or exits while with a person, and the item fields they carry. Recorded in Inbox-Prioritization.md § Inbox Items and REST-Service/API.md § Inbox.
+    - [ ] D1 =ah agent ask-user <COMMAND_ID> [--session] [--reason] [--json]= (crates/ah-cli/src/agent/background.rs beside =pty-snapshot=, =send-keys=, =kill=): one request to the recorder's control endpoint, returns at once, exit statuses as CLI/server.md says. Rename the heading to =### ah agent ask-user= (=cli_doc_flag_parity=).
+    - [ ] D2 Recorder (=BackgroundProcessManager=, =crates/ah-background-proc=): a command with a person has no auto-termination deadline; hand-back restarts it; a second ask-user on the same command is refused.
+    - [ ] D3 Fallback routing: a prompt matching a secret pattern (=password:=, =passphrase=, =verification code=, =Are you sure you want to continue connecting=, =[sudo] password for=) or the timeout with no agent action makes the item with the reason "The agent did not hand it over" instead of terminating the command.
+    - [ ] D4 =AntiHaltBlock= lists the "ASK THE USER" alternative after =send-keys=, with AAH-AREQ5's wording.
+    - [ ] D5 Monitor event (=ah agent monitor=, the notification channel) when the command exits while with a person, or is handed back: the command id, the exit status (or "handed back"), and the last output, quoted as data.
+    - [ ] D6 REST: =POST /sessions/{id}/commands/{commandId}/keys=, =…/kill=, =…/hand-back=, and the PTY stream reference the WebUI terminal attaches to (use the existing background-PTY stream if one exists; record what you chose in API.md). Keys typed by the person are never written to the session's transcript.
+    - [ ] D7 AAH-AREQ5's "Observed" line filled from a real run (below), the Gap sentence updated.
+
+*** Verification
+    Test-first: each test shown failing before its deliverable and passing after.
+    - test_name: ask_user_suspends_the_deadline_and_hand_back_restores_it
+      description: A taken-over interactive command with a short timeout survives past it while with a person; after hand-back it is terminated at the timeout as before. Control: a command not handed over is terminated at the timeout.
+      status: pending
+    - test_name: secret_prompt_or_timeout_routes_to_a_person_instead_of_killing
+      description: A command printing "[sudo] password for x:" becomes the item with the fallback reason and is not killed; a command with no agent action at the timeout does the same.
+      status: pending
+    - test_name: ask_user_cli_exit_statuses
+      description: Unknown id, ambiguous id, ended command, command without a terminal, already with a person — each non-zero with its message; the good case returns at once with the item id under --json.
+      status: pending
+    - test_name: anti_halt_block_offers_ask_the_user
+      description: Golden of the [AH-ANTI-HALT] block for an interactive command, with the ASK THE USER section after send-keys.
+      status: pending
+    - test_name: monitor_reports_exit_or_hand_back
+      description: A real =ah agent monitor= subscriber receives one event on exit (status and last output) and one on hand-back.
+      status: pending
+    - test_name: rest_keys_kill_hand_back_and_pty_stream
+      description: Through the REST server, keys reach the command (it echoes them), kill ends it, hand-back returns it to the agent, and the PTY stream reference attaches and receives output. A password typed through keys does not appear in the session's recorded transcript.
+      status: pending
+    - test_name: real_agent_sudo_handover (end to end)
+      description: A real Claude Code session, under a scenario that runs an interactive command needing a person (a password prompt from a test helper, not real sudo), gets the block, calls ask-user with a reason and ends its turn; the person's keys through REST answer it; the monitor reports exit 0 with the last output.
+      status: pending

@@ -3,43 +3,45 @@
 
 //! The `[repository-fetcher]` keys are refused from repository and workspace
 //! scopes (`specs/Repository-State-Fetcher.md` § "Configuration",
-//! `specs/Configuration.md` § "`[repository-fetcher]` Section"; RSF-M1
-//! stage 4, `repository_fetcher_keys_are_refused_from_repository_scope`).
+//! `specs/Configuration.md` § "`[repository-fetcher]` Section" and § "Key
+//! scopes"; RSF-M1 stage 4, `repository_fetcher_keys_are_refused_from_repository_scope`;
+//! CKS-M1).
 //!
 //! A repository's `.agents/config.toml` ranks above the user's own file, so
 //! without the rule a cloned repository could switch the user's background
 //! fetching off, widen what it fetches or point its mirrors at another
-//! location. This drives both halves of the rule over configuration read by
-//! the real `config-core` loader from real files: the policy floor
-//! `ah config --explain-security` renders (every key `TrustedScopesOnly`, a
-//! repository's value reported as ignored), and the daemon's own reader
-//! (`resolve_repository_fetcher`, which takes only the system, managed and
-//! user files). The REST server's TOML half (and its multi-tenant refusal of
+//! location. Every key is `host` scope: the real `config-core` loader removes
+//! a value any layer but the system, managed and user files set (a
+//! repository's file, a workspace file at any revision, a database layer, the
+//! environment, `--config`, the command line), records it, and the daemon's
+//! own reader (`resolve_repository_fetcher`) sees only what is left. The
+//! REST server's TOML half (and its multi-tenant refusal of
 //! `reprobuild-clones`) is `ah-rest-server`'s
 //! `tests/repository_fetcher_config.rs`, since this crate cannot depend on
 //! the server.
 //!
-//! # Mocks
-//!
-//! One stand-in: the workspace-file and database-workspace layers are built
-//! in the test rather than loaded, because loading a workspace file needs an
-//! enrolled workspace's configuration source and a database layer needs the
-//! daemon's database, neither of which this crate's tests can create. They
-//! are handed to the same reader, with the scope tags and tiers `config-core`
-//! gives those layers (`Scope::policy_tag`). Everything else is real
-//! `config-core` loading from files in a temporary directory.
+//! No mocks: files are real files in a temporary directory; the workspace
+//! file is handed to the loader as the workspace-source resolver hands it
+//! (its bytes, the revision they are, the enrollment), and the database,
+//! environment, `--config` and command-line layers are injected at their
+//! scopes as the daemon's fragments store and the CLI inject theirs.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ah_config_types::policy_floor::{
-    ConfigScopeTier, Constraint, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey,
-    SecurityValue, SessionPolicy, apply_policy_floor,
+    Constraint, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey, SecurityValue,
+    SessionPolicy, apply_policy_floor,
 };
 use ah_config_types::repository_fetcher::{
     FetcherMirrorLocation, RepositoryFetcherConfig, RepositoryFetcherLayer,
     resolve_repository_fetcher,
 };
+use config_core::workspace_file::{
+    EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+    WorkspaceFileLayer,
+};
+use config_core::{InjectedLayer, Scope};
 
 /// Every key of the section, as `specs/Configuration.md` lists them.
 const KEYS: [&str; 14] = [
@@ -69,6 +71,17 @@ struct Loaded {
 type LoadError = Box<dyn std::error::Error + Send + Sync>;
 
 fn load(system: Option<&str>, user: &str, repo: &str) -> Result<Loaded, LoadError> {
+    load_with(system, user, repo, None, &[])
+}
+
+/// [`load`] with a workspace file and injected layers too.
+fn load_with(
+    system: Option<&str>,
+    user: &str,
+    repo: &str,
+    workspace: Option<WorkspaceFileLayer>,
+    injected: &[InjectedLayer],
+) -> Result<Loaded, LoadError> {
     let dir = tempfile::tempdir()?;
     let system_path = dir.path().join("system.toml");
     if let Some(system) = system {
@@ -85,16 +98,51 @@ fn load(system: Option<&str>, user: &str, repo: &str) -> Result<Loaded, LoadErro
         repo_user: None,
         cli_config: None,
     };
-    let resolved = config_core::load_all_with_policy(
+    let resolved = config_core::load_all_with_workspace_file(
         &paths,
         None,
-        &[],
+        injected,
+        workspace.as_ref(),
         config_core::FileLayerPolicy::RejectInvalid,
     )?;
     Ok(Loaded {
         _dir: dir,
         resolved,
     })
+}
+
+const ENROLLED: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A workspace file of `text` in a workspace enrolled at [`ENROLLED`]:
+/// loaded at that commit when `enrolled`, as uncommitted bytes otherwise.
+fn workspace_file(text: &str, enrolled: bool) -> WorkspaceFileLayer {
+    let locator = SourceLocator {
+        repository: ".".to_string(),
+        path: WORKSPACE_FILE_PATH.to_string(),
+    };
+    let revision = SourceRevision::parse(ENROLLED).expect("a full commit id");
+    WorkspaceFileLayer {
+        locator: locator.clone(),
+        origin: "/workspace/.agents/workspace.toml".to_string(),
+        contents: text.to_string(),
+        loaded_revision: if enrolled {
+            LoadedRevision::Commit(revision.clone())
+        } else {
+            LoadedRevision::Uncommitted
+        },
+        enrolled: Some(EnrolledSource { locator, revision }),
+    }
+}
+
+/// The `(key, scope)` of every value the loader refused by scope.
+fn refused(loaded: &Loaded) -> BTreeSet<(String, &'static str)> {
+    loaded
+        .resolved
+        .provenance
+        .scope_refusals
+        .iter()
+        .map(|refusal| (refusal.key.clone(), refusal.scope.policy_tag()))
+        .collect()
 }
 
 /// The `[repository-fetcher]` layers of a resolution, as the daemon reads them.
@@ -186,39 +234,30 @@ fn repository_fetcher_keys_are_refused_from_repository_scope() {
     )
     .expect("the configuration loads and validates");
 
-    // 1. `--explain-security`: the repository's values are ignored and
-    //    reported; the user's stand.
+    // 1. The loader refuses the repository's values by scope, before the
+    //    floor: `--explain-security` sees only the trusted values.
     let (effective, constraint) = floor_row(&loaded, SecurityCriticalKey::RepositoryFetcherEnabled);
-    assert_eq!(effective, None, "no trusted scope set enabled");
+    assert_eq!(effective, None, "no layer the daemon reads set enabled");
     assert!(
-        matches!(constraint, Constraint::UntrustedValueIgnored { ref by_scope, trusted_scope: None } if by_scope == "repo"),
-        "{constraint:?}"
+        !matches!(constraint, Constraint::UntrustedValueIgnored { .. }),
+        "the repository's value never reached the floor: {constraint:?}"
     );
-    let (effective, constraint) =
-        floor_row(&loaded, SecurityCriticalKey::RepositoryFetcherInterval);
+    let (effective, _) = floor_row(&loaded, SecurityCriticalKey::RepositoryFetcherInterval);
     assert_eq!(effective, Some(SecurityValue::text("2m")));
-    assert!(
-        matches!(constraint, Constraint::UntrustedValueIgnored { ref by_scope, trusted_scope: Some(ref trusted) } if by_scope == "repo" && trusted == "user"),
-        "{constraint:?}"
-    );
     let (effective, _) = floor_row(&loaded, SecurityCriticalKey::RepositoryFetcherExclude);
     assert_eq!(
         effective,
         Some(SecurityValue::list(["github.com/private-org/*"])),
         "a repository cannot clear the user's exclusions"
     );
-    let (effective, constraint) = floor_row(
+    let (effective, _) = floor_row(
         &loaded,
         SecurityCriticalKey::RepositoryFetcherMirrorLocation,
     );
     assert_eq!(effective, None);
-    assert!(matches!(
-        constraint,
-        Constraint::UntrustedValueIgnored { .. }
-    ));
 
     // 2. The daemon's reader: the system and user values apply, nothing of the
-    //    repository's does, and each ignored value is listed.
+    //    repository's does, and each refused value is recorded.
     let resolved = resolve_repository_fetcher(&layers(&loaded)).expect("valid");
     assert_eq!(resolved.settings.interval, Some(Duration::from_secs(120)));
     assert_eq!(resolved.settings.max_per_host, Some(1));
@@ -229,53 +268,98 @@ fn repository_fetcher_keys_are_refused_from_repository_scope() {
     assert_eq!(resolved.settings.enabled, None);
     assert_eq!(resolved.settings.mirror_location, None);
     assert_eq!(resolved.settings.reprobuild_clones_root, None);
-    let ignored: BTreeSet<(&str, &str)> = resolved
-        .ignored
-        .iter()
-        .map(|ignored| (ignored.key, ignored.scope.as_str()))
-        .collect();
-    let expected: BTreeSet<(&str, &str)> = [
-        ("repository-fetcher.enabled", "repo"),
-        ("repository-fetcher.interval", "repo"),
-        ("repository-fetcher.exclude", "repo"),
-        ("repository-fetcher.mirror-location", "repo"),
-        ("repository-fetcher.reprobuild-clones-root", "repo"),
+    let expected: BTreeSet<(String, &str)> = [
+        "repository-fetcher.enabled",
+        "repository-fetcher.interval",
+        "repository-fetcher.exclude",
+        "repository-fetcher.mirror-location",
+        "repository-fetcher.reprobuild-clones-root",
     ]
-    .into();
-    assert_eq!(ignored, expected);
+    .into_iter()
+    .map(|key| (key.to_string(), "repo"))
+    .collect();
+    assert_eq!(refused(&loaded), expected);
 }
 
 #[test]
 fn workspace_and_database_layers_are_not_read_by_the_daemon() {
+    // A workspace file at its enrolled revision and at another, and the
+    // database, environment, `--config` and command-line layers: none of
+    // them is the user's own file, and none admits the section.
+    let other = serde_json::json!({
+        "repository-fetcher": { "enabled": false, "mirror-location": "daemon" }
+    });
+    let injected: Vec<InjectedLayer> = [
+        Scope::DbOrg,
+        Scope::DbWorkspace,
+        Scope::Env,
+        Scope::CliConfig,
+        Scope::Flags,
+    ]
+    .into_iter()
+    .map(|scope| InjectedLayer::new(scope, other.clone()))
+    .collect();
+    for enrolled in [true, false] {
+        let loaded = load_with(
+            None,
+            "[repository-fetcher]\nmirror-location = \"reprobuild-clones\"\n",
+            "",
+            Some(workspace_file(
+                "[repository-fetcher]\nenabled = false\nmirror-location = \"daemon\"\n",
+                enrolled,
+            )),
+            &injected,
+        )
+        .expect("loads");
+        let resolved = resolve_repository_fetcher(&layers(&loaded)).expect("valid");
+        assert_eq!(resolved.settings.enabled, None, "enrolled: {enrolled}");
+        assert_eq!(
+            resolved.settings.mirror_location,
+            Some(FetcherMirrorLocation::ReprobuildClones),
+            "the user's choice stands (enrolled: {enrolled})"
+        );
+        let scopes: BTreeSet<&str> = refused(&loaded).into_iter().map(|(_, scope)| scope).collect();
+        assert_eq!(
+            scopes,
+            [
+                "workspace-file",
+                "db-org",
+                "db-workspace",
+                "environment",
+                "cli-config",
+                "command-line"
+            ]
+            .into(),
+            "enrolled: {enrolled}"
+        );
+        assert_eq!(
+            loaded.resolved.provenance.scope_refusals.len(),
+            12,
+            "two keys from each of six layers"
+        );
+    }
+}
+
+/// A malformed value in a layer the daemon does not read is removed with
+/// that layer's other values of the section, not refused: a repository
+/// cannot stop the user's fetcher by writing nonsense.
+#[test]
+fn a_repositorys_malformed_value_does_not_stop_the_daemons_fetcher() {
     let loaded = load(
         None,
-        "[repository-fetcher]\nmirror-location = \"reprobuild-clones\"\n",
-        "",
+        "[repository-fetcher]\nfetch-timeout = \"5m\"\n",
+        "[repository-fetcher]\nfetch-timeout = \"0\"\n",
     )
     .expect("loads");
-    let mut all = layers(&loaded);
-    // The stand-ins (file header): a workspace file loaded at its enrolled
-    // revision is `configured`, an un-enrolled one `untrusted`; the database
-    // workspace layer is `configured`. None of them is the user's own file.
-    for (tag, tier) in [
-        ("workspace-file", ConfigScopeTier::Configured),
-        ("workspace-file", ConfigScopeTier::Untrusted),
-        ("db-workspace", ConfigScopeTier::Configured),
-    ] {
-        all.push(RepositoryFetcherLayer {
-            scope: ScopeRef::new(tag, tier),
-            section: toml::from_str("enabled = false\nmirror-location = \"daemon\"")
-                .expect("valid"),
-        });
-    }
-    let resolved = resolve_repository_fetcher(&all).expect("valid");
-    assert_eq!(resolved.settings.enabled, None);
+    let resolved = resolve_repository_fetcher(&layers(&loaded)).expect("the user's value stands");
     assert_eq!(
-        resolved.settings.mirror_location,
-        Some(FetcherMirrorLocation::ReprobuildClones),
-        "the user's choice stands"
+        resolved.settings.fetch_timeout,
+        Some(Duration::from_secs(300))
     );
-    assert_eq!(resolved.ignored.len(), 6, "{:?}", resolved.ignored);
+    assert_eq!(
+        refused(&loaded),
+        [("repository-fetcher.fetch-timeout".to_string(), "repo")].into()
+    );
 }
 
 #[test]

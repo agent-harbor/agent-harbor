@@ -287,6 +287,14 @@ impl<'a> DeliveryPlanner<'a> {
         ))
     }
 
+    /// Pass `args` to the agent's launch (rule 1 for a value the launch
+    /// carries inline, such as Claude Code's `--agents '<json>'`): nothing is
+    /// written.
+    pub fn pass_arguments(&mut self, args: impl IntoIterator<Item = String>) -> DeliveryRule {
+        self.launch_args.extend(args);
+        DeliveryRule::LaunchArgument
+    }
+
     fn claimed(&self, path: &Path) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -342,9 +350,9 @@ pub struct DeliveryPlan {
 }
 
 impl DeliveryPlan {
-    /// Whether nothing is to be written.
+    /// Whether nothing is to be written or passed to the launch.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.launch_args.is_empty()
     }
 }
 

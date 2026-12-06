@@ -4084,6 +4084,9 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "auto")]
     pub vm_guest_os: String,
 
+    #[command(flatten)]
+    pub aws_doctor: crate::cloud::aws::AwsStartFlags,
+
     /// Name of an existing VM to use for VM-based sandboxing.
     ///
     /// When specified, uses the named VM instead of creating a temporary one.
@@ -5577,11 +5580,12 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token (no daemon session) has nothing to
-    /// narrow. Any failure stops the launch: starting the agent un-narrowed
-    /// would let its browser reach a network its sandbox does not.
+    /// A launch without a session token or listener has nothing to narrow
+    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
+    /// Any failure stops the launch: starting the agent un-narrowed would
+    /// let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {
@@ -11456,13 +11460,14 @@ impl AgentStartArgs {
                 // directory (`crate::sandbox::agent_exec_dirs`).
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = agent_exec_dirs;
 
+                // The resolved spec's writable paths (`--mount-rw` and
+                // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
-                // carve-out like `--mount-rw`.
+                // carve-out like them.
                 let macos_mount_rw: Vec<PathBuf> = self
-                    .mount_rw
-                    .iter()
-                    .chain(self.directory_exposure.read_write.iter())
-                    .cloned()
+                    .sandbox_rw_paths()
+                    .into_iter()
+                    .chain(self.directory_exposure.read_write.iter().cloned())
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
@@ -20360,7 +20365,7 @@ impl AgentStartArgs {
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
-                let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
+                let config = self.aws_doctor.config()?;
                 let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
                     .map_err(|e| {
                         anyhow::anyhow!(

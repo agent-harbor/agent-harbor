@@ -1707,6 +1707,7 @@ dependencies = [
  "once_cell",
  "org-query",
  "orgize",
+ "p256",
  "pbkdf2",
  "pem",
  "png 0.18.1",

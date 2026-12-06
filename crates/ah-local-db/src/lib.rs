@@ -69,6 +69,7 @@ pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
 pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
+pub mod manager_session_installers;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -394,6 +395,10 @@ pub use workspace_breakers::{
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
+
+/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// FM23 step 5).
+pub use manager_session_installers::ManagerSessionInstallers;
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).

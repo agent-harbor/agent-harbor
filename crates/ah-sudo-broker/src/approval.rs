@@ -265,7 +265,14 @@ impl<R: ApprovalRequest> Default for PendingRegistry<R> {
 
 impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
     fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
-        // Register the request as pending.
+        self.park(request);
+        self.settle(request)
+    }
+}
+
+impl<R: ApprovalRequest> PendingRegistry<R> {
+    /// Register `request` as pending, resolvable from now on.
+    fn park(&self, request: &R) {
         {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
@@ -279,6 +286,11 @@ impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
             self.inner.cv.notify_all();
         }
         self.changed();
+    }
+
+    /// Block until the parked `request` has an outcome, times out or is
+    /// dropped.
+    fn settle(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
         let outcome = self.wait_for(request);
         // A resolved request was announced by `resolve`; a timed-out or
         // dropped one leaves the pending set only here.
@@ -359,6 +371,79 @@ struct MockInner<R> {
     call_count: AtomicU64,
     /// Optional gate: when present, `decide` blocks until it is opened.
     gate: Option<Arc<Gate>>,
+}
+
+/// How an escalated request ended, as its surfaces are told
+/// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport: the
+/// `ah.gate.decided` observation's `outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// A person allowed it (once or persisted).
+    Approved,
+    /// A person refused it (once or persisted).
+    Denied,
+    /// No decision came: the request timed out or its surface went away,
+    /// and the broker failed it closed.
+    Expired,
+}
+
+impl GateOutcome {
+    /// The outcome's name on the wire: `approved`, `denied` or `expired`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// The outcome of a `decide` call: its decision, or `Expired` for an
+    /// error (the broker fails an error closed, as no decision).
+    pub fn of(result: &std::io::Result<ApprovalOutcome>) -> Self {
+        match result {
+            Ok(outcome) if outcome.decision.is_allow() => Self::Approved,
+            Ok(_) => Self::Denied,
+            Err(_) => Self::Expired,
+        }
+    }
+}
+
+/// Told about each escalation a [`ReportingDecider`] passes on: the
+/// launcher's link to the session's recorder, which records a park as an
+/// `approval_required` event and an end as an `ah.gate.decided`
+/// observation. Neither call carries a credential. Calls must not block for
+/// long: `parked` runs before the request waits, `decided` after.
+pub trait GateReporter<R: ApprovalRequest>: Send + Sync {
+    /// `request` is parked, waiting for a person.
+    fn parked(&self, request: &R);
+    /// `request` ended with `outcome`.
+    fn decided(&self, request: &R, outcome: GateOutcome);
+}
+
+/// A [`PendingRegistry`] that reports each request to a [`GateReporter`]:
+/// parked once it is pending (so a decision that answers the report finds
+/// it), then how it ended. The outcome passes through unchanged, credential
+/// included.
+pub struct ReportingDecider<R: ApprovalRequest> {
+    registry: PendingRegistry<R>,
+    reporter: Arc<dyn GateReporter<R>>,
+}
+
+impl<R: ApprovalRequest> ReportingDecider<R> {
+    /// Decide on `registry`, reporting to `reporter`.
+    pub fn new(registry: PendingRegistry<R>, reporter: Arc<dyn GateReporter<R>>) -> Self {
+        Self { registry, reporter }
+    }
+}
+
+impl<R: ApprovalRequest> ApprovalDecider<R> for ReportingDecider<R> {
+    fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
+        self.registry.park(request);
+        self.reporter.parked(request);
+        let result = self.registry.settle(request);
+        self.reporter.decided(request, GateOutcome::of(&result));
+        result
+    }
 }
 
 /// A simple openable latch used by [`MockDecider::with_gate`] to hold a `decide`

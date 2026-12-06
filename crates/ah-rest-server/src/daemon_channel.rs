@@ -82,8 +82,70 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
         DaemonChannelRequest::ClaimItem { .. }
         | DaemonChannelRequest::ReleaseClaim { .. }
-        | DaemonChannelRequest::StopManager { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
+        | DaemonChannelRequest::StopManager { .. }
+        | DaemonChannelRequest::GateDecision { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
+    }
+}
+
+/// A relayed gate decision ([`DaemonChannelRequest::GateDecision`]): the
+/// fields of [`ah_core::task_manager_wire::GateDecisionPayload`], which the
+/// origin sends down. Its `Debug` never shows the credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateDecisionRelay {
+    /// `sudo` or `egress`.
+    pub gate: String,
+    /// The broker's request id.
+    pub request_id: u64,
+    /// 0 allow, 1 deny, 2 allow and persist, 3 deny and persist.
+    pub verdict: u8,
+    /// For a persisting verdict: 0 session, 1 user, 2 project, 3 organization.
+    pub scope: u8,
+    /// The fallback backend's transient credential, with an approval only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for GateDecisionRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateDecisionRelay")
+            .field("gate", &self.gate)
+            .field("request_id", &self.request_id)
+            .field("verdict", &self.verdict)
+            .field("scope", &self.scope)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl From<&ah_core::task_manager_wire::GateDecisionPayload> for GateDecisionRelay {
+    fn from(payload: &ah_core::task_manager_wire::GateDecisionPayload) -> Self {
+        Self {
+            gate: String::from_utf8_lossy(&payload.gate).into_owned(),
+            request_id: payload.request_id,
+            verdict: payload.verdict,
+            scope: payload.scope,
+            credential: payload
+                .has_credential
+                .then(|| String::from_utf8_lossy(&payload.credential).into_owned()),
+        }
+    }
+}
+
+impl From<GateDecisionRelay> for ah_core::task_manager_wire::GateDecisionPayload {
+    fn from(relay: GateDecisionRelay) -> Self {
+        Self {
+            gate: relay.gate.into_bytes(),
+            request_id: relay.request_id,
+            verdict: relay.verdict,
+            scope: relay.scope,
+            has_credential: relay.credential.is_some(),
+            credential: relay.credential.unwrap_or_default().into_bytes(),
+        }
     }
 }
 
@@ -178,6 +240,12 @@ pub enum DaemonChannelRequest {
         id: String,
         session_id: String,
         request: SessionPromptRequest,
+        /// When this server sent the request, in its wall-clock milliseconds
+        /// (G1 f4): the origin logs it beside its own receive time, so the
+        /// reverse stream's carry time shows (including the two hosts' clock
+        /// skew). Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_at_ms: Option<u64>,
     },
     /// A Manager decision for the session, answered by its origin as its own
     /// `POST /api/v1/sessions/{id}/manager-decision` answers `request` for a
@@ -191,6 +259,17 @@ pub enum DaemonChannelRequest {
         id: String,
         session_id: String,
         request: ManagerDecisionDelivery,
+    },
+    /// A person's decision on a sudo or egress request the session's
+    /// launcher parked (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport), for the origin to send down to the session's recorder as
+    /// its own decision route does. The origin answers that route's status:
+    /// `200 {"id", "resolved"}`, `404` when the request is not parked there,
+    /// `503` when its recorder cannot be reached. Never relayed further.
+    GateDecision {
+        id: String,
+        session_id: String,
+        decision: GateDecisionRelay,
     },
     /// A decided intent for the session, which the origin's daemon delivers to
     /// the live viewers of the session through its viewer registry (the `any`
@@ -255,6 +334,7 @@ impl DaemonChannelRequest {
             | Self::SessionDeleted { session_id, .. }
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
+            | Self::GateDecision { session_id, .. }
             | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
             | Self::ReleaseClaim { session_id, .. }
@@ -612,6 +692,24 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             request,
+            sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+        })
+        .await
+    }
+
+    /// Relay a person's gate decision to the session's daemon
+    /// ([`DaemonChannelRequest::GateDecision`]) and wait for its answer.
+    pub async fn request_gate_decision(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        decision: GateDecisionRelay,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::GateDecision {
+            id,
+            session_id: session_id.to_string(),
+            decision,
         })
         .await
     }
@@ -1195,6 +1293,62 @@ mod tests {
     /// of `POST /api/v1/sessions/{id}/manager-decision` unchanged, under the
     /// spec's field names (specs/REST-Service/API.md, daemon-channel kind
     /// `managerDecision`).
+    #[test]
+    fn a_gate_decision_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::GateDecision {
+            id: "r-1".to_string(),
+            session_id: "s-1".to_string(),
+            decision: GateDecisionRelay {
+                gate: "sudo".to_string(),
+                request_id: 7,
+                verdict: 2,
+                scope: 2,
+                credential: Some("hunter2".to_string()),
+            },
+        };
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "gateDecision",
+                "id": "r-1",
+                "sessionId": "s-1",
+                "decision": {
+                    "gate": "sudo",
+                    "requestId": 7,
+                    "verdict": 2,
+                    "scope": 2,
+                    "credential": "hunter2"
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).expect("parse"),
+            request
+        );
+        assert!(
+            !format!("{request:?}").contains("hunter2"),
+            "Debug never shows it"
+        );
+        let refusal = GateDecisionRelay {
+            credential: None,
+            verdict: 1,
+            scope: 0,
+            ..match request {
+                DaemonChannelRequest::GateDecision { decision, .. } => decision,
+                _ => unreachable!(),
+            }
+        };
+        let json = serde_json::to_value(&refusal).expect("serialize");
+        assert!(
+            json.get("credential").is_none(),
+            "omitted when there is none: {json}"
+        );
+        let payload = ah_core::task_manager_wire::GateDecisionPayload::from(refusal.clone());
+        assert!(!payload.has_credential && payload.credential.is_empty());
+        assert_eq!(GateDecisionRelay::from(&payload), refusal);
+    }
+
     #[test]
     fn a_manager_decision_request_round_trips_with_the_spec_field_names() {
         let request = DaemonChannelRequest::ManagerDecision {

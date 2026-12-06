@@ -2363,6 +2363,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
       commits: 3d8f72959e
       approval: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
+    - spec: specs/Active-Proxy.md, specs/Manager-Agent.md
+      sections: Journal-feed turns (The seed script: its rules, the first main-loop turn); The seed script (Which request gets which step)
+      summary: FM20 follow-up 4. S's first main-loop turn is one that offers tools or holds =SEED_START_PROMPT= as a user text block of its own; one that offers no tools fails at step 1 as =tool_not_offered= ("The request offered no tools."), never answered with the fixed reply. A title request quotes the prompt inside its own text and stays a side request.
+      commits: 3cc4dd8e93
+      approval: _Approved 2026-12-05 by ZK (FM20 follow-up 4: a tool-less first seed turn fails visibly)._
 
 *** Deliverables
     - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
@@ -2396,6 +2401,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Regression for the m4 step-0 smoke of 2026-12-04, where the fleet proxy failed step 2 as "Read not offered". A request in the shape Claude Code sends under a subscription login (betas mid-conversation-tool-changes and inline-tools): =tools= holds only =DeferredToolPlaceholder=, Bash is added mid-conversation by =tool_definition=, and a trailing system-role message adds Read by =tool_reference= and adds then withdraws Edit. Step 2 is played. When a trailing =tool_removal= withdraws Bash, the step fails, naming what the request offered.
       status: passing
       falsifying_mutation: reading only the top-level =tools= (the code before the fix) makes it fail (checked 2026-12-05).
+    - test_name: a_tool_less_request_carrying_the_start_prompt_fails_the_seed
+      file: crates/llm-api-proxy/src/manager_seed_tests.rs
+      description: Follow-up 4. A first turn holding the start prompt as its own text block (or string content) with =tools= absent or empty fails step 1 as =tool_not_offered= ("The request offered no tools."); a script with no steps hands off; Claude Code 2.1.322's title request, which wraps the prompt in =<session>=, and a quota probe get the fixed reply.
+      status: passing
+      falsifying_mutation: the code before the change answers the first case with the fixed reply (checked 2026-12-05).
     - test_name: a_failed_seed_is_refused_without_its_script
       file: crates/llm-api-proxy/src/manager_feed.rs
       description: A baseline whose seed failed is refused (=400=) even by a launch whose spec carries no script, from the kept state; an unseeded baseline with no kept state gets the ordinary feed reply.
@@ -2409,7 +2419,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     1. Done (2026-12-05): fleet mode is shown end to end by =e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code= (Verification). It found that a launch of a failed S whose spec carried no script was answered; the kept failed state now refuses it.
     2. Found by the m4 step-0 smoke (2026-12-04, Smoke 3): under Claude Code's subscription betas (mid-conversation-tool-changes, inline-tools) a tool can be offered by a system-role =tool_addition=, which the stage did not read, so step 2 failed as "Read not offered". Fixed: the offered tools include mid-conversation additions and removals, and a =tool_not_offered= failure names what was offered (=tools_offered_mid_conversation_count=). The hub and m4 need a build with the fix before the smoke is rerun.
     3. Open, pending the operator: refusing a FORK of a baseline whose seed failed, at the proxy or at =POST /manager/baseline= (see ~/fm-mgr-status/mgr-seed-proxy.md on m4).
-    4. Open, pending the operator (proposed 2026-12-05 by mgr-seed-proxy and mgr-seed-launch): a seeded baseline's request that carries =SEED_START_PROMPT= but offers no tools records =manager_seed_failed= (=tool_not_offered=, naming what was offered) and is refused, instead of getting the feed's fixed reply. Found by fm-mgr's smoke 4 on m4 (2026-12-05, 0.6.21, local mode): that build predates the fix of item 2. Claude Code's first main-loop turn offered its tools only inline, the stage read it as a side request and answered "Noted.", and S exited "without handing off" with only a =manager_feed_turn= in its ledger. The fix of item 2 (e58efb5307) covers that turn; FM21's first-turn regression test (mgr-seed-launch) guards it. This proposal makes any future misreading of the tools fail visibly. If approved, it needs a spec line in =specs/Active-Proxy.md= § Journal-feed turns and a unit test.
+    4. Done (approved 2026-12-05, commit 3cc4dd8e93; =a_tool_less_request_carrying_the_start_prompt_fails_the_seed=). Proposed 2026-12-05 by mgr-seed-proxy and mgr-seed-launch: a seeded baseline's request that carries =SEED_START_PROMPT= but offers no tools records =manager_seed_failed= (=tool_not_offered=, naming what was offered) and is refused, instead of getting the feed's fixed reply. Found by fm-mgr's smoke 4 on m4 (2026-12-05, 0.6.21, local mode): that build predates the fix of item 2. Claude Code's first main-loop turn offered its tools only inline, the stage read it as a side request and answered "Noted.", and S exited "without handing off" with only a =manager_feed_turn= in its ledger. The fix of item 2 (e58efb5307) covers that turn; FM21's first-turn regression test (mgr-seed-launch) guards it. This proposal makes any future misreading of the tools fail visibly. If approved, it needs a spec line in =specs/Active-Proxy.md= § Journal-feed turns and a unit test.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
@@ -2620,13 +2630,25 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: approved 2026-11-28 by operator (relayed by fm-mgr)
     - spec: specs/Manager-Agent.md
       sections: FM-AREQ52 (the remote executor's =AH_API_BASE_URL=)
-      summary: Step 4b, the implementer's minimal choice: the remote Manager's =AH_API_BASE_URL= is the deployment's canonical origin (=platform.canonical_origin=, the origin of the manager harness's =AH_SDK_BASE_URL=); a self-hosted fleet hub must set it to where its executors reach it.
+      summary: Step 4b, the implementer's minimal choice: the remote Manager's =AH_API_BASE_URL= is the deployment's canonical origin (=platform.canonical_origin=, the origin of the manager harness's =AH_SDK_BASE_URL=); a self-hosted fleet hub must set it to where its executors reach it. FM23 step 5, Q1: executors reach the hub at =platform.canonical_origin=.
       commits: pending
-      approval: pending
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52 ("The token's lifetime, its renewal, a restart and a resume")
+      summary: FM23 step 5. Q2: a resumed Manager session (the continuation of an archived session whose contract was admitted for the launch caller =manager=) is sent a fresh =AH_JWT= and =AH_API_BASE_URL= in its =ResumeAgent= (new optional =credential_env= / =credential_reference=, sealed behind the command's single-use reference like a dispatch); versioned by =sessions.resume= 1.1.0 (=SESSION_RESUME_CREDENTIALS_VERSION_REQ= =^1.1=): a 1.0.0 executor is sent the request without them. Q3: the installer is stored with the Manager session's durable record (=manager_session_installers=, SQLite and PostgreSQL), read before the in-memory cache, so a restarted hub mints the token. Q4 (operator ruling 2026-11-29, option (a), approved 2026-11-29 by operator (relayed by fm-mgr)): a placed session's token (a dispatch, a recovered dispatch, a resume) expires at its placement deadline (placement + =platform.max_session_lifetime_secs=, 24 h by default); a LOCAL launch's token keeps the session capability token's lifetime (30 days by default) from each launch, as before step 5, since nothing ends a local session at the maximum lifetime; refreshed at the existing renewal points (launch, relaunch, dispatch, recovered dispatch, resume). A live refresh into a running process is a follow-up (=issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org=). Also =specs/REST-Service/API.md=, =specs/Executor-Enrollment.md= §6.8 (=sessions.resume= 1.1.0) and =specs/Hosted-Tenant-Isolation.md= (the new relation).
+      commits: pending
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr)
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52 (step 5, the resumed Manager's token)
+      summary: A resumed Manager session's token names the resumed Manager session (the source), since the continuation has no execution contract and the routes recognize a Manager session by its contract. (The second open point of step 5, a local session's lifetime counted from each launch, is resolved by the operator's Q4 ruling of 2026-11-29: a local launch keeps the session token's lifetime. The review of 2026-11-29 had found that nothing ends a local session at the maximum lifetime (the reaper's deadline covers =session_instance= leases and hosted placements only) and that a conversation's sticky session has no age limit.)
+      commits: pending
+      approval: _Approved 2026-12-01 by ZK (which session a resumed Manager's token names)._
 
 *** Deliverables
     - [X] The Manager session's env carries the server and a credential the ordinary CLI accepts (=AH_REMOTE_SERVER= or =AH_REST_BASE_URL=, and =AH_API_KEY=, =AH_JWT= or =AH_BEARER=), scoped to its owner and tenant, through =push_session_capability_env= and the launch-configuration env seam; no Manager-only route, and the token differs from an owner token only by the server-set =ah_manager_session= claim (step 1). On every placement: a hub's LOCAL executor mints it (step 2), and since step 4b (2026-11-28, below) a Manager session placed on a REMOTE executor gets it with the placement dispatch. Verified by =the_manager_session_env_carries_credentials_the_ordinary_cli_accepts= (local, single-user and multi-tenant) and =a_manager_session_placed_on_a_remote_executor_gets_its_credential= (remote, production hosted server on PostgreSQL), with =an_ordinary_session_placed_on_a_remote_executor_gets_no_manager_credential=, =the_remote_manager_credential_is_not_stored_or_logged= and =a_re_dispatch_mints_a_fresh_remote_manager_credential= (all in =crates/ah-rest-server/tests/manager_session_env.rs=). Not covered: a resumed continuation (=ResumeAgent=, no =credential_env= on the wire) and a hub restarted before an owner talked to its Manager again (no installer in memory: the recovered dispatch goes without).
     - [X] Step 4b (2026-11-28; approved 2026-11-28 by operator, relayed by fm-mgr: the hub mints the Manager's credential and sends it with the placement dispatch): =hosted_placement::dispatch_request= calls =push_dispatched_manager_credential= for every non-harness =ExecuteAgent= dispatch; a session whose execution contract was admitted for the launch caller =manager= gets =AH_JWT= (=manager_consent::manager_session_environment=, the same minting a local launch uses, now shared: installer, =ah_manager_session=, the session capability TTL) and =AH_API_BASE_URL= (=executor_api_origin=, the canonical origin the manager harness's =AH_SDK_BASE_URL= already uses; =approval: pending= for self-hosted hubs) in the request's =credential_env=. No wire change. Not stored: the placement row is written by =place_session= before the dispatch and never rewritten; the durable command carries only the single-use reference of the existing credential grant (the token sealed with the executor credential key; the grant is deleted when the command finishes); =AgentCredentialEnv='s =Debug= redacts values and the mint is logged by session and org only. A dispatch without an executor credential key, a signing key or an installer goes without and logs why (the router would otherwise refuse the whole launch). The test seam is the executor's: the gateway login claims the durable command and redeems its reference, as =redeem_executor_credentials= does; no agent process runs, so the executor putting =credential_env= in the agent's environment is not exercised here. Re-run after rustfmt: 22/22 across =manager_session_env=, =manager_multi_tenant=, =manager_fork_reply=, =manager_conversation_tenants= and =manager_placement= (exit 0); =cargo clippy -p ah-rest-server --all-targets -- -D warnings= exit 0.
+    - [X] Step 5 (2026-11-29; Q1-Q4 approved 2026-11-29 by operator, relayed by fm-mgr). Q1: executors reach the hub at =platform.canonical_origin= (the step 4b choice, now approved; no code). Q2: =ResumeAgentRequest= gains optional =credential_env= and =credential_reference= (=serde(default)=, absent when empty); =sessions.resume= is 1.1.0 and =SESSION_RESUME_CREDENTIALS_VERSION_REQ= is =^1.1=; =hosted_placement::push_resumed_manager_credential= mints the Manager's token for the continuation of an archived session whose contract is the Manager's, only for an executor that advertises =^1.1= (else none, logged); =executor_routing::seal_execute_agent_credentials= seals a =ResumeAgent='s credentials behind the single-use reference and the finished command is redacted; the executor (=ah-cli= =pull_rpc_dispatcher=) redeems the reference before the resume runs, refuses an unredeemed one, and =archived_resume_executor= / =native_resume_executor= put the variables in the =ah agent record= process environment (=RecordLaunch.env=). Continuations are placed only on a single-user hub with BYO executors (a hosted hub answers =503=), so that is where it applies. Q3: migration =20261205000400_manager_session_installers= (SQLite and PostgreSQL; request-signed tenant relation, SELECT/INSERT, in =ah-migrate= =REQUEST_SIGNED_TENANT_TABLES= and the boot posture check); =handlers::tasks::create_task_from_body= writes the in-memory (owner-only) installer for every Manager-caller session before its jobs start; =manager_consent::manager_installer= reads principal, then the stored row, then memory (writing it back), then the single-user owner. Q4 (ruling of 2026-11-29, option (a)): the token's =exp= is =hosted_session_deadline= (placement + =max_session_lifetime_secs=, 24 h default) for a dispatch, a recovered dispatch and a resume; a local launch keeps launch + the session capability token's TTL (=ManagerCredentials::for_session_tokens=, 30 days by default, unchanged from step 2); the renewal points are the existing ones (launch, relaunch, each dispatch); no live channel exists into a running process's environment and none is added (a placed session cannot outlive its token; the local case is the follow-up below). Tests and mutations: see Verification (step 5). Re-run after rustfmt 2026-11-29: proto lib 25/25, ah-local-db migration_policy 6/6 (PostgreSQL), ah-migrate 7/7, ah-rest-server 53/53 across manager_session_env, manager_placement, manager_consent_routes, manager_token_scope, manager_fork_reply, manager_multi_tenant, manager_conversation_tenants and session_continuation_api, ah-rest-server lib (executor_routing, hosted_placement, manager_consent) 18/18, ah-cli lib (dispatcher, resume executors) 26/26, ah-cli guest_sessions, durable_execution_m5, archived_resume_on_executor, native_resume_on_executor 36/36 (one hub-start port collision, re-run 2/2); =cargo clippy -p ah-executor-control-proto -p ah-local-db -p ah-migrate -p ah-rest-server -p ah-cli --all-targets -- -D warnings= exit 0. Review 2026-11-29, after the Q4 ruling (one package per job): ah-rest-server 53/53 across the eight binaries and its lib filters 18/18 (exit 0); before the ruling, unchanged since: proto lib 25/25, ah-local-db migration_policy 6/6, ah-migrate 7/7, ah-cli lib 26/26, ah-cli tests 36/36 (exit 0); clippy =--all-targets -D warnings= exit 0 for ah-executor-control-proto, ah-local-db, ah-migrate, ah-rest-server and ah-cli. Not verified: the resumed agent process actually seeing =AH_JWT= (no agent runs in these tests; the env reaches the =ah agent record= process, whose PTY child is expected to inherit it).
+    - [ ] Follow-up of step 5 (filed 2026-11-29): a running Manager process gets a fresh credential before its token expires, without a relaunch (=issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org=). Nothing ends a local Manager session at a fixed age, so its 30-day token can expire under a running process; no live refresh exists for =AH_JWT= or =AH_SESSION_TOKEN=.
     - [ ] The Manager's sandbox profile lets it run =ah= and the shell it needs (FM17 Manager Acts item 6, posture). Amended by B39 (decided 2026-11-26 by operator, relayed by fm-mgr): no Manager-specific sandbox in code; the Manager follows the configured sandbox profile like any session, and the operator's named profiles must allow =ah= and its shell for a sandboxed Manager. The set-aside =backup-posture/= patch is dropped, not applied.
     - [X] Part C of 3, step 3b (2026-11-27): the Manager prompts (=ah-lib/agents/Manager-Agent.md= section =STARTING AND DRIVING WORKERS=, =manager/Conversation-Kickoff.md=, =manager/Heartbeat-Decision.md=, =manager/Executive-Trajectory-Review.md=, =ah-lib/roles/default-autonomy.md=) name =ah session new=, =ah <agent>= (=ah claude --detach=) and =ah task create= for starting workers, the label convention =--label ah.conversation=<id>= (=--labels= for =task create=), the consent rule (pass =--auto-answer= only as the operator's consent allows; a session started without it takes no Manager act, so do not start one and then try to steer it), =ah inbox answer= and =ah inbox approve= for consenting sessions (approve: permission gates only; approval requests, AREQs and budget approvals are the operator's), the monitoring commands, and what to do when =AH_JWT= is unset (cannot start or drive sessions: say so in the conversation). The "not wired to your session" caveat is removed. =ah session stop=, =ah session logs= and =ah session timeline= are no longer promised (the Manager's token cannot stop a session or read its logs or timeline; =ah agent command message= was qualified: its POST carried no credential and =/messages= was off the allowlist, reported to the operator; step 4a resolves both). Not promised: =ah inbox route=, a worker's ended turn as a conversation turn (FM-AREQ53 withdrawn). Test =manager_prompts_name_the_commands_and_the_label_convention= (see Verification); =manager_prompt_commands.rs= keeps checking every backticked =ah ...= against the clap tree. The label convention and =--label= were approved 2026-11-28 by operator (relayed by fm-mgr).
     - [X] The label: a worker started from a conversation carries =ah.conversation=<id>= (approved 2026-11-28 by operator, relayed by fm-mgr; =--label k=v= approved as generally useful). =ah task create --labels= takes it; =ah session new= and =ah <agent>= take a repeatable =--label k=v= since step 2b (=specs/CLI/direct-launchers.md=), and the prompts (step 3b) name it. Verified by existing tests: =ah_session_new_and_ah_task_create_work_from_inside_a_manager_session= (the label reaches the task request's =labels= for =task create=, =session new= and =ah claude=), =a_malformed_launch_label_is_refused_before_any_request=, =a_label_without_a_server_or_in_a_server_owned_namespace_is_refused= (all in =crates/ah-cli/tests/manager_session_starts_worker.rs=) and =manager_prompts_name_the_commands_and_the_label_convention= (=crates/ah-cli/tests/manager_prompt_commands.rs=), re-run green in step 4a (below). The convention is stated in =specs/Manager-Agent.md= FM-AREQ52. Not built (B31): any link back from the worker.
@@ -2718,6 +2740,48 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed 2026-11-28 (red before, exit 100)
       allowed_mocks: as above
       falsifying_mutation: dispatching without the Manager credential turns it red (checked 2026-11-28, exit 100).
+    - test_name: a_manager_credential_survives_a_restart_with_fresh_state
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Step 5, Q3 and Q4. Hosted hub on the ephemeral PostgreSQL; the owner's turn launches a Manager session placed on the tenant's executor; the hub is restarted with NO shared in-memory state (=HostedControl::restart_fresh=: fresh Manager slots and installers, conversations, claims, ledger; asserted empty) while the command waits; the recovered dispatch (the renewal point) delivers a fresh =AH_JWT= naming the session, =sub= the owner (read back from =manager_session_installers=), =exp= exactly the placement's deadline; no stored row and no log line holds the token or its payload. Seam: the executor's gateway claim and credential redemption.
+      status: passed 2026-11-29 (red before, exit 100: "delivered no AH_JWT"; green after, 15/15 of the binary, exit 0)
+      allowed_mocks: the executor is played at the gateway seam; no agent process runs; no LLM
+      falsifying_mutation: not persisting the installer turns it red (exit 100, batched with the resume mutation below, disjoint tests); skipping the mint at a re-dispatch (only the first dispatch mints) turns it and =a_re_dispatch_mints_a_fresh_remote_manager_credential= red (exit 100). Restored, cmp equal.
+    - test_name: a_resumed_manager_session_gets_a_fresh_credential
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Step 5, Q2. Single-user hub on SQLite with BYO executors and an executor credential key (the only deployment that places continuations); an archived session bound to the Manager's launch contract is resumed on an executor advertising =sessions.resume= 1.1.0; the claimed =ResumeAgent= command carries no credential value, only a =credential_reference=, which redeems to =AH_JWT= (verifies, names the resumed Manager session, =sub= =owner=, =exp= the continuation's placement deadline) and =AH_API_BASE_URL= (the canonical origin); neither the placement's stored request, nor any row, nor any log line holds the token or its payload.
+      status: passed 2026-11-29 (red before, exit 100: delivered nothing; green after, exit 0)
+      allowed_mocks: executor enrolled by writing its Hello rows and played at the claim/redeem seam; no agent runs
+      falsifying_mutation: dropping the resume token turns it and =a_resumed_ordinary_session_gets_no_manager_credential= (its positive control) red (exit 100). Restored, cmp equal.
+    - test_name: a_resumed_ordinary_session_gets_no_manager_credential
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Step 5, Q2 negative control: the continuation of a session without a Manager contract carries no reference and no grant; a Manager continuation beside it does.
+      status: passed 2026-11-29
+      allowed_mocks: as above
+      falsifying_mutation: see above.
+    - test_name: an_executor_before_resume_credentials_is_sent_none
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Step 5, Q2 compatibility: a Manager continuation on an executor advertising =sessions.resume= 1.0.0 is placed and dispatched with a request that has no credential key at all (what such an executor decodes) and no sealed grant.
+      status: passed 2026-11-29 (green before and after, by design)
+      allowed_mocks: as above
+      falsifying_mutation: sending credentials whatever the executor advertises (unversioned) turns it red ("was sent [..., credential_reference]", "a credential grant was sealed"), exit 100. Restored, cmp equal.
+    - test_name: resume_agent_credentials_are_optional_and_versioned
+      file: crates/ah-executor-control-proto/src/lib.rs
+      description: Step 5, Q2 wire: an older hub's =ResumeAgent= JSON (no credential field) decodes; a request without credentials serializes to exactly that JSON; a reference round-trips; =Debug= redacts values; =SESSION_RESUME_FEATURE_VERSION= 1.1.0, requirement =^1.1=.
+      status: passed 2026-11-29 (red before: did not compile, exit 101; green after, exit 0)
+      allowed_mocks: none
+      falsifying_mutation: making the fields mandatory on the wire (no =serde(default)=/=skip_serializing_if=) turns it and =resume_agent_round_trips_and_is_a_launch= red (exit 100). Restored, cmp equal.
+    - test_name: a_resume_credential_reference_is_redeemed_before_the_agent_resumes
+      file: crates/ah-cli/src/server/pull_rpc_dispatcher.rs
+      description: Step 5, Q2 executor side: a fenced =ResumeAgent= with a reference is redeemed before the resume and runs with exactly the redeemed env; a refused reference, no connection and the unfenced path are =credentials_refused= and never resume; a resume without a reference runs as before.
+      status: passed 2026-11-29 (26/26 of the filtered ah-cli lib run, exit 0; written with the change, so its red run is the mutation below)
+      allowed_mocks: test LocalServices and redeemer
+      falsifying_mutation: skipping the redemption (the executor drops the resume's reference without redeeming it) turns it red, exit 100 ("left: [[]]", the resume ran with no credential; reviewed 2026-11-29). Restored, cmp equal.
+    - test_name: the_manager_session_env_carries_credentials_the_ordinary_cli_accepts, a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime, a_manager_session_placed_on_a_remote_executor_gets_its_credential, a_re_dispatch_mints_a_fresh_remote_manager_credential (changed in step 5)
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Step 5, Q4 (ruling of 2026-11-29, option (a)): the local token lives the session capability token's TTL (asserted different from =max_session_lifetime_secs=) from the launch, the relaunch's later; the remote and re-dispatched tokens expire exactly at the placement's deadline.
+      status: passed 2026-11-29 (step 5 before the ruling: red before, exit 100, "expires at ..., the session's lifetime ends at ..." for the placed sessions; after the Q4 ruling the local assertion is the session token's TTL again, green; red under D2: "the token lives 86400s, a session token lives 2592000s")
+      allowed_mocks: as in step 2 / 4b
+      falsifying_mutation: (D1) a fixed 30-day exp everywhere turns the four placed-session tests red (=a_manager_session_placed_on_a_remote_executor_gets_its_credential=, =a_re_dispatch_mints_a_fresh_remote_manager_credential=, =a_manager_credential_survives_a_restart_with_fresh_state=, =a_resumed_manager_session_gets_a_fresh_credential=; 4/15 red, exit 100) while the local ones stay green; (D2) the placement lifetime (=max_session_lifetime_secs=) used for a local launch turns the two local tests red (=the_manager_session_env_carries_credentials_the_ordinary_cli_accepts=, =a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime=; 2/15 red, exit 100). Checked 2026-11-29 after the Q4 ruling; restored, cmp equal after each.
     - test_name: the_hosted_platform_router_refuses_a_manager_token
       file: crates/ah-rest-server/tests/manager_session_env.rs
       description: On the production hosted server over the ephemeral PostgreSQL (=scripts/with-ephemeral-postgres.sh=), a token carrying the Manager claim, signed with the hosted issuer and audience, gets 403 naming the Manager on =/api/v1/user/me= and =/api/v1/catalog/extras= (the latter answered 200 to it before), and the tenant's own bearer is not refused as a Manager's.
@@ -2906,7 +2970,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: large
    :executor: mgr-substrate@fm-mgr (nixos-ci-bare-003)
@@ -2956,57 +3020,382 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
      interim rule: any user REST credential that can see the item; agent
      credentials are refused.
 
-*** Spec Changes
-    - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
-      sessions run" and § The evaluation scheduler, "Sessions on other
-      servers" (which Manager evaluates a fleet item, its claim on the owning
-      server, the per-server claimant, what the owner supplies, delivery to
-      the owning server, consent), with the "Which boundary", "Delivering to
-      the same wait" and "Its claim" bullets of "How it is built". S1b
-      (approval: pending) adds, under "Sessions on other servers": the claim
-      on another server as a lease (renewed, lapsing on its own; what a
-      degraded server's kept claim means), the claimant as a server instance
-      id (not the device id), who may claim and deliver on another server
-      (a server's fleet-connection credential; agent and UI credentials
-      refused; what a hub's relay forwards to the origin), one item id on
-      every server, and two schedulers on one item.
-    - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
-      through the local daemon: the item's owning server, request id, manager
-      block and manager role; local sessions are not repeated from the hub;
-      the scheduler reads the merged inbox; a degraded server's items keep
-      their claims. S1b: the item id's start is the origin's; a degraded
-      server's kept claim is the scheduler's record, not a claim past its
-      =expiresAt=.
-    - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
-      decision (new), the inbox item's new fields, § Claim an inbox item (the
-      owning server, the per-server claimant, the relay to a direct session's
-      origin), the fleet route of § Send Prompt to Existing Session, and the
-      daemon-channel request kinds =managerDecision=, =claimItem= and
-      =releaseClaim=. S1b: § Claim an inbox item gains the lease, the
-      instance-id claimant, the origin's item ids and "Who may claim" (with
-      an open choice for the operator: any REST credential that sees the
-      item, or a credential only a server holds); § Deliver a Manager
-      decision gains "Who may call", the relay's caller identity and "Two
-      schedulers, one answer"; the =managerDecision=, =claimItem= and
-      =releaseClaim= kinds say whom the origin answers them for.
-      B36 (/Approved 2026-11-26 by ZK (B36)./): the open
-      choice is decided, option (a).
-    - =specs/Manager-Agent.md= (S6; /Approved 2026-11-26 by ZK (B34)./, not approval-pending): § The evaluation scheduler,
-      "Which boundary" and "Sessions on other servers", "Consent": a session with no stored set gets no evaluation (not
-      =continue=); the scheduler checks the session's auto-answer categories
-      against the item's kind before it evaluates (no Manager spawn, no
-      claim) and leaves non-permitted items to the operator; the owner's
-      re-check stays as a race guard.
-    - S7 (/Approved 2026-11-26 by ZK (B35)./; the
-      details /Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)./):
-      =specs/Manager-Agent.md= § The evaluation scheduler, "The user's send
-      wins" (and "Re-planning and cancelling"); =specs/Inbox-Prioritization.md=
-      § Manager Composing (new); =specs/REST-Service/API.md= § Inbox
-      (=managerComposing=), § Claim an inbox item, "The user's send wins",
-      § Stop the Manager's activity on an item (new), § The inbox stream
-      (=claims=), daemon-channel kind =stopManager=;
-      =specs/Agent-Question-Automation.md= § The answering timeline, "The
-      operator's answer ends the timeline".
+*** Spec Changes — The fleet inbox and its items
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; What an item carries for the Manager; A server's own sessions are not repeated from the hub; The scheduler reads this inbox; A degraded server's items keep their claims
+      summary: The daemon's evaluation scheduler reads the merged fleet inbox, whose items carry their owning server, requestId, manager block and managerRole, list a registered direct session once, and keep a degraded server's claims.
+      commits: dc271a609e d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; What an item carries for the Manager (manager is optional)
+      summary: An item's manager block may be absent from a polled read, and the scheduler then reads it from the owning server's GET /api/v1/sessions/{id}.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A server's own sessions are not repeated from the hub (the start in the id)
+      summary: The start in an item id is the one the session's origin recorded, so the hub's copy of an uploaded session's item and the origin's carry one id.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A degraded server's items keep their claims (what keeping means)
+      summary: For a degraded server's item the scheduler keeps its own timer and record and evaluates nothing, while the claim on the server still lapses at its expiresAt and is taken afresh when the server is read again.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (requestId, manager, managerRole)
+      summary: Each inbox item carries requestId, the session's manager block and managerRole when the session has them, so a scheduler on another server can evaluate it.
+      commits: dc271a609e d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (manager is optional)
+      summary: An inbox item's manager may be absent although the session has a block, and a scheduler then reads it from the session's GET /api/v1/sessions/{id}.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Get session (manager)
+      summary: GET /api/v1/sessions/{id} carries the session's stored manager block, from which a scheduler on another server reads the session's consent and timing mode.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The Manager on any server
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ2 (Wherever the sessions run)
+      summary: A Manager on the hub and a Manager on a user's daemon both see and answer every fleet session's waits within each session's consent, and only the decision crosses to the owning server.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: The evaluation scheduler; Sessions on other servers (Which items; The Manager on the hub and the Manager on a daemon both work; Consent; The claim is taken on the owning server; What the owner supplies; Only the decision crosses the substrate)
+      summary: A scheduler evaluates every item of its server's merged inbox, takes the claim and the session's history, consent and still-waiting check from the owning server, and sends only its decision there.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Consent (an item without manager)
+      summary: When an item carries no manager block the scheduler reads it from the owner's session, once when it starts tracking the item and once per evaluation.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary (the stored settings of another server's item)
+      summary: For another server's item the stored Manager settings are the item's manager as the owner serves it, or the owner's session's when the item carries none.
+      commits: dc271a609e 868916cc2b d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Delivering to the same wait (another server's item)
+      summary: For another server's item the still-waiting check before delivery reads the owner's inbox, and the owner checks again when the decision arrives.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Its claim (the per-server key; claims on the owning server)
+      summary: The scheduler claims under its per-server key, takes and releases another server's item's claim on that server, releases only its own claim there when the item leaves, and keeps a degraded server's claim.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Claims on another server
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claim is a lease
+      summary: A claim on another server is that server's ordinary claim, renewed halfway to each lapse and just before delivery, and a lost scheduler's claim lapses there on its own.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claimant names its server instance
+      summary: Each scheduler claims as evaluation-scheduler:<instance id>, an id its server draws afresh at each start, never the machine's device id.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Who may claim and deliver on another server
+      summary: Only a daemon or the hub acting as a Manager's scheduler, with its fleet connection's credential, claims and delivers on another server, and a hub's relay to a direct session's origin is the origin's trusted caller.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; One item, one id on every server
+      summary: An item's id is its session and the start of its wait as the origin recorded it, so a claim, release or decision names one item wherever it is sent.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Two schedulers on one item
+      summary: When two schedulers evaluate one item only one holds its claim, and a decision sent without the claim is refused with 409 claim_not_held.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Two schedulers on one item (an item already answered)
+      summary: Once the owner delivered a decision for an item it refuses every further decision for it with 409 no_longer_waiting until the item leaves the inbox, so the session gets exactly one answer.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; What the owner supplies (a degraded server's kept claim)
+      summary: Keeping a degraded server's claim means the scheduler keeps its timer and record and evaluates nothing, while the owner's claim lapses at its expiresAt and is taken afresh later.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Its claim (the instance-id claimant and its renewal)
+      summary: The scheduler's claimant is evaluation-scheduler:<instance id>, renewed on the owning server halfway to each lapse and before delivery, and a degraded server's kept claim is only the scheduler's record.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (a fleet item is claimed at its owner; the per-server claimant)
+      summary: A scheduler claims a fleet item on the server that owns it, under evaluation-scheduler:<instance id> with an instance id drawn at each start of its server.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The claim is a lease
+      summary: A scheduler's claim is the ordinary claim with this server's expiresAt, renewed by the same POST, and nothing waits for a scheduler that stopped renewing.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The item ids are the origin's
+      summary: An item id's start is the origin's recorded start of the wait, so a hub and a direct session's origin list, claim and release the item under one id.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; Who may claim
+      summary: Scheduler claims and decisions come only over a server's fleet connection credential, and session capability tokens, SDK tokens and UI credentials are refused with 403.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; Who may claim (Decided: option (a))
+      summary: The interim rule admits any user REST credential that sees the item and refuses every agent and UI credential.
+      commits: 868916cc2b d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The claim relay to a direct session's origin
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claim is taken on the owning server (the hub's own scheduler)
+      summary: The hub's own scheduler claims, renews and releases a direct session's item at its origin and sends its decision there, holding no claim of its own.
+      commits: 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (the relay to a direct session's origin)
+      summary: A claim on a direct session's item and its release are relayed to the origin down its reverse stream, and answered 503 origin_unreachable while no stream is live.
+      commits: dc271a609e 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (renewals and releases through the relay)
+      summary: A relayed renewal or release while the stream is down renews or releases nothing, an unanswered relay is 503 origin_no_answer after 4 s, and the hub keeps no claim of its own.
+      commits: 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (who the origin trusts)
+      summary: The relaying server authorizes the caller itself, and the origin answers the relayed request as for a local caller, trusting the reverse stream and the relayed claimant.
+      commits: 28e1efc3e5 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Delivering a Manager decision
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (request; the checks; a direct session; response)
+      summary: POST /api/v1/sessions/{id}/manager-decision delivers another server's Manager decision after checking the claim, the wait and the session's own consent, and a direct session's origin delivers it.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; Who may call
+      summary: Only a server acting as a Manager's scheduler with its fleet connection's credential may deliver a decision, and agent and UI credentials are refused with 403.
+      commits: 28e1efc3e5 868916cc2b
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; At most once
+      summary: A retry under the same operationId is answered as the first delivery was, and an operationId in flight or naming another item is a plain 409.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; An item already answered
+      summary: Once a decision was delivered for an item every further decision for it is refused with 409 no_longer_waiting until the item leaves the inbox.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (the consent check: held_on_question; response reason)
+      summary: A session held on its question receives only an answer, and any other permitted action is answered 200 deferred with reason held_on_question.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (a direct session: who the origin trusts)
+      summary: The relaying server authorizes the caller before it relays a decision, and the origin's own claim, wait and consent checks decide the delivery.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; Two schedulers, one answer
+      summary: When two schedulers evaluate one item only one claim succeeds, a decision without the claim is refused 409 claim_not_held, and the session gets exactly one answer.
+      commits: 28e1efc3e5 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Send Prompt to Existing Session (a fleet session on a daemon)
+      summary: A daemon delivers a prompt for a fleet session by sending it to the owning server's prompt route with the catalog entry's credential and relaying the answer.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Daemon-channel request kinds
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (managerDecision; the answer format)
+      summary: The managerDecision kind carries a Manager decision to a direct session's origin, which answers it as its manager-decision route would for a local caller, only for a session it uploads.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (claimItem and releaseClaim)
+      summary: The claimItem and releaseClaim kinds claim and release a direct session's item at its origin under the relayed claimant, as the origin's ordinary lease.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Consent gates evaluation (S6, B34)
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary; Consent is checked before the evaluation; The owner checks again
+      summary: Consent is the session's auto-answer configuration, so a session without one gets no automated Manager action, and the scheduler checks the item's kind against it before it claims or asks the Manager.
+      commits: 868916cc2b d33069093c 6a900b987f
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary (the rewording by the merge of origin/agents)
+      summary: The merge of 2026-12-03 rewrote the approved passage around the B34 rule, naming FM-AREQ52 as saying the same of none, with no change to the rule it states.
+      commits: 6a900b987f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Consent (read before the claim)
+      summary: A session without a block, or an item its categories do not cover, is never claimed on the owner or handed to the Manager.
+      commits: 868916cc2b d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: How it is built; At the fire time
+      summary: At the fire time the scheduler first checks that the session's auto-answer set covers the item, then decides under that boundary.
+      commits: 868916cc2b
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: Mapping onto ConsentBoundary (the evaluation scheduler)
+      summary: A session whose set names no category of the Manager's boundary gets no automated Manager action from the scheduler, and its items are left to the operator.
+      commits: 868916cc2b d33069093c 6a900b987f
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The user's send wins (S7, B35)
+    - spec: specs/Manager-Agent.md
+      sections: The evaluation scheduler; No double decisions; The user's send wins
+      summary: The user's send or stop takes the item for the operator, ends the Manager's claim and cancels its evaluation here or, at its next renewal or check, on another server.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Re-planning and cancelling
+      summary: The operator's answer cancels the item's timer and an evaluation running then.
+      commits: e2febb3445 d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: Manager Composing
+      summary: The inbox views show "Manager composing" from the item's managerComposing with a Stop Manager button, and never disable or delay the user's own send.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (managerComposing)
+      summary: An inbox item carries managerComposing, the live claim a Manager holds on it where its claims are held, and none while the operator holds it.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The user's send wins
+      summary: A user's send through a route that answers a session takes the session's items for the operator for one claim lifetime, ends every claim and cancels the evaluations, also through a relaying daemon or hub.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Stop the Manager's activity on an item
+      summary: POST /api/v1/inbox/items/{itemId}/stop-manager ends the Manager's claim and evaluation and keeps the item with the operator until its wait ends, taken where the item's claims are held.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (stopManager)
+      summary: The stopManager kind stops the Manager on a direct session's item at its origin, answered as the origin's stop-manager route would.
+      commits: e2febb3445 b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: The inbox stream (claims)
+      summary: A Manager starting or ending its composition of an item and the operator taking an item are claim changes, and the scheduler's own claims wake the stream.
+      commits: e2febb3445
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: The answering timeline; The operator's answer ends the timeline
+      summary: A Manager composing an answer never delays or refuses the operator's send, which ends the Manager's claim and cancels its evaluation.
+      commits: e2febb3445 d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Configuration
+    - spec: specs/Configuration.md
+      sections: [manager] Section (acting-lifetime and acting-bias: ENV; Precedence; Validation)
+      summary: The server and the daemon read acting-lifetime and acting-bias from the host's layers for the evaluation scheduler, and a malformed value is logged and the default applies.
+      commits: 2cbd489294
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The recorded launch runs here (S5)
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: Per-agent launchers and ah session new (the recorded launch)
+      summary: The executor's recorded launch of a session runs on its own machine and does not take an ambient AH_API_BASE_URL as its target, while the agent's own launches keep it.
+      commits: 20fccb1eed
+      approval: approved 2026-12-05 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: Per-agent launchers and ah session new (the rule identifying the recorded launch)
+      summary: A launch is the recorded launch when it carries --no-record and runs with AH_TASK_MANAGER_SOCKET and AH_SESSION_ID set.
+      commits: 20fccb1eed
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: How the credential reaches the session (the recorded launcher)
+      summary: The launcher the executor records for a Manager session runs the agent where the executor started it and does not take the session's AH_API_BASE_URL as its target.
+      commits: 20fccb1eed
+      approval: approved 2026-12-05 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Wording only
+    - spec: specs/Manager-Agent.md
+      sections: The user's send wins; Sessions on other servers (Which items; The claimant names its server instance); Which boundary; The owner checks again
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (the per-server claimant; The item ids are the origin's; Who may claim; Decided: option (a)); Stop the Manager's activity on an item
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A server's own sessions are not repeated from the hub (the start in the id)
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
@@ -3670,6 +4059,22 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
         for a fleet session. A scheduler's own decision never takes that
         route (=manager-decision= and =managerDecision=), so it cannot cancel
         itself this way.
+    - Spec wording (2026-12-05, operator rule: the specs state the product as
+      it works; the deltas live here). The FM25 passages no longer narrate
+      their history. The deltas they carried:
+      - B34 replaces the approved rule under which a session with no stored
+        =--auto-answer= set was evaluated under a boundary allowing only
+        =continue= (removed from Manager-Agent.md, "Which boundary").
+      - The scheduler's claimant was first proposed as the machine's device
+        id; S1b made it the server instance id (removed from Manager-Agent.md,
+        "The claimant names its server instance", and API.md § Claim an inbox
+        item). The spec keeps why it is not the device id.
+      - The hub takes an uploaded wait's start from the event rather than
+        deriving it again on arrival (Inbox-Prioritization.md and API.md,
+        "The item ids are the origin's").
+      - The Spec Changes subsections hold one record per spec passage, not
+        one per spec file as =ah-lib/specs/Milestones-Files.md= describes, so
+        that the operator's partial approvals can be recorded (fm-mgr).
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:
