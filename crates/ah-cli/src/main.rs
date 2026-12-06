@@ -1512,6 +1512,7 @@ async fn run() -> Result<()> {
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
         Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
+        Some(Commands::Approvals(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {
