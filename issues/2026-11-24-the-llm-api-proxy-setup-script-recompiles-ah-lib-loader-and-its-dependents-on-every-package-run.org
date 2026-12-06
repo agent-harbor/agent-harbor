@@ -56,7 +56,7 @@
 
   The mtime reading and the dependency explanation were checked from the files and the logs above; the
   recompilation was not reproduced in isolation (=just build-loop-driver= followed by the setup script
-  alone).
+  alone). The 2026-12-06 update below reproduces it in isolation.
 
 * Suggested direction
 
@@ -64,3 +64,55 @@
   writes =dist/= only when a source is newer), or have =ah-lib-loader= depend on content rather than
   mtimes; then a test that runs =just build-loop-driver= twice and checks that the second
   =cargo build= of =llm-api-proxy= with the test selection compiles nothing.
+
+* Update 2026-12-06: reproduced in isolation on gpu-server-002
+  :PROPERTIES:
+  :observed_in: agent-harbor =overload-resume= at =f1c3b355ec= plus the uncommitted Halt-Discovery H6 D4 diff, gpu-server-002 (load 20-95), cargo-nextest via =just test-rust-package ah-command-trace-e2e-tests --test codex_overload_resume_episode=
+  :END:
+
+  - *Still happening.* Two back-to-back runs of that command, with no source edited between them,
+    spent most of their time in the setup scripts:
+
+    | run                  | =build-workspace-bin-llm-api-proxy= | =build-workspace-bin-ah= | test build (=Finished test profile=) | whole run |
+    |----------------------+-------------------------------------+--------------------------+--------------------------------------+-----------|
+    | 1 (Codex 0.154.0)    | 877.5 s                             | 420.1 s                  | (not separated)                      | 1413.8 s  |
+    | 2 (Codex 0.167.1)    | 720.9 s                             | 378.7 s                  | 12 m 42 s                            | 1207.4 s  |
+
+    Both stayed under the 1200 s limit only by a margin. In run 2, the recipe's own
+    =build-rust-test-binaries= step compiled six top-level crates in 37.7 s. After that, the test
+    build compiled from =ah-lib-loader= upwards. Here the =tsc= runs as the =build-loop-driver=
+    dependency of the =test-rust-package= recipe (=Justfile=: =test-rust-package pkg *args:
+    clean-ci-skipped-tests build-rust-test-binaries build-loop-driver=), *after*
+    =build-rust-test-binaries=. So that pre-build is already stale when nextest starts. After run 1,
+    all 43 files of =ah-lib/dist/= carried the time run 2 started (13:31) as their mtime.
+  - *The two builds' crate and feature sets are not the cause.* The recipe's pre-build is =cargo build
+    $(just --evaluate CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM)= (43 =-p= packages). The setup script
+    builds the same selection plus =--bin llm-api-proxy=. With
+    =CARGO_LOG=cargo::core::compiler::fingerprint=info=, the setup's build (step B: inside
+    =run-test-suite.sh= / =with-ephemeral-postgres.sh= / =rust-test-binary-env.sh=, as nextest runs
+    it) compiled 0 units right after the pre-build (step A, dev shell). So did the e2e crate's test
+    build in between (=cargo test --no-run -p ah-command-trace-e2e-tests=, 0 units), the setup's build
+    after it (0), and the pre-build again (0). The two environments differ in no =CARGO_*=,
+    =RUSTC_*= or =RUSTFLAGS= variable, and =RUSTC_WORKSPACE_WRAPPER= is the same path in both.
+  - *=tsc= alone triggers it.* Running only =cd ah-lib && node ../node_modules/typescript/bin/tsc=
+    (exit 0, no tracked change under =ah-lib/=) moved all 43 =ah-lib/dist/= mtimes from 13:31 to
+    16:57. The setup's build then took 846 s and compiled 11 units: =ah-lib-loader=,
+    =ah-extensions=, =ah-file-ref=, =ah-manager-agent=, =ah-agents=, =ah-workspace-template=,
+    =ah-prompt-assembly=, =ah-agent-activity=, =ah-rest-server=, =ah-server=, =llm-api-proxy=. Cargo's
+    reason for the root unit:
+
+    #+begin_example
+    ah-lib-loader … RunCustomBuild … dirty: FsStatusOutdated(StaleItem(ChangedFile {
+      reference: ".../debug/build/ah-lib-loader-3949efc7f3429f50/output",
+      stale: ".../crates/ah-lib-loader/../../ah-lib", stale_mtime: … }))
+    #+end_example
+
+    Every other dirty unit is =StaleDepFingerprint= on that chain.
+  - Logs (gpu-server-002, the H6 implementer's scratch directory): =b1-e2efile.log= (the two runs),
+    =b1-fp.log=, =b1-fp2.log=, =b1-fp3.log=, and the cargo fingerprint logs =fp/A.log= … =fp/H.log=
+    with both environments (=fp/env-recipe.txt=, =fp/env-setup.txt=). The diagnosis scripts are
+    =b1_fingerprint.sh=, =b1_fingerprint2.sh= and =b1_fingerprint3.sh=.
+  - The suggested direction above stands: =ah-lib/dist/= must not change mtime when its sources did
+    not (incremental =tsc=, or write-if-changed), or =ah-lib-loader= must stop depending on the
+    mtimes of the whole tree. Raising the setup scripts' 1200 s limit would only hide it.
+
