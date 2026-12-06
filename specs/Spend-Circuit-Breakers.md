@@ -583,7 +583,7 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
    admission is serialized per organization the way task admission is serialized
    per task ([Task-Orchestration-SDK.md § Spend budget](Task-Orchestration-SDK.md#spend-budget)),
    under the organization's admission lock, taken after the task's when both
-   apply, in the transaction that records the admission, so no server process
+   apply and held until the admission is recorded, so no server process
    over-admits.
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn

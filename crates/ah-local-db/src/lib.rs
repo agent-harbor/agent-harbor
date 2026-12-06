@@ -101,6 +101,7 @@ pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
 pub mod starting_point_selection;
@@ -374,6 +375,10 @@ pub use credential_pool_claims::{
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
+/// The database's spend-admission locks: a transaction-scoped advisory lock
+/// per task and per organization on PostgreSQL (specs/Task-Orchestration-SDK.md
+/// "Spend budget").
+pub use spend_admission_lock::SpendAdmissionLock;
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
