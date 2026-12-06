@@ -3648,6 +3648,11 @@ pub enum InboxItemKind {
     /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
     /// details are [`InboxItem::command`].
     InteractiveCommand,
+    /// A call's verdict the user has not yet confirmed or discarded
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items). Its details are
+    /// [`InboxItem::call`]; it is answered through
+    /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+    CallVerdict,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3683,6 +3688,20 @@ pub struct InboxSecurityApproval {
 pub struct InboxAreqApproval {
     /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
     pub key: String,
+    pub title: String,
+}
+
+/// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCallVerdict {
+    pub call_id: String,
+    /// The verdict's number: 1 for a call's one verdict, the item's for an
+    /// inbox voice mode call.
+    pub n: u64,
+    /// The call's title.
     pub title: String,
 }
 
@@ -3972,6 +3991,9 @@ pub struct InboxItem {
     /// The command of an [`InboxItemKind::InteractiveCommand`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<InboxInteractiveCommand>,
+    /// The call of a [`InboxItemKind::CallVerdict`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<InboxCallVerdict>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]

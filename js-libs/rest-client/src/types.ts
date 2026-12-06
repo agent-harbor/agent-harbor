@@ -1469,7 +1469,9 @@ export type InboxItemKind =
   // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
   | 'security_approval'
   | 'areq_approval'
-  | 'interactive_command';
+  | 'interactive_command'
+  // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
+  | 'call_verdict';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1546,6 +1548,18 @@ export interface InboxItem {
   areq?: InboxAreqApproval;
   /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
   command?: InboxInteractiveCommand;
+  /** The call of a `call_verdict` item (not listed by the server yet). */
+  call?: InboxCallVerdict;
+}
+
+/** The call a `call_verdict` item's verdict is of; answered through
+ * `POST /api/v1/voice/calls/{callId}/verdicts/{n}`. */
+export interface InboxCallVerdict {
+  callId: string;
+  /** The verdict's number: 1 for a call's one verdict. */
+  n: number;
+  /** The call's title. */
+  title: string;
 }
 
 /** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */

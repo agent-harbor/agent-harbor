@@ -961,6 +961,8 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         // An AREQ approval does not stop the agent: like an async feedback
         // request, it never hides a wait that does.
         ah_inbox::InboxItemKind::AreqApproval => 0,
+        // Nor does a call's verdict: no agent waits on it.
+        ah_inbox::InboxItemKind::CallVerdict => 0,
         ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
             3
         }
@@ -2344,6 +2346,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
         ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
         ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
+        ah_inbox::InboxItemKind::CallVerdict => InboxItemKind::CallVerdict,
     }
 }
 
@@ -2418,6 +2421,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: None,
+        call: None,
         last_message: context.last_message,
         manager_disposition: None,
     }
@@ -2436,6 +2440,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict => ah_inbox::InboxItemKind::CallVerdict,
     }
 }
 
