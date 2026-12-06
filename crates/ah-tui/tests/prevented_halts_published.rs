@@ -390,6 +390,28 @@ fn e2e_prevented_halts_publication_keeps_the_episode_dedup_in_the_tui() {
 // (b) Cross-surface parity: the TUI and the WebUI show the same N
 // ---------------------------------------------------------------------------
 
+/// The parity session: one episode from each of the five counted sources,
+/// each followed by a retried record of the same episode (the dedup's
+/// negative control), plus events that are no prevented halt. Both
+/// cross-surface fixtures are written from it.
+fn parity_recorded_session() -> (&'static str, Vec<SessionEvent>) {
+    let recorded = vec![
+        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 10),
+        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 11),
+        SessionEvent::proxy_rate_limit_absorbed("req-2", 1, 1_000, 12),
+        SessionEvent::proxy_rate_limit_absorbed("req-2", 2, 2_000, 13),
+        SessionEvent::dispatcher_restarted("camp-1", 1, 14),
+        SessionEvent::dispatcher_restarted("camp-1", 1, 15),
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 16),
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 17),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 18),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 18),
+        SessionEvent::session_resumed(SessionDeliverer::Human, 19),
+        SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 20),
+    ];
+    ("sess-parity-1", recorded)
+}
+
 /// The TUI and the WebUI show the **same** number for the same recorded
 /// session, because both are given the same published payload.
 ///
@@ -409,24 +431,7 @@ fn e2e_prevented_halts_publication_keeps_the_episode_dedup_in_the_tui() {
 fn test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session() {
     let mut log = TestLog::new("test_prevented_halts_tui_and_webui_show_the_same_count");
 
-    // A recorded session with one episode from each of the five counted
-    // sources, each followed by a retried record of the same episode (the
-    // dedup's negative control), plus events that are no prevented halt.
-    let session_id = "sess-parity-1";
-    let recorded = vec![
-        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 10),
-        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 11),
-        SessionEvent::proxy_rate_limit_absorbed("req-2", 1, 1_000, 12),
-        SessionEvent::proxy_rate_limit_absorbed("req-2", 2, 2_000, 13),
-        SessionEvent::dispatcher_restarted("camp-1", 1, 14),
-        SessionEvent::dispatcher_restarted("camp-1", 1, 15),
-        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 16),
-        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 17),
-        SessionEvent::session_resumed(SessionDeliverer::Manager, 18),
-        SessionEvent::session_resumed(SessionDeliverer::Manager, 18),
-        SessionEvent::session_resumed(SessionDeliverer::Human, 19),
-        SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 20),
-    ];
+    let (session_id, recorded) = parity_recorded_session();
 
     // The host's publication over the recorded session's whole history — the
     // very frame the daemon sends a surface that opens a recorded session
@@ -496,6 +501,180 @@ fn test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_sessi
     assert!(
         committed == rendered,
         "{} is stale: the derivation, the published payload or the TUI's label changed. \
+         The fixture this run produced is in the log named below. Regenerate with \
+         {PARITY_FIXTURE_UPDATE_ENV}=1 and check the WebUI half still agrees.",
+        path.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (b2) Cross-surface parity of the halts popup: the WebUI shows the TUI's rows
+// ---------------------------------------------------------------------------
+
+/// Where the halts popup's cross-surface fixture lives. The WebUI reads it
+/// (`webui/app/src/components/task-details/__tests__/halts-popup-cross-surface.test.tsx`
+/// and the task page's `HaltsPopup` story, through `webui/app/src/stand-ins/halts-popup.ts`).
+fn halts_popup_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/halts_popup_cross_surface.json")
+}
+
+/// The TUI popup's lines as the fixture records them: each line's kind and
+/// its text as the popup writes it (`<count> × <name>` for a leaf, whose
+/// indentation under a heading is `headed`).
+fn popup_rows_json(leaves: &[ah_domain_types::PreventedHaltLeafCount]) -> serde_json::Value {
+    use ah_tui::view::halts_popup::{
+        HaltsPopupLine, NOTHING_NEEDED_ROW, OPEN_ANALYTICS_ROW, halts_popup_lines,
+    };
+    let rows: Vec<serde_json::Value> = halts_popup_lines(leaves)
+        .into_iter()
+        .map(|line| match line {
+            HaltsPopupLine::Heading(name) => serde_json::json!({ "kind": "heading", "text": name }),
+            HaltsPopupLine::Note(note) => serde_json::json!({ "kind": "note", "text": note }),
+            HaltsPopupLine::Leaf {
+                count,
+                name,
+                headed,
+            } => serde_json::json!({
+                "kind": "leaf",
+                "text": format!("{count} \u{d7} {name}"),
+                "headed": headed,
+            }),
+            HaltsPopupLine::Nothing => {
+                serde_json::json!({ "kind": "nothing", "text": NOTHING_NEEDED_ROW })
+            }
+            HaltsPopupLine::OpenAnalytics => {
+                serde_json::json!({ "kind": "openAnalytics", "text": OPEN_ANALYTICS_ROW })
+            }
+        })
+        .collect();
+    serde_json::Value::Array(rows)
+}
+
+/// The WebUI's halts popup shows the **same rows** as the TUI's for the same
+/// session (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19, § Halts popup;
+/// Session-Analytics M7 test `webui_halts_chip_opens_popup`, its Rust half).
+///
+/// The parity session's history goes through the host's publication
+/// (`SessionPreventedHalts::publish_history`) into a TUI session by the
+/// production ingestion path; the rows are the TUI popup's lines
+/// (`halts_popup_lines`) over the leaves the TUI's status-row view model then
+/// holds. With them the fixture records what the WebUI is given for the same
+/// session: the publication, and the leaf table
+/// `GET /api/v1/analytics/prevented-halt-leaves` serves (the handler's own
+/// builder). Further published levels, each with the TUI's rows, cover what
+/// the one session does not: the stalled commands headed with their note, no
+/// prevented halt, and a key the table does not hold.
+///
+/// The fixture is rewritten only with `AH_UPDATE_PREVENTED_HALTS_FIXTURE`, so
+/// a change to the popup's rules, to a name or to the publication fails here
+/// until it is regenerated, and a regenerated fixture fails the WebUI half
+/// unless the WebUI popup shows the new rows.
+#[test]
+fn test_halts_popup_tui_rows_for_the_webui_on_the_parity_session() {
+    let mut log = TestLog::new("test_halts_popup_tui_rows_for_the_webui");
+    let (session_id, recorded) = parity_recorded_session();
+    let mut halts = SessionPreventedHalts::new(session_id);
+    let publication = halts.publish_history(&recorded);
+    assert!(matches!(publication, SessionEvent::PreventedHalts(_)));
+
+    // The TUI given that payload, by its production ingestion path.
+    let mut session = viewer_session(ActiveUi::Native);
+    session.feed_contract_session_event(publication.clone());
+    let held = session.native().status_bar_indicators().halts_leaves.clone();
+    assert_eq!(held.len(), 5, "five sources, one leaf each: {held:?}");
+    let rows = popup_rows_json(&held);
+
+    // Published levels the parity session does not reach.
+    let level = |pairs: &[(&str, u64)]| -> Vec<ah_domain_types::PreventedHaltLeafCount> {
+        pairs
+            .iter()
+            .map(|(leaf, count)| ah_domain_types::PreventedHaltLeafCount {
+                leaf: (*leaf).to_string(),
+                count: *count,
+            })
+            .collect()
+    };
+    use ah_analytics::prevented_halts::leaf;
+    let cases: Vec<(&str, Vec<ah_domain_types::PreventedHaltLeafCount>)> = vec![
+        (
+            "stalled commands headed, with a lone ungrouped leaf",
+            level(&[
+                (leaf::STALL_DEADLOCK, 2),
+                (leaf::STALL_NETWORK, 1),
+                (leaf::SAFETY_PROMPT, 1),
+            ]),
+        ),
+        ("no prevented halt", level(&[])),
+        (
+            "a key the table does not hold, after the table's leaves",
+            level(&[("proxy.not_in_this_build", 3), (leaf::MANAGER_ANSWER, 1)]),
+        ),
+        (
+            "every leaf",
+            leaf::LEAVES
+                .iter()
+                .map(|l| ah_domain_types::PreventedHaltLeafCount {
+                    leaf: l.key.to_string(),
+                    count: 1,
+                })
+                .collect(),
+        ),
+    ];
+    let cases_json: Vec<serde_json::Value> = cases
+        .iter()
+        .map(|(name, leaves)| {
+            let published: Vec<ah_rest_api_contract::SessionPreventedHaltLeafCount> =
+                leaves.iter().map(Into::into).collect();
+            serde_json::json!({
+                "name": name,
+                "leaves": published,
+                "rows": popup_rows_json(leaves),
+            })
+        })
+        .collect();
+
+    let fixture = serde_json::json!({
+        "_comment": concat!(
+            "Cross-surface fixture of the halts popup (specs/Session-Viewer-Status-Bar.md ",
+            "SVSB-AREQ19, § Halts popup). WRITTEN BY crates/ah-tui/tests/prevented_halts_published.rs ",
+            "(test_halts_popup_tui_rows_for_the_webui_on_the_parity_session) from the TUI popup's lines ",
+            "and the server's leaf table; READ BY that test and by the WebUI ",
+            "(webui/app/src/stand-ins/halts-popup.ts). Regenerate with ",
+            "AH_UPDATE_PREVENTED_HALTS_FIXTURE=1 on the Rust test; do not hand-edit."
+        ),
+        "sessionId": session_id,
+        // What the session's host published for the parity session.
+        "publication": publication,
+        // What `GET /api/v1/analytics/prevented-halt-leaves` serves.
+        "leafTable": ah_rest_server::handlers::analytics::prevented_halt_leaf_table(),
+        // The TUI popup for that publication: its title and its rows.
+        "tuiPopup": {
+            "title": ah_tui::view::halts_popup::HALTS_POPUP_TITLE,
+            "rows": rows,
+        },
+        // More published levels, each with the TUI popup's rows.
+        "cases": cases_json,
+    });
+    let rendered = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("fixture json")
+    );
+    log.line(&rendered);
+
+    let path = halts_popup_fixture_path();
+    if std::env::var_os(PARITY_FIXTURE_UPDATE_ENV).is_some() {
+        std::fs::write(&path, &rendered).expect("write fixture");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "{}: {error}. Regenerate it with {PARITY_FIXTURE_UPDATE_ENV}=1",
+            path.display()
+        )
+    });
+    assert!(
+        committed == rendered,
+        "{} is stale: the TUI popup's rows, the leaf table or the publication changed. \
          The fixture this run produced is in the log named below. Regenerate with \
          {PARITY_FIXTURE_UPDATE_ENV}=1 and check the WebUI half still agrees.",
         path.display()

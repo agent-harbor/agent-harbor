@@ -407,8 +407,8 @@ async fn spawn_manager_proxy_with_log(
     proxy
 }
 
-/// Count the deduped prevented halts of one kind recorded for `session_id`.
-fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind: &str) -> u64 {
+/// Count the deduped prevented halts in one leaf recorded for `session_id`.
+fn count_prevented_halts(events: &[SessionEvent], session_id: &str, leaf_key: &str) -> u64 {
     use ah_analytics::{
         AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
     };
@@ -420,7 +420,7 @@ fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind:
     store.counter(
         &Scope::Session(session_id.to_string()),
         &Metric::PreventedHalt,
-        &format!("kind={source_kind}"),
+        &ah_analytics::prevented_halts::leaf::counter_bucket(leaf_key),
     )
 }
 
@@ -716,11 +716,11 @@ async fn run_mode_b_for_agent(agent_type: AgentType) -> Result<()> {
             let manager_count = count_prevented_halts(
                 &events,
                 &session_id,
-                ah_analytics::prevented_halts::kind::MANAGER_RESUME,
+                ah_analytics::prevented_halts::leaf::MANAGER_CONTINUE,
             );
             anyhow::ensure!(
                 manager_count == 1,
-                "prevented-halts processor counts exactly one manager_resume, got {manager_count}"
+                "prevented-halts processor counts exactly one manager.continue, got {manager_count}"
             );
 
             Ok::<(), anyhow::Error>(())

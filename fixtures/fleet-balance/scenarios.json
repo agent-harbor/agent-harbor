@@ -82,6 +82,15 @@
       "stale": false
     },
     {
+      "name": "backlog-unknown",
+      "description": "Balance unknown because the server has no source of ready work (unknown.backlog 1): every pool's backlog and fleet.work.ready are null, never 0; running work is still counted. No remedy is offered for it.",
+      "snapshot": "snapshots/backlog-unknown.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
       "name": "perishable-surplus",
       "description": "Backlog binds with perishable surplus: the largest quota entry resets in 3 days and does not qualify, so the popup shows the second (31.5 session-hours resetting in 21 h).",
       "snapshot": "snapshots/perishable-surplus.json",

@@ -668,6 +668,17 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::ProxyRateLimitAbsorbedReason(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY RATE-LIMIT ABSORBED REASON: {:?}",
+                    timestamp, e.reason
+                );
+            }
+            SessionEvent::SessionResumedKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION RESUMED KIND: {:?}", timestamp, e.kind);
+            }
             SessionEvent::SessionActivityObservation(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

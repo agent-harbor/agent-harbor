@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATOR PRIORITY: FBAL-M0 (approved 2026-11-26) and FBAL-M1 (the pure ah-fleet-balance crate) are done. FBAL-M2 is next: aggregate the balance from the live fleet. Then FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5. The driver runs on nixos-ci-bare-002.
+  :next_steps: OPERATOR PRIORITY: FBAL-M0 (approved 2026-11-26) and FBAL-M1 (the pure ah-fleet-balance crate) are done. FBAL-M2 is in progress (scope decided 2026-11-27: the existing inputs plus ready work from the daemon's workspace index; host telemetry is a follow-up). Then FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5. The driver runs on nixos-ci-bare-002.
   :last_updated: 2026-11-27
   :current_milestone: FBAL-M2
   :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
@@ -157,27 +157,77 @@
 
 ** FBAL-M2: Aggregate the balance from the live fleet
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M1
    :complexity: large
    :requires: os.linux
    :END:
 
+   Scope, decided by the operator 2026-11-27 (option C of the driver's
+   2026-11-27 finding): FBAL-M2 aggregates the inputs that exist (executor
+   presence, features and ownership; the account limits store; placements;
+   the inbox) and counts ready work from the daemon's in-memory index of the
+   workspace's issues and milestones files
+   ([[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]],
+   The Daemon's In-Memory Index; =crates/ah-rest-server/src/workspace_index.rs=).
+   Host telemetry (Fleet-Capacity.md Signal 1) is not in this plan: until it
+   exists every executor's host-room verdict is =unknown=, so a real fleet's
+   pools report the state =unknown=; the e2e test supplies host measures
+   through the server's host-measures seam. The limit headers come from the
+   =ah-cred-test-server= inference fixture, which the operator accepted in
+   place of the LLM proxy scenario mock (the scenario engine emits no limit
+   headers). The same decision settled three spec questions, recorded in
+   Balance-Model.md with the date: the deficit of a pool without executors
+   follows the next-limit rule; =idle_hours= is elapsed only, with a new
+   =projected_idle_hours=; pools whose only work waits on the operator are
+   reported.
+
+   Outcome (2026-12-06): =GET /api/v1/fleet/balance= and =/api/v1/fleet/events= serve the
+   snapshot computed from the live fleet, per organization
+   (=crates/ah-rest-server/src/fleet_balance/=).
+   - An aggregator task samples every organization on the sample interval and, debounced, on
+     inbox and account-limit changes; GET reads the cached snapshot. A failed gather keeps the
+     previous snapshot. A panic is caught per organization in builds that unwind; release builds
+     abort, as the account-limits scheduler does. Organizations nobody reads are forgotten after
+     ten intervals.
+   - Account verdicts follow Signal 2 (=fleet_balance/signal2.rs=). Windows that cannot be read
+     count the account as =unknown=; a presumed reset counts as 0% used; a fresh window with no
+     reset time limits the whole horizon. agent-upgrades decided these on 2026-12-06, and
+     Balance-Model.md records them.
+   - Both routes are =account-limits= data endpoints (SDS-AREQ5): an uncredentialed caller of a
+     single-user daemon gets 401, and the desktop app sends its GUI token to them.
+   - Ready work comes from the workspace index; with no hosted checkout the backlog is
+     =unknown=. The fleet popup and the WebUI fleet summary read a null backlog as "not known".
+   - The e2e drives limit headers from the =ah-cred-test-server= inference fixture through the
+     production recorder and ingest route.
+   - Issues filed: team-scoped visibility, the aggregator's sampling cost, and the desktop app's
+     missing GUI token for the account picker.
+   - An implementer and a separate verifier ran four rounds. Every new test was shown red under
+     a mutation of the code it guards (=A1-A6=, =B1-B6=, =C1-C4=, the F and V rounds). Three
+     ah-rest-server lib tests that fail under parallel load were run alone 3 times each, passed,
+     and do not touch this change.
+
 *** Deliverables
-    - [ ] Tests first with enrolled test executors, the LLM proxy scenario mock reporting limit headers, and a fixture milestones file.
-    - [ ] Inputs gathered from executors, account verdicts and window resets, and ready work; each missing input is reported under =unknown= rather than guessed.
-    - [ ] The =fleet= block (machines, accounts, work) and =sample_interval_seconds= are filled from the same inputs, with tests first for each count, including offline executors, an account needing a login and an empty fleet.
-    - [ ] Recomputed on a sample interval and on every relevant change; the snapshot is cached.
-    - [ ] Visibility follows Fleet-Capacity.md Surfaces.
+    - [X] Tests first with enrolled test executors, the =ah-cred-test-server= inference fixture reporting limit headers, and a fixture milestones file.
+    - [X] Ready work from the daemon's in-memory index: milestones whose =:depends_on:= are complete and whose status is =planned=, =in_progress= or =partially_completed=, by the requirement class of their =:requires:=; the milestone parser of =ah-areq-ledger= gains =depends_on= and =requires=.
+    - [X] =rented_compute_idling= reports elapsed =idle_hours= and =projected_idle_hours= (schema, contract type, model, fixtures).
+    - [X] With no ready-work source (a server hosting no checkout), the backlog is unknown: =unknown.backlog= is 1, the pools' =backlog= and =fleet.work.ready= are =null=, and the state is =unknown= (decided 2026-11-27, following from the operator's scope decision, relayed by agent-upgrades).
+    - [X] The burn prior is a configuration default in the host configuration (=[fleet-balance]= =burn-prior.five-hour= 0.10, =burn-prior.weekly= 0.02 per session-hour), marked in Balance-Model.md as priors until measured (agent-upgrades, 2026-11-27).
+    - [X] Rented compute: no =idle_since= source exists, so no =rented_compute_idling= entry appears on a live server. The gap is documented in Balance-Model.md, and FBAL-M9 supplies the source (agent-upgrades, 2026-11-27).
+    - [X] The ready-work count's known limits are documented in Balance-Model.md (Backlog supply) and Fleet-Popup.md (Work): no session-to-milestone link, initiatives without a manager, no issue priority, and every hosted plan counted.
+    - [X] Inputs gathered from executors, account verdicts and window resets, and ready work; each missing input is reported under =unknown= rather than guessed.
+    - [X] The =fleet= block (machines, accounts, work) and =sample_interval_seconds= are filled from the same inputs, with tests first for each count, including offline executors, an account needing a login and an empty fleet.
+    - [X] Recomputed on a sample interval and on every relevant change; the snapshot is cached.
+    - [X] Visibility follows Fleet-Capacity.md Surfaces at the organization level: a caller who may not enumerate the organization's executors gets the 403 problem document on both routes, and one organization never sees another's. Narrowing to the caller's team is not specified yet; =issues/2026-12-06-the-fleet-balance-shows-a-team-scoped-caller-the-whole-organizations-fleet.org= asks for the decision.
 
 *** Verification
     - test_name: e2e_each_scarce_resource_is_named_binding
       description: Making inference, compute and backlog scarce in turn names each as the binding resource in the snapshot.
-      status: pending
+      status: passing
 
     - test_name: test_unknown_inputs_are_reported_not_guessed
       description: An executor with unknown capacity and an account with an unknown limit appear under =unknown= and are not counted as zero.
-      status: pending
+      status: passing
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/tray_metrics.rs= (how the tray's feed is built today).
@@ -409,6 +459,32 @@
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Balance-Model.md= § Operator supply.
     - =crates/ah-fleet-balance/src/operator.rs=.
+
+** FBAL-M9: When an executor last ran a session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M2
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-27 (agent-upgrades). FBAL-M2 found that nothing records when
+   an executor last ran a session, so the balance has no =idle_since= and a
+   live server reports no rented compute idling
+   ([[file:../specs/Fleet-Balance/Balance-Model.md][Balance-Model.md]],
+   Perishable surplus).
+
+*** Deliverables
+    - [ ] Tests first: executor presence records when the executor's last session ended (and that one is running now), and survives a server restart.
+    - [ ] The balance aggregation fills =ExecutorInput::idle_since= from it, so a rented executor idle past =fleet.balance.window= appears as =rented_compute_idling=.
+
+*** Verification
+    - test_name: test_a_rented_executor_idle_past_the_window_is_perishable
+      description: A cloud executor whose last session ended longer ago than =fleet.balance.window= appears in =perishable= with elapsed =idle_hours=; one running a session does not.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/executor_presence.rs= and =crates/ah-rest-server/src/fleet_balance/gather.rs=.
 
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).
