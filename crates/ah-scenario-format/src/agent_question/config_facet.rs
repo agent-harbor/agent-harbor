@@ -46,6 +46,15 @@
 //! [`super::config_facet_records`]. [`config_facet_diff`] is the upkeep
 //! workflow's configuration-facet check (ACM-AREQ1 step (b)): it compares
 //! what a release was observed to do with the record.
+//!
+//! The session settings SAC-M7 delivers (effort, the per-agent model and
+//! effort, `env`, context exclusion, the behaviour switches and the
+//! user-scope `ui.*` keys) are recorded
+//! in [`session_settings`], measured, with the [`NativeForm::Session`] form
+//! the translator renders; they replace the seeded records of those pairs, so
+//! the table still holds one record per agent and key.
+
+pub mod session_settings;
 
 use ah_domain_types::AgentSoftware;
 
@@ -169,6 +178,10 @@ pub enum NativeForm {
         /// How the definition restricts the subagent's tools.
         tools: ToolRestriction,
     },
+    /// A session setting's flags, variables or settings keys and the native
+    /// value of each shared value ([`session_settings::SessionForm`]), as
+    /// measured for SAC-M7.
+    Session(session_settings::SessionForm),
 }
 
 impl NativeForm {
@@ -177,6 +190,7 @@ impl NativeForm {
     pub fn at(self) -> Option<&'static str> {
         match self {
             NativeForm::Native { at, .. } => Some(at),
+            NativeForm::Session(form) => Some(form.at()),
             NativeForm::Command { .. } | NativeForm::Subagent { .. } => None,
         }
     }
@@ -1111,12 +1125,13 @@ impl std::fmt::Debug for ConfigFacets {
 
 /// The authored configuration facet: the records every production reader
 /// uses. A `static`, so every copy of it compares equal.
-pub static CONFIG_FACETS: ConfigFacets =
-    ConfigFacets::new(&[
-        COMMAND_RECORDS,
-        SUBAGENT_RECORDS,
-        super::config_facet_records::RECORDS,
-    ]);
+pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
+    COMMAND_RECORDS,
+    SUBAGENT_RECORDS,
+    session_settings::SESSION_SETTINGS_FACETS,
+    session_settings::LAUNCHER_FACETS,
+    super::config_facet_records::RECORDS,
+]);
 
 /// What the model says of one key in one agent version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
