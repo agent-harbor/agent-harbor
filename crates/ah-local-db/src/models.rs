@@ -5223,6 +5223,11 @@ pub struct FeedbackRequestRecord {
     /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
     /// request.
     pub questions: Option<serde_json::Value>,
+    /// The JSON `FeedbackReframes`: the waiting item a Manager's reframed
+    /// question stands in for, as the request's creator sent it
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). `None`
+    /// on every request that reframes nothing. Written once, at creation.
+    pub reframes: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5504,12 +5509,14 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
              CAST(answered_at AS TEXT) AS answered_at, \
-             CAST(questions AS TEXT) AS questions"
+             CAST(questions AS TEXT) AS questions, \
+             CAST(reframes AS TEXT) AS reframes"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions, \
+             reframes"
         }
     }
 
@@ -5578,7 +5585,20 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None).await
+        self.create_with_relay(params, None, None).await
+    }
+
+    /// Create a Manager's reframed question: a request that stands in for the
+    /// waiting item `reframes` names (the JSON `FeedbackReframes` its creator
+    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55).
+    /// Written in the same statement as the request, so no reader ever sees
+    /// the request without it.
+    pub async fn create_reframing(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        reframes: &serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None, Some(reframes)).await
     }
 
     /// Create a request that mirrors one raised on another Agent Harbor server
@@ -5594,7 +5614,7 @@ impl<'a> FeedbackRequestStore<'a> {
         relayed_from: &serde_json::Value,
         relay_key: &str,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, Some((relayed_from, relay_key))).await
+        self.create_with_relay(params, Some((relayed_from, relay_key)), None).await
     }
 
     /// The mirror of a relayed request, by its relay key.
@@ -5631,8 +5651,10 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
         relay: Option<(&serde_json::Value, &str)>,
+        reframes: Option<&serde_json::Value>,
     ) -> crate::Result<FeedbackRequestRecord> {
         let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
+        let reframes_json = reframes.map(serde_json::to_string).transpose()?;
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
@@ -5666,12 +5688,14 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions,
+                reframes
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression},
+                    {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5696,6 +5720,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&relayed_from_json)
             .bind(&relay_key)
             .bind(&questions_json)
+            .bind(&reframes_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -6761,8 +6786,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, answered_at, questions, delivery_operation_state (the last
-    /// two read by name)
+    /// exploration, answered_at, questions, reframes, delivery_operation_state
+    /// (the last three read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6775,6 +6800,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
         let questions_str: Option<String> = row.try_get("questions")?;
+        let reframes_str: Option<String> = row.try_get("reframes")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6802,6 +6828,7 @@ impl<'a> FeedbackRequestStore<'a> {
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
             questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            reframes: reframes_str.and_then(|s| serde_json::from_str(&s).ok()),
             delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
@@ -12033,6 +12060,7 @@ mod tests {
             channel_delivery: None,
             relayed_from: None,
             exploration: None,
+            reframes: None,
         };
 
         assert!(!record.is_terminal());
