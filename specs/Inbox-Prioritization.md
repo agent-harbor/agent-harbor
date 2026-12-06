@@ -739,9 +739,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable.
 
-☐ Proposed, approval pending (FM25, 2026-11-24;
+(_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
-"Sessions on other servers"). The merged inbox is also what the daemon's
+"Sessions on other servers".) The merged inbox is also what the daemon's
 evaluation scheduler reads, so that a Manager anywhere sees every fleet
 session's waits:
 
@@ -750,8 +750,8 @@ session's waits:
   - `server`, the item's owning server (above);
   - `requestId`, the request the agent parked under, when it has one;
   - `manager`, the session's `manager` block (`autoAnswer`,
-    `autoAnswerTiming`), when the session has one. ☐ Proposed, approval
-    pending (FM25, 2026-11-26): `manager` is optional and may be absent
+    `autoAnswerTiming`), when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+    `manager` is optional and may be absent
     although the session has a block, since a polled read does not read the
     sessions for it (Hub Hot-Path Performance HHP-M3). The scheduler reads the
     session's block from its owning server (`GET /api/v1/sessions/{id}`
@@ -761,10 +761,10 @@ session's waits:
   session the daemon registered with the hub is listed by the hub too, under
   the same item id (the id is the session and the start of its wait). The
   daemon lists it once, as its own item, and leaves out the hub's copy.
-  ☐ Proposed, approval pending (FM25, 2026-11-24): the start in the id (`<session id>@<ms>`) is the one the session's
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The start in the id (`<session id>@<ms>`) is the one the session's
   origin recorded, the timestamp of the event that began the wait. The hub,
-  which receives the event by upload, takes the start from the event and
-  never derives it again (not from when the upload arrived), so its copy and
+  which receives the event by upload, takes the start from the event, not
+  from when the upload arrived, so its copy and
   the origin's carry one id, and a claim or a decision names one item on
   both.
 - **The scheduler reads this inbox.** It evaluates the merged list, and not
@@ -772,7 +772,7 @@ session's waits:
 - **A degraded server's items keep their claims.** Items left out because
   their server could not be read have not left the inbox. The scheduler keeps
   their claims and evaluation records until the server is read again.
-  ☐ Proposed, approval pending (FM25, 2026-11-24): the scheduler keeps its own timer and record of each such item, does
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The scheduler keeps its own timer and record of each such item, does
   not release its claim on the server, and evaluates and delivers nothing
   for it. The claim on the server is still a lease with an `expiresAt`, and
   it lapses there on its own when the scheduler cannot renew it. When the

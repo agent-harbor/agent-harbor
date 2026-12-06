@@ -272,7 +272,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M2: Translator framework, delivery, launch report, and commands
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M1
 :END:
 
@@ -359,35 +359,35 @@ capture or the agent's recorded session, never only on the written file).
   summary: The Summary names the configuration facet beside the screen facts. In Configuration Facet, `native_form` is how a value is delivered (for commands, the command file kind and the template dialect); the launcher renders it and owns its locations but never decides delivery or form; an unsupported entry may name the form delivery cannot reach. `features` lists a command's `arguments`, `positional`, `shell`, `file` and per-command `model`, and an unlisted feature is unverified. A Lookup bullet says the version is read from the agent's own output. Records is now ⚠ partial, listing the SAC-M2 `commands` records and leaving every other key and the upkeep check to SAC-M10.
   why: SAC-AREQ5 requires the native form in the facet. The approved section said `native_form` also covers where a value is delivered, but the locations are the launcher's (the delivery rules depend on the session's home), so this amendment narrows `native_form` to the form and states the split. The per-command model loss had been decided in the launcher, so it moved into the facet as a feature.
   commits: 77e9f1bb32
-  approval: pending
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: One translator; Delivery: where translated artifacts go; Capability facets and the launch report; Security; Implementation; Key Integration Tests
   summary: Shadowing between Extensions follows resolution order, and a shadowed item is reported `ignored`. Rule 1 lists Claude Code's `--add-dir` and the session directory `$AH_HOME/agent-config/sessions/<unique>`, removed whole at teardown. Rule 2: a managed home is shared by the agent's sessions, so a present file is never replaced (next rule, else `location-occupied`). Rule 3 states the marker-block exclusion and its removal, and that a non-git workspace has no rule-3 location. Files are created exclusively and symlinked paths refused (`location-unsafe`). A remote executor delivers nothing yet and reports it. The report is recorded as `agent-config-report.json`, logged, and sent as one `info` `log` session event (`ah-agent-config-report`) when the launch has a task manager socket; `withheld`/`ignored` and the reporting of concepts without an emitter are spelled out. Security: consent is asked at launch on an interactive terminal and recorded in `HookConsentStore`; a non-interactive launch reports the values `withheld`; `ah agent-config preview` asks and records nothing. Implementation lists the SAC-M2 modules and the facet; Key Integration Tests lists the SAC-M2 tests. Origin's SAC-AREQ1..5 text and its Capability facets section are kept verbatim.
   why: the measured Claude Code `--plugin-dir` commands are namespaced while `--add-dir` keeps `/<name>`; the managed home is per agent, not per session; the session event types have no report event, so the existing log event carries it, and a direct launch has no event channel.
   commits: 77e9f1bb32
-  approval: pending
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 - spec: specs/Shared-Agent-Configuration/Commands.md
   sections: Template language; Native forms; Examples
   summary: States how each translation is exact or refused: literal `$`, text the agent would expand, Claude Code's whitespace before `!`/`@` forms, named arguments, Goose's single parameter, prompt-file resolution, the `agents` filter reported `ignored`, and the per-command `model` carried only where the facet's `model` feature is supported (else a `partial` loss with the facet's reason). The Native forms table is rewritten from the 2026-12-04 measurements with a Facet column (supported: Claude Code, Gemini CLI, Cursor CLI, OpenCode, Grok Build; unsupported: Codex from 0.118.0, Muse, MiniMax Code; unverified: the rest, with reasons). The Facet column, form, dialect, placeholders and `model` are recorded in the ACM configuration facet; the launcher renders the form and owns its locations (`render`, `command_sites`).
   why: the measurements on the installed agents differ from the survey's table (Cursor CLI has `$ARGUMENTS` and `$N`; Codex removed custom prompts), and SAC-AREQ5 puts support and the native form in the facet.
   commits: 77e9f1bb32
-  approval: pending
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 - spec: specs/CLI/agent-config.md
   sections: Status; ah agent-config preview; ah <agent> --show-agent-config
   summary: Status is implemented, awaiting approval. `preview` gains `--home-isolation`, and its version probe skips ZCode. `--json` is `{agent, agent_version, items}` with item keys `key`, `kind`, `result`, `detail`, `native_name`, `layer` and `required`; the key spellings of configuration and Extension items are stated. The example is real `preview` output for Gemini 0.68.0: the facet's reason for the missing `positional` feature, and the `partial` shell loss of `git:summary`. The report goes to stderr, is recorded in `agent-config-report.json` and sent as the `ah-agent-config-report` log event when the launch has a task manager socket; a `required` failure's error carries the report.
   why: interface details settled by the implementation; Codex has no custom prompts, so the example moved to Gemini.
   commits: 77e9f1bb32
-  approval: pending
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 - spec: specs/Extensions.md
   sections: The superset manifest; Reserved names; Per-Agent Translation
   summary: Documents the `[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]` pieces (fields, validation, `affects_sessions`, the privileged rule, shadowing), adds `agent-config` to the reserved names, and says these pieces are translated by `ah_agents::agent_config`.
   why: the pieces are new manifest fields (SAC-M2 deliverable 1).
   commits: 77e9f1bb32
-  approval: pending
+  approval: approved 2026-12-05 by ZK (relayed by sac-mgr)
 
 ** SAC-M3: Instructions and scoped rules
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -409,7 +409,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M4: Subagents and the neutral tool vocabulary
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -431,7 +431,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -479,7 +479,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M7: Session settings
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -543,7 +543,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M10: The configuration facet in the Agent Capability Model
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 

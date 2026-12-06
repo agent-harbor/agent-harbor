@@ -63,7 +63,7 @@ use crate::chat_history::session_index::{
     SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent, capped_candidates,
     entry_payload, entry_summary, entry_times, excerpt_for_features, has_details, index_hit,
     index_rank, map_in_parallel, payload_turn_kinds, rank_index_candidates, rank_of_hit,
-    rank_session_hits, ranked_hit,
+    rank_session_hits, ranked_hit, summed_word_scores,
 };
 use crate::chat_history::{
     ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatHistoryResult, ChatOrigin,
@@ -789,9 +789,18 @@ impl SessionIndexStore for PgSessionIndex {
                 phrase: phrase_classes.get(&candidate.session_id).copied().unwrap_or(0),
             });
         }
-        let hits = rank_index_candidates(candidates, query)
+        // The score (SDS-AREQ17, operator decision 2026-12-05): for each
+        // query word, each candidate's best class-weighted `ts_rank_cd`.
+        let mut per_word = Vec::with_capacity(predicates.len());
+        if !capped.is_empty() {
+            for predicate in &predicates {
+                per_word.push(rank_scores(conn, org_id, &predicate.words, &capped).await?);
+            }
+        }
+        let scores = summed_word_scores(per_word);
+        let hits = rank_index_candidates(candidates, &scores, query)
             .into_iter()
-            .map(|(candidate, rank)| ranked_hit(&candidate.session_id, rank))
+            .map(|(candidate, rank, score)| ranked_hit(&candidate.session_id, rank, score))
             .collect();
         Ok(SessionIndexSearch {
             hits,
@@ -845,13 +854,17 @@ impl SessionIndexStore for PgSessionIndex {
             statement = statement.bind(*id);
         }
         let rows = statement.fetch_all(&mut *conn).await?;
-        let ranks: std::collections::BTreeMap<&str, _> =
-            hits.iter().map(|hit| (hit.session_id.as_str(), rank_of_hit(hit))).collect();
+        let ranks: std::collections::BTreeMap<&str, _> = hits
+            .iter()
+            .map(|hit| (hit.session_id.as_str(), (rank_of_hit(hit), hit.score)))
+            .collect();
         let mut detailed = std::collections::BTreeMap::new();
         for hit in map_in_parallel(&rows, |row| -> ChatHistoryResult<Option<_>> {
             let id: String = row.try_get("id")?;
             let session = decode_entry(row)?.session;
-            Ok(ranks.get(id.as_str()).map(|rank| (id, index_hit(&session, &plan, *rank))))
+            Ok(ranks
+                .get(id.as_str())
+                .map(|(rank, score)| (id, index_hit(&session, &plan, *rank, *score))))
         }) {
             if let Some((id, hit)) = hit? {
                 detailed.insert(id, hit);
@@ -1196,6 +1209,53 @@ async fn class_masks(
                 row.try_get::<String, _>("conversation_id")?,
                 u8::try_from(mask).unwrap_or(0) & RANK_STEPS[3],
             );
+        }
+    }
+    Ok(out)
+}
+
+/// Each of `among` (the ranked candidates) whose rows hold one of `texts`
+/// (a query word's alternatives) as a phrase of the word index, with its
+/// best row's `ts_rank_cd` times the row's class weight
+/// ([`crate::history::segments::TextClass::weight`]): a word's score on
+/// PostgreSQL (SDS-AREQ17; `ts_rank_cd`,
+/// <https://www.postgresql.org/docs/current/textsearch-controls.html#TEXTSEARCH-RANKING>).
+/// It is PostgreSQL's own rank, not SQLite's `bm25()`: the two backends
+/// agree on the hits, not on their order (`specs/Encrypted-Chat-History-Database.md`
+/// § "One ranking for chat-history and coding-session search"). A word
+/// found only as a substring has no rank here and adds nothing.
+async fn rank_scores(
+    conn: &mut AnyConnection,
+    org_id: &str,
+    texts: &[String],
+    among: &[String],
+) -> ChatHistoryResult<std::collections::BTreeMap<String, f64>> {
+    let weight = crate::history::segments::TextClass::weight_sql("class");
+    let mut out: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for text in texts {
+        for chunk in among.chunks(1_000) {
+            let sql = format!(
+                "SELECT conversation_id, \
+                        pg_catalog.max(pg_catalog.ts_rank_cd(words_vector, q)::double precision \
+                                       * {weight}::double precision) AS best \
+                 FROM history_index_segments, \
+                      pg_catalog.phraseto_tsquery('ah_history_stem'::regconfig, \
+                          ah_history_words_text($3)) AS q \
+                 WHERE org_id = $1 AND owner_user_id = $2 AND words_vector @@ q \
+                   AND conversation_id IN ({}) \
+                 GROUP BY conversation_id",
+                placeholders(4, chunk.len())
+            );
+            let mut statement =
+                sqlx::query(&sql).bind(org_id).bind(TENANT_WIDE_OWNER).bind(text.as_str());
+            for id in chunk {
+                statement = statement.bind(id.as_str());
+            }
+            for row in statement.fetch_all(&mut *conn).await? {
+                let id: String = row.try_get("conversation_id")?;
+                let best: f64 = row.try_get("best")?;
+                out.entry(id).and_modify(|kept| *kept = kept.max(best)).or_insert(best);
+            }
         }
     }
     Ok(out)

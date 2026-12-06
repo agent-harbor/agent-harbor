@@ -300,6 +300,7 @@ impl AgentStartArgs {
             sandbox_config: Some(std::sync::Arc::new(Default::default())),
             vm_orchestrator: "tart".to_string(),
             vm_guest_os: "auto".to_string(),
+            aws_doctor: Default::default(),
             vm_name: None,
             seccomp: None,
             seccomp_debug: None,

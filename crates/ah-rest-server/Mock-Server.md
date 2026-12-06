@@ -67,14 +67,18 @@ are mounted when `AppState::mock_control_state` is `Some(...)`.
 
 ### `POST /__mock__/expect`
 
-Register a request/response expectation.
+Register a request/response expectation. `method` is optional; when present,
+only a request with that method matches, so one URL can answer `GET` and `POST`
+differently. `owner` is optional and names the registering test context.
 
 **Request body:**
 
 ```json
 {
-  "tenant_id": "t1",
+  "org_id": "t1",
   "project_id": "p1",
+  "owner": "ctx-1",
+  "method": "GET",
   "url_pattern": "/api/v1/sessions",
   "response": {
     "status": 200,
@@ -98,8 +102,9 @@ Seed the mock store with sessions and/or draft tasks.
 
 ```json
 {
-  "tenant_id": "t1",
+  "org_id": "t1",
   "project_id": "p1",
+  "owner": "ctx-1",
   "sessions": [
     /* Session objects */
   ],
@@ -117,9 +122,10 @@ Seed the mock store with sessions and/or draft tasks.
 
 ### `DELETE /__mock__/reset`
 
-Clear all mock state for a tenant (or tenant+project).
+Clear all mock state for a tenant (or tenant+project). With `owner`, clear only
+that context's fixtures; the tenant is dropped when its last owner leaves.
 
-**Query parameters:** `?tenant_id=t1&project_id=p1`
+**Query parameters:** `?org_id=t1&project_id=p1&owner=ctx-1`
 
 **Response:**
 
@@ -127,7 +133,9 @@ Clear all mock state for a tenant (or tenant+project).
 {
   "expectations_removed": 1,
   "sessions_removed": 2,
-  "drafts_removed": 1
+  "drafts_removed": 1,
+  "tenant_removed": false,
+  "owners_remaining": 1
 }
 ```
 
@@ -135,7 +143,7 @@ Clear all mock state for a tenant (or tenant+project).
 
 Retrieve captured requests, optionally filtered by URL pattern and/or method.
 
-**Query parameters:** `?tenant_id=t1&project_id=p1&url_pattern=/sessions&method=POST`
+**Query parameters:** `?org_id=t1&project_id=p1&url_pattern=/sessions&method=POST`
 
 **Response:**
 

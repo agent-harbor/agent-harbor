@@ -6237,6 +6237,7 @@ env = { NODE_USE_ENV_PROXY = "1" }
 server = "stripe-upstream"
 upstream = "create_refund"
 operation = "stripe.refunds.create"
+schema_digest = "sha256:..."   # the tool's name and input schema as classified
 action = "refunds.create"      # Path B: the service's own action name
 risk = "money"                 # Path B: the required risk tag
 resource = "charge:{charge}"   # Path B: a template over the tool arguments
@@ -6251,12 +6252,21 @@ the arguments the upstream tool takes (`$.amount`).
 - **An upstream tool that no `[[gate_mcp_tools]]` entry maps is hidden from
   `tools/list` and refused when called**, which is the existing rule for an
   unclassified tool applied to the vendor's own names.
-- **Drift is pinned.** `tools_digest` records the SHA-256 of the upstream's
-  `tools/list` (names and input schemas). When the server answers with a
-  different list, tools whose entry changed or that are new are treated as
-  unmapped until the Extension is updated, and the gateway reports the drift
-  once to the session's owner. Description text is the vendor's and is
-  untrusted content, as a connector's results are today.
+- **Drift is pinned, per tool.** `tools_digest` records the SHA-256 of the
+  upstream's `tools/list` (names and input schemas), and each `[[gate_mcp_tools]]`
+  entry may carry `schema_digest`, the same digest over that one tool's name and
+  input schema. When the server answers with a list that differs from the pin, the
+  gateway compares each tool with its entry. A mapped tool whose live digest equals
+  its `schema_digest` keeps working. A mapped tool whose digest differs, a mapped
+  tool without a `schema_digest` (nothing vouches for it), and every tool no entry
+  maps are hidden from `tools/list`, refused when called, and reported once to the
+  session's owner as _changed_ or _new_. Only those tools are held back, so one
+  vendor release does not take the connector down. An unmapped tool of a list that
+  matches the pin is hidden and is not drift. Description text is the vendor's and
+  is untrusted content, as a connector's results are. A changed tool is classified
+  again by an Extension update or by an
+  [auto-updated resource](#auto-updated-classification-resources)
+  (_Approved 2026-12-05 by ZK (SaaS M9 drift: per-tool schema digests)._).
 - **A stdio upstream** runs under the existing gateway and the existing M7e
   executor: held calls become proposals, and an approval starts the same
   server in the call's sandbox with the executor credential in its declared
@@ -6408,7 +6418,7 @@ wrapped-server work rather than in the map tables. It is the field `tools_digest
 the `[[mcp_servers]]` entry, `sha256:` and 64 lowercase hex digits over the
 server's tool names and input schemas in name order (not the descriptions); a
 server no `[[gate_mcp_tools]]` entry names may not carry one (agent-proposed,
-approval pending).
+approval pending; approved 2026-12-05 below).
 
 The choices marked agent-proposed in this section (the resource-template names,
 Path B entered by the map, `item_route` as three JSON pointers, `tools_digest` in
@@ -6416,9 +6426,13 @@ the wrapped server's entry) and the validation rules that came from the review
 of the first M9 commit (route ambiguity across segments, `body_match` and body
 format, template syntax, the GraphQL and batch path grammar, and the Path B
 `action` and `risk` of a persisted query) are approved. The counts and the JSON
-pointer and JSONPath checks of rule 7 are not yet.
+pointer and JSONPath checks of rule 7 and the `tools_digest` format are approved
+too (2026-12-05).
 
 _Approved 2026-12-04 by ZK (SaaS M9 gate-manifest choices)._
+
+_Approved 2026-12-05 by ZK (SaaS M9 drift: per-tool schema digests; the table
+limits, the JSON-pointer and JSONPath checks and the `tools_digest` format)._
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair
@@ -6477,6 +6491,77 @@ signed, versioned and content-addressed, with these additions:
   only where the service is among the seven with a built-in profile, or ships
   its own `oauth` profile as data (issuer endpoints, scopes), which an owner
   reviews like a host.
+
+### Auto-updated classification resources
+
+_Approved 2026-12-06 by ZK (auto-updated classification resources)._
+
+Agent Harbor has a class of **resources that update themselves to the latest
+version**, as a web app does, apart from the release of the binary. The per-tool
+classifications of wrapped MCP servers belong to it: when a vendor changes a tool,
+the fix is a new record and users have it in minutes without a full upgrade. When
+the gateway meets a tool digest it does not know, it fetches the latest resources and
+re-checks before it refuses.
+
+**The bundle.** A resource bundle is a versioned set of classification records, one
+per wrapped upstream: the vendor and server identity and, for each tool, its name,
+`schema_digest`, `operation`, `action`, `risk` and `resource`. The records are the
+data of `[[gate_mcp_tools]]`, validated by the same code as a manifest, so a bundle
+cannot say what a manifest could not. A bundle is data only: it carries no
+executable, host, credential, tier or operation. A record that maps a tool to an
+operation the installed `[connector_policy]` does not name is ignored and reported.
+A bundle classifies the tools of built-in and third-party Extensions alike, and
+only into tiers the owner of that Extension already approved; it never widens what an
+Extension may reach. A record that only narrows (holds or forbids a tool)
+always applies; a record never moves an already classified tool to a looser tier,
+and places a tool read-only only with `risk = "read"`.
+
+**Precedence.** For a live tool the gateway looks first at the Extension's entry, then
+at the active bundle, then treats the tool as unmapped (hidden, refused, reported).
+Where both describe a tool the stricter tier wins.
+
+**Origin.** Bundles are served from `https://downloads.agent-harbor.com/resources/`,
+beside the signed downloads ([Packaging](Packaging.md)): `bundle.json`, its detached signature `bundle.sig`, and
+`index.json`, which names the current and previous bundles and their digests. An
+organization may point the client at its own mirror (a setting; the default is the
+origin) that serves the same signed files, so an air-gapped fleet re-hosts a bundle
+without bypassing the signature check. The request is a plain GET of fixed paths; it
+carries the client version in the `User-Agent` and no identifier of the user, session or
+Extension.
+
+**Signing.** A dedicated resource signing key, distinct from the release key, signs
+the exact bytes of the bundle. The client trusts a set of at least two public keys
+that ship in the binary, so a key can be rotated; a bundle names its signer and an
+unknown signer is refused. A bundle carries a strictly increasing `version`,
+`issued_at`, `expires_at` and the range of client versions it applies to. The client
+verifies the signature, then the schema, then every record, before anything is
+active; a failure at any step keeps the previous bundle. The key lives in CI secrets
+like the release key. A bundle is a change that one reviewer approves, like any change,
+and CI then signs and publishes it. A mirror re-hosts the project-signed bundles; an
+organization adds no signature of its own.
+
+**Fetching.** The client fetches in the background at most once per interval
+(default 6 hours), and when the gateway meets a tool with no entry or whose
+`schema_digest` differs. The unknown-digest fetch reads `index.json` once and, when a
+newer bundle exists, applies it and assesses again before refusing. It is
+rate-limited per vendor (default one per 5 minutes) so a server that changes its
+list on every call cannot make the client hammer the origin, and it never holds a
+tool call longer than a short bound (default 2 seconds). The call is refused first
+and a retry sees the bundle once it arrives; a tool still unknown stays held back
+and is reported.
+
+**Rollback.** The previous bundle stays on disk. The index withdraws a bundle by naming a
+lower version as current together with a `revoke` list of bad versions; the client
+honours it, refuses a revoked version permanently, and otherwise never moves to a
+lower `version`, so a replayed old bundle does nothing. `ah resources rollback` and a
+setting pin the active bundle by hand, and `ah resources status` shows the active
+version, age, signer and what it classified.
+
+**Offline.** Without network the last good bundle keeps working. After its
+`expires_at` it still classifies what it already did, tools it does not know stay held
+back, and `ah resources status` and the first held call say the bundle is stale.
+Nothing loosens when the network is down. The binary carries a bundle, so a fresh
+install classifies the tools known at its release.
 
 ### Threats the design must answer
 

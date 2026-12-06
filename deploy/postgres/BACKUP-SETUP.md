@@ -180,18 +180,20 @@ kubectl create secret generic postgres-backup-credentials \
 # S3 credentials: one Secret per identity of step 4, each holding only that
 # identity's access key. The backup CronJobs and WAL archiving mount
 # aws-backup-writer; restores and the restore-verify CronJob mount
-# aws-restore-reader. No workload mounts both.
+# aws-restore-reader. No workload mounts both. The Secrets carry no bucket
+# URL: each workload sets AWS_S3_BUCKET to its own prefix (s3://agent-harbor-backups/dumps
+# for the dump CronJobs and the restore-verify CronJob,
+# s3://agent-harbor-backups/wal_archive for WAL archiving and WAL restore),
+# because the scripts write and read directly under that URL.
 kubectl create secret generic aws-backup-writer \
     --from-literal=AWS_ACCESS_KEY_ID=backup_writer_access_key \
     --from-literal=AWS_SECRET_ACCESS_KEY=backup_writer_secret_key \
-    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
 
 kubectl create secret generic aws-restore-reader \
     --from-literal=AWS_ACCESS_KEY_ID=restore_reader_access_key \
     --from-literal=AWS_SECRET_ACCESS_KEY=restore_reader_secret_key \
-    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
 
@@ -333,6 +335,15 @@ volumes:
     configMap:
       name: postgres-wal-scripts
       defaultMode: 0755
+
+# Add to the postgres container: WAL goes under wal_archive/, which the
+# chain pruner manages and the dumps/ lifecycle rule does not expire
+env:
+  - name: AWS_S3_BUCKET
+    value: s3://agent-harbor-backups/wal_archive
+envFrom:
+  - secretRef:
+      name: aws-backup-writer
 ```
 
 ### 7. Deploy Backup CronJobs

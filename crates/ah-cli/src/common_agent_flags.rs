@@ -1173,6 +1173,7 @@ impl CommonAgentFlags {
             sandbox_config: None,
             vm_orchestrator: self.vm_orchestrator,
             vm_guest_os: self.vm_guest_os,
+            aws_doctor: Default::default(),
             vm_name: self.vm_name,
             seccomp: None,
             seccomp_debug: None,

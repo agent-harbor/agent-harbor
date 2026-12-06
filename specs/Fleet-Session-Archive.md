@@ -1729,6 +1729,18 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   transcripts cost seconds on 173 sessions and grows with the candidates;
   the latency target is in that section.
 
+  **Replaced by SDS-AREQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
+  serves chat-history and session search
+  ([Encrypted-Chat-History-Database.md § "One ranking for chat-history and
+  coding-session search"](Encrypted-Chat-History-Database.md#one-ranking-for-chat-history-and-coding-session-search)).
+  A session's score is the sum over the query words of its best
+  class-weighted match: FTS5 `bm25()` on SQLite, `ts_rank_cd` on
+  PostgreSQL. The class weights are created 4, authored 2, observed 1 and
+  the URL list ½, so a session that created a pull request still ranks
+  ahead of one that listed it. Ties go to the most recently updated
+  session, then the id. A hit still reports its tier and phrase flag as
+  above.
+
 - **`GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`:** the turns
   around the first `max` (default 3, at most 20) turns of one session that
   match `around`, with `context` turns (default 2, at most 10) on each side;

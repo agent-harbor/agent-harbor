@@ -13,8 +13,10 @@
 //!   k+1, or the hand-off turn after the last step. Any of step k's results
 //!   that is an error or missing fails the seed;
 //! - it holds no seed results and the seed has not started: the first
-//!   main-loop turn (it offers tools) gets step 1, and a side request (a
-//!   quota probe, a title request: no tools) gets the fixed reply;
+//!   main-loop turn (it offers tools, or holds [`SEED_START_PROMPT`] as a
+//!   text block of its own) gets step 1, failing as `ToolNotOffered` when it
+//!   offers none of the step's tools; any other request (a quota probe, a
+//!   title request: no tools) gets the fixed reply;
 //! - the seed was handed off, and the request is not a retry of the request
 //!   the hand-off answered: the fixed feed reply, as for any baseline. The
 //!   baseline is never forwarded; its forks are (`FM-AREQ36`).
@@ -32,7 +34,9 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_domain_types::manager_seed::{SEED_TOOL_USE_ID_PREFIX, SeedScript, seed_tool_use_id};
+use ah_domain_types::manager_seed::{
+    SEED_START_PROMPT, SEED_TOOL_USE_ID_PREFIX, SeedScript, seed_tool_use_id,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -166,12 +170,36 @@ pub fn decide(script: &SeedScript, state: SeedState, payload: &Value) -> SeedDec
             excerpt: None,
         });
     }
-    match offered_tools(payload) {
-        // A side request (no tools): the fixed reply, as for any feed turn.
-        None => SeedDecision::FixedReply,
-        Some(_) if script.steps.is_empty() => SeedDecision::Handoff,
-        Some(tools) => play(script, &tools, 0),
+    let tools = offered_tools(payload);
+    if tools.is_none() && !holds_start_prompt(messages) {
+        // A side request (no tools, and not S's first main-loop turn): the
+        // fixed reply, as for any feed turn.
+        return SeedDecision::FixedReply;
     }
+    if script.steps.is_empty() {
+        return SeedDecision::Handoff;
+    }
+    // S's first main-loop turn. One that offers no tools fails step 1 as
+    // `ToolNotOffered`, so a misread of its tools is a recorded failure,
+    // never a baseline that ends without a hand-off.
+    play(script, &tools.unwrap_or_default(), 0)
+}
+
+/// Whether a user message holds the launcher's start prompt
+/// ([`SEED_START_PROMPT`]) as a text block (or string content) of its own.
+/// A title request quotes the prompt inside its own text, so it does not.
+fn holds_start_prompt(messages: &[Value]) -> bool {
+    messages.iter().filter(|message| role(message) == Some("user")).any(|message| {
+        match message.get("content") {
+            Some(Value::String(text)) => text.trim() == SEED_START_PROMPT,
+            Some(Value::Array(blocks)) => blocks.iter().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").and_then(Value::as_str).map(str::trim)
+                        == Some(SEED_START_PROMPT)
+            }),
+            _ => false,
+        }
+    })
 }
 
 /// The request answers `step`'s calls with `results`: check them, then the
