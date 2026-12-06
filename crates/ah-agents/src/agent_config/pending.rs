@@ -9,8 +9,8 @@
 //! Every value set for one of these concepts gets an `unsupported` line whose
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
-//! item must. When a concept's module lands (`instructions.rs`,
-//! `hooks.rs`, `permissions.rs`), it replaces
+//! item must. When a concept's module lands (`hooks.rs`,
+//! `permissions.rs`), it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
@@ -155,58 +155,6 @@ fn setting_under(facet_key: &str, key: &str, layer: String) -> PendingItem {
     }
 }
 
-/// `agent-config.instructions`, `agent-config.rules.<name>` and the
-/// Extensions' `[[instructions]]`.
-pub static INSTRUCTIONS: PendingConcept = PendingConcept {
-    concept: "instructions and rules",
-    milestone: "SAC-M3",
-    collect: |inputs, target| {
-        let mut items = Vec::new();
-        for part in &inputs.resolution.instructions.parts {
-            let source = ItemSource::Config(part.layer.clone());
-            if part.text.is_some() {
-                items.push(item(&source, "instructions", "instructions", "text", false));
-            }
-            for file in &part.files {
-                items.push(item(&source, "instructions", "instructions", file, false));
-            }
-        }
-        if let Some(agents_md) = &inputs.resolution.instructions.agents_md {
-            items.push(setting(
-                "instructions.agents-md",
-                agents_md.layer.to_string(),
-            ));
-        }
-        for (name, rule) in &inputs.resolution.rules {
-            let source = ItemSource::Config(rule.defined_by.clone());
-            items.push(filtered_item(
-                &source,
-                "rules",
-                "rule",
-                name,
-                rule.entry.required == Some(true),
-                rule.entry.agents.as_deref(),
-                target,
-            ));
-        }
-        for extension in &inputs.extensions {
-            let source = extension_source(extension);
-            for rule in &extension.manifest.instructions {
-                items.push(filtered_item(
-                    &source,
-                    "instructions",
-                    "rule",
-                    &rule.name,
-                    rule.required,
-                    Some(&rule.agents),
-                    target,
-                ));
-            }
-        }
-        items
-    },
-};
-
 /// `[[agent-config.hooks]]` and the Extensions' `[[hooks]]`.
 pub static HOOKS: PendingConcept = PendingConcept {
     concept: "hooks",
@@ -341,6 +289,7 @@ mod tests {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let inputs = AgentConfigInputs {
             resolution: &resolution,
@@ -353,47 +302,47 @@ mod tests {
         plan.report
     }
 
-    const RULE_FOR_GEMINI: &str = r#"
-[agent-config.rules.style]
-text = "Use tabs."
+    /// A hook for Gemini CLI only (hooks are SAC-M5's) and a required skill
+    /// (configuration-declared skills have no emitter scheduled yet).
+    const PENDING_FOR_GEMINI: &str = r#"
+[[agent-config.hooks]]
+id = "audit"
+event = "stop"
+command = "./audit.sh"
 agents = ["gemini"]
-required = true
 
-[agent-config.subagents.reviewer]
-description = "Reviews code"
-prompt = "You review."
+[agent-config.skills.notes]
+path = "~/skills/notes"
+required = true
 "#;
 
     #[test]
     fn a_pending_item_is_unsupported_naming_its_milestone() {
-        let report = plan_for(RULE_FOR_GEMINI, AgentSoftware::Gemini);
-        let rule = report.lines.iter().find(|l| l.name == "style").expect("the rule is reported");
-        assert_eq!(rule.result, ReportResult::Unsupported, "{rule:?}");
-        assert!(rule.detail.contains("SAC-M3"), "{rule:?}");
+        let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Gemini);
+        let hook = report.lines.iter().find(|l| l.name == "audit").expect("the hook is reported");
+        assert_eq!(hook.result, ReportResult::Unsupported, "{hook:?}");
+        assert!(hook.detail.contains("SAC-M5"), "{hook:?}");
         assert!(
-            rule.detail.starts_with("unverified: no capability record"),
-            "the reason is the capability model's: {rule:?}"
+            hook.detail.starts_with("unverified: no capability record"),
+            "the reason is the capability model's: {hook:?}"
         );
+        let skill = report.lines.iter().find(|l| l.name == "notes").expect("the skill is reported");
+        assert_eq!(skill.result, ReportResult::Unsupported, "{skill:?}");
         assert!(
-            rule.fails_launch(),
+            skill.fails_launch(),
             "a required pending item fails the launch"
         );
-        // Subagents have their emitter (SAC-M4): an unverified agent version
-        // is the capability model's reason, not a pending milestone.
-        let subagent = report.lines.iter().find(|l| l.name == "reviewer").unwrap();
-        assert_eq!(subagent.result, ReportResult::Unsupported, "{subagent:?}");
-        assert!(!subagent.detail.contains("SAC-M4"), "{subagent:?}");
     }
 
     #[test]
     fn a_pending_item_for_other_agents_is_ignored_not_dropped() {
-        let report = plan_for(RULE_FOR_GEMINI, AgentSoftware::Claude);
-        let rule = report.lines.iter().find(|l| l.name == "style").expect("reported, not dropped");
-        assert_eq!(rule.result, ReportResult::Ignored, "{rule:?}");
-        assert_eq!(rule.detail, "for gemini only");
+        let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Claude);
+        let hook = report.lines.iter().find(|l| l.name == "audit").expect("reported, not dropped");
+        assert_eq!(hook.result, ReportResult::Ignored, "{hook:?}");
+        assert_eq!(hook.detail, "for gemini only");
         assert!(
-            !rule.fails_launch(),
-            "`required` does not apply where `agents` excludes"
+            !hook.fails_launch(),
+            "an ignored item never fails the launch"
         );
     }
 }

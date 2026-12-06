@@ -46,7 +46,7 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    Basis, ConfigFacetEntry, ConfigSupport, NO_PATHS, NativeForm, ValueMapping, Via,
+    Basis, ConfigFacetEntry, ConfigSupport, NO_PATHS, NativeForm, RuleFile, ValueMapping, Via,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -148,6 +148,31 @@ const fn documented(source: &'static str) -> Basis {
 
 const INSTRUCTIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Native forms");
+/// The `agents-md` translations of Instructions-and-Rules.md § Delivery, as
+/// SAC-M3 amended them.
+const AGENTS_MD_DELIVERY: Basis = Basis::Documented {
+    source: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery (agents-md)",
+    date: "2026-12-06",
+};
+/// SAC-M3's measurements (2026-12-06, nixos-ci-bare-002): each agent ran
+/// with a scratch home, its model endpoint pointed at a local capture server
+/// and a dummy key, and the captured model request was searched for the
+/// delivered text.
+const fn sac_m3_measured(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M3 \
+                 Implementation Details: Measurements",
+    }
+}
+/// Goose v1.61.1 source: `crates/goose/src/hints/load_hints.rs`
+/// `get_context_filenames` defaults to `.goosehints` and `AGENTS.md` (since
+/// v1.14.0, c62c61cc0).
+const GOOSE_CONTEXT_FILE_NAMES: Basis = Basis::Documented {
+    source: "goose v1.61.1 crates/goose/src/hints/load_hints.rs (CONTEXT_FILE_NAMES defaults \
+             to .goosehints and AGENTS.md since v1.14.0)",
+    date: "2026-12-06",
+};
 const PERMISSIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Permissions.md § Native forms");
 // `strict` fails the launch when a rule cannot be expressed in the agent: a
@@ -202,6 +227,53 @@ const NOT_APPLIED_ALWAYS: &str = "the agent has no scoped rules: only an `always
                                   into the instructions, and loading another always would \
                                   change its meaning";
 const NO_SUCH_APPLY: &str = "the agent's rules have no such `apply` value";
+/// An `always` rule folded into the instructions; any other `apply` value
+/// is unsupported (`NOT_APPLIED_ALWAYS`).
+const FOLDED_RULES: &[(&str, ConfigSupport)] = &[
+    ("always", Supported),
+    ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
+    ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
+    ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
+];
+// The instructions' fallbacks (Instructions-and-Rules.md § Delivery). Only
+// Claude Code's launcher carries Agent Harbor's system-prompt delivery
+// (`--append-system-prompt`, `AgentLaunchConfig::system_prompt`;
+// Configuration.md § System Prompt Modes & Delivery Channels); every CLI
+// launcher takes an initial prompt, which the first-turn fallback prepends to.
+const NO_SYSTEM_PROMPT_CHANNEL: &str = "Agent Harbor's launcher has no system-prompt channel for \
+                                        this agent (`lite` needs `--append-system-prompt`)";
+const CLAUDE_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] =
+    &[("system-prompt", Supported), ("first-turn", Supported)];
+const INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
+    ("system-prompt", Unsupported(NO_SYSTEM_PROMPT_CHANNEL)),
+    ("first-turn", Supported),
+];
+// Codex's launcher does carry a system-prompt channel (`-c
+// developer_instructions=…`, used for sub-session reporting), but
+// agent-config instructions are not routed through it yet.
+const CODEX_DEVELOPER_INSTRUCTIONS_UNROUTED: &str = "Agent Harbor's launcher does not route \
+                                                     agent-config instructions through Codex's \
+                                                     developer_instructions channel yet";
+const CODEX_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
+    (
+        "system-prompt",
+        Unsupported(CODEX_DEVELOPER_INSTRUCTIONS_UNROUTED),
+    ),
+    ("first-turn", Supported),
+];
+// Qwen Code reads `AGENTS.md` only when its `context.fileName` setting lists
+// it, and no settings document is the session's own to write: the launcher
+// owns the managed home's `settings.json`, and no other layer is verified
+// (Instructions-and-Rules.md § Delivery).
+const QWEN_NO_SESSION_SETTINGS: &str = "Qwen Code reads AGENTS.md only when its context.fileName \
+                                        setting lists it, and no settings document of the \
+                                        session's own is verified for it (its launcher owns the \
+                                        home's settings.json)";
+const FIRST_TURN_ONLY_CURSOR: &str = "the Cursor CLI reads user-level instructions only from its \
+                                      settings UI, so they travel in the first user turn, outside \
+                                      the cached system prefix";
+const FIRST_TURN_ONLY_UNVERIFIED_FILE: &str = "the agent's own instruction file (AGENTS.md-based) is unverified, so the instructions travel \
+     in the first user turn, outside the cached system prefix";
 const EVENT_NOT_AVAILABLE: &str = "the agent has no such hook event";
 const NO_SUCH_MODE: &str = "the agent has no such approval mode";
 const NO_HOST: &str = "the agent has no local materialization surface";
@@ -263,8 +335,8 @@ const fn argument(at: &'static str) -> NativeForm {
     native(Via::Argument, at)
 }
 
-const fn environment(at: &'static str) -> NativeForm {
-    native(Via::Environment, at)
+const fn rule(file: RuleFile) -> NativeForm {
+    NativeForm::Rule { file }
 }
 
 impl NativeForm {
@@ -355,28 +427,36 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         pieces("2026-07-13"),
     ),
     // ---- instructions
+    //
+    // The native form is the agent's user-level instruction file; the
+    // `system-prompt` and `first-turn` features are the fallbacks of
+    // Instructions-and-Rules.md § Delivery (Agent Harbor's `lite` append, then
+    // the first user turn). A `partial` record with no form delivers only
+    // through a fallback.
     r(
         A::Claude,
         CLAUDE,
         INSTRUCTIONS,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("2.1.322"),
     )
-    .form(file(
-        "CLAUDE.md in the session home's .claude/, or --append-system-prompt",
-    )),
+    .form(file("CLAUDE.md in the session home's .claude/"))
+    .features(CLAUDE_INSTRUCTION_FALLBACKS),
     r(A::Codex, CODEX, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$CODEX_HOME/AGENTS.md")),
+        .form(file("$CODEX_HOME/AGENTS.md"))
+        .features(CODEX_INSTRUCTION_FALLBACKS),
     r(
         A::Gemini,
         GEMINI,
         INSTRUCTIONS,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("0.68.0"),
     )
-    .form(file("GEMINI.md in the session's .gemini/")),
+    .form(file("GEMINI.md in the session's .gemini/"))
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Qwen, QWEN, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("QWEN.md in the session's .qwen/")),
+        .form(file("QWEN.md in the session's .qwen/"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::Copilot,
         COPILOT,
@@ -384,18 +464,18 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file("$COPILOT_HOME/copilot-instructions.md")),
+    .form(file("$COPILOT_HOME/copilot-instructions.md"))
+    .features(INSTRUCTION_FALLBACKS),
+    // The Cursor CLI keeps user rules in its settings UI, with no file on
+    // disk, and Agent Harbor has no system-prompt channel for it.
     r(
         A::CursorCli,
         CURSOR_CLI,
         INSTRUCTIONS,
-        Supported,
+        Partial(FIRST_TURN_ONLY_CURSOR),
         INSTRUCTIONS_TABLE,
     )
-    .form(argument(
-        "Agent Harbor's system-prompt delivery (lite append): no user-level \
-                        instruction file on disk",
-    )),
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -410,31 +490,36 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file(
-        "AGENTS.md in the session's config directory, or instructions: [...]",
-    )),
+    .form(file("AGENTS.md in the session's config directory"))
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Goose, GOOSE, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file(".goosehints in the session's config directory")),
+        .form(file(".goosehints in the session's config directory"))
+        .features(INSTRUCTION_FALLBACKS),
     r(A::Grok, GROK, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$GROK_HOME/rules/<name>.md")),
+        .form(file("$GROK_HOME/rules/<name>.md"))
+        .features(INSTRUCTION_FALLBACKS),
     r(A::Amp, AMP, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("AGENTS.md in the session's ~/.config/amp/")),
+        .form(file("AGENTS.md in the session's ~/.config/amp/"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::Muse,
         MUSE,
         INSTRUCTIONS,
-        Unverified("AGENTS.md-based; the table marks it unverified"),
+        Partial(FIRST_TURN_ONLY_UNVERIFIED_FILE),
         INSTRUCTIONS_TABLE,
-    ),
+    )
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Zcode, ZCODE, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("~/.zcode/AGENTS.md in the session home")),
+        .form(file("~/.zcode/AGENTS.md in the session home"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::MinimaxCode,
         MINIMAX,
         INSTRUCTIONS,
-        Unverified("AGENTS.md-based; the table marks it unverified"),
+        Partial(FIRST_TURN_ONLY_UNVERIFIED_FILE),
         INSTRUCTIONS_TABLE,
-    ),
+    )
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::AntiGravity,
         AGY,
@@ -442,7 +527,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file("AGENTS.md in the session's ~/.gemini/")),
+    .form(file("AGENTS.md in the session's ~/.gemini/"))
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -451,16 +537,18 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- instructions.agents-md
+    //
+    // A `supported` record with no form: the agent reads `AGENTS.md` itself.
     r(
         A::Claude,
         CLAUDE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("2.1.322"),
     )
     .form(file(
-        "an @AGENTS.md import in the delivered user-level CLAUDE.md, when the \
-                    workspace has both files",
+        "an @-import of the workspace's AGENTS.md (by absolute path) in the delivered \
+         user-level CLAUDE.md, when the workspace has both CLAUDE.md and AGENTS.md",
     )),
     r(
         A::Codex,
@@ -474,17 +562,20 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GEMINI,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("0.68.0"),
     )
-    .form(setting("context.fileName including AGENTS.md")),
+    .form(
+        setting("context.fileName in the workspace's .gemini/settings.json")
+            .converted("the user's context file names (or GEMINI.md) and AGENTS.md"),
+    ),
     r(
         A::Qwen,
         QWEN,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        INSTRUCTIONS_TABLE,
+        Unsupported(QWEN_NO_SESSION_SETTINGS),
+        AGENTS_MD_DELIVERY,
     )
-    .form(setting("context.fileName including AGENTS.md")),
+    .form(setting("context.fileName").converted("the agent's QWEN.md and AGENTS.md")),
     r(
         A::Copilot,
         COPILOT,
@@ -513,14 +604,15 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     ),
+    // Goose reads `AGENTS.md` by default since v1.14.0: `CONTEXT_FILE_NAMES`
+    // defaults to `.goosehints` and `AGENTS.md`.
     r(
         A::Goose,
         GOOSE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    )
-    .form(environment("CONTEXT_FILE_NAMES including AGENTS.md")),
+        GOOSE_CONTEXT_FILE_NAMES,
+    ),
     r(
         A::Grok,
         GROK,
@@ -571,44 +663,33 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- rules
-    r(A::Claude, CLAUDE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(".claude/rules/<name>.md with paths:"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Supported),
-            ("model-decision", Unsupported(NO_SUCH_APPLY)),
-            ("manual", Unsupported(NO_SUCH_APPLY)),
-        ]),
+    // Measured: a user-level `always` rule is in the first request, a
+    // `paths:` rule is not until a matching file is touched.
+    r(
+        A::Claude,
+        CLAUDE,
+        RULES,
+        Supported,
+        sac_m3_measured("2.1.322"),
+    )
+    .form(rule(RuleFile::ClaudeRule))
+    .features(&[
+        ("always", Supported),
+        ("paths", Supported),
+        ("model-decision", Unsupported(NO_SUCH_APPLY)),
+        ("manual", Unsupported(NO_SUCH_APPLY)),
+    ]),
     r(A::Codex, CODEX, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "folded into $CODEX_HOME/AGENTS.md (Codex rules/ are command policy)",
-        ))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Gemini, GEMINI, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into GEMINI.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Qwen, QWEN, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into QWEN.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Copilot, COPILOT, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "$COPILOT_HOME/instructions/<name>.instructions.md with applyTo:",
-        ))
+        .form(rule(RuleFile::CopilotInstructions))
         .features(&[
             ("always", Supported),
             ("paths", Supported),
@@ -622,7 +703,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file(".cursor/rules/<name>.mdc (delivery rule 3)"))
+    .form(rule(RuleFile::CursorMdc))
     .features(&[
         ("always", Supported),
         ("paths", Supported),
@@ -637,23 +718,13 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(A::Opencode, OPENCODE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into the session's AGENTS.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Goose, GOOSE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into .goosehints"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Grok, GROK, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$GROK_HOME/rules/<name>.md (always loaded)"))
+        .form(rule(RuleFile::GrokRule))
         .features(&[
             ("always", Supported),
             ("paths", Unsupported(NO_SUCH_APPLY)),
@@ -661,7 +732,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("manual", Unsupported(NO_SUCH_APPLY)),
         ]),
     r(A::Amp, AMP, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("included files with globs:"))
+        .form(rule(RuleFile::AmpInclude))
         .features(&[
             ("always", Supported),
             ("paths", Supported),
@@ -676,13 +747,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         INSTRUCTIONS_TABLE,
     ),
     r(A::Zcode, ZCODE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into ~/.zcode/AGENTS.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(
         A::MinimaxCode,
         MINIMAX,
@@ -691,9 +757,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         INSTRUCTIONS_TABLE,
     ),
     r(A::AntiGravity, AGY, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "config/rules/<name>.md with trigger: in the session's ~/.gemini/",
-        ))
+        .form(rule(RuleFile::AntigravityRule))
         .features(&[
             ("always", Supported),
             ("paths", Supported),

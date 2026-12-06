@@ -602,9 +602,21 @@ Muse, Antigravity CLI and Amp adapters; the Claude adapter merges the
 session's `--settings` document into its own
 ([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
 
+SAC-M3 (instructions and scoped rules) is implemented, awaiting approval:
+`crates/ah-agents/src/agent_config/instructions.rs` delivers the
+instructions through the fallback chain of
+[Instructions-and-Rules.md § Delivery](Instructions-and-Rules.md#delivery)
+(the native file, the `lite` system prompt, the first user turn) and
+translates `agents-md`; `rules.rs` beside it renders each rule form and folds
+`always` rules into the instructions. Both read support, form and `apply`
+values only from the configuration facet's `instructions`,
+`instructions.agents-md` and `rules` records. The delivery plan carries the
+system-prompt and first-turn text, which the launch hands to the agent
+(`crates/ah-cli/src/agent_config_launch.rs`).
+
 ☐ The rest extends:
 
-- the translator, with one module per concept (SAC-M3, SAC-M5..M7);
+- the translator, with one module per concept (SAC-M5 and SAC-M6);
 - the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
@@ -660,6 +672,13 @@ SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
 `sac_m10_translator_refuses_what_facet_does_not_support`,
 `sac_m10_upkeep_facet_diff_for_synthetic_version` and
 `sac_m10_unknown_version_reads_unverified`.
+
+SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/rules/`):
+`sac_m3_rules_apply_mapping_per_agent`,
+`sac_m3_agents_md_read_by_gemini_and_claude`,
+`sac_m3_instructions_fall_back_to_the_first_turn` and
+`sac_m3_agents_md_report_agrees_with_the_facet`.
 
 The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
