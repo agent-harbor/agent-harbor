@@ -1114,11 +1114,14 @@ These fields are written by the host when the desktop session is provisioned and
 
 #### Electron Node.js Runtime
 
-Following the pattern established by browser automation, Appium and automation scripts run using the Node.js runtime bundled with Agent Harbor's Electron app (`ELECTRON_RUN_AS_NODE=1`). This avoids requiring a separate Node.js installation and ensures version consistency.
+Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-macos-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)).
+
+- **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)).
+- **Linux and Windows:** they run on `node` on `PATH`. The Linux packages depend on `nodejs`; on Windows, Node.js is a system dependency of computer use. `ah-node` is macOS only.
 
 The MCP server manages the Appium lifecycle:
 
-1. Start the Appium server (if not already running) using Electron's Node.
+1. Start the Appium server (if not already running) on that runtime.
 2. Install/verify the required platform driver.
 3. Create a WebDriver session for the target application within the agent's desktop session.
 4. Execute the requested operations.
@@ -1143,15 +1146,15 @@ Computer use functionality is split into **bundled components** (shipped with Ag
 
 These components are npm packages managed as part of Agent Harbor's Electron app. Their versions are pinned for consistency across installations.
 
-| Component                                                                                   | License      | Purpose                              |
-| ------------------------------------------------------------------------------------------- | ------------ | ------------------------------------ |
-| [Appium](https://github.com/appium/appium) server                                           | Apache-2.0   | Core automation engine               |
-| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)                          | Apache-2.0   | macOS desktop automation             |
-| [NovaWindows Appium driver](https://github.com/AutomateThePlanet/appium-novawindows-driver) | Apache-2.0   | Windows desktop automation (default) |
-| [Appium windows driver](https://github.com/appium/appium-windows-driver)                    | Apache-2.0   | Windows desktop automation (compat)  |
-| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi)               | BSD-3-Clause | Linux desktop automation via AT-SPI  |
-| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                              | MIT          | Managed Sway virtual-pointer input   |
-| Node.js runtime                                                                             | MIT          | Bundled via Electron                 |
+| Component                                                                                   | License      | Purpose                                         |
+| ------------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------- |
+| [Appium](https://github.com/appium/appium) server                                           | Apache-2.0   | Core automation engine                          |
+| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)                          | Apache-2.0   | macOS desktop automation                        |
+| [NovaWindows Appium driver](https://github.com/AutomateThePlanet/appium-novawindows-driver) | Apache-2.0   | Windows desktop automation (default)            |
+| [Appium windows driver](https://github.com/appium/appium-windows-driver)                    | Apache-2.0   | Windows desktop automation (compat)             |
+| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi)               | BSD-3-Clause | Linux desktop automation via AT-SPI             |
+| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                              | MIT          | Managed Sway virtual-pointer input              |
+| Node.js runtime                                                                             | MIT          | macOS: `ah-node`; Linux, Windows: system `node` |
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
 
