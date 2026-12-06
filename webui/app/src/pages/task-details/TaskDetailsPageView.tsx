@@ -353,6 +353,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     feedbackRetrying,
     retryFeedbackRespond,
     handleHealthChipActivate,
+    handleHaltsPopupOpen,
     handleLoadFullFile,
     handleOpenFileLink,
     searchSources,
@@ -1020,6 +1021,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <TaskHealthChips
             chips={healthChips()!}
             onActivate={handleHealthChipActivate}
+            onHaltsPopupOpen={handleHaltsPopupOpen}
             only="halts"
             hideEmpty
           />

@@ -16587,6 +16587,65 @@ pub struct AnalyticsRollup {
     pub snapshot_footprint: SessionSnapshotFootprint,
 }
 
+/// Response for `GET /api/v1/analytics/prevented-halt-leaves`: the names of
+/// the prevented-halt leaves (`specs/Prevented-Halts-Metric.md` § "Leaf
+/// counters and their names"), for a surface that cannot link Rust.
+///
+/// The server builds it from the one table in code,
+/// `ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and the
+/// "Stuck commands" note), so the WebUI shows the same names as the TUI and
+/// spells none itself. The published level
+/// ([`SessionPreventedHaltsEvent`]) stays keys and counts; a surface joins
+/// its `leaves` to this table by key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafTable {
+    /// Every leaf, in the table's order: the order a surface lists the
+    /// non-zero leaves in.
+    pub leaves: Vec<PreventedHaltLeafName>,
+    /// The groups of very strongly related leaves (the leaves of one source),
+    /// in the spec's order. A leaf whose `group` names no entry here is never
+    /// headed (the `safety` source has a single leaf and no group).
+    pub groups: Vec<PreventedHaltLeafGroup>,
+}
+
+/// One leaf of a [`PreventedHaltLeafTable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafName {
+    /// The stable key, `<source>.<cause>`, as the publication carries it.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall.deadlock"))]
+    pub key: String,
+    /// The one user-facing name.
+    #[cfg_attr(feature = "utoipa", schema(example = "Command deadlocked"))]
+    pub name: String,
+    /// The `<source>` part of the key: the key of the leaf's group in
+    /// [`PreventedHaltLeafTable::groups`], when that source has one.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall"))]
+    pub group: String,
+}
+
+/// One group of a [`PreventedHaltLeafTable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PreventedHaltLeafGroup {
+    /// The source part of the member leaves' keys.
+    #[cfg_attr(feature = "utoipa", schema(example = "stall"))]
+    pub key: String,
+    /// The group's user-facing name: a surface heads the group's leaves with
+    /// it when two or more of them are non-zero.
+    #[cfg_attr(feature = "utoipa", schema(example = "Stuck commands"))]
+    pub name: String,
+    /// What Agent Harbor did, shown whenever one of the group's leaves is
+    /// non-zero (under the heading, or right under the one non-zero leaf);
+    /// absent for a group the spec gives no note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Request body for `POST /api/v1/sessions/{id}/moments`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

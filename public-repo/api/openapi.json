@@ -18,6 +18,27 @@
     }
   ],
   "paths": {
+    "/api/v1/analytics/prevented-halt-leaves": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "The names of the prevented-halt leaves, their groups and the groups'\nnotes, from the one table in code (`specs/Prevented-Halts-Metric.md`\n§ \"Leaf counters and their names\"; `specs/REST-Service/API.md`\n§ \"Prevented-Halt Leaf Names\"). A surface that cannot link Rust joins a\nsession's published `leaves` (keys and counts) to it by key.",
+        "operationId": "get_prevented_halt_leaves",
+        "responses": {
+          "200": {
+            "description": "Every leaf in the table's order, and the groups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreventedHaltLeafTable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inbox": {
       "get": {
         "tags": [
@@ -21303,6 +21324,83 @@
           "name": {
             "$ref": "#/components/schemas/Preset",
             "description": "Its name."
+          }
+        }
+      },
+      "PreventedHaltLeafGroup": {
+        "type": "object",
+        "description": "One group of a [`PreventedHaltLeafTable`].",
+        "required": [
+          "key",
+          "name"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The source part of the member leaves' keys.",
+            "example": "stall"
+          },
+          "name": {
+            "type": "string",
+            "description": "The group's user-facing name: a surface heads the group's leaves with\nit when two or more of them are non-zero.",
+            "example": "Stuck commands"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What Agent Harbor did, shown whenever one of the group's leaves is\nnon-zero (under the heading, or right under the one non-zero leaf);\nabsent for a group the spec gives no note."
+          }
+        }
+      },
+      "PreventedHaltLeafName": {
+        "type": "object",
+        "description": "One leaf of a [`PreventedHaltLeafTable`].",
+        "required": [
+          "key",
+          "name",
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "type": "string",
+            "description": "The `<source>` part of the key: the key of the leaf's group in\n[`PreventedHaltLeafTable::groups`], when that source has one.",
+            "example": "stall"
+          },
+          "key": {
+            "type": "string",
+            "description": "The stable key, `<source>.<cause>`, as the publication carries it.",
+            "example": "stall.deadlock"
+          },
+          "name": {
+            "type": "string",
+            "description": "The one user-facing name.",
+            "example": "Command deadlocked"
+          }
+        }
+      },
+      "PreventedHaltLeafTable": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/analytics/prevented-halt-leaves`: the names of\nthe prevented-halt leaves (`specs/Prevented-Halts-Metric.md` § \"Leaf\ncounters and their names\"), for a surface that cannot link Rust.\n\nThe server builds it from the one table in code,\n`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and the\n\"Stuck commands\" note), so the WebUI shows the same names as the TUI and\nspells none itself. The published level\n([`SessionPreventedHaltsEvent`]) stays keys and counts; a surface joins\nits `leaves` to this table by key.",
+        "required": [
+          "leaves",
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreventedHaltLeafGroup"
+            },
+            "description": "The groups of very strongly related leaves (the leaves of one source),\nin the spec's order. A leaf whose `group` names no entry here is never\nheaded (the `safety` source has a single leaf and no group)."
+          },
+          "leaves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreventedHaltLeafName"
+            },
+            "description": "Every leaf, in the table's order: the order a surface lists the\nnon-zero leaves in."
           }
         }
       },

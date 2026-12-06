@@ -53,6 +53,7 @@ import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type {
   BranchMaintenanceStatusResponse,
   ExecutionContractRecord,
+  PreventedHaltLeafTable,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
@@ -74,9 +75,11 @@ import { type FilePreviewState } from '@agent-harbor/webui-shared/components/tas
 import { sharingPolicyFromCapabilities } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import {
   deriveTaskHealthChips,
+  readPreventedHaltsLeaves,
   readPreventedHaltsPublication,
   type HealthChipNavIntent,
 } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
+import type { PublishedLeaf } from '@agent-harbor/webui-shared/viewmodel/halts-popup-vm';
 import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
@@ -1983,12 +1986,37 @@ export function createTaskDetailsPageVM(
   const [publishedPreventedHalts, setPublishedPreventedHalts] = createSignal<number | undefined>(
     undefined,
   );
+  // The leaves (keys and counts) the same publication carried: the halts
+  // popup's rows (SVSB-AREQ19), named from the server's leaf table below.
+  const [publishedHaltLeaves, setPublishedHaltLeaves] = createSignal<PublishedLeaf[]>([]);
   // A new focused session has its own count; drop the previous one so the chip
   // never shows another session's number.
   createEffect(() => {
     focusedSessionId();
     setPublishedPreventedHalts(undefined);
+    setPublishedHaltLeaves([]);
   });
+  // The leaf names, `GET /api/v1/analytics/prevented-halt-leaves`, which the
+  // server generates from the one table in code (`specs/Prevented-Halts-Metric.md`
+  // § "Leaf counters and their names"): asked when the halts popup first
+  // opens, as it is the same for every session, and again at an opening after
+  // a failed read. Until it arrives, or when it cannot be read, the popup
+  // lists the leaves by key.
+  const [leafTableWanted, setLeafTableWanted] = createSignal(false);
+  const [leafTable, { refetch: refetchLeafTable }] = createResource(
+    () => leafTableWanted() || undefined,
+    async (): Promise<PreventedHaltLeafTable | undefined> => {
+      try {
+        return await services.api.getPreventedHaltLeaves();
+      } catch {
+        return undefined;
+      }
+    },
+  );
+  const handleHaltsPopupOpen = () => {
+    if (!leafTableWanted()) setLeafTableWanted(true);
+    else if (!leafTable.loading && !leafTable.latest) void refetchLeafTable();
+  };
   createEffect(() => {
     if (isServer) return;
     const sessionId = liveFocusedSessionId();
@@ -2001,6 +2029,8 @@ export function createTaskDetailsPageVM(
       event => {
         const published = readPreventedHaltsPublication(event);
         if (published !== undefined) setPublishedPreventedHalts(published);
+        const leaves = readPreventedHaltsLeaves(event);
+        if (leaves !== undefined) setPublishedHaltLeaves(leaves);
       },
       { replayRecentEvents: true },
     );
@@ -2016,6 +2046,8 @@ export function createTaskDetailsPageVM(
     return deriveTaskHealthChips({
       sessionId,
       preventedHalts: preventedHaltsCount(),
+      preventedHaltLeaves: publishedHaltLeaves(),
+      ...(leafTable.latest ? { leafTable: leafTable.latest } : {}),
       changesRecorded: footprint?.snapshotCount ?? recordedChanges().length,
       diskBytes: footprint?.totalNominalBytes ?? 0,
       // The TUI's rule (SVSB-AREQ1): the chip follows whether the session
@@ -2824,6 +2856,7 @@ export function createTaskDetailsPageVM(
     retryFeedbackRespond,
     handleFileClick,
     handleHealthChipActivate,
+    handleHaltsPopupOpen,
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,

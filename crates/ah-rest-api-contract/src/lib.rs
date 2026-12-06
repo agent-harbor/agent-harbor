@@ -161,6 +161,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             routes::stop_session,
             routes::stream_session_lifecycle,
             routes::get_inbox,
+            routes::get_prevented_halt_leaves,
         ),
         components(schemas(
             SessionLifecycleEvent,
@@ -821,6 +822,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AnalyticsCounter,
             AnalyticsSample,
             AnalyticsRollup,
+            // Session-Analytics M7 — the prevented-halt leaf names
+            PreventedHaltLeafTable,
+            PreventedHaltLeafName,
+            PreventedHaltLeafGroup,
             CreateSessionMomentRequest,
             SessionSeekRequest,
             SessionSeekResponse,

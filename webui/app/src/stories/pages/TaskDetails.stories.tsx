@@ -27,6 +27,7 @@ import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtu
 import {
   agentsTaskDetailsFixture,
   defaultTaskDetailsFixture,
+  haltsPopupTaskDetailsFixture,
   type TaskDetailsFixture,
 } from '../../stand-ins/task-details';
 import {
@@ -132,6 +133,33 @@ export const ComposerAutocompleteCommands: RecordedStory = {
  */
 export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/**
+ * The halts popup (SVSB-AREQ19, instruction-card.md CARD-15) open over the
+ * instructions card's "N halts prevented" chip, anchored to it: the session's
+ * published leaves by name, from the leaf table the server serves (generated
+ * from the Rust table, `stand-ins/halts-popup.ts`), the same rows as the TUI
+ * popup for this level; `Open analytics` last. The stream ends with the
+ * cross-surface fixture's publication.
+ */
+export const HaltsPopup: Story = {
+  render: () => page(haltsPopupTaskDetailsFixture()),
+  play: async () => {
+    await userEvent.click(await screen.findByTestId('task-health-chip-halts-prevented'));
+    await expect(await screen.findByTestId('halts-popup')).toBeVisible();
+  },
+};
+
+/**
+ * The page of `HaltsPopup` with the popup still closed: no play step. The
+ * browser check `webui_halts_chip_opens_popup`
+ * (`e2e-tests/tests/task-details/`) clicks the chip itself here, so the chip
+ * starts closed, and a play step that throws (Storybook then shows its error
+ * display in place of the story) cannot hide the page it drives.
+ */
+export const HaltsChip: Story = {
+  render: () => page(haltsPopupTaskDetailsFixture()),
 };
 
 /** The pie's popup switched to its Sessions view (TOP-15): the session tree. */
