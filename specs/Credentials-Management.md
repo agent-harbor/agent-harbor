@@ -3968,6 +3968,12 @@ fast and too tight when they wait on tests). Admission is therefore a hard filte
 exclusions and the scores (`MAS-INV1`). `five_hour_risk` stays as a soft ordering among admitted
 accounts.
 
+**Every window of 24 hours or less is tested.** The gate runs once for each such window of the
+account (`OD-5`), with that window's quantities in the inputs below; the candidate is admitted only
+when it passes every one of them, and the window with the largest load is the binding one, whose
+load and reset the decision reports. Independent quotas (a 5-hour and a daily window) are each
+tested, never only the shortest.
+
 **Inputs for account $a$** (all in the account's units): $\hat C_5$, the capacity of its 5-hour
 window (`limit_value`; for a window that reports only `used_percent`, 100, so one percentage
 point is one unit, unless a calibration from served units against `used_percent` as in
@@ -5060,9 +5066,10 @@ days))`, and `O` the time from the target to the reset. While the account still 
   when there is no telemetry (`MAS-INV4`), except for an account with no binding window, which
   takes the configured cap (`OD-40`; [Availability](#mas-admission)). This design writes no
   ceiling number.
-- **The admission window is the binding window.** Admission tests an account against the window
-  that binds it: the 5-hour window by default, another window of 24 hours or less where the
-  provider has one (`OD-5`). An account that has **no 5-hour limit** (a provider with none, and
+- **The admission window is the binding window.** Admission tests an account against every
+  window that can bind it: each window of 24 hours or less the provider reports (the 5-hour
+  window, a daily or per-minute one; `OD-5`), as [Five-hour admission](#mas-admission) says. An
+  account that has **no 5-hour limit** (a provider with none, and
   some Claude Code plan accounts) has no 5-hour window to test: admission does not invent one, and
   the account's binding window is the weekly one, as `AL48-SEL` already reads it
   ([AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)). Such an
