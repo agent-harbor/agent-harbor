@@ -146,6 +146,17 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Send a person's decision on a sudo or egress request the session's
+    /// launcher parked down to its recorder, as this machine's own decision
+    /// route does (the `gateDecision` request). The default serves none.
+    async fn gate_decision(
+        &self,
+        _session_id: &str,
+        _decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// Deliver the decided `intent` to the live viewers of the session through
     /// this machine's viewer registry, a delivery a server relays (the
     /// `viewerIntent` request). The default serves none.
@@ -3093,6 +3104,22 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::GateDecision {
+            id,
+            session_id,
+            decision,
+        } => {
+            // A delivery, as a manager decision is, and only for a session
+            // this machine sends to this server. Never relayed further.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "gate decision", async move {
+                prompt_for_server(sent_there, async move {
+                    local.gate_decision(&session_id, decision).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::ViewerIntent {
             id,
             session_id,
@@ -3191,10 +3218,9 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
-/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
-/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
-/// `stopManager`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `gateDecision`,
+/// `claimItem`, `releaseClaim` or `stopManager` (specs/REST-Service/API.md,
+/// daemon-channel kinds of those names): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
@@ -3991,6 +4017,37 @@ impl LocalSessions for AppStateLocalSessions {
             .map(axum::response::IntoResponse::into_response),
         )
         .await
+    }
+
+    /// A relayed gate decision is sent down to the session's recorder as
+    /// this machine's own decision route sends it (`404` when the request is
+    /// not parked here, `503` when its recorder cannot be reached), and is
+    /// never relayed further (specs/Sandboxing/Sudo-Broker.md § Approval
+    /// transport).
+    async fn gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        use axum::response::IntoResponse as _;
+        let gate = match decision.gate.as_str() {
+            "sudo" => ah_rest_api_contract::InboxSecurityGate::Sudo,
+            "egress" => ah_rest_api_contract::InboxSecurityGate::Egress,
+            _ => return not_served(),
+        };
+        let request_id = decision.request_id;
+        let decided = ah_rest_server::gate_decisions::decide_here(
+            &self.state,
+            session_id,
+            gate,
+            request_id,
+            decision.into(),
+        )
+        .await
+        .map(|()| {
+            axum::Json(serde_json::json!({"id": request_id, "resolved": true})).into_response()
+        });
+        json_answer(decided).await
     }
 
     /// A relayed Manager decision is answered as this machine's own

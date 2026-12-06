@@ -485,10 +485,7 @@ impl start::AgentStartArgs {
         };
         apply_to_launch(
             LaunchFacts {
-                target: TargetAgent {
-                    agent: agent_software,
-                    version,
-                },
+                target: TargetAgent::new(agent_software, version),
                 managed_home: self.home_isolation.enabled(),
                 state_root: start::ah_managed_state_root()?,
                 session_id: self.session_id.as_deref(),
@@ -645,7 +642,7 @@ impl PreviewArgs {
         let plan = plan_launch(
             config.effective.layers(),
             &extensions,
-            &TargetAgent { agent, version },
+            &TargetAgent::new(agent, version),
             &context,
             SessionPolicy::from_env(),
             db.as_ref(),

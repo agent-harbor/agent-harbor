@@ -1120,6 +1120,24 @@ _Proposed 2026-12-05 by the FES-M2 driver (Note 983): the wire._
   enrolment commands (`ah approvals front-ends enrol`, the Linux decision
   helper).
 
+_Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
+
+- `ah approvals front-ends enrol <name>`, `list` and `revoke <name>`, and
+  `ah approvals decide <id> --front-end <name> (--approve | --reject)`
+  ([CLI/approvals.md](CLI/approvals.md)). Enrolling and revoking take the
+  person credential from this machine's daemon, which asks the operating
+  system to confirm the person.
+- Before it has the platform sign, `decide` checks that the bytes the server
+  gave are the ones this request and this decision call for. Other bytes are
+  refused before the person is asked anything, so a server cannot have the
+  person sign another request's decision. The platform's confirmation names
+  the verdict and the request.
+- A refused enrolment removes the key it created. A revoked front-end's key
+  is removed from the machine once the server has revoked it.
+- **Not yet:** the platforms' key stores. Until each one lands, enrolling and
+  deciding on that platform are refused with a reason that names the missing
+  store; the command never holds a decision key in software.
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and

@@ -387,7 +387,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M3: Instructions and scoped rules
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
@@ -548,34 +548,90 @@ capture or the agent's recorded session, never only on the written file).
 :END:
 
 *** Deliverables
-- [ ] =crates/ah-scenario-format/src/agent_question/config_facet.rs= beside
+- [x] =crates/ah-scenario-format/src/agent_question/config_facet.rs= beside
   =screen_facts.rs=: the facet's types (support, native form, features,
   basis, Cursor =known_paths=) keyed by =(agent, VersionScope)= with the
   screen-facts lookup rules, per
   [[file:../specs/Agent-Capability-Model.md][Agent-Capability-Model.md § Configuration Facet]].
-- [ ] Records for every agent × concept key of the suite (shared, per-agent
+- [x] Records for every agent × concept key of the suite (shared, per-agent
   only, agent-specific, =native=, =native-files.<id>=), seeded from the spec
   tables' snapshot with =basis = documented= (or =measured= for the rows the
   survey measured), =unverified= where the tables say so.
-- [ ] The translator, the launch report and =ah agent-config preview= read
+- [x] The translator, the launch report and =ah agent-config preview= read
   support only from the facet; =ExtensionPieceSupport= constants for these
   concepts are removed or derived from it.
-- [ ] The upkeep workflow's step (b) runs the configuration-facet check on a
+- [x] The upkeep workflow's step (b) runs the configuration-facet check on a
   new release and emits facet-diff lines; step (c)'s proposal edits the facet.
 
 *** Verification
 - test_name: sac_m10_facet_entry_for_every_agent_and_concept
   description: for every launcher agent and every key the agent-config schema declares, the facet answers a record (supported, partial, unsupported or unverified) for the pinned agent version; a new schema key with no facet entry fails the test
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m10.rs
+  status: passing 2026-12-06 (just test-rust-package-focused ah-agents -E 'binary(=agent_config_sac_m10)': 4 passed, exit 0; mutation check: removing =ui.status-line= from =CONFIG_KEYS= fails it ("schema path agent-config.ui.status-line is covered by exactly one facet key"); a schema key added only to the checked-in schema JSON is refused earlier by config-core's build script (stale schema), so a new key must reach both; the four mutations were applied together, each test failed at its own assertion, and the files were restored byte-for-byte, =cmp=)
 - test_name: sac_m10_translator_refuses_what_facet_does_not_support
   description: with a facet entry flipped to unsupported (or unverified) for one key, the translator delivers nothing for it and the launch report gives the facet's reason; flipped back, it is delivered
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m10.rs
+  status: passing 2026-12-06 (just test-rust-package-focused ah-agents -E 'binary(=agent_config_sac_m10)': 4 passed, exit 0; mutation check: the commands emitter reading the authored facet instead of =TargetAgent::facet= fails it (the command stays Delivered); the four mutations were applied together, each test failed at its own assertion, and the files were restored byte-for-byte, =cmp=)
 - test_name: sac_m10_upkeep_facet_diff_for_synthetic_version
   description: the upkeep check run on a synthetic new version whose replayed behaviour differs from the record (a key accepted that is recorded unsupported, an effect missing for one recorded supported) emits one facet-diff line per difference, and none for an unchanged version
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m10.rs
+  status: passing 2026-12-06 (just test-rust-package-focused ah-agents -E 'binary(=agent_config_sac_m10)': 4 passed, exit 0; mutation check: an =unsupported= record no longer flagging =accepted= fails it (the commands line goes missing); the four mutations were applied together, each test failed at its own assertion, and the files were restored byte-for-byte, =cmp=)
 - test_name: sac_m10_unknown_version_reads_unverified
   description: a version no facet entry covers answers no record; every key is reported unverified and nothing is delivered, and the upkeep check reports the release in use
-  status: pending
+  file: crates/ah-agents/tests/agent_config_sac_m10.rs
+  status: passing 2026-12-06 (just test-rust-package-focused ah-agents -E 'binary(=agent_config_sac_m10)': 4 passed, exit 0; mutation check: Claude Code's records scoped =Any= fails it (1.0.0 reads instructions supported); the four mutations were applied together, each test failed at its own assertion, and the files were restored byte-for-byte, =cmp=)
+
+*** Supplementary verification
+- Runs of 2026-12-05/06 on nixos-ci-bare-002, inside the dev shell: ah-scenario-format =-E 'test(config_facet) | test(screen_facts) | test(upkeep)'=: 15 passed, exit 0 (includes the new =config_facet= unit tests). ah-agents =-E 'test(agent_config) | test(sac_m2) | test(sac_m10) | test(sac_m0) | test(extension) | binary(=antigravity_discovery) | binary(=extensions_translation)'=: 71 run, 70 passed, 1 failed (=sac_m10_facet_entry_for_every_agent_and_concept=, which found that the GUI launchers' seeded version must be their Extensions facets' verified version; fixed in =SEEDED_VERSIONS=), then =binary(=agent_config_sac_m10)= 4 passed, exit 0. ah-cli =binary(=agent_config_sac_m2) | binary(=cli_doc_flag_parity) | binary(=extensions_launch_resolver) | binary(=extensions_cli_subcommands) | (binary_id(=ah-cli) & (test(agent_config) | test(extensions_launch) | test(/^agent::start/)))=: 388 run, 386 passed, 2 failed, exit 100; the 2 are the known =agent::start= tests of =issues/2026-12-05-two-remote-claude-credential-tests-read-anthropic-base-url-from-the-callers-environment.org=, which pass with =env -u ANTHROPIC_BASE_URL= (2 passed, exit 0).
+- Clippy =-D warnings=: ah-scenario-format, ah-domain-types and ah-agents with =--all-targets= (exit 0 each); ah-cli =--lib= only (exit 0), since its all-targets build is 520 test targets and its only change is two =TargetAgent::new= calls.
+- Review runs of 2026-12-06 on nixos-ci-bare-002, inside the dev shell, after the review fixes: ah-scenario-format =-E 'all()'=: 144 passed, exit 0. ah-agents =-E 'all()'=: 2200 run, 2185 passed, 14 failed, 1 timed out; the same 15 (=acp_pool::tests= ×4, =command_trace_bridge::live_anti_halting::tests= ×6, =claude_local_credential_precedence= ×2, =muse::tests::test_muse_snapshot_hook_fires_after_tool_use= (the timeout), =pty_running_agent::tests::spawn_injects_shim_and_redirect_env=, =recovery_probe::tests::an_acp_adapter_without_load_session_is_refused=) fail the same way on a clean =origin/agents= (c396eaabe5) worktree (exit 100), so none is SAC-M10's. Mutation checks redone: the commands emitter reading =config_facet(…)= instead of =TargetAgent::facet= fails =sac_m10_translator_refuses_what_facet_does_not_support= (the command stays Delivered); deleting Muse's =env= record fails =sac_m10_facet_entry_for_every_agent_and_concept= ("Muse at Some(\"1.4.15\") has a configuration-facet record for agent-config.env"); both files restored, =cmp= identical. Clippy =-D warnings=: ah-scenario-format and ah-agents =--all-targets=, and the four changed =acp-client-runs-scenario= test targets (exit 0 each). ah-cli and platform read only =verified_version= from =extra_translation_capability=, and no =TargetAgent= literal is left outside the new test.
+
+*** Implementation Details
+- Types (=config_facet.rs=). =NativeForm= gains =Native { via, at, mapping }= (=Via=: file, setting, argument, environment; =ValueMapping=: identity, inverted, converted with a description) beside SAC-M2's =Command=. =ConfigFacetEntry= gains =known_paths= (empty everywhere until SAC-M12 adds Cursor's =native= entry). =ConfigFacets= is a table of record lists with =lookup=, =covers= and =entries=; =CONFIG_FACETS= (a =static=) is the authored one, =COMMAND_RECORDS= plus =config_facet_records::RECORDS=; =config_facet()= reads it. =CONFIG_KEYS= lists the 26 facet keys and the schema paths each covers.
+- Records (=config_facet_records.rs=, 410 entries; 3569 lines after rustfmt). Generated once from the spec tables by a scratch script and checked in as plain Rust; edits are made by hand from now on. Each record holds from the version the survey measured or read (=SEEDED_VERSIONS=); Qwen Code, ZCode and the two GUI launchers are =Any=. Bases: =measured= (Session-Settings-Measurements.md; Hooks.md registration runs) or =documented= (the spec page's table, dated 2026-12-04). Features: =rules= per =apply= value, =hooks= per neutral event, =permissions.approval-mode= per mode, =subagents= =tools= losses.
+- The test seam. =TargetAgent= gains =facets: ConfigFacets=, =TargetAgent::new(agent, version)= (authored table) and =facet(key)=. The commands emitter and =pending.rs= read only =target.facet(…)=; every =TargetAgent { … }= literal in ah-agents and ah-cli became =TargetAgent::new=. A test builds a copy of the authored table with one record changed and passes it in the same field; production has no switch. =pending.rs= now spells =agents.<agent>.{model,effort}= with the canonical =cli_arg()= for the lookup (the report keeps the configured spelling).
+- =ExtensionPieceSupport=. The skill and MCP constants left =AgentSoftware::extra_translation_capability= (ah-domain-types cannot depend on ah-scenario-format) and became the =skills= and =mcp-servers= records, scoped from each agent's =verified_version=. =ah_agents::extensions_translate::extension_piece_support(agent, piece)= derives an =ExtensionPieceSupport= from the facet at that verified version (the Extensions translator is handed only that version) and the =native_surface= from the form's =at=; plugins keep their facet in ah-domain-types. =AgentSoftware::supports_skills/supports_mcp= were removed; the three ah-domain-types assertions on them moved into =sac_m0_capability_facets_match_survey=, which now reads the derived values and still pins every row to the survey.
+- Upkeep. =config_facet_check_plan= says per key what step (b) looks for; =config_facet_diff= turns =ConfigObservation=s into =ConfigFacetDiff= lines (or one no-record line); =UpkeepTestReport= gains =config_facet_diff= and =Proposal= gains =facet_edits= (one edit of =config_facet_records.rs= per line). =.github/workflows/capability-model-upkeep.yml= runs the facet's tests in step 2. As for the screen-facts check, the workflow's detect step is still a stub (=new_versions=[]=), so no real release is launched yet: that wiring was not part of the plan.
+- Not done, because the schema keys do not exist yet: SAC-M11's promoted keys (=agent-sandbox=, =checkpointing=, =compaction=, =lsp=, the new =ui.*= …) and SAC-M12's agent-specific keys, =native= and =native-files.<id>= have no entries. =sac_m10_facet_entry_for_every_agent_and_concept= walks the checked-in schema, so each such key fails it until it is added to =CONFIG_KEYS= with a record for every launcher agent.
+- No real agent was probed; every entry rests on the survey's measurements or the spec tables.
+- Review (2026-12-06), fixed before commit: (1) =ConfigFacetDiff::proposed_edit= put a run of 18 spaces into both edit texts (a string continuation without its backslash); the Verification test now compares =Proposal::facet_edits= whole, and the =config_facet= unit test the no-record edit. (2) MiniMax Code's =permissions.{allow,ask,deny}= were =unsupported= on a Permissions.md cell that reads "none documented"; an absent document is no evidence, so they are =unverified= (as Muse's), pinned by =undocumented_minimax_permission_rules_are_unverified=. (3) The =permissions.strict= basis quoted words § Keys does not contain; it now quotes the row. (4) The =agents.<agent>.model= records say in a comment that support rests on the survey's measured model setting and the form is the launcher's flag (the measurement table names settings, not flags). An independent audit of the 410 records against the five native-forms tables and the measurements found nothing else.
+
+*** Key Source Files
+- crates/ah-scenario-format/src/agent_question/config_facet.rs - facet types, =ConfigFacets=, =CONFIG_KEYS=, lookup, the upkeep check (=config_facet_check_plan=, =config_facet_diff=), the =commands= records
+- crates/ah-scenario-format/src/agent_question/config_facet_records.rs - every other key's records, =SEEDED_VERSIONS=
+- crates/ah-scenario-format/src/agent_question/upkeep.rs - =UpkeepTestReport::config_facet_diff=, =Proposal::facet_edits=
+- crates/ah-agents/src/agent_config/mod.rs - =TargetAgent::facets=, =new=, =facet=
+- crates/ah-agents/src/agent_config/{commands,pending}.rs - read support only through =TargetAgent::facet=
+- crates/ah-agents/src/extensions_translate.rs - =extension_piece_support=
+- crates/ah-domain-types/src/agent.rs - =ExtensionTranslationCapability= keeps plugins and the verified version
+- crates/ah-agents/tests/agent_config_sac_m10.rs - the four Verification tests
+- .github/workflows/capability-model-upkeep.yml - step 2 runs the facet tests
+
+*** Spec Changes
+- spec: specs/Agent-Capability-Model.md
+  sections: Configuration Facet (Shape, Version scopes, Readers, Records, The upkeep check)
+  summary: Shape lists the keys once (=CONFIG_KEYS=) with the schema paths each covers (=instructions= covers text, files and =inherit=; =model-tiers= its three tiers; per-agent keys spelled with the =--agent= name), and says a =supported= entry with no form is a value the agent needs nothing for (it already reads =AGENTS.md=, adds no attribution; =permissions.strict=). Version scopes: an entry holds from the version its basis was measured or read on, so an older release and an unknown version have no record; =Any= only for Qwen Code, ZCode, the GUI launchers, Codex's pre-0.118 =commands= and Copilot's =skills=. Readers adds the Extensions translator for skills and MCP servers (read at =extra_translation_capability().verified_version=, since it is handed no installed version; plugins stay there) and the facet as part of the translator's target (=TargetAgent::facets=). Records describes the seeded entries of every key and their bases, and makes a cell that reads "none documented" =unverified= like an empty one (MiniMax Code's permission rules). The upkeep check adds the per-key check plan, the observations (in effect, no effect, accepted, rejected), a line for an =unverified= entry observed in effect, the no-record line, the per-key granularity (the example is now a key line) and the proposal's one edit per line.
+  why: the approved section left the records of every other key, the upkeep check and the Extensions translator's own support table to SAC-M10 without saying how versions anchor, how a seeded snapshot without a version is scoped, or what the check observes; the example line named a feature the per-key check does not produce.
+  commits: 43b42e05bad2
+  approval: pending
+- spec: specs/Extensions.md
+  sections: Per-Agent Translation
+  summary: The authoritative skill and MCP records are the configuration facet's =skills= and =mcp-servers= entries (=config_facet_records.rs=), read through =extension_piece_support=; the plugin facet stays in =extra_translation_capability=.
+  why: deliverable 3 removes the =ExtensionPieceSupport= skill and MCP constants.
+  commits: 43b42e05bad2
+  approval: pending
+- spec: specs/3rd-Party-Agents/OpenCode.md
+  sections: How is the use of MCP servers configured?
+  summary: The unverified skill and MCP facets of OpenCode are cited as configuration-facet entries.
+  why: as above.
+  commits: 43b42e05bad2
+  approval: editorial
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: Implementation; Key Integration Tests
+  summary: SAC-M10 is implemented, awaiting approval, with its modules; the SAC-M10 tests are listed. SAC-AREQ1..5 are unchanged.
+  why: the implementation status.
+  commits: 43b42e05bad2
+  approval: editorial
 
 ** SAC-M11: Shared keys promoted from the agent-specific survey
 :PROPERTIES:

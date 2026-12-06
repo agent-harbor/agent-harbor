@@ -1,7 +1,7 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-12-04
+last_updated: 2026-12-05
 ---
 
 # Agent Capability Model
@@ -313,34 +313,87 @@ facet of the agent, not of a mode.
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema
     accepts, which the native pass-through is limited to.
+
+  The keys are listed once (`CONFIG_KEYS`), each with the paths of the
+  `agent-config` schema it covers: most cover one path, `instructions` covers
+  its `text`, `files` and the `inherit` switch that only steers their merge,
+  `model-tiers` its three tiers, and a per-agent key (`agents.<agent>.model`)
+  is spelled with the agent's `--agent` name. A `supported` entry with no
+  `native_form` is a value the agent needs nothing for: an agent that already
+  reads `AGENTS.md`, an agent that adds no commit attribution, and
+  `permissions.strict`, which Agent Harbor applies at launch.
+
 - **Version scopes.** As the question registry's: `Any`, `Exact([…])`,
   `From`, `Except([…])`; `Exact` wins over `From`. A version no entry covers
   answers **no record**, which the readers treat as `unverified` for every key,
-  and the upkeep check reports a release in use with no record.
+  and the upkeep check reports a release in use with no record. An entry
+  holds from the version its basis was measured or read on, so an older
+  release and a release whose version is unknown (a failed `--version` probe)
+  have no record. The exceptions are `Any`: agents with no version to anchor
+  to (Qwen Code, absent from the survey's hosts; ZCode, which is never run, so
+  its launch has no version; the Cursor and Antigravity GUI launchers,
+  measured on macOS in SAC-M9), Codex's `commands` entry before `0.118.0`,
+  and GitHub Copilot CLI's `skills` entry (read from its documentation, with
+  no version).
 - **Readers.** The Shared Agent Configuration translator (whether and how to
   deliver each value), the launch report, `ah agent-config preview` and
-  `ah <agent> --show-agent-config`. They read support from this facet and
-  from nothing else; no launcher keeps its own support table. The
-  native-forms tables in `specs/Shared-Agent-Configuration/` are the design
-  and a dated snapshot of it.
+  `ah <agent> --show-agent-config`, and the Extensions translator for an
+  Extension's skills and MCP servers (the `skills` and `mcp-servers`
+  entries). They read support from this facet and from nothing else; no
+  launcher keeps its own support table. The translator takes the facet as
+  part of its target (`TargetAgent::facets`, the authored records unless a
+  caller passes others), which is how a test changes one entry without a
+  switch in production code. The Extensions translator is handed no
+  installed version, so it reads the two entries at the version its plugin
+  facet was verified on (`extra_translation_capability().verified_version`);
+  an Extension's plugins are Agent Harbor's own concept and keep their facet
+  there. The native-forms tables in `specs/Shared-Agent-Configuration/` are
+  the design and a dated snapshot of it.
 - **Lookup.** `config_facet(agent, version, key)` takes the version as the
   agent prints it (`2.1.322 (Claude Code)`, `codex-cli 0.167.1`) and reads
   its first number (`normalize_agent_version`).
 - **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
-  beside `screen_facts.rs`), each citing the measurement or document it rests
-  on. ⚠ Only the `commands` key has records (SAC-M2, measured 2026-12-04 on
-  nixos-ci-bare-004):
-  - `supported` from the measured version, with every template feature and
+  beside `screen_facts.rs`, holds the `commands` entries;
+  `config_facet_records.rs` beside it holds every other key's), each citing
+  the measurement or document it rests on. Every launcher agent (every agent
+  but the generic ACP bridge and the cloud adapters) has an entry for every
+  key of the schema:
+  - `commands` (SAC-M2, measured 2026-12-04 on nixos-ci-bare-004):
+    `supported` from the measured version, with every template feature and
     `model` listed: Claude Code `2.1.322`, Gemini CLI `0.68.0`, Cursor CLI
     `2026.11.10-731fb78`, OpenCode `1.19.5`, Grok Build `1.0.77`;
-  - `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
-    `1.4.15`, MiniMax Code from `0.7.6`;
-  - `unverified`, `Any`, with the reason and the documented form: Codex before
-    `0.118.0`, Qwen Code, GitHub Copilot CLI, Goose, Amp, ZCode, Antigravity
-    CLI, and the Cursor and Antigravity GUI launchers.
+    `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
+    `1.4.15`, MiniMax Code from `0.7.6`; `unverified`, `Any`, with the reason
+    and the documented form: Codex before `0.118.0`, Qwen Code, GitHub
+    Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the Cursor and
+    Antigravity GUI launchers.
+  - Every other key (SAC-M10, seeded 2026-12-04) from the native-forms
+    tables of Instructions-and-Rules.md, Subagents.md, Hooks.md,
+    Permissions.md and Session-Settings.md: `measured` where the survey's
+    session-settings measurements
+    (`docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md`)
+    or Hooks.md's registration runs observed the installed agent, `documented`
+    elsewhere. `rules` lists each `apply` value as a feature, `hooks` each
+    neutral event, `permissions.approval-mode` each mode. A cell a table marks
+    unverified, leaves empty, or fills with "none documented" (MiniMax Code's
+    permission rules) is `unverified` with that reason, since a missing
+    document is no evidence the agent lacks the feature; the GUI
+    launchers are `unverified` for every key but `skills`, `mcp-servers` and
+    `permissions.strict`.
+    Where Session-Settings.md has no per-agent table, the entries rest on the
+    survey's measurements (`agents.<agent>.model`'s native forms,
+    `context.respect-gitignore`) or on the launcher's source (the model of
+    Qwen Code, Goose and ZCode). `env` is `supported` for every terminal
+    launcher (the launcher sets the agent process's environment);
+    `model-tiers` is `unverified` everywhere (a tier becomes a command's or
+    subagent's `model` and has no form of its own).
+  - `skills` and `mcp-servers`: the Extensions translator's facets of SAC-M0,
+    moved here from `extra_translation_capability`, each scoped from the
+    version that table was verified on.
 
-  ☐ The records of every other key and agent, and the upkeep check, are
-  SAC-M10's.
+  ☐ The keys SAC-M11 promotes and SAC-M12's agent-specific keys, `native`
+  (with Cursor's `known_paths`) and `native-files.<id>` get entries with
+  their schema keys.
 
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
@@ -352,11 +405,23 @@ facet of the agent, not of a mode.
   `opencode debug config`), the hook's side effect. A value recorded
   supported whose effect is missing, or a value recorded unsupported that the
   release now accepts (its validator stops reporting the key unknown), is a
-  facet-diff line (`codex 0.170.0: agent-config.agent-sandbox.network
-allow-list, recorded: partial, observed: supported`). The proposed
-  adaptation of step (c) updates the facet; ZCode entries are checked from its
-  documentation and source only, since running `zcode` opens its desktop
-  application.
+  facet-diff line (`codex 0.170.0: agent-config.commands, recorded:
+unsupported, observed: accepted`). A line is per key; a feature's change
+  (a hook event, a template placeholder) is found by re-measuring the key's
+  features when the proposal is made. A value recorded
+  `unverified` that is observed in effect is a facet-diff line too: it is a
+  finding to record. For each key the check plan (`config_facet_check_plan`)
+  says what to look for: the effect of a `supported` or `partial` entry, the
+  validator's answer for an `unsupported` one, and any effect for an
+  `unverified` one. The observations are `in effect`, `no effect`,
+  `accepted` (by the validator, with no effect observed) and `rejected`, and
+  `config_facet_diff` turns them into the lines; a release no entry covers
+  gets the one line `<agent> <version>: no configuration-facet record covers
+this version`. The proposed adaptation of step (c) updates the facet: the
+  proposal carries one edit per line, naming the record, the release it
+  holds from and the support the observation suggests. ZCode entries are
+  checked from its documentation and source only, since running `zcode`
+  opens its desktop application.
 
 <a id="mode-events"></a>
 

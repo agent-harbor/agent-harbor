@@ -91,14 +91,22 @@ Only the session's main conversation is bootstrapped. If you are a sub-agent you
 harness started (Claude Code's `Agent`/`Task` tool), the session's monitor belongs
 to the conversation that started you: do not start one.
 
-If your first user turn carries no such note, nothing started it: start it
-yourself, once. The line a spawning command prints — `if ah agent monitor is running,
-you will be notified when this finishes` — is conditional for this reason, and for
-you the condition is false until you make it true. This applies when your traffic
-does not pass the proxy, when your harness has no `Monitor` tool or has it
-switched off, or when you are an agent other than Claude Code. A `Monitor` your
-harness lists only as a deferred tool still counts as having one: the proxy starts
-the monitor there too.
+Exactly one reader delivers into your conversation. Pick it in this order:
+
+1. **A first-turn `[Agent Harbor]` note:** the proxy started the monitor. Start
+   none.
+2. **Codex or Gemini CLI launched by Agent Harbor at a verified version:** the
+   notification hook below delivers. Start none.
+3. **Otherwise** nothing started it: start it yourself, once. This covers traffic
+   that does not pass the proxy, a harness with no `Monitor` tool or with it
+   switched off, and every other agent.
+
+The line a spawning command prints — `if ah agent monitor is running, you will be
+notified when this finishes` — is conditional for this reason, and in case 3 the
+condition is false until you make it true. A `Monitor` your harness lists only as a
+deferred tool still counts as having one: the proxy starts the monitor there too.
+A person watching your session with their own `ah agent monitor --session <id>` is
+a separate reader and changes nothing here.
 
 Another delivery arrives without your doing anything: when Agent Harbor launched you
 as Codex or Gemini CLI at a verified version, it installed a hook that adds the
@@ -208,10 +216,10 @@ behind it. Every registered kind names its follow-up command in `follow_up`:
   ([Liveness and Failure Modes](Liveness-And-Failure-Modes.md)).
 - **`issue.confirmed`** — a session below you filed and confirmed a defect; you may
   be duplicating the work or building on the broken thing. Read it with
-  `ah agent issue show <name>` (external input). One issue is one line however often
-  it is re-confirmed; a withdrawal arrives as a later event carrying
-  `supersedes: <that id>` and `supersession: "retraction"`
-  ([Confirmed Issues](Confirmed-Issues.md)).
+  `ah agent issue show <name>` (external input). A standing issue is one line however
+  often it is re-confirmed; a withdrawal arrives as a later event carrying
+  `supersedes: <that id>` and `supersession: "retraction"`, and a confirmation after
+  a withdrawal is a new line ([Confirmed Issues](Confirmed-Issues.md)).
 - **`workflow.milestone_landed`** — a milestone of a workflow you launched passed
   the integrity gate. `ah milestone status <plan>` (its `follow_up`) shows what
   landed and what is current; decide whether to review it, start dependent work,

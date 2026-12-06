@@ -631,6 +631,11 @@ enum LiveInput {
         ah_background_proc::ControlOp,
         std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
     ),
+    /// The recorded agent has exited: terminate every taken-over command now
+    /// ([`LiveAntiHaltingInput::end_taken_over`]), and answer once their
+    /// hand-over items are closed. The monitor keeps running until
+    /// [`Self::Shutdown`].
+    EndTakenOver(oneshot::Sender<()>),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
@@ -777,6 +782,27 @@ impl LiveAntiHaltingInput {
     /// session's loop and thinking-stall detectors' input.
     pub fn record_agent_activity(&self, activity: AgentActivity) {
         let _ = self.sender.send(LiveInput::Activity(activity));
+    }
+
+    /// Terminate every command the session took over (`auto_background`),
+    /// as session end does, without stopping the monitor, and return once
+    /// that is done.
+    ///
+    /// For an owner whose recording closes before it stops the monitor (the
+    /// headless passthrough recorder): a command still **with a person**
+    /// closes its hand-over item when it is terminated, and the
+    /// `command_returned` `killed` that says so is sent to the session's
+    /// event sink before this returns, so the owner can record it while the
+    /// recording is still open (`specs/Agent-Anti-Halting.md` § "Handing a
+    /// command to a person"). Session end's own termination
+    /// ([`LiveAntiHalting::shutdown`]) then finds nothing left. Bounded: a
+    /// monitor that does not answer within the drain timeout is not waited
+    /// for.
+    pub async fn end_taken_over(&self) {
+        let (done, finished) = oneshot::channel();
+        if self.sender.send(LiveInput::EndTakenOver(done)).is_ok() {
+            let _ = tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT * 2, finished).await;
+        }
     }
 }
 
@@ -1139,6 +1165,60 @@ struct OpenIncident {
     preexisting: HashSet<u64>,
 }
 
+/// The session event a hand-over transition of the session's background
+/// manager is recorded as (ICH1 D0, `specs/Agent-Anti-Halting.md` §
+/// "Handing a command to a person"): `HandedOver` opens the inbox item
+/// (`command_handed_to_person`, `ts` its `enteredAt`); `HandedBack` and
+/// `Ended` close it (`command_returned`).
+#[cfg(unix)]
+fn handover_session_event(
+    transition: ah_background_proc::HandoverTransition,
+) -> RecordedSessionEvent {
+    use ah_background_proc::HandoverTransition;
+    use ah_rest_api_contract::{CommandReturnOutcome, HandedOverCommandFields};
+    match transition {
+        HandoverTransition::HandedOver { item } => RecordedSessionEvent::command_handed_to_person(
+            &item.session_id,
+            HandedOverCommandFields {
+                id: &item.command_id,
+                command_line: &item.command_line,
+                classification: item.classification.as_deref().unwrap_or_default(),
+                reason: &item.reason,
+                last_output: &item.last_output,
+            },
+            item.handed_over_at_ms,
+        ),
+        HandoverTransition::HandedBack {
+            item,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            CommandReturnOutcome::HandedBack,
+            None,
+            &last_output,
+            at_ms,
+        ),
+        HandoverTransition::Ended {
+            item,
+            exit_code,
+            terminated,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            if terminated {
+                CommandReturnOutcome::Killed
+            } else {
+                CommandReturnOutcome::Exited
+            },
+            exit_code,
+            &last_output,
+            at_ms,
+        ),
+    }
+}
+
 /// The monitor task's state.
 struct LiveCommands {
     config: AntiHaltingConfig,
@@ -1321,6 +1401,28 @@ impl LiveCommands {
                 background
             }
         };
+        // A command handed to a person (`ah agent ask-user`) and its return
+        // are recorded with the session, where the inbox folds them into its
+        // `interactive_command` item (ICH1 D0). The manager calls the
+        // observer synchronously, from this task, so it only sends.
+        #[cfg(unix)]
+        let background = match &session_events {
+            Some(events) => {
+                let events = events.clone();
+                let session = session_id.clone();
+                background.with_handover_observer(Box::new(move |transition| {
+                    if events.send(handover_session_event(transition)).is_err() {
+                        warn!(
+                            component = "ah-agents",
+                            operation = "live_anti_halting",
+                            session_id = %session,
+                            "the session's event sink is gone; a hand-over event is not recorded"
+                        );
+                    }
+                }))
+            }
+            None => background,
+        };
         let process_timeouts = config.process_timeouts;
         // The session's behavioural detectors share the engine (it is never
         // asked for a diagnosis here) and every emitter, so their conclusions
@@ -1448,6 +1550,10 @@ impl LiveCommands {
                 // The caller may have given up (its deadline, a Ctrl-C);
                 // the work is done either way.
                 let _ = reply.send(answer);
+            }
+            LiveInput::EndTakenOver(done) => {
+                self.terminate_taken_over();
+                let _ = done.send(());
             }
             LiveInput::Shutdown(_) => {}
         }
@@ -2223,7 +2329,11 @@ impl LiveCommands {
             Some(prepared) => {
                 // Adopted under the id the block just printed, so every
                 // `ah agent …` command the agent was told to run resolves it.
-                self.background.adopt_prepared_as(prepared, block.command, command_id);
+                let key = self.background.adopt_prepared_as(prepared, block.command, command_id);
+                // The classification the block printed is what an inbox item
+                // shows if the command is later handed to a person
+                // (`ah agent ask-user`).
+                self.background.set_classification(key, &block.classification);
                 true
             }
             None => self.adopt_unreserved(pid, command_id, block.command),
@@ -2468,6 +2578,23 @@ impl LiveCommands {
         };
     }
 
+    /// Terminate and reap every taken-over (`auto_background`) process tree:
+    /// session end, or the owner's [`LiveInput::EndTakenOver`] just before
+    /// it. A command still with a person closes its hand-over item here
+    /// (`HandoverTransition::Ended`, terminated).
+    fn terminate_taken_over(&mut self) {
+        let survivors = self.background.terminate_all();
+        if !survivors.is_empty() {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                ?survivors,
+                "some taken-over background process trees survived session-end teardown"
+            );
+        }
+    }
+
     /// Session end: stop every monitor (retracting standing conclusions),
     /// detach the class-1 producer and wait for it to drain.
     async fn finish(&mut self) {
@@ -2489,16 +2616,7 @@ impl LiveCommands {
         // 119, so terminate and reap them all before the session reaches a
         // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
         // Guarantees" item 2). A session with no takeover leaves nothing to do.
-        let survivors = self.background.terminate_all();
-        if !survivors.is_empty() {
-            warn!(
-                component = "ah-agents",
-                operation = "live_anti_halting",
-                session_id = %self.session_id,
-                ?survivors,
-                "some taken-over background process trees survived session-end teardown"
-            );
-        }
+        self.terminate_taken_over();
         if !self.incidents.is_empty() {
             debug!(
                 component = "ah-agents",
@@ -6648,6 +6766,21 @@ mod tests {
         store: &ah_notification_routing::NotificationStore,
         mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
     ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        monitor_recording_to(pid, takeover, interactive, store, mode, None).await
+    }
+
+    /// [`monitor_with_mode`] whose session events go to `session_events`, as
+    /// the recorder hands its sender in
+    /// ([`LiveAntiHaltingSetup::with_session_events`]).
+    #[cfg(unix)]
+    async fn monitor_recording_to(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+        mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
+        session_events: Option<mpsc::UnboundedSender<RecordedSessionEvent>>,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
         use ah_command_trace_server::anti_halting::{ManualClock, ProcessTimeoutSettings};
         use ah_hang_diag::engine::LevelFindings;
         use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
@@ -6699,6 +6832,9 @@ mod tests {
             .with_clock(Arc::new(ManualClock::new()));
         if let Some(takeover) = takeover {
             setup = setup.with_takeover(takeover);
+        }
+        if let Some(events) = session_events {
+            setup = setup.with_session_events(events);
         }
         // Keep the evidence dir alive for the monitor's lifetime.
         std::mem::forget(evidence);
@@ -7578,6 +7714,18 @@ mod tests {
         );
         assert_eq!(live.background.taken_over_count(), 1, "{log}");
         let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        // The manager keeps the classification the block printed, for the
+        // inbox item of a later `ah agent ask-user`.
+        let printed = returned
+            .lines()
+            .find_map(|line| line.strip_prefix("CLASSIFICATION: "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the block prints a classification");
+        assert_eq!(
+            live.background.get(id).and_then(|entry| entry.classification.as_deref()),
+            Some(printed),
+            "{log}"
+        );
         let events = queue
             .read_from(
                 "org-m11p2",
@@ -7770,6 +7918,347 @@ mod tests {
             eventually_terminated(pid).await,
             "session end must terminate the taken-over command (pid {pid}): {log}"
         );
+    }
+
+    /// A command on a terminal, taken over by the live monitor through the
+    /// production relay transport, with the monitor's session events going
+    /// to the returned receiver the way the recorder hands its sender in.
+    /// Everything the test must keep alive rides along.
+    #[cfg(unix)]
+    struct HandedOverFixture {
+        live: LiveCommands,
+        events: mpsc::UnboundedReceiver<RecordedSessionEvent>,
+        pid: u32,
+        command_id: String,
+        log: TakeoverLog,
+        _tree: ah_test_process_tree::ProcessTree,
+        _transport: Arc<crate::command_trace_bridge::relay_takeover::RelayTakeover>,
+        _sockets: tempfile::TempDir,
+        _queue_dir: tempfile::TempDir,
+    }
+
+    /// Relay `script` on a terminal, conclude it as interactive and let the
+    /// monitor take it over ([`in_band_monitor`]'s configuration, plus a
+    /// session event sink).
+    #[cfg(unix)]
+    async fn taken_over_with_session_events(name: &str, script: &str) -> HandedOverFixture {
+        let mut log = TakeoverLog::new(name);
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_terminal");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let (mut child, agent_terminal) =
+            spawn_relayed_on_a_terminal(&mut tree, &transport, &log, script);
+        // An agent reads its terminal as the command writes it.
+        let drain = {
+            let mut terminal = agent_terminal.try_clone().expect("the agent's terminal");
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buffer = [0u8; 4096];
+                while matches!(terminal.read(&mut buffer), Ok(read) if read > 0) {}
+            })
+        };
+        let pid = awaited_command(&transport, &mut log);
+        log.line(format!("the relayed command is pid {pid}"));
+
+        let queue_dir = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(queue_dir.path()).await;
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (mut live, _queue) = monitor_recording_to(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+            ah_command_trace_server::anti_halting::ProcessTimeoutMode::AutoBackground,
+            Some(events_tx),
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        let status = released_within(&mut child, Duration::from_secs(30), &log).await;
+        log.line(format!("the agent's child ended: {status:?}"));
+        drop(agent_terminal);
+        let _ = drain.join();
+        let command_id = live
+            .background
+            .list()
+            .first()
+            .map(|entry| entry.command_id.clone())
+            .expect("the monitor took the command over");
+        log.line(format!("taken over as {command_id}"));
+        HandedOverFixture {
+            live,
+            events,
+            pid,
+            command_id,
+            log,
+            _tree: tree,
+            _transport: transport,
+            _sockets: sockets,
+            _queue_dir: queue_dir,
+        }
+    }
+
+    /// One control operation through the monitor task's own dispatch, as
+    /// `ah agent ask-user` / the inbox card's hand-back reach it over the
+    /// session's control endpoint.
+    #[cfg(unix)]
+    fn control(
+        live: &mut LiveCommands,
+        op: ah_background_proc::ControlOp,
+    ) -> ah_background_proc::ControlAnswer {
+        let (reply, answer) = std::sync::mpsc::channel();
+        live.handle(LiveInput::Control(op, reply));
+        answer.recv_timeout(Duration::from_secs(5)).expect("the monitor answers")
+    }
+
+    /// Every session event the monitor has sent so far.
+    #[cfg(unix)]
+    fn sent_events(
+        events: &mut mpsc::UnboundedReceiver<RecordedSessionEvent>,
+    ) -> Vec<RecordedSessionEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// ICH1 D0: a command handed to a person through the recorder's monitor
+    /// is recorded with the session as `command_handed_to_person`, with the
+    /// agreed fields (`ts` the hand-over's millisecond, the inbox item's
+    /// `enteredAt`, so the item id is `<session>@<ts>`; `pty` the command's
+    /// stream path); a hand-back as `command_returned` `handed_back`; and the
+    /// command exiting by itself while with the person — the person answered
+    /// its prompt — as `command_returned` `exited`, noticed by the watchdog.
+    ///
+    /// Real processes: the command runs on a real pseudo-terminal under the
+    /// production relay transport (`ah-command-relay`), is detached and taken
+    /// over by the real monitor, and the hand-over and hand-back go through
+    /// the monitor task's control dispatch. The sink is the channel the
+    /// recorder hands in (`record.rs` records what arrives on it in the AHR
+    /// and sends it to the daemon). The only stand-in is the hang engine's
+    /// backend, as in every takeover test here: it classifies the blocked
+    /// command as interactive at once instead of sampling the kernel.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_hand_over_and_its_returns_are_recorded_as_session_events() {
+        use ah_background_proc::{ControlAnswer, ControlOp, KeySequence};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_events",
+            "printf 'Password: '; IFS= read -r answer; echo \"accepted $answer\"; exit 0",
+        )
+        .await;
+        let session = live.session_id.clone();
+        assert!(
+            sent_events(&mut events).iter().all(|event| !matches!(
+                event,
+                RecordedSessionEvent::CommandHandedToPerson(_)
+                    | RecordedSessionEvent::CommandReturned(_)
+            )),
+            "nothing is with a person yet: {log}"
+        );
+
+        // The agent hands it to a person.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: Some("needs the password".to_string()),
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        let ControlAnswer::HandedToPerson { item, .. } = answer else {
+            panic!("the command is handed over: {log}");
+        };
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {log}");
+        };
+        assert_eq!(over.ts, item.handed_over_at_ms, "{log}");
+        assert_eq!(item.item_id, format!("{session}@{}", over.ts), "{log}");
+        assert_eq!(over.command.id, command_id.as_bytes(), "{log}");
+        assert_eq!(
+            over.command.command_line,
+            item.command_line.as_bytes(),
+            "{log}"
+        );
+        assert_eq!(over.command.classification, b"interactive", "{log}");
+        assert_eq!(over.command.reason, b"needs the password", "{log}");
+        assert!(
+            over.command
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the event quotes the prompt: {log}"
+        );
+        assert_eq!(
+            over.command.pty,
+            format!("/api/v1/sessions/{session}/commands/{command_id}/pty").as_bytes(),
+            "{log}"
+        );
+
+        // The person hands it back.
+        let answer = control(
+            &mut live,
+            ControlOp::HandBack {
+                id: command_id.clone(),
+            },
+        );
+        log.line(format!("hand-back: {answer:?}"));
+        assert!(matches!(answer, ControlAnswer::HandedBack { .. }), "{log}");
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(back)] = sent.as_slice() else {
+            panic!("one command_returned: {log}");
+        };
+        assert_eq!(back.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(back.outcome, CommandReturnOutcome::HandedBack, "{log}");
+        assert_eq!(back.exit_status, None, "{log}");
+        assert!(back.ts >= over.ts, "{log}");
+        assert!(
+            back.last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the screen at the hand-back: {log}"
+        );
+
+        // Handed over again; the person answers the prompt, and the command
+        // exits by itself.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        let ControlAnswer::HandedToPerson { item: again, .. } = answer else {
+            panic!("handed over again: {log}");
+        };
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over_again)] = sent.as_slice() else {
+            panic!("a second command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(over_again.ts, again.handed_over_at_ms, "{log}");
+        assert!(over_again.ts > over.ts, "a new wait, a new id: {log}");
+        let id = live.background.list().first().map(|entry| entry.id).expect("still managed");
+        live.background
+            .send_keys(id, &KeySequence::from_text("hunter2").enter())
+            .expect("the person types the answer");
+        let mut returned = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while returned.is_empty() && Instant::now() < deadline {
+            // The watchdog's tick, which notices the command has ended.
+            live.check();
+            returned = sent_events(&mut events);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        log.line(format!("sent after the answer: {returned:?}"));
+        let [RecordedSessionEvent::CommandReturned(exited)] = returned.as_slice() else {
+            panic!("one command_returned after the command exited: {log}");
+        };
+        assert_eq!(exited.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(exited.outcome, CommandReturnOutcome::Exited, "{log}");
+        assert!(
+            exited
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("accepted hunter2")),
+            "the last screen lines at the end: {log}"
+        );
+        assert!(pid_terminated(pid), "{log}");
+
+        live.finish().await;
+        assert!(
+            sent_events(&mut events).is_empty(),
+            "a closed item is closed once: {log}"
+        );
+    }
+
+    /// ICH1 D0: a command still with a person when the session ends is
+    /// terminated by session-end teardown, and that is recorded as
+    /// `command_returned` `killed` — the event the recorder drains after the
+    /// monitor's shutdown. Same real boundaries as the test above.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_command_with_a_person_at_session_end_is_recorded_as_killed() {
+        use ah_background_proc::{ControlAnswer, ControlOp};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_end",
+            "printf 'Password: '; IFS= read -r answer; exec sleep 100000",
+        )
+        .await;
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        assert!(
+            matches!(answer, ControlAnswer::HandedToPerson { .. }),
+            "{log}"
+        );
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(
+            over.command.reason, b"Password:",
+            "without --reason, the last output line: {log}"
+        );
+
+        live.finish().await;
+        let sent = sent_events(&mut events);
+        log.line(format!("sent at session end: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(killed)] = sent.as_slice() else {
+            panic!("one command_returned at session end: {log}");
+        };
+        assert_eq!(killed.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(killed.outcome, CommandReturnOutcome::Killed, "{log}");
+        assert_eq!(killed.exit_status, None, "{log}");
+        assert!(killed.ts >= over.ts, "{log}");
+        assert!(eventually_terminated(pid).await, "{log}");
     }
 
     /// The milestone's selection test (Agent Notification Channel M11), with

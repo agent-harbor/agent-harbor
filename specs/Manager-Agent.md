@@ -2127,7 +2127,7 @@ remote-mode launch (decision Q93). The posture is part of the launch
 configuration (`launchConfig.sandbox`), so the forks the host starts match S:
 `"local"` makes their task request ask for the sandbox with `allow-network`, and
 `"none"` runs them unsandboxed. The launcher states the posture on every process
-it starts (`--sandbox-type local --allow-network true`, or `--no-sandbox`) rather
+it starts (`--sandbox-profile local --allow-network true`, or `--no-sandbox`) rather
 than leaving it to the launching user's defaults. The workspace may turn the
 sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
 --no-sandbox` does it for one launch: the operator's own launcher starts the
@@ -4485,11 +4485,15 @@ thinking assistants** for exploration, context gathering, and safe intervention
 planning.
 
 A call is always prepared: the Manager, or a session through it, writes a call
-brief, and the call is offered as a call request or, when the Manager judges a
-matter urgent, as an urgent call
+brief, names the conversation or session it raises the call for (its origin,
+where the user's confirmed verdict comes back as a Manager turn), and the call
+is offered as a call request or, when the Manager judges a matter urgent, as an
+urgent call
 ([Voice Channel → The Prepared Call](Voice-Channel.md#the-prepared-call),
 [→ Urgent Calls](Voice-Channel.md#urgent-calls)). Only the Manager decides an
-urgent call (approved 2026-11-21 by Zahary Karadjov).
+urgent call (approved 2026-11-21 by Zahary Karadjov). The origin, and the
+confirmed verdict coming back to it as a Manager turn: approved 2026-12-05 by ZK
+(call-surfaces q8).
 
 The live responder inherits the Manager Agent's workspace scope, memory model,
 communication-channel access, and orchestration boundaries, but its prompt is
