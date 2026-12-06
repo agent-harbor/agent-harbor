@@ -573,7 +573,11 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // not activity the tray counts.
         | SessionEvent::PreventedHalts(_)
         | SessionEvent::RunnerReport(_)
-        | SessionEvent::SessionAccountHandoff(_) => 0,
+        | SessionEvent::SessionAccountHandoff(_)
+        // A command handed to a person, and its return, is a wait on a person,
+        // not activity of the agent's (ICH1 D0).
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_) => 0,
     }
 }
 
