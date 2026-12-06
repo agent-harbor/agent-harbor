@@ -8,7 +8,9 @@
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
-//! source (the credential registry's accounts), and the reads of the session search
+//! source (the credential registry's accounts), the reads of the fleet balance
+//! (`/api/v1/fleet/balance`, `/api/v1/fleet/events`), which serve it as well
+//! (the fleet's accounts and their verdicts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -421,6 +423,13 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The fleet balance's reads (`GET`, `HEAD` of `/api/v1/fleet/balance[/…]`
+/// and `/api/v1/fleet/events`, FBAL-M2) serve the `account-limits` source
+/// too: the snapshot's account rows and its `perishable` entries name the
+/// accounts the account limits store holds, with their verdicts. Without this
+/// a single-user daemon with no REST credential would serve them to any local
+/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
 /// `session-history` source: the full text of every recorded session, through
@@ -441,11 +450,22 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+    const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
         // The account picker's items are the account-limits data and the
         // registry's account names, as the picker lists them (ACCP-AREQ1).
         ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+        // The fleet balance (FBAL-M2) and its event stream name every
+        // account, its verdict and the quota resetting unused on it, all
+        // read from the account limits store.
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_BALANCE_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_EVENTS_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
@@ -2758,6 +2778,38 @@ mod tests {
             "/api/v1/account-pickers",
             "/account-picker",
             "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// The fleet balance (FBAL-M2) names every account of the fleet, its
+    /// verdict and the quota resetting unused on it, which is the
+    /// `account-limits` source's data, so `GET /api/v1/fleet/balance` and the
+    /// fleet event stream are read data endpoints of that source (SDS-AREQ5),
+    /// and nothing else under `/api/v1/fleet` becomes one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_balance_and_its_stream_are_read_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/balance",
+            "/api/v1/fleet/events",
+            "/api/v1/fleet/balance/history",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/fleet",
+            "/api/v1/fleet/servers",
+            "/api/v1/fleet/balancex",
+            "/api/v1/fleet/eventsx",
+            "/api/v2/fleet/balance",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }

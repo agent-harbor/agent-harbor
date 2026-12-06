@@ -2446,6 +2446,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // FBAL-M2: the fleet balance is computed here, by the server's
+        // aggregator, for `GET /api/v1/fleet/balance` and the fleet event
+        // stream. Ready work comes from the daemon's workspace index
+        // (`HostedCheckoutReadyWork`), and is reported under `unknown` only
+        // when the server hosts no checkout. The inputs no code measures yet
+        // (host room, the operator signals) are reported under `unknown`
+        // (`ah_rest_server::fleet_balance::providers`). The burn priors are
+        // `[fleet-balance]`'s, from the host's layers.
+        state.fleet_balance = Some(ah_rest_server::fleet_balance::FleetBalanceSource::computed(
+            ah_rest_server::fleet_balance::FleetBalanceSettings {
+                burn_priors: super::serve::configured_fleet_balance_priors(),
+                ..ah_rest_server::fleet_balance::FleetBalanceSettings::default()
+            },
+        ));
         // The sessions whose launch narrowed the browser's network below
         // their stored request keep it narrowed across a restart
         // (`ah_rest_server::browser_network`). A ledger that cannot be read

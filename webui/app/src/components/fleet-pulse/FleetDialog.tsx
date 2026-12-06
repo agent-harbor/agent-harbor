@@ -78,6 +78,7 @@ import {
   fmtSessions,
   lossSeries,
   operatorSupply,
+  readyWorkProxy,
   sessionHours,
   type BalancePool,
   type BalanceSample,
@@ -1906,7 +1907,7 @@ function proxy(vm: FleetPulseVM, f: Factor): string {
     case 'backlog': {
       const b = vm.balance();
       return b.state === 'ready'
-        ? `${b.value.fleet.work.ready} ready to start`
+        ? readyWorkProxy(b.value.fleet.work.ready)
         : 'ready work not reported';
     }
   }

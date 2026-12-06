@@ -2392,14 +2392,18 @@ pub struct AppState {
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 
     /// The Fleet Balance snapshot source (`specs/Fleet-Balance/Balance-Model.md`,
-    /// Interfaces; skeleton ahead of FBAL-M1/M2).
+    /// Interfaces; milestone FBAL-M2).
     ///
-    /// When `Some`, `GET /api/v1/fleet/balance` serves its current snapshot
-    /// and `GET /api/v1/fleet/events` streams each published one. When
-    /// `None`, no balance is computed on this server and both answer `501`,
-    /// the gap the WebUI and the tray are designed for. Nothing installs a
-    /// source in production yet; tests publish scripted snapshots through
-    /// [`crate::fleet_balance::fleet_balance_channel`].
+    /// When `Some`, `GET /api/v1/fleet/balance` serves the caller's
+    /// organization's current snapshot and `GET /api/v1/fleet/events` streams
+    /// each one published for it. When `None`, no balance is computed on this
+    /// server and both answer `501`, the gap the WebUI and the tray are
+    /// designed for. The unified server of `ah daemon` and of the hub
+    /// (`ah server start`) installs a computed source
+    /// ([`crate::fleet_balance::FleetBalanceSource::computed`]), which the
+    /// server's aggregator samples; the standalone `ah-rest-server` binary
+    /// installs none and answers `501`. Tests may instead publish scripted
+    /// snapshots through [`crate::fleet_balance::fleet_balance_channel`].
     pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
 
     /// Multi-server tray aggregator (Remote-Mode M4).

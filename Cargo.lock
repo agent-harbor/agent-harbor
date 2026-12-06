@@ -4305,6 +4305,7 @@ dependencies = [
  "ah-execution-profiles",
  "ah-executor-control-proto",
  "ah-extensions",
+ "ah-fleet-balance",
  "ah-followerd",
  "ah-foreign-helper",
  "ah-fs-snapshots",

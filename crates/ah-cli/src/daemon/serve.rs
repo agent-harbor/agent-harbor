@@ -351,6 +351,42 @@ pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSetting
     })
 }
 
+/// The `[fleet-balance]` burn priors the daemon's balance aggregator reads
+/// (`specs/Fleet-Balance/Balance-Model.md` § Inference supply `I`), from the
+/// host's own layers as [`configured_inbox_settings`] reads `[inbox]`: the
+/// daemon's balance covers every repository on the host. A section or value
+/// that cannot be used is reported, naming the key, and the defaults apply.
+pub(super) fn configured_fleet_balance_priors() -> ah_rest_server::fleet_balance::signal2::BurnPriors
+{
+    let resolved = match crate::config::load_host_config() {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; [fleet-balance] uses its defaults");
+            return ah_rest_server::fleet_balance::signal2::BurnPriors::default();
+        }
+    };
+    fleet_balance_priors_from(&resolved)
+}
+
+/// [`configured_fleet_balance_priors`] over an already resolved document.
+fn fleet_balance_priors_from(
+    resolved: &serde_json::Value,
+) -> ah_rest_server::fleet_balance::signal2::BurnPriors {
+    match ah_config_types::fleet_balance::FleetBalanceConfig::from_resolved(resolved) {
+        Ok(section) => {
+            let priors = section.burn_priors();
+            for refused in &priors.refused {
+                warn!(%refused, "[fleet-balance] value refused");
+            }
+            ah_rest_server::fleet_balance::signal2::BurnPriors::from_config(&priors)
+        }
+        Err(error) => {
+            warn!(%error, "[fleet-balance] uses its defaults");
+            ah_rest_server::fleet_balance::signal2::BurnPriors::default()
+        }
+    }
+}
+
 /// The daemon's Manager settings (`specs/Configuration.md` → `[manager]`
 /// Section), read from the host's own layers: the daemon serves every
 /// repository on the host, so the directory it was started in decides
