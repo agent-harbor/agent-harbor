@@ -961,7 +961,16 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         Err(error) if error.downcast_ref::<EmptySession>().is_some() => {
             return excluded("empty".to_string(), None).await;
         }
+        // Test pollution is excluded whether or not it converts (§3
+        // "Exclusions"): an early scenario-mock rollout, say, converts to no
+        // conversation event, and is still a mock's. Its facts come from the
+        // native records, since there is no conversion to read them from.
         Err(error) => {
+            if let Some(pollution) =
+                context.roots.classify(&unconverted_pollution_facts(&job).await)
+            {
+                return excluded(format!("test-pollution:{}", pollution.as_str()), None).await;
+            }
             return job.result(SessionAction::Unconvertible, Some(first_line(&error)));
         }
     };
@@ -1283,7 +1292,38 @@ fn kill_self() -> ! {
 /// conversion or the store row found.
 fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
     let mut facts = PollutionFacts::default();
-    for line in converted.covered.as_bytes().split(|byte| *byte == b'\n') {
+    observe_record_lines(&mut facts, converted.covered.as_bytes());
+    if let Some(cwd) = &converted.provenance.cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// The test-pollution facts of a session whose conversion failed, read from
+/// its native records: the lines of a file read as JSONL, and the working
+/// directory a store's session row gave discovery. A store or a file read
+/// whole is not split into lines; only its row's directory counts. An
+/// unreadable file has no facts (the session stays `unconvertible`).
+async fn unconverted_pollution_facts(job: &Job) -> PollutionFacts {
+    let mut facts = PollutionFacts::default();
+    if !job.in_store() && crate::session_file_cmd::reads_jsonl(job.agent, &job.path) {
+        if let Ok(bytes) = tokio::fs::read(&job.path).await {
+            observe_record_lines(&mut facts, &bytes);
+        }
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// Observe each JSON record line of `bytes` for test pollution
+/// ([`PollutionFacts::observe_record`]).
+fn observe_record_lines(facts: &mut PollutionFacts, bytes: &[u8]) {
+    for line in bytes.split(|byte| *byte == b'\n') {
         // Only the first working directory counts, and originators are rare:
         // parse a line only while it can still tell something.
         if facts.cwd.is_some() && !contains(line, b"originator") {
@@ -1293,13 +1333,6 @@ fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
             facts.observe_record(&record);
         }
     }
-    if let Some(cwd) = &converted.provenance.cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    if let Some(cwd) = &job.store_cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    facts
 }
 
 /// The session a Claude Code transcript was continued in (its last

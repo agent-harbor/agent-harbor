@@ -786,7 +786,11 @@ for each session file:
 
     The working directory is the first one the session records, the one
     the agent started in (a later `cd /tmp` does not count); for a session
-    of a SQLite store it is the session row's. Paths are compared lexically,
+    of a SQLite store it is the session row's. Such a session is excluded
+    whether or not it converts: when its conversion fails, the facts are
+    read from its native records instead (an early scenario-mock rollout
+    converts to no conversation event and is still excluded, not reported
+    `unconvertible`). Paths are compared lexically,
     with `\` read as `/` and a Windows verbatim or device prefix ignored
     (`\\?\C:\Windows\Temp` is `C:\Windows\Temp`, `\\?\UNC\server\share` is
     `\\server\share`).
