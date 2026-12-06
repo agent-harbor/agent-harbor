@@ -1126,16 +1126,25 @@ The durable restore barrier of a hub on PostgreSQL
 its lifecycle"). Each subcommand opens the hub's database from
 `AH_HUB_POSTGRES_URL` and holds no server running.
 
-- `raise`: the restore tooling's step, run against the restored database
-  before any replica serves. Writes the barrier row for `--restore-id`,
-  closed, with `--horizon` (the point in time the database was restored to).
-  Raising the same id again changes nothing and exits `0`; raising another
-  while one is closed is refused, naming the open one, with exit status
-  **3**.
+- `raise`: the restore hook's command, run against the restored database
+  before any replica serves (the database manager runs it on the restored,
+  promoted node before the node takes the leader key, as
+  `<command> --restore-id <ID> --horizon <TIME|latest>`; a non-zero exit
+  keeps the node out of service). It first applies the hub's normal
+  migrations, as a server start does, so a backup from before the barrier
+  table existed is raised too. Then it writes the barrier row for
+  `--restore-id`, closed, with `--horizon`: the point in time the database
+  was restored to (RFC-3339), or `latest` when every archived change was
+  replayed. The hook may run again after a failure: the same id with the
+  same horizon changes nothing and exits `0`; the same id with another
+  horizon is refused with exit **3**, naming both horizons; another id while
+  one is closed is refused with exit **3**, naming the open one.
 - `status`: the barrier's rows: each one's restore id, horizon, per-account
   inventory progress, whether it is reconciled, and its approval. Exits `0`
-  when the barrier is open and **4** while it is closed, so a script can
-  wait on it.
+  when the barrier is open and **4** while it is closed, so an operator or a
+  script can wait on it after the restore. Never inside the restore hook:
+  the node takes the leader key only once the hook exits, so no replica can
+  reconcile before then, and a hook waiting on `status` would never finish.
 - `approve`: the operator's step 5. Refused (exit **3**) unless
   `--restore-id` names a closed row that is reconciled. Records `--operator`
   and `--note` with the approval, advances the row's `deletion_enabled`

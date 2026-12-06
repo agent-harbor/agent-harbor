@@ -599,13 +599,24 @@ account/region: inventoried or deferred, with when), `reconciled_at`,
 `approved_by`, `approved_at`, and the `deletion_enabled` generation, which
 starts at 0 and advances when the row is approved. The barrier is **closed**
 while any row has no `approved_at`, and open when every row has one; no row
-at all is the normal, open state.
+at all is the normal, open state. That is safe only because the restore hook
+gates leadership: the database manager runs `raise` on the restored, promoted
+database before the node takes the leader key, so no hub reaches a restored
+database before its row exists. A deployment that restores without that hook
+gets no barrier at all, and must not rely on "no row" meaning a restore was
+reconciled.
 
 - **Raise.** The restore tooling runs `ah server restore-barrier raise`
   ([CLI/server.md](CLI/server.md)) against the restored database before any
-  replica serves. It writes the row closed; raising the same `restore_id`
-  again changes nothing, and raising another while one is closed is
-  refused, naming the open one.
+  replica serves. It first applies the hub's normal migrations, the ones a
+  server start applies, so a backup taken before the barrier table existed
+  can still be raised (otherwise it would stay out of service). It then
+  writes the row closed. The horizon is the restored point in time, or
+  `latest` when every archived change was replayed (then no resource counts
+  as newer than the horizon). The database manager may run the hook again
+  after a failure: raising the same `restore_id` with the same horizon
+  changes nothing, with another horizon it is refused, and raising another
+  restore while one is closed is refused, naming the open one.
 - **Reconcile.** While the barrier is closed, the reconciler's singleton
   holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-AREQ8 keeps
   it to one replica): it inventories every provider account/region, records
