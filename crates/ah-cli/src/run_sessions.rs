@@ -1556,6 +1556,68 @@ impl RunSessions {
         }
     }
 
+    /// The runtime-configuration keys a session's sandbox spec is recorded
+    /// under: the spec's canonical JSON object and its digest.
+    pub const SANDBOX_SPEC_KEY: &'static str = "sandboxSpec";
+    /// See [`Self::SANDBOX_SPEC_KEY`].
+    pub const SANDBOX_SPEC_DIGEST_KEY: &'static str = "sandboxSpecDigest";
+
+    /// Record the sandbox spec this run executes under, and its digest, on its
+    /// session row (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+    /// boundaries: "the session record stores the spec and its digest"),
+    /// through the daemon while one runs. Best-effort like the other records.
+    pub async fn record_sandbox_spec(&self, spec: &ah_domain_types::sandbox::SandboxSpec) {
+        let text = spec.canonical_json();
+        let digest = spec.digest().as_str().to_string();
+        let op = SessionOp::RecordSandboxSpec {
+            spec: text.clone(),
+            digest: digest.clone(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the sandbox spec", reply),
+            None => self.record_sandbox_spec_text(&text, &digest).await,
+        }
+    }
+
+    /// [`Self::record_sandbox_spec`] on this process's own database.
+    pub(crate) async fn record_sandbox_spec_text(&self, spec: &str, digest: &str) {
+        if self.writes_suspended("recording the sandbox spec") {
+            return;
+        }
+        let Ok(spec) = serde_json::from_str::<serde_json::Value>(spec) else {
+            Self::complain(format_args!("the sandbox spec to record is not JSON"));
+            return;
+        };
+        let tenant = match self.session_tenant(&self.run_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not resolve the session tenant to record its sandbox spec: {error:#}"
+                ));
+                return;
+            }
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        // Merged into the existing runtime_config, preserving its other keys.
+        let mut map: serde_json::Map<String, serde_json::Value> = record
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        map.insert(Self::SANDBOX_SPEC_KEY.to_string(), spec);
+        map.insert(
+            Self::SANDBOX_SPEC_DIGEST_KEY.to_string(),
+            serde_json::Value::String(digest.to_string()),
+        );
+        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&record).await {
+            self.write_failed("record the sandbox spec", &format_args!("{error:#}"));
+        }
+    }
+
     /// [`Self::record_seed_direct`] through the daemon while one runs: a
     /// handle whose daemon performs the writes has no pool of its own, so the
     /// direct write cannot run in it.

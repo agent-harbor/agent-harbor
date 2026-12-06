@@ -156,17 +156,27 @@ When the call ends, the thinking assistant writes the call's **verdict**, from t
 knows: the question in plain words; the decision the user reached, in plain words and as the exact
 option of the brief; the reasons the user gave; any conditions and follow-ups, with who acts; what
 is still open; and its confidence that it understood the user (high, medium or low), citing the
-turns that support it. The verdict is kept with the call's record. Writing it is the only thing the
+turns that support it. The verdict is kept with the call's record. The hub keeps every call's record
+(its outcome, duration, decisions, and verdicts with their states) in its own store, so it survives
+a restart; the call history reads it ([WebUI-PRD.md → WCALL-AREQ7](WebUI-PRD.md#incoming-calls)).
+Writing the verdict is the only thing the
 assistant writes for the call, and it never writes into the workspace it reads. The verdict does not
 act on anything. What acts on it depends on how much the user has delegated:
 
 - by default, the user confirms the verdict, and only then does the Manager relay the decision to
-  the conversation or session that raised the call, through its owning manager when there is one;
+  the conversation or session that raised the call, through its owning manager when there is one.
+  A call request or urgent call names that conversation or session as its **origin**; on the
+  user's confirm the hub posts the verdict into the origin conversation as a Manager turn, or hands
+  it to the origin session's owning manager, and closes the call's notification. A call raised with
+  no origin keeps its confirmed verdict in its record only;
 - where the user has delegated the decision (a narrow standing authorization, as in the assistants'
   consent boundaries), the thinking assistant may record the decision as made and the Manager relays
   it. The verdict is then the decision record, and it is audit-logged as any intervention is.
 
 _Approved 2026-11-26 by ZK (call-demo question 5, S5)._
+
+_The origin of a call request or urgent call, the confirmed verdict posted back there as a Manager
+turn, and the call records kept in the hub's own store: approved 2026-12-05 by ZK (call-surfaces q8)._
 
 _From the voice prototypes' findings (`PoC/voice-mode/README.md`, "Findings (VMP-M11)") and the
 operator's use cases of 2026-11-20; approved 2026-11-21 by ZK._

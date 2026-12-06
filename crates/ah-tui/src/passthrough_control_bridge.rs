@@ -163,6 +163,17 @@ pub async fn run(config: BridgeConfig) {
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel();
+    // A passthrough bridge does not know its agent's interrupt keys
+    // (`AgentSoftware::interrupt_keys`): an interrupt of the turn is not
+    // typed here yet, and is logged rather than guessed.
+    let (interrupt_tx, mut interrupt_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        while interrupt_rx.recv().await.is_some() {
+            tracing::warn!(
+                "a passthrough session's turn cannot be interrupted yet; the interrupt was not typed"
+            );
+        }
+    });
     // Without a driver, requests go nowhere (the receiver is dropped).
     let (prepare_tx, upgrade_frames) = match config.upgrade {
         Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
@@ -187,6 +198,7 @@ pub async fn run(config: BridgeConfig) {
             resize: resize_tx,
             prepare: prepare_tx,
             answer: answer_tx,
+            interrupt: interrupt_tx,
         },
         spool,
     ));

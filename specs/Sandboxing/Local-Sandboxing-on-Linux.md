@@ -1,4 +1,5 @@
-<!-- cspell:ignore RMODE -->
+<!-- cspell:ignore RMODE autofs cifs configfs devtmpfs efivarfs fusectl glusterfs mqueue nsfs pstore securityfs unbranchable -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
 
 # Local Sandboxing on Linux
 
@@ -19,6 +20,12 @@
 ---
 
 ## 1) Scope & goals (Linux‑specific)
+
+- Follow the approved sandbox principles, tool neutrality and "the sandbox
+  never blocks development progress"
+  ([Agent Harbor Sandboxing Strategies § Principles](Agent-Harbor-Sandboxing-Strategies.md#principles)).
+  Where this document conflicts with them, the principles win, and this
+  document changes.
 
 - Provide a **developer‑illusion** environment: paths, tools, and configs appear in their familiar locations; host build caches are immediately usable under the same paths.
 
@@ -186,6 +193,178 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 ---
 
+### 5.5 Discard branches: writes the host would allow `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes
+> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved)
+> on Linux.
+
+Every posture applies it: static mode, dynamic mode and the REST
+`local-sandbox` jobs. §5.4.1's writable list and its default‑deny stay, but
+"read‑only" in them changes meaning for user‑writable paths, as listed under
+"What changes in this document" below.
+
+**Discovery.** Before it builds the mount namespace, the launcher, running as
+the launching user, reads its own `/proc/self/mountinfo` and keeps each mount
+that is:
+
+- mounted read‑write (no `ro` in the mount or superblock options);
+- not under a path the sandbox already handles: the workspace, a designated
+  writable host directory, `/tmp`, `/dev/shm`, a hidden path (§5.2, §5.4.1)
+  or an Agent Harbor endpoint directory;
+- of a local, disk‑backed filesystem type. Excluded: `proc`, `sysfs`,
+  `cgroup2`, `devtmpfs`, `devpts`, `mqueue`, `tracefs`, `debugfs`,
+  `securityfs`, `bpf`, `pstore`, `efivarfs`, `fusectl`, `configfs`,
+  `binfmt_misc`, `autofs`, `tmpfs` and `ramfs` (a host tmpfs other than
+  those the sandbox replaces is covered by an overlay on a private tmpfs,
+  below, not branched), `overlay` (already a copy‑on‑write view, covered by
+  an overlay), `nsfs`, and the network filesystems (`nfs`, `nfs4`, `cifs`,
+  `smb3`, `9p`, `ceph`, `glusterfs`, `fuse.sshfs`, `afs`), whose writes the
+  sandbox cannot branch and which get the overlay fallback;
+- **writable by the launching user**: the user can write the mount's root,
+  or the user owns it, or a bounded probe finds a directory in it that the
+  user can write. The probe is `faccessat(…, W_OK, AT_EACCESS)` as the
+  launching user on the mount root, on the user's own directories that lie
+  in the mount (`$HOME`, the XDG base directories, `$TMPDIR`), and on each
+  directory down to a fixed depth below the mount root (default 2), stopping
+  at mount boundaries. The first writable directory found is the mount's
+  **witness**. A mount with no witness is left as the host has it: the user
+  cannot write its top levels on the host either.
+
+The probe's depth is configuration (`sandbox.discard.probe-depth`). A
+user‑writable directory deeper than the probe in a mount with no witness
+higher up is the residue: it stays read‑only, and the launch log names the
+mount so the operator can raise the depth or designate the directory.
+
+**Branching.** For each discovered mount, the launcher picks the first
+mechanism that applies:
+
+1. **ZFS**, when the ZFS snapshot provider is in use and the mount is a ZFS
+   dataset: the privileged daemon snapshots the dataset and clones it as a
+   discard branch, for this sandbox, after checking that the launching user
+   may branch it (Privileged Daemon, "Discard branches of writable
+   datasets"). All of a launch's datasets are snapshotted in one atomic
+   `zfs snapshot` so they share one point in time.
+2. **Btrfs**, when the Btrfs provider is in use and the mount is a Btrfs
+   subvolume: a writable snapshot of the subvolume, through the same daemon
+   and the same check.
+3. **Overlay** for every other discovered mount: an overlayfs whose lower
+   layer is the host mount and whose upper and work directories are in the
+   sandbox's private state (a tmpfs capped at `--tmpfs-size` for small
+   mounts, or the session state directory on disk when
+   `sandbox.discard.overlay-upper = "disk"`). This generalizes the default
+   tool‑cache overlays of §5.4.1, which become this rule's instances.
+4. **AgentHarborFS** where overlayfs cannot stack on the lower filesystem.
+5. **None**: the mount stays read‑only, and the launch reports it
+   (Strategies §3.1).
+
+The branch (or overlay) is bound over the original mount point in the
+sandbox's mount namespace, before sealing, with `nosuid` and `nodev`, so
+paths stay where the developer expects them. Mounts nested inside a branched
+mount are re‑attached on top of it, each with its own treatment. Hidden paths
+and sealed endpoint directories are applied after the branches, so a branch
+never re‑exposes them, as §5.4.1 already requires for overlays.
+
+**Bounds.** `sandbox.discard.max-branched-datasets` caps the datasets and
+subvolumes one launch branches (default 16). Branching time and teardown grow
+linearly with the count; on a file‑backed test pool each clone and its
+teardown take a large fraction of a second. Past the cap, the remaining
+discovered mounts get the overlay. The daemon applies its own per‑principal
+cap on live discard branches (Privileged Daemon). A mount that holds many
+child datasets is branched per mounted child, never with `zfs snapshot -r`
+over children that are not mounted in the sandbox's view.
+
+**Space.** A clone costs nothing until written. Its snapshot pins the blocks
+that the host later frees on the source dataset while the sandbox lives, so
+a long session on a busy dataset holds space. The status of a sandbox shows
+the space each discard branch's snapshot holds (`used` of the snapshot plus
+the clone's `written`).
+
+**Teardown.** The sandbox's teardown destroys each clone, then its snapshot,
+through the daemon, after the mount namespace is gone. Destroy failures are
+retried by the orphan reclaim, never left to accumulate silently.
+
+**What changes in this document.** These earlier statements are superseded as follows:
+
+- §5.1 "Flip the majority of the tree to read‑only": the tree is sealed
+  read‑only, and every discovered user‑writable mount is then re‑opened
+  writable on its discard branch. Paths the user cannot write stay
+  read‑only.
+- §5.1 "Optionally use overlayfs…": overlays become one realization of
+  discard branches, not an option.
+- §5.4 "Provide a read‑only view…": a copy‑on‑write view of what the user can
+  write, and a read‑only view of the rest.
+- §5.4.1 "default‑deny for writes… nothing else is writable, including
+  `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`,
+  `/var/tmp`": default‑deny now means nothing else **reaches the host**.
+  Those paths, where the user can write them on the host, are writable on a
+  discard branch. `/nix/var` is not user‑writable on a multi‑user Nix
+  install, so it stays read‑only there.
+- §5.4.1's writable‑areas table gains a row: "Any other path the launching
+  user can write — no, discard branch (§5.5) — always".
+- §5.4.1 "Default tool‑cache overlays": kept as the overlay rule's
+  instances; a tool cache on a branched dataset is covered by the branch.
+- §5.4.1 "A path that cannot be overlaid … stays read‑only: failure is in the
+  safe direction": unchanged in effect, but reported (§5.5, case 5).
+- §5.4.1 "Host session IPC is hidden": unchanged, except that the private
+  tmpfs over the runtime directory is writable in static mode too.
+- §5.4.1 "Root‑run daemons are hidden", "The daemon's own endpoints are
+  hidden", "Agent Harbor endpoint directories are read‑only", the blacklist,
+  read‑only binds and sealing: unchanged; they are the security floor of
+  Strategies §3.1.
+- §5.2 Agent Harbor's protected configuration: unchanged, read‑only.
+- §29 session sandboxes: their read view (`DEFAULT_SESSION_READABLE_PATHS`)
+  shows only system paths that a user cannot write, so nothing in it is
+  branched. Their boundary is a hidden read view, not a writable illusion, and
+  that stays.
+- Dynamic mode (§5.4.1, last paragraph): it already leaves user‑writable host
+  paths writable **on the host**. Under §5.5 those writes go to discard
+  branches instead, except under the workspace and designated directories.
+  This changes what an interactive agent session keeps: its own state under
+  `$HOME` no longer persists unless that directory is designated, so Agent
+  Harbor designates the directories its agents need to keep (open question).
+
+**Open questions.**
+
+- **Decision needed (operator).** Dynamic mode today writes `$HOME` on the
+  host. Under §5.5: (a) Agent Harbor designates each agent's own state
+  directories (for example its configuration and session history under
+  `$HOME`) as writable host directories, and everything else is discarded
+  [recommended]; (b) dynamic mode keeps writing the host, and §5.5 applies to
+  static mode only.
+- **Decision needed (developer).** The probe depth default (2) and the
+  branch cap default (16): confirm, or set them from measurements on the
+  target hosts.
+
+**Tests that gate it.** Each fails on the current tree, where the write
+fails with `EROFS`, and passes after.
+
+- `t_static_sandbox_write_to_user_writable_home_lands_in_discard_branch`
+  (`crates/ah-cli/tests/`): a static sandbox writes a new file in `$HOME`
+  outside every designated directory. The write succeeds and the file is
+  readable inside. After exit the host has no such file. Negative controls:
+  a write to the workspace persists; a write to `/etc`, which the user
+  cannot write on the host, fails as on the host; `~/.ssh` stays hidden;
+  Agent Harbor's protected configuration stays read‑only.
+- `t_zfs_writable_dataset_is_branched_at_startup_and_destroyed_at_exit`, on
+  the ZFS test dataset only: the test creates a child dataset owned by the
+  user and mounts it, launches the sandbox, and writes in it. Inside, the
+  write succeeds. On the host, the dataset is unchanged and one clone and
+  one snapshot of it exist while the sandbox lives. After exit, neither
+  exists. Negative control: a sibling child dataset owned by an unused uid
+  with mode `0700` is not branched, and a write to it fails as on the host.
+- `t_branch_cap_falls_back_to_overlay`: with
+  `sandbox.discard.max-branched-datasets = 1` and two writable child
+  datasets, one is branched and the other overlaid; both accept writes and
+  neither reaches the host.
+- `t_rest_job_discard_branches_destroyed_on_delete`: a `local-sandbox` job
+  writes under `/var/tmp`, and after `DELETE` no branch or overlay state of
+  the job remains.
+- `t_unbranchable_user_writable_path_is_reported`: a user‑writable mount on a
+  filesystem no mechanism can cover stays read‑only, and the launch log and
+  the sandbox status name it.
+
 ## 6) Process & debugging requirements
 
 - **Debugging enabled by default**; must be confined to **in‑sandbox processes only**.
@@ -209,7 +388,17 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
-- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are the daemon's token-only session listener, the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are those of the session's necessary services (next item: its capture routes' upstreams and the daemon's token-only session listener), the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session: every sandboxed session can reach them, and the sandbox arranges it itself, with no per-launch opt-in. Each is reachable as exactly that service, never by opening the host's loopback in general:
+  - _The upstream LLM._ The agent's own LLM endpoint, as above, and, when the launch is captured, every upstream and custom backend of the capture wrapper's routes (`HOST=URL[,backend=URL]`): the wrapper runs inside the sandbox and connects to them itself. A route target on the host's loopback (a local LLM proxy, a test's scenario server) would be the sandbox's own empty loopback there, so `ah agent start` rewrites it to the slirp host address and names its port as a host-loopback exception (`sandbox_capture_route_access`). A target elsewhere is ordinary egress under the sandbox's network policy and is left as it is. A loopback `https` target is dialled at the slirp host address, so its certificate must hold for that address.
+  - _The REST server._ The session reaches the server only through the daemon's token-only session listener, which serves the same application and admits nothing but a session capability token or an SDK token: every call from inside is authenticated as the session, and an unauthenticated call is refused (`401`). The listener's port is named as a host-loopback exception (`sandbox_daemon_session_access`); the main REST port never is, because its other routes serve a caller without authentication. The session is given the listener's address as `AH_DAEMON_SESSION_URL` and as its `AH_SDK_BASE_URL` (`sandbox_sdk_base_url`); a launch's `AH_SDK_BASE_URL` on the host's loopback names this host's server and is replaced, and one naming another server is left as it is. The session's capability token (`AH_SESSION_TOKEN`) crosses the environment allowlist; a launch's own SDK token (`AH_SDK_TOKEN`) does not yet, so a session presents one only when it obtains it inside the sandbox.
+
+  Both reach the host through the slirp uplink, which every launch with an egress allowlist has (EG3); a launch with no uplink reaches neither. Nothing else on the host's loopback is opened for them.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+
+  _Telemetry is not a necessary service._ The configured OTLP collector is never reachable from the sandbox. Its port is never named as a host-loopback exception, and a remote collector is never added to the egress allowlist. Telemetry from inside the sandbox leaves only through the session listener, authenticated as the session, and the daemon exports it to the session's own collector ([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md) § "Exporter Lifecycle", "Telemetry from inside a sandbox"). For a launch whose sandbox reaches the session listener, `ah agent start` sets `AH_TELEMETRY_RELAY` to the listener's telemetry ingest, `…/api/v1/telemetry/otel/ingest` at the address the sandbox reaches it (`sandbox_telemetry_relay`). It also carries the session's `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`) and trace context (`AH_TRACEPARENT`, `AH_TRACESTATE`) across the environment allowlist, which otherwise drops them (`carry_session_telemetry`). None of these holds a secret, and the telemetry vendors' credentials still do not cross. An exporting process inside, the request-capture wrapper, sends OTLP/HTTP to the relay with the session's `AH_SESSION_TOKEN`. An unauthenticated call there is refused (`401`). A launch whose sandbox reaches no session listener carries none of these variables, and nothing inside exports.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 - **A remote LLM proxy is admitted at the address the host resolves.** In remote mode the device relay runs in the sandbox, and its one destination is the proxy. `ah` resolves the proxy's host with the host's own name service before the sandbox starts, because the sandbox's filtering resolver and slirp's DNS forwarder do not see names the host resolves otherwise (mDNS `.local`, `/etc/hosts` through `nscd`), and a name resolved without the filtering resolver never enters the allowlist. The relay dials that address (`--remote-proxy-dial`; a loopback address becomes `10.0.2.2` and the proxy's one host-loopback port), and the allowlist admits it, together with the name so the filtering resolver stays in place. The allowlist admits an address whole, so the address is narrowed to the proxy's port (`Sandbox::with_egress_port_restrictions`: an nftables `output` chain of its own that drops every other packet to it, failing the launch closed if it cannot be installed); the proxy host's other services stay out of reach. The uplink is IPv4 only, so an IPv6-only proxy fails the launch, and the address is resolved once per launch. No blanket loopback or outbound access is opened (decision Q93, [Remote-LLM-Proxy-Launch.md § The default Linux sandbox](../Remote-LLM-Proxy-Launch.md#the-default-linux-sandbox-decision-q93)).
 
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
@@ -229,6 +418,15 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
+
+- `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
+  its container runtime.**
+  - Its nested containers run without cgroup management (§5.4.1) and stay in
+    the workload's cgroup, unless a configured admission program places them
+    (§23.1).
+  - It serves a Docker‑compatible API only when asked (§23.1).
+  - `/dev/kvm` is reachable only with `--allow-kvm yes`, and hidden
+    otherwise (§23.2).
 
 ---
 
@@ -520,6 +718,344 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Pre‑allow VM images dir; throttle via cgroups; keep snapshots in RW area.
 
+### 23.1 A Docker-compatible API in a static-mode sandbox `[status:approved]`
+
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr), with per-container leasing opt-in. Proposed 2026-12-01, for the
+> deliverable that makes every Linux CI runner a sandbox job
+> ([Direct-Sandbox-Launch § Docker and KVM in a job](../REST-Service/Direct-Sandbox-Launch.md#docker-and-kvm-in-a-job-statusapproved)).
+> Nothing here is implemented, and the experiments it names have not run.
+> The operator's answers:
+>
+> 1. **Runtime:** `podman system service` (option (a) below).
+> 2. **Subordinate ids:** a per-job slice of the service user's
+>    `/etc/subuid` and `/etc/subgid` ranges, which the host's provisioning
+>    supplies.
+> 3. **buildx:** the `docker-container` driver only.
+> 4. **A container without `--memory`:** measured, not capped, when a
+>    resource governor admits containers (the `runquota` preset); with no
+>    admission program it stays within the job's bounds.
+
+CI jobs call the `docker` CLI: `docker pull` and `docker run`,
+`docker buildx build`, `docker compose`, sometimes `--privileged` with
+`/dev/fuse`. GitHub's runner also uses it for a job's `container:` and
+`services:`. Today such a job has nothing to talk to. The host's root‑run
+daemons are hidden (§5.4.1), as they must stay, and nothing in the sandbox
+serves the Docker API.
+
+**What exists today, and why it is not enough.**
+
+- `--allow-containers` only stops hiding `/dev/fuse`. `sandbox-devices`
+  logs what it would set up and changes nothing else.
+- M8's busybox test runs `podman run` through `sbx-helper`, not through the
+  static‑mode `ah sandbox` that jobs use. Nothing shows podman working in a
+  job.
+- In a job, podman's default storage (`$XDG_DATA_HOME/containers`) and
+  `/var/tmp` are read‑only (§5.4.1).
+- `ah sandbox` maps one id, the caller's uid to itself (`create_sandbox`), and
+  the workload runs with `NO_NEW_PRIVS`. So a nested runtime can map only that
+  one uid. It cannot gain a subordinate range either, because setuid
+  `newuidmap` does not elevate under `NO_NEW_PRIVS`.
+- Rootless podman's single‑mapping fallback, with containers-storage
+  `ignore_chown_errors`, runs images whose files are all root's. It cannot run
+  an image whose entrypoint drops to another uid: `setuid(999)` to an unmapped
+  id fails with `EINVAL`. The official `postgres`, `redis` and `nginx` images
+  do that, so the most common GitHub `services:` would fail.
+
+**Options compared.** The two options share every sandbox requirement except
+the cgroup and process model, so the comparison turns on those and on API
+compatibility.
+
+| Concern                                                | (a) `podman system service` in the sandbox                                                                                                                                                                                                                                                                                                                                                                                                                                      | (b) rootless `dockerd` in the sandbox                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| API                                                    | Podman's Docker‑compatible ("compat") REST API on a Unix socket ([podman-system-service(1)](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html)). It is a reimplementation, with documented gaps.                                                                                                                                                                                                                                                           | The reference Docker Engine API ([Engine API](https://docs.docker.com/reference/api/engine/)).                                                                                                                                                                                                                                                                           |
+| `docker buildx`                                        | Podman does not serve BuildKit's session API, so buildx's default `docker` driver does not build against it. The `docker-container` driver works: it runs `moby/buildkit` in a `--privileged` container ([docker-container driver](https://docs.docker.com/build/builders/drivers/docker-container/)). That is the driver [`docker/setup-buildx-action`](https://github.com/docker/setup-buildx-action) creates by default. `docker build` without buildx goes through Buildah. | BuildKit is built in, so every driver works.                                                                                                                                                                                                                                                                                                                             |
+| `docker compose`                                       | Compose v2 runs against the socket. Podman documents this pairing ([podman-compose(1)](https://docs.podman.io/en/latest/markdown/podman-compose.1.html)).                                                                                                                                                                                                                                                                                                                       | Native.                                                                                                                                                                                                                                                                                                                                                                  |
+| Health checks (GitHub `services:` with `--health-cmd`) | Podman runs periodic checks from transient systemd timers ([podman-run(1) `--health-interval`](https://docs.podman.io/en/latest/markdown/podman-run.1.html#health-interval-interval)). The user's systemd is hidden in a sandbox (§5.4.1). **Unverified**: whether checks run there at all.                                                                                                                                                                                     | dockerd runs the checks itself.                                                                                                                                                                                                                                                                                                                                          |
+| User namespace                                         | It needs a subordinate range. Rootless podman gets one through setuid `newuidmap` ([rootless tutorial](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md)), which `NO_NEW_PRIVS` defeats. The launcher must provision the namespace (below).                                                                                                                                                                                                   | Same need. [RootlessKit](https://github.com/rootless-containers/rootlesskit) calls `newuidmap` and also builds its own network namespace and port driver, which the sandbox already provides ([rootless Docker prerequisites](https://docs.docker.com/engine/security/rootless/#prerequisites)). Bypassing RootlessKit means running dockerd outside its supported mode. |
+| cgroups                                                | `cgroups = "disabled"` is a supported mode ([containers.conf(5)](https://github.com/containers/common/blob/main/docs/containers.conf.5.md)): containers stay in the service's cgroup. That matches the read‑only cgroupfs of §5.4.1 and the proposed `job/` subtree of §21.                                                                                                                                                                                                     | Rootless Docker limits resources only with cgroup v2 under a systemd user manager. Otherwise it runs with cgroup driver `none` ([rootless Docker: limiting resources](https://docs.docker.com/engine/security/rootless/#limiting-resources)).                                                                                                                            |
+| Processes                                              | One service; a `conmon` per container; `pasta` or `slirp4netns` for networking.                                                                                                                                                                                                                                                                                                                                                                                                 | `dockerd`, `containerd`, a shim per container, and RootlessKit with its network driver.                                                                                                                                                                                                                                                                                  |
+| State                                                  | `graphroot`, `runroot`, `volume_path` and `image_copy_tmp_dir` can each be relocated ([containers-storage.conf(5)](https://github.com/containers/storage/blob/main/docs/containers-storage.conf.5.md)).                                                                                                                                                                                                                                                                         | `--data-root`, `--exec-root`, and containerd's root and state.                                                                                                                                                                                                                                                                                                           |
+| In this repository today                               | In the dev shell; M8's tests use it.                                                                                                                                                                                                                                                                                                                                                                                                                                            | Absent.                                                                                                                                                                                                                                                                                                                                                                  |
+
+**Decision: (a), `podman system service`, with one reversal condition.** The
+reasons:
+
+- It runs without cgroup management in a supported mode. Static mode
+  requires this (§5.4.1), and it leaves the §21 cgroup layout untouched.
+- It brings no second network stack.
+- Its state relocates fully into the job.
+- It is the runtime M8 already ships.
+
+Two gaps are accepted:
+
+- **buildx** works with the `docker-container` driver only. That is the
+  driver setup-buildx-action creates; a job that runs `docker buildx build` on
+  the default `docker` driver is not supported.
+- **The compat API's other gaps** are covered by the tests below, not
+  promised away.
+
+**Reversal condition.** If `t_ah_sandbox_job_docker_healthcheck_turns_healthy`
+cannot be made to pass with podman, the GitHub `services:` that most CI uses
+cannot run. Then this decision returns to a human with option (b) and the
+evidence. Agent Harbor does not schedule health checks for podman.
+
+**The service's user namespace.** This applies only when the Docker API is
+requested.
+
+1. **Subordinate slice.** The launcher takes a 65536‑id slice of the service
+   user's `/etc/subuid` and `/etc/subgid` ranges. A daemon gives each running
+   job its own slice and records it in the job's ledger entry and
+   `cleanupToken`. A slice is not reused until the teardown that frees it has
+   finished.
+2. **Sandbox namespace.** The launcher still runs outside the sandbox, without
+   `NO_NEW_PRIVS`. It writes the sandbox user namespace's maps with
+   `newuidmap` and `newgidmap`
+   ([newuidmap(1)](https://man7.org/linux/man-pages/man1/newuidmap.1.html)).
+   The caller's uid stays mapped to itself, so the workload's identity and DAC
+   are unchanged. The slice is added at inside ids `100000–165535`, which no
+   workload process uses. sandbox-core already writes such maps from the
+   parent (`ProcessManager`'s subordinate path).
+3. **Service namespace.** The setup helper creates a child user namespace and
+   a mount namespace for the service. In it, `0` maps to the caller's uid and
+   `1–65535` map to the slice. It starts the service in that namespace, which
+   is how podman's own rootless re‑exec places itself
+   ([`pkg/rootless`](https://github.com/containers/podman/blob/main/pkg/rootless/rootless_linux.go)),
+   so podman calls no setuid helper itself. To verify by experiment: that
+   podman 5 accepts a namespace provisioned this way.
+4. **What the service can do.** It holds capabilities only in its own user
+   namespace. The sandbox's mounts reach its mount namespace **locked**
+   (`MNT_LOCK_READONLY`, `MNT_LOCKED`;
+   [mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html)),
+   so it cannot unseal a read‑only path or uncover a hidden one. The workload
+   keeps the caller's uid with no capabilities.
+5. **Hosts without the prerequisites.** A host with no subordinate range for
+   the service user, no `newuidmap`/`newgidmap`, or no podman does not offer
+   the Docker API. The capability manifest says so, and a request for it is
+   refused (Direct-Sandbox-Launch). Agent Harbor never falls back to single
+   mapping.
+
+**The socket and the environment.**
+
+- The service listens on `/run/docker.sock` in the sandbox's private `/run`.
+  On the host, `/var/run` is a symlink to `/run`, so `/var/run/docker.sock`
+  inside the sandbox is the same socket.
+- The host's `/run/docker.sock` is hidden as before: it is never mounted, and
+  the private `/run` replaces the host's.
+- The workload gets `DOCKER_HOST=unix:///run/docker.sock` and
+  `CONTAINER_HOST` set to the same value.
+- It gets `DOCKER_CONFIG=<container state>/docker-config`, because
+  `docker buildx create` and `docker login` write there and `$HOME` is
+  read‑only. CLI plugins (`buildx`, `compose`) must therefore be installed
+  system‑wide, not under `~/.docker`.
+- The variables are set before the caller's `env` is applied, so a job may
+  point them elsewhere. The boundary is what is reachable, not the variable.
+- Tools that hard‑code `/var/run/docker.sock`, including the GitHub runner's
+  bind of it into a `container:` job, reach the job's own service.
+
+**Storage and residue.** Everything the service and its containers write is
+kept in one per‑launch **container state directory**:
+
+- Its location:
+  - For a sandbox job: `<job directory>/containers/`, in the daemon's ledger
+    directory beside the job's logs.
+  - For an in‑process `ah sandbox`: a fresh directory under
+    `$XDG_STATE_HOME/agent-harbor/sandbox-containers/`.
+- It is carried into the sandbox read‑write, like a `--mount-rw` path, even
+  where its parent is a hidden state root (§5.4.1).
+- Its layout:
+  - `storage/`: `graphroot`, which holds image layers and volumes.
+  - `run/`: `runroot`.
+  - `tmp/`: `image_copy_tmp_dir`.
+  - `docker-config/`
+- The service gets a generated `containers.conf` and `storage.conf` that point
+  only there (`CONTAINERS_CONF`, `CONTAINERS_STORAGE_CONF`), with
+  `cgroups = "disabled"`.
+- The storage driver is `overlay`: native overlayfs in the user namespace,
+  where the kernel and the directory's filesystem allow it. Otherwise it is
+  `fuse-overlayfs` (`mount_program`), which needs `/dev/fuse`.
+- Nothing is written to `~/.local/share/containers`, `/var/tmp`, `/tmp` or
+  any other host path.
+
+Teardown removes the directory before the job is reported `destroyed`. It is
+not left to tombstone expiry, which keeps only the logs. Most of its files are
+owned by the slice's host ids, which the daemon's own uid cannot unlink. So the
+daemon removes them from a short‑lived helper in a user namespace that maps
+the slice (the equivalent of `podman unshare rm -rf`). The `cleanupToken` and
+orphan reapers do the same from the slice recorded in the token. The service's
+overlay mounts live in its mount namespace and end with it.
+
+**Lifetime.**
+
+- The setup helper starts the service inside the sandbox's PID, network and
+  IPC namespaces before it executes the workload. It runs as
+  `podman system service --time=0 unix:///run/docker.sock`.
+- The launcher waits until the service answers `GET /_ping` before it starts
+  the workload. A service that does not answer within 30 s fails the launch
+  closed. The service's stderr goes to the job's stderr log.
+- It is a process of the sandbox, so it ends with it. Teardown's recursive
+  `cgroup.kill` (§21) ends it, every `conmon` and every container. No
+  container outlives its job.
+
+**cgroups.**
+
+- With `cgroups = "disabled"`, the service, every `conmon` and every
+  container stay in the cgroup the service was started in. That is the
+  workload's cgroup: `sbx-<uuid>/` today, or `sbx-<uuid>/job/` under the
+  proposed §21 split.
+- The job's `pids.max`, `memory.max` and `cpu.max` therefore bound all its
+  containers together.
+- **Containers are admitted one by one only when the job's configuration
+  says so** (opt-in, restated 2026‑12‑04). By default nothing admits a
+  container: every container runs in the service's own cgroup inside the
+  job, under the job's bounds, as above. A host opts in through the job's
+  host integration
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)):
+  an integration in `[sandbox-jobs.integrations]` that delegates a cgroup
+  subtree (§21) may also name a `container-admission` program. Podman keeps
+  `cgroups = "disabled"`, so it creates no cgroups of its own. The service's
+  OCI runtime is Agent Harbor's wrapper around `crun`
+  (`runtime = "ah-oci-runtime"` in the generated `containers.conf`). With an
+  admission program configured, the wrapper hands each container to it:
+  1. **Create.** `crun create` makes the container's init process, stopped
+     before its program runs. The wrapper then starts the admission program
+     for that container, as the workload, inside the sandbox. Its
+     environment names the container:
+     - `AH_CONTAINER_PID`: the init process, as the sandbox's pid namespace
+       sees it;
+     - `AH_CONTAINER_IMAGE`: the image reference;
+     - `AH_CONTAINER_CPUS` and `AH_CONTAINER_MEMORY` (bytes): the container's
+       `--cpus` and `--memory`, when given;
+     - `AH_SANDBOX_JOB_ID`;
+     - `AH_CONTAINER_CGROUP_ROOT`: the delegated subtree's path inside
+       (the integration's `{cgroup}`);
+     - the integration's own `env`.
+  2. **Admission.** The program decides how the container runs. It may wait
+     as long as it needs, for example in a resource governor's queue. When it
+     has placed the init process in a cgroup under the delegated subtree, it
+     writes the line `admitted` to its standard output. The wrapper then runs
+     `crun start`. The container and everything it starts run at the limits
+     the program set on that cgroup.
+  3. **Holding.** The program stays running while the container runs, and
+     exits when the init process exits; it may watch the process through a
+     pidfd. `crun delete` closes the program's standard input and, after a
+     grace period, ends it. Teardown's recursive `cgroup.kill` ends what is
+     left.
+  4. **Refusal.** The program may write `refused <reason>`, exit, or fail to
+     start. The container then runs **unadmitted**, in the service's own
+     cgroup inside `job/`, under `job/`'s bounds. The wrapper writes one
+     notice line to the container's log and to the job's standard error,
+     naming the reason. A container is never failed for want of admission.
+  5. **What the program cannot do.** It runs as the workload, so it can write
+     only inside the delegated subtree (§21). It cannot raise `job/`'s or the
+     job's own bounds, whatever it places.
+
+  **The `runquota` preset** names Agent Harbor's built-in RunQuota holder,
+  `ah-oci-runtime runquota-hold`, as the program (decision of 2026‑12‑01 by
+  the CI campaign's owner that each container is a leased tree, applied only
+  where the preset is configured). The holder is a RunQuota client of the
+  job's carried endpoint (§5.4.2). It asks for one lease:
+  - width `1:<cores>`, or `1:N` when the container was started with
+    `--cpus N`;
+  - the container's `--memory` as the lease's memory, when given;
+  - stats key `ci/container/<image reference>`;
+  - session `ci/job/<AH_SANDBOX_JOB_ID>/containers`. This is the job's own
+    session group for its containers. The service starts before any step has
+    named its session, and session groups rank requests only within the job's
+    owner, so the step's session is not needed.
+
+  The request waits in admission as a leased step does. **A container
+  started without `--memory`** asks for the learned peak of its stats key
+  (RunQuota's measured command shape). With no history yet, it asks for the
+  client's default request. Its leaf's memory cap then **measures without
+  enforcing** (`memory.max = max`, the client's advisory cap), so the
+  container is not OOM-killed by a guess. A leased container's leaf sits
+  under `runquota/`, not under `job/`, so `job/`'s `memory.max` (the bound on
+  unleased work) does not apply to it either. What bounds it is the job's
+  `sbx-<uuid>/` ceiling (the host-relative `memory-max`) and RunQuota's
+  memory-pressure gate on later grants. Its measured peak is recorded under
+  the stats key, so the next start of the same image asks for that. With
+  `--memory M`, the lease asks for `M` and the cap is enforced at `M`, as
+  Docker's flag promises. On the grant the holder creates the placement leaf
+  that RunQuota's client creates for a capped tree
+  (`runquota/group-<session>/cap-<…>/`, with `cpu.max` = the grant and
+  `memory.max` = the lease's memory), moves the init process there and writes
+  `admitted`. It releases the lease when the init process exits; if the holder
+  itself dies, the daemon reclaims the lease as it does for any lost
+  supervisor. A refused lease, or an unreachable endpoint, is a refusal
+  (step 4).
+
+  Tests. The generic ones use an admission program the test writes, a shell
+  script that creates a cgroup under the delegated subtree, sets its
+  `cpu.max`, moves `AH_CONTAINER_PID` there and writes `admitted`. They need
+  no RunQuota:
+  - `t_ah_sandbox_job_container_runs_where_its_admission_program_placed_it`:
+    `docker run` of a busy loop runs at the test program's `cpu.max`, above
+    `job/`'s `cpu.max`, and the program saw the container's variables.
+  - `t_ah_sandbox_job_container_runs_unadmitted_when_refused`: a program that
+    writes `refused test` gives a container that still runs, within `job/`'s
+    `cpu.max`, with the notice line.
+  - `t_ah_sandbox_job_admission_program_ends_with_its_container`.
+  - Negative control, `t_ah_sandbox_job_without_admission_runs_containers_in_job`:
+    with no `container-admission`, no program runs and a busy container stays
+    within `job/`'s `cpu.max`.
+  - Preset, against a test-owned `runquotad`:
+    `t_ah_sandbox_job_container_holds_a_lease` (a lease in session
+    `ci/job/<id>/containers` in `leases --json`, and the container runs at the
+    granted width above `job/`'s `cpu.max`) and
+    `t_ah_sandbox_job_container_releases_its_lease_on_exit`.
+
+- Per‑container `--cpus` and `--memory` bound a container only as its
+  admission program applies them (with the `runquota` preset, above).
+  `--pids-limit`, and both flags for an unadmitted container, are not
+  enforced in this phase; the job's limits bound them. Test
+  `t_ah_sandbox_job_docker_resource_flags_are_bounded_by_the_job` pins what the
+  CLI reports.
+
+**What `--privileged` maps to.** It grants nothing beyond the job.
+
+- A privileged container gets every capability, **in a user namespace that is
+  a child of the service's**. It runs without seccomp or AppArmor confinement
+  of its own. It sees the devices the sandbox has, so `/dev/fuse`, and
+  `/dev/kvm` only with `--allow-kvm`.
+- Its "host" namespaces are the service's: `--pid=host`, `--net=host` and
+  `-v /:/host` give the sandbox's PID namespace, network and sealed view, with
+  hidden paths still hidden.
+- It cannot raise the job's cgroup limits: cgroupfs stays read‑only.
+- It cannot reach a host daemon, because none is visible.
+- Its uid 0 is a host subordinate id of the job's slice, not host root.
+
+**Devices.** With `--allow-containers`, `/dev/fuse` and `/dev/net/tun` are
+reachable. `pasta` and `slirp4netns` need `/dev/net/tun` for container
+networking. Everything else follows §23.2.
+
+### 23.2 `/dev/kvm` in a static-mode sandbox `[status:approved]`
+
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr). Proposed 2026-12-01. **Precondition:** `--allow-kvm` and a job's
+> `allowKvm` are not offered until the host-`/dev` exposure is fixed
+> ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)): until then a sandbox reaches `/dev/kvm`, and
+> other devices, whatever the flag says, so the flag would promise a
+> boundary that does not exist.
+
+**Today.** `ah sandbox` keeps the host's `/dev`. It hides only `/dev/mem`,
+`/dev/kmem`, `/dev/port` and, without `--allow-containers`, `/dev/fuse`.
+`--allow-kvm` changes nothing in sandbox-core: `sandbox-devices` only logs. So
+`/dev/kvm` is reachable whenever the host's mode and group allow it, even with
+`--allow-kvm no`. NixOS creates it `0666`. M8's `kvm_device_tester` passes
+whether the device is reachable or not
+([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
+
+**Amended behavior.**
+
+- `--allow-kvm yes` makes `/dev/kvm` reachable in the sandbox: the host's
+  node, with the host's mode.
+- `--allow-kvm no` hides it, as `/dev/mem` is hidden: a covering bind, so
+  opening it fails. The hiding fails closed, like the other hiding in §5.4.1.
+- Neither value exposes `/dev/vhost-net`, `/dev/vhost-vsock` or `/dev/vsock`.
+  vsock would bypass the network namespace (§10, the `AF_VSOCK` rule). A VM in
+  the sandbox uses QEMU user‑mode networking (`-netdev user`).
+- KVM exposes more kernel attack surface (§9). Hosts that serve untrusted jobs
+  grant it per job, not by default (Direct-Sandbox-Launch).
+
 ---
 
 ## 24) Privilege & capability management
@@ -661,4 +1197,5 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs): Fork safety, setup helper and setup-log forwarding (§30).
 - [`crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs): Each deny-risky rule enforced in a real process, with process, thread, Node.js and Tokio creation still working (§10).
 - [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs): Delegated-agent filesystem isolation and egress allowlist through `LinuxSandboxProvisioner`.
+- [`crates/ah-cli/tests/sandbox_necessary_services.rs`](../../crates/ah-cli/tests/sandbox_necessary_services.rs): The necessary services (§7): from inside a sandbox restricted to an egress allowlist, a capture route's host-loopback upstream is reachable, the REST server is reachable as its session listener and refuses an unauthenticated call while answering the session's token, and the main REST port and an unrelated host-loopback port are not. A second cell checks telemetry: the capture wrapper's exporter, installed inside the sandbox, gets its LLM span to the session's collector on the host's loopback through the session listener's telemetry ingest. The span keeps the session's trace context and carries the session's `ah.session_id`. The ingest refuses an unauthenticated call, and the collector's port stays unreachable.
 - [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.

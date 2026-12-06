@@ -152,6 +152,17 @@ describe('createRingsVM', () => {
     expect(f.calls).toContain('unsubscribe');
   });
 
+  it('hands the call the microphone the answer opened, so it is opened once', async () => {
+    const f = fake();
+    const stream = { getTracks: () => [] } as unknown as MediaStream;
+    f.microphoneWith({ granted: true, release: () => {}, stream });
+    await withVM(f, async (vm, onAnswered) => {
+      f.emit({ event: 'ring_started', ring: urgent });
+      await vm.answer('ring-u');
+      expect(onAnswered.mock.calls[0]?.[0]?.microphone).toBe(stream);
+    });
+  });
+
   it('answers only after the microphone is granted, and hands over the call', async () => {
     const f = fake();
     await withVM(f, async (vm, onAnswered) => {

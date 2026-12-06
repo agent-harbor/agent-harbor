@@ -59,8 +59,9 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   under (the item's `requestId`). An item that names none cannot be answered or approved by the
   command and is refused, as is an unknown item id.
 - `answer` takes a `blocked_question` or an `async_feedback` item. `approve` takes a
-  `permission_gate` item only. An approval request (`approval_request`, an AREQ) and a
-  `budget_approval_required` item are decided by the operator: `ah inbox approve` refuses them with a
+  `permission_gate` item only. An approval request (`approval_request`, an AREQ), a
+  `budget_approval_required`, an `areq_approval` and a `security_approval` item (decided through its
+  sudo- or domain-approval route) are decided by a person: `ah inbox approve` refuses them with a
   message saying so and sends nothing, and the server refuses the routes that decide them
   (`/approval-requests/{id}/decision`, `/areqs/{key}/approve|reject`, `/proposals/{id}/approve`,
   `/conversation-dispatches/{id}/approve|reject`) to a Manager's token.
@@ -87,7 +88,10 @@ ah inbox list [OPTIONS]
 DESCRIPTION
   The inbox in selector order: one row per item with its position, kind, session
   (title, else id, with its host), its id and its one-line explanation; a
-  blocked question's text follows on its own line.
+  blocked question's text follows on its own line, then, for an item that
+  carries its session's consent to the Manager (`manager`), a `manager:` line
+  in the words of `ah session show` (`manager: may answer questions`). A
+  hub's fleet items do not carry it (HHP-M3); `ah session show` has it.
 
 OPTIONS
   --status <STATUS>          Only items of sessions in that lifecycle status

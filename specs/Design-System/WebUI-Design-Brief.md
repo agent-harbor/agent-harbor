@@ -1,4 +1,4 @@
-<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton -->
+<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton WINBOX -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # WebUI — Design Brief
@@ -297,6 +297,11 @@ prose cards at a reading measure, the diff viewer in Code, range comments
   its own at `/dashboard`, reached from the hamburger menu: the session card
   grid with filters ([Dashboard Layout](../WebUI-PRD.md#dashboard-layout)).
   The maximized left sidebar's card grid must look like a sibling of it.
+- **Inbox** — brief: [WebUI/inbox-page.md](WebUI/inbox-page.md). `/inbox`,
+  reached from **Show all** in the bell's list: every waiting item as a card
+  in the workspace index's card list, in the server's order, the focused
+  item in the right sidebar
+  ([WINBOX-AREQ1](../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)).
 - **Popups and modals** — brief:
   [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md). Every popup has
   the one shared look
@@ -524,7 +529,8 @@ The `phone` group (also owned by this brief) is the installed app on a phone
 `pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
 `pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
 `pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
-`pages-notes--new-note-pixel` and `pages-settings--general-pixel` at `pixel`
+`pages-notes--new-note-pixel`, `pages-notes--list-pixel` and
+`pages-settings--general-pixel` at `pixel`
 (412 × 915), and `pages-taskdetails--phone-keyboard-live-call` (a live call
 with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
 light. Each story sets the shell's

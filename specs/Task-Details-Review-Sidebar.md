@@ -442,6 +442,12 @@ of the status vocabulary of
 `ah milestone` writes a status, so the file still passes `ah lint`. In a
 split layout the root or index row of the milestone changes with its detail
 page. The operator's feedback goes to the plan's campaign (`@<plan-slug>`).
+Its `*** Verification` entries return to `status: pending`. Milestones admitted
+on its completion (those whose `:depends_on:` or `:external_prereqs:` name it
+and that have started) keep running; the reopen notice names them to their
+campaigns.
+☐ Not implemented: FM5 in
+[the Fleet and Campaign Manager plan](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
 
 ## Divergences recorded for the operator
 

@@ -2,31 +2,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `[badges]` keys (`specs/Configuration.md` § "`[badges]` Section";
-//! badge milestone M6, operator decision D7) are daemon-wide: honoured only
-//! from trusted scopes by the policy floor `ah config --explain-security`
-//! renders, and read by the daemon only from the system, managed and user
-//! files (the shared machine-wide reader, `ah_config_types::host_section`,
-//! which `[repository-fetcher]` uses too).
+//! badge milestone M6, operator decision D7) are daemon-wide, `host` scope
+//! (`ah_config_types::key_scopes`; CKS-M1): the loader takes them only from
+//! the system, managed and user files and records a value any other layer
+//! set, so the daemon's reader (`ah_config_types::host_section`, which
+//! `[repository-fetcher]` uses too) and the policy floor
+//! `ah config --explain-security` renders see only those files' values.
 //!
-//! Configuration is read by the real `config-core` loader from real files in
-//! a temporary directory.
-//!
-//! # Mocks
-//!
-//! One stand-in, as in `tests/repository_fetcher.rs`: the workspace-file,
-//! database, environment and command-line layers are built in the test
-//! rather than loaded, because loading them needs an enrolled workspace, the
-//! daemon's database or the process's own environment and argv. They are
-//! handed to the same reader with the scope tags and tiers `config-core`
-//! gives those layers (`Scope::policy_tag`).
+//! No mocks: configuration is read by the real `config-core` loader from real
+//! files in a temporary directory, and the workspace-file, database,
+//! environment, `--config` and command-line layers are handed to the same
+//! loader as the workspace-source resolver, the daemon's fragments store and
+//! the CLI hand theirs.
 
 use std::time::Duration;
 
 use ah_config_types::badges::{BadgesConfig, BadgesLayer, resolve_badges};
 use ah_config_types::policy_floor::{
-    ConfigScopeTier, Constraint, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey,
-    SecurityValue, SessionPolicy, apply_policy_floor,
+    Constraint, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey, SecurityValue,
+    SessionPolicy, apply_policy_floor,
 };
+use serde_json::json;
 
 /// Every key of the section, as `specs/Configuration.md` lists them.
 const KEYS: [&str; 2] = [
@@ -44,6 +40,19 @@ type LoadError = Box<dyn std::error::Error + Send + Sync>;
 /// The configuration of a system, user and repository file, loaded as the
 /// CLI loads it (an invalid file refused).
 fn load(system: &str, user: &str, repo: &str) -> Result<Loaded, LoadError> {
+    load_with(system, user, repo, &[])
+}
+
+/// [`load`], with the layers no file of this test can be (a workspace file at
+/// its enrolled revision, the database, environment, `--config` and
+/// command-line layers) injected at their scopes, as the workspace-source
+/// resolver, the daemon's fragments store and the CLI hand them to the loader.
+fn load_with(
+    system: &str,
+    user: &str,
+    repo: &str,
+    others: &[(config_core::Scope, serde_json::Value)],
+) -> Result<Loaded, LoadError> {
     let dir = tempfile::tempdir()?;
     let write = |name: &str, text: &str| -> std::io::Result<std::path::PathBuf> {
         let path = dir.path().join(name);
@@ -57,16 +66,66 @@ fn load(system: &str, user: &str, repo: &str) -> Result<Loaded, LoadError> {
         repo_user: None,
         cli_config: None,
     };
-    let resolved = config_core::load_all_with_policy(
+    use config_core::workspace_file::{
+        EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+        WorkspaceFileLayer,
+    };
+    let mut injected = Vec::new();
+    let mut workspace = None;
+    for (scope, document) in others {
+        if *scope == config_core::Scope::WorkspaceFile {
+            // At its enrolled revision: the configured tier.
+            let locator = SourceLocator {
+                repository: ".".to_string(),
+                path: WORKSPACE_FILE_PATH.to_string(),
+            };
+            let revision = SourceRevision::parse("0123456789abcdef0123456789abcdef01234567")?;
+            workspace = Some(WorkspaceFileLayer {
+                locator: locator.clone(),
+                origin: "/workspace/.agents/workspace.toml".to_string(),
+                contents: toml::to_string(document)?,
+                loaded_revision: LoadedRevision::Commit(revision.clone()),
+                enrolled: Some(EnrolledSource { locator, revision }),
+            });
+        } else {
+            injected.push(config_core::InjectedLayer::new(*scope, document.clone()));
+        }
+    }
+    let resolved = config_core::load_all_with_workspace_file(
         &paths,
         None,
-        &[],
+        &injected,
+        workspace.as_ref(),
         config_core::FileLayerPolicy::RejectInvalid,
     )?;
     Ok(Loaded {
         _dir: dir,
         resolved,
     })
+}
+
+/// Every scope but the system, managed and user files', with the tag the
+/// loader records a refusal under.
+const OTHER_SCOPES: [config_core::Scope; 6] = [
+    config_core::Scope::WorkspaceFile,
+    config_core::Scope::DbOrg,
+    config_core::Scope::DbWorkspace,
+    config_core::Scope::Env,
+    config_core::Scope::CliConfig,
+    config_core::Scope::Flags,
+];
+
+/// The `(key, scope)` of every value the loader refused by scope.
+fn refused(loaded: &Loaded) -> Vec<(String, &'static str)> {
+    let mut refused: Vec<(String, &'static str)> = loaded
+        .resolved
+        .provenance
+        .scope_refusals
+        .iter()
+        .map(|refusal| (refusal.key.clone(), refusal.scope.policy_tag()))
+        .collect();
+    refused.sort();
+    refused
 }
 
 fn layers(loaded: &Loaded) -> Vec<BadgesLayer> {
@@ -125,50 +184,39 @@ fn badges_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them() {
 
 #[test]
 fn badges_keys_from_a_repository_are_ignored_by_the_floor_and_the_daemon() {
-    let loaded = load(
+    let others: Vec<(config_core::Scope, serde_json::Value)> = OTHER_SCOPES
+        .iter()
+        .map(|scope| {
+            (
+                *scope,
+                json!({ "badges": { "merge-detector-interval": "15s" } }),
+            )
+        })
+        .collect();
+    let loaded = load_with(
         "[badges]\nmerge-detector-lookback = \"60d\"\n",
         "[badges]\nmerge-detector-interval = \"2m\"\n",
         "[badges]\nmerge-detector-interval = \"10s\"\nmerge-detector-lookback = \"1d\"\n",
+        &others,
     )
     .expect("the configuration loads");
 
-    // `--explain-security`: the repository's values are ignored and reported;
-    // the trusted values stand.
+    // `--explain-security`: only the trusted values reach the floor.
     let (effective, constraint) =
         floor_row(&loaded, SecurityCriticalKey::BadgesMergeDetectorInterval);
     assert_eq!(effective, Some(SecurityValue::text("2m")));
     assert!(
-        matches!(constraint, Constraint::UntrustedValueIgnored { ref by_scope, trusted_scope: Some(ref trusted) } if by_scope == "repo" && trusted == "user"),
+        !matches!(constraint, Constraint::UntrustedValueIgnored { .. }),
         "{constraint:?}"
     );
-    let (effective, constraint) =
-        floor_row(&loaded, SecurityCriticalKey::BadgesMergeDetectorLookback);
+    let (effective, _) = floor_row(&loaded, SecurityCriticalKey::BadgesMergeDetectorLookback);
     assert_eq!(effective, Some(SecurityValue::text("60d")));
-    assert!(
-        matches!(constraint, Constraint::UntrustedValueIgnored { ref by_scope, trusted_scope: Some(ref trusted) } if by_scope == "repo" && trusted == "system"),
-        "{constraint:?}"
-    );
 
     // The daemon's reader: the system and user files apply; the
-    // repository's values, and those of a workspace file (enrolled or not),
-    // a database layer, the environment and the command line, are ignored
-    // and listed (the reader logs them).
-    let mut all = layers(&loaded);
-    for (tag, tier) in [
-        ("workspace-file", ConfigScopeTier::Configured),
-        ("workspace-file", ConfigScopeTier::Untrusted),
-        ("db-workspace", ConfigScopeTier::Configured),
-        ("db-org", ConfigScopeTier::Configured),
-        ("environment", ConfigScopeTier::InvokingUser),
-        ("cli-config", ConfigScopeTier::InvokingUser),
-        ("command-line", ConfigScopeTier::InvokingUser),
-    ] {
-        all.push(BadgesLayer {
-            scope: ScopeRef::new(tag, tier),
-            section: toml::from_str("merge-detector-interval = \"15s\"").expect("valid"),
-        });
-    }
-    let resolved = resolve_badges(&all).expect("valid");
+    // repository's values, and those of a workspace file at its enrolled
+    // revision, a database layer, the environment, `--config` and the
+    // command line, are refused by the loader and recorded (it warns).
+    let resolved = resolve_badges(&layers(&loaded)).expect("valid");
     assert_eq!(
         resolved.settings.merge_detector_interval,
         Some(Duration::from_secs(120))
@@ -177,8 +225,7 @@ fn badges_keys_from_a_repository_are_ignored_by_the_floor_and_the_daemon() {
         resolved.settings.merge_detector_lookback,
         Some(Duration::from_secs(60 * 86_400))
     );
-    let mut scopes: Vec<&str> =
-        resolved.ignored.iter().map(|ignored| ignored.scope.as_str()).collect();
+    let mut scopes: Vec<&str> = refused(&loaded).into_iter().map(|(_, scope)| scope).collect();
     scopes.sort_unstable();
     assert_eq!(
         scopes,
@@ -191,10 +238,9 @@ fn badges_keys_from_a_repository_are_ignored_by_the_floor_and_the_daemon() {
             "repo",
             "repo",
             "workspace-file",
-            "workspace-file",
         ],
         "{:?}",
-        resolved.ignored
+        refused(&loaded)
     );
 }
 

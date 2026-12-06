@@ -9,6 +9,7 @@
 //! - Tenant validation: Helpers for executor-task tenant binding validation
 
 pub mod rate_limit;
+pub mod session_import_rate_limit;
 pub mod tenant;
 pub mod tenant_validation;
 

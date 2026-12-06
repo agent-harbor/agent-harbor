@@ -42,13 +42,21 @@ impl AgentStartArgs {
         Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         crate::agent::extensions_launch::ExtensionsSandboxPosture,
         Option<u16>,
+        Vec<crate::agent::extensions_launch::ResolvedExtension>,
     )> {
         use crate::agent::extensions_launch::{
             self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtensionsSandboxPosture::unrestricted(), None);
+        let unrestricted = || {
+            (
+                None,
+                ExtensionsSandboxPosture::unrestricted(),
+                None,
+                Vec::new(),
+            )
+        };
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
         extensions_launch::export_department_shield_patterns(&[]);
@@ -77,10 +85,10 @@ impl AgentStartArgs {
             if !handed_off.is_empty() {
                 anyhow::bail!(
                     "refusing to launch: connector(s) {:?} were handed over for brokering, and \
-                     a remote executor (--sandbox-type {}) runs no connector egress broker \
+                     a remote executor (--sandbox-profile {}) runs no connector egress broker \
                      (Department SaaS Connectors M7d)",
                     handed_off.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
-                    self.sandbox_type
+                    self.sandbox_profile_name()
                 );
             }
             return Ok(unrestricted());
@@ -114,7 +122,12 @@ impl AgentStartArgs {
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
                 }
-                return Ok((Some(guard), ExtensionsSandboxPosture::unrestricted(), port));
+                return Ok((
+                    Some(guard),
+                    ExtensionsSandboxPosture::unrestricted(),
+                    port,
+                    Vec::new(),
+                ));
             }
         };
 
@@ -271,7 +284,7 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture, connector_broker_port))
+        Ok((Some(guard), posture, connector_broker_port, resolved))
     }
 
     /// EX14: resolve, record, AND materialize the per-role effective Extension sets for
@@ -438,7 +451,7 @@ impl AgentStartArgs {
         &self,
         posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
     ) -> (bool, Vec<String>) {
-        let requested = self.allow_network.unwrap_or(false);
+        let requested = self.sandbox_settings.effective_allow_network();
         let effective = posture.effective_allow_network(requested);
         if !effective || posture.egress_hosts.is_empty() {
             return (effective, Vec::new());
@@ -667,7 +680,8 @@ impl AgentStartArgs {
                 return Ok((None, None));
             }
             #[cfg(target_os = "linux")]
-            let reach = self.sandbox.then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
+            let reach =
+                self.sandboxed().then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
             #[cfg(not(target_os = "linux"))]
             let reach: Option<std::net::IpAddr> = None;
             let mut passphrase = None;

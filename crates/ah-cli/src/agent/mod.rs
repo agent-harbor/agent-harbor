@@ -47,6 +47,7 @@ pub mod models;
 #[cfg(any(target_os = "macos", test))]
 pub mod model_egress;
 pub mod monitor;
+pub mod necessary_services;
 pub mod notification_hook;
 pub mod status_line;
 pub mod turn_boundary;

@@ -85,6 +85,13 @@ pub enum StatusPopupKind {
     /// bell: one row per item waiting on the operator, a highlight the arrows
     /// move, `Enter` going to the highlighted item.
     Inbox,
+    /// The confirmation before a popup a link from the operating system asked
+    /// for opens (`specs/Intents.md` § Deciding, "Asking";
+    /// [`crate::view::link_confirmation`]), at the status row's right end.
+    LinkConfirmation {
+        /// The popup that opens when it is confirmed.
+        popup: ah_core::dashboard_wire::ViewerPopup,
+    },
 }
 
 /// What a content key or a content click target does. The hosting viewer
@@ -102,6 +109,15 @@ pub enum PopupAction {
     /// Go to the inbox list's `n`-th item (its `Enter` and its rows' click
     /// targets).
     OpenInboxItem(usize),
+    /// Confirm a link's popup (the link confirmation's `o` and its confirm
+    /// row); ignored for the first 500 ms.
+    ConfirmLink,
+    /// Cancel a link's popup (the link confirmation's `Enter`, the default,
+    /// and its Cancel row).
+    CancelLink,
+    /// Open the account popup in place of this one (the cost popup's
+    /// `Account` row, SVSB-AREQ17).
+    OpenAccountPopup,
 }
 
 /// A key a popup's content acts on besides the shared ones.
@@ -657,6 +673,9 @@ pub fn status_popup_content(
         // no inbox has nothing to list.
         StatusPopupKind::Inbox => {
             crate::view::inbox_popup::inbox_popup_content(&[], screen_width, theme)
+        }
+        StatusPopupKind::LinkConfirmation { popup } => {
+            crate::view::link_confirmation::link_confirmation_content(*popup, theme)
         }
     }
 }

@@ -161,6 +161,12 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         request_id: request_id.map(str::to_string),
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 

@@ -101,6 +101,7 @@ pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
+pub mod gate_decisions;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -119,6 +120,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_cursors;
 pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
@@ -156,6 +158,7 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
 pub(crate) mod unknown_sessions;
@@ -311,6 +314,9 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The approval of a tripped workspace circuit breaker's window (Spend
+/// Circuit-Breakers M7 part 2).
+pub(crate) mod workspace_breaker_approval;
 /// The escalation page of a tripped workspace circuit breaker (Spend
 /// Circuit-Breakers M7).
 pub mod workspace_breaker_escalation;
@@ -339,4 +345,4 @@ pub use dependencies::{
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};
+pub use server::{BadgeOrgInclusionsReader, BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

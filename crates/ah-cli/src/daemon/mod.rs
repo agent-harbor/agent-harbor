@@ -55,6 +55,8 @@ pub fn this_process_exits_after_the_daemon() {
 }
 pub mod footprint;
 pub mod handover;
+#[cfg(test)]
+mod host_config_tests;
 pub mod hub_database;
 pub mod idle;
 pub mod launchd_start;

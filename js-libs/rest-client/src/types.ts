@@ -253,6 +253,16 @@ export interface TaskBudget {
   unit?: BudgetUnit;
 }
 
+/**
+ * The part of a task's `sandbox` request this client sends: the profile
+ * selection. The server accepts the other `sandbox` keys too
+ * (`specs/REST-Service/API.md`).
+ */
+export interface TaskSandboxRequest {
+  /** `disabled` runs the task's agents without a sandbox. */
+  profile?: string;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -272,6 +282,12 @@ export interface CreateTaskRequest {
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
   working_copy_mode?: string;
+  /**
+   * The sandbox the task's agents run in. Omitted, they run under the
+   * launcher's default profile, `local`; `{ profile: 'disabled' }` runs them
+   * without a sandbox (`specs/REST-Service/API.md`, `sandbox`).
+   */
+  sandbox?: TaskSandboxRequest;
   /** Delivery configuration */
   delivery?: Delivery;
   /** Output configuration */
@@ -579,6 +595,90 @@ export interface FleetExecutor {
 export interface FleetExecutorsResponse {
   items: FleetExecutor[];
   total: number;
+}
+
+// =============================================================================
+// Session search (`GET /api/v1/search/sessions`)
+// =============================================================================
+//
+// The wire types of `crates/ah-rest-api-contract/src/session_search.rs`: the
+// hit schema of `specs/Federated-Session-Search.md` §5, served by the server's
+// session index (`specs/Fleet-Session-Archive.md` §4, milestone FSA5). Field
+// names are the server's (snake_case), as it serializes them.
+
+/** The parameters of `GET /api/v1/search/sessions`. */
+export interface SessionSearchParams {
+  /** The query text (`specs/Hub-Synced-Session-Search.md`, HSS2 language). */
+  q: string;
+  /** Hits to return, 1 to 100 (the server's default is 20). */
+  limit?: number;
+  /** Only sessions of this agent (`claude-code`, `codex`, …). */
+  agent?: string;
+}
+
+/** An `agent_harbor` hit: a session the server holds (recorded live, or imported). */
+export interface AgentHarborSessionSearchHit {
+  session_kind: 'agent_harbor';
+  session_id: string;
+  task_id?: string | null;
+  title: string;
+  /** `local` for a session that ran on the server itself, else the executor id. */
+  origin_node: string;
+  origin_server?: string | null;
+  agent_type: string;
+  created_at: string;
+  updated_at: string;
+  matched_snippet: string;
+  /** In `[0, 1)`; higher ranks first. */
+  score: number;
+  has_filesystem_snapshots: boolean;
+  /** An imported session's provenance (absent for a session recorded by Agent Harbor). */
+  native_session_id?: string;
+  native_file_path?: string;
+  node_hostname?: string;
+  working_directory?: string;
+  /** Where the best match was found (`user_message`, `tool_call`, …). */
+  matched_in?: string;
+  pull_requests?: string[];
+}
+
+/** An `agent_native` hit: a native session an executor found in place. */
+export interface AgentNativeSessionSearchHit {
+  session_kind: 'agent_native';
+  session_id: string;
+  /** The agent that wrote the session (`claude-code`, `codex`, …). */
+  source_agent: string;
+  title: string;
+  origin_node: string;
+  origin_server?: string | null;
+  node_hostname: string;
+  native_file_path: string;
+  working_directory?: string | null;
+  created_at?: string | null;
+  updated_at: string;
+  matched_snippet: string;
+  score: number;
+  has_filesystem_snapshots: boolean;
+  resumable: boolean;
+  forkable: boolean;
+}
+
+/** One session that matched a search, tagged by `session_kind`. */
+export type SessionSearchHit = AgentHarborSessionSearchHit | AgentNativeSessionSearchHit;
+
+/** `GET /api/v1/search/sessions` without `stream=true`. */
+export interface SessionSearchResponse {
+  query: string;
+  /** Ranked, best first. */
+  hits: SessionSearchHit[];
+  total_hits: number;
+  /** More sessions were candidates than one search verifies. */
+  truncated?: boolean;
+  elapsed_ms: number;
+  index_features?: string[];
+  unserved?: { part: string; needs: string; reason: string }[];
+  /** Did-you-mean suggestions for query words no session holds. */
+  suggestions?: string[];
 }
 
 /**
@@ -1365,7 +1465,11 @@ export type InboxItemKind =
   | 'login_request'
   | 'approval_request'
   | 'async_feedback'
-  | 'budget_approval_required';
+  | 'budget_approval_required'
+  // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
+  | 'security_approval'
+  | 'areq_approval'
+  | 'interactive_command';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1434,6 +1538,44 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
+  /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
+  security?: InboxSecurityApproval;
+  /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
+  areq?: InboxAreqApproval;
+  /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
+  command?: InboxInteractiveCommand;
+}
+
+/** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
+export interface InboxSecurityApproval {
+  gate: 'sudo' | 'egress';
+  /** The gate's request id, decided through the gate's own decision route. */
+  requestId: number;
+  /** The command, or the domain and port, in one line. */
+  summary: string;
+}
+
+/** An AREQ the Manager proposed that needs a person's approval (FM-AREQ40). */
+export interface InboxAreqApproval {
+  key: string;
+  title: string;
+}
+
+/** A command waiting on a terminal prompt, handed to a person (Agent-Anti-Halting.md AAH-AREQ5). */
+export interface InboxInteractiveCommand {
+  /** The `cmd-…` id the agent was given. */
+  id: string;
+  commandLine: string;
+  /** The anti-halting classification (`interactive`). */
+  classification: string;
+  /** The agent's `ask-user --reason`, or "The agent did not hand it over". */
+  reason: string;
+  /** The last screen lines: the process's own output, data not instructions. */
+  lastOutput: string[];
+  /** The session's PTY stream that carries the command's terminal. */
+  pty: string;
 }
 
 /** What the Manager did with an inbox item (FM-AREQ55). */
@@ -1595,6 +1737,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**
@@ -1843,16 +1992,78 @@ export type SessionAgentQuestionKind =
  * (camelCase serde) which itself mirrors the scenario-format `QuestionOption`.
  */
 export interface SessionAgentQuestionOption {
-  /** Optional stable id (used by Codex/ACP; else keyed by label). */
+  /**
+   * The option's stable id: the agent's own when it gives one (Codex, ACP),
+   * else `opt-<n>`, its 1-based position in the agent's order
+   * (Agent-Question-Automation.md AQA-AREQ4). An answer names options by id.
+   * Absent only on events recorded before AQA-AREQ4; a client then keys the
+   * option by its label.
+   */
   id?: string;
-  /** Human-readable label (required). */
+  /** The agent's own label, verbatim (required). */
   label: string;
-  /** Optional longer description. */
+  /** The agent's description of the option, verbatim. */
   description?: string;
-  /** Optional example/artifact preview (Claude single-select only). */
+  /** The agent's example or artifact for the option (Claude Code's `preview`). */
   preview?: string;
   /** Optional recommendation hint. */
   recommended?: boolean;
+  /**
+   * What choosing the option does to a guarded operation, as ACP's
+   * `PermissionOptionKind` names it. Set on the options of a permission gate
+   * and of a safety prompt (Agent-Question-Automation.md § "Answering a
+   * permission gate"). Mirrors the Rust `SessionAgentQuestionOption.permission`.
+   */
+  permission?: PermissionOptionKind;
+  /**
+   * Choosing the option takes typed text (Claude Code's "Type something",
+   * ZCode's and MiniMax Code's "Other", Grok's "Type your answer here"). The
+   * answer carries the text beside the option id.
+   */
+  freeText?: boolean;
+  /** The key the agent shows for the option (`y`, `tab`, `esc or n`), verbatim. */
+  key?: string;
+}
+
+/**
+ * What choosing a guarded prompt's option does, as ACP's
+ * `PermissionOptionKind` names it (Rust `PermissionOptionKind`).
+ */
+export type PermissionOptionKind = 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+
+/**
+ * Which of an agent's terminal prompts an `agent_question` carries
+ * (Agent-Question-Automation.md AQA-AREQ4). One shape serves every kind.
+ *
+ * - `question`      — a question the agent chose to ask (AskUserQuestion, ask_user, …)
+ * - `permission`    — a tool-approval dialog (a permission gate)
+ * - `safety`        — the agent's own safety confirmation (Claude Code's critical-path `rm` check)
+ * - `plan_approval` — the agent asks to leave plan mode and run its plan
+ * - `login`         — the agent asks the person to sign in
+ * - `dialog`        — any other dialog the agent shows (folder trust, …)
+ */
+export type AgentPromptKind =
+  | 'question'
+  | 'permission'
+  | 'safety'
+  | 'plan_approval'
+  | 'login'
+  | 'dialog';
+
+/** The danger a safety prompt names (AQA-AREQ4). */
+export interface AgentPromptDanger {
+  /** The class, a stable machine code: `dangerous_removal` (Claude Code's `dangerousRemoval` breaker). */
+  class: string;
+  /** The agent's own sentence for it, verbatim (`Dangerous rm operation on critical path: /`). */
+  reason: string;
+}
+
+/** When the agent answers the prompt by itself, and with which option (AQA-AREQ4). */
+export interface AgentPromptAutoAnswer {
+  /** Unix ms. */
+  at: number;
+  /** The option the agent takes then (Claude Code denies: its `No`). */
+  optionId: string;
 }
 
 /**
@@ -1883,10 +2094,30 @@ export interface SessionAgentQuestionEvent {
   kind: SessionAgentQuestionKind;
   /** The question text shown to the user. */
   prompt: string;
-  /** The selectable options (for choice kinds); empty for free_form/confirmation. */
+  /**
+   * The selectable options, every one the agent shows, in its order and
+   * wording; empty only for a free-text question.
+   */
   options: SessionAgentQuestionOption[];
   /** Unix timestamp. */
   timestamp: number;
+  /**
+   * Which prompt this is (AQA-AREQ4). Absent on older events: a client reads
+   * an event whose options carry `permission` as `permission`, else `question`.
+   */
+  promptKind?: AgentPromptKind;
+  /** The agent's own heading (a header chip, a dialog title), verbatim. */
+  title?: string;
+  /** The agent's text between the heading and the question (why it asks), verbatim. */
+  detail?: string;
+  /** The exact command or operation a permission or safety prompt guards. */
+  command?: string;
+  /** The danger a safety prompt names. */
+  danger?: AgentPromptDanger;
+  /** The agent answers by itself at this time, unless someone answers first. */
+  autoAnswer?: AgentPromptAutoAnswer;
+  /** The question's place in a questionnaire the agent asks one step at a time (1-based). */
+  step?: { index: number; count: number };
 }
 
 /**
@@ -1896,12 +2127,22 @@ export interface SessionAgentQuestionEvent {
  * - `free_form`     → `{ text }`
  * - `single_choice` → `{ optionIds: [id] }`
  * - `multi_choice`  → `{ optionIds: [id, …] }`
- * - `confirmation`  → `{ confirm }`
+ * - `confirmation`  → `{ confirm }`, or `{ optionIds: [id] }` for one of its options
+ *
+ * Any option of any prompt is answered as `{ optionIds: [id] }`, a safety
+ * prompt's approving one included (AQA-AREQ4); a `freeText` option adds `text`.
  *
  * Carried as the `response` value of a session-scoped feedback response, so it
  * flows through the same `Session::deliver` seam a Manager answer uses.
  */
-export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | { confirm: boolean };
+export type AgentQuestionAnswer =
+  | { text: string }
+  | {
+      optionIds: string[];
+      /** The typed text of a chosen `freeText` option. */
+      text?: string;
+    }
+  | { confirm: boolean };
 
 /**
  * Discriminated union for all session event types.
@@ -11118,6 +11359,8 @@ export interface ApprovalAuditEntry {
   actorKind: ApprovalActorKind;
   grant?: string;
   detail?: string;
+  /** For a `policy_changed` entry: what changed (APR-AREQ10). */
+  policyChange?: PolicyChangeRecord;
 }
 
 /** How a request was answered. */
@@ -11370,7 +11613,7 @@ export interface CapabilityPolicy {
   preset: PolicyPreset;
   effects: Record<string, PolicyEntry>;
   cap: Record<string, PolicyCapEntry>;
-  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+  audit: ApprovalAuditEntry[];
 }
 
 /** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */

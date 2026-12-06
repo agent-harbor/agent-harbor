@@ -70,3 +70,30 @@
     variant (=llm_usage_timing=) that the hop's reader folds into the usage
     record and never stores or serves, so no REST client sees it
     (Session-Events.md rule 6).
+
+* Evidence
+
+  2026-12-05, spec-review campaign batch y006.
+
+  Still present at agent-harbor =ccb1d310acf0=: =forward_events= in
+  =crates/ah-rest-client/src/sse.rs= answers a decode error of a =session=
+  event with =return ConnectionEnd::Finished;=, and =SessionEvent= in
+  =crates/ah-rest-api-contract/src/types.rs= (lines 8268-8497 at that
+  commit) has no =#[serde(other)]= variant:
+
+  #+begin_example
+  $ awk 'NR>=8268 && NR<=8497' crates/ah-rest-api-contract/src/types.rs | grep -c 'serde(other)'
+  0
+  #+end_example
+
+  =specs/Session-Events.md= § Wire compatibility of the SSZ union, rule 3,
+  states the behaviour this record expects ("A peer that predates the
+  refinement drops only that event"), and the note after the rules leaves it
+  to an operator decision: "rule 3's 'a peer drops the refinement and keeps
+  the stream' is the assumed behaviour of the decoders in =ah-core= and the
+  REST SSE reader. It is not yet verified against every reader. Confirm it,
+  or choose the versioned handshake instead." (LU-M5, requested
+  2026-11-03). This record is the reader it was not verified against; a
+  deep-think review of the session-core cluster raised the same gap and an
+  independent check found this reader. The question is carried to the
+  operator again as Q-y006-2 of the campaign.

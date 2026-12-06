@@ -129,15 +129,21 @@ pub struct ConsumedExtensions {
     /// executor writes them into a file of the session's own and passes it to the
     /// launch as `--mcp-config` (`TaskExecutor::session_extension_mcp_config`).
     pub launch_mcp_servers: Vec<McpServerConfig>,
-    /// The Extension directories of the per-task set's credentialed connectors
-    /// (Department SaaS Connectors M7d). Their credentials are brokered
-    /// (decision G): this server, which holds no vault, materializes none of
-    /// them, and the executor hands these to the launcher it spawns
-    /// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), which starts
-    /// the session's egress broker for them, puts their placeholders
-    /// (`ah_broker_ref:<svc>:<cred>`) into their declared targets and gives
-    /// their servers the broker's proxy and CA.
-    pub brokered_connectors: Vec<PathBuf>,
+    /// The Extension directories of the per-task set's connectors that the
+    /// executor hands to the launcher it spawns
+    /// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`];
+    /// [`ah_extensions::gateway_launch::is_handed_off_connector`]): those declaring
+    /// a credential and those declaring `shield_patterns`.
+    ///
+    /// A credential is brokered (Department SaaS Connectors M7d, decision G):
+    /// this server, which holds no vault, materializes none of them, and the
+    /// launcher starts the session's egress broker for them, puts their
+    /// placeholders (`ah_broker_ref:<svc>:<cred>`) into their declared targets
+    /// and gives their servers the broker's proxy and CA. A shield pattern runs
+    /// in the session's LLM proxy (M7f, decision E), which this server does not
+    /// run: the launcher hands the patterns of these connectors to the proxy it
+    /// wraps the agent in, or refuses the launch.
+    pub handed_off_connectors: Vec<PathBuf>,
 }
 
 /// Load the merged configuration document a session resolves — its `extras`
@@ -332,7 +338,7 @@ fn translate_and_materialize(
     // leaves it: refuse a write-gated connector whose credential would reach
     // the sandbox in cleartext, before anything is translated or written. The
     // task's own set is handed to the launcher, which brokers every connector
-    // credential (decision G; [`ConsumedExtensions::brokered_connectors`]), so it
+    // credential (decision G; [`ConsumedExtensions::handed_off_connectors`]), so it
     // is refused only where no broker runs (a platform without one). A role's
     // set is materialized for the role's sessions, to which nothing hands its
     // connectors, so there it is still refused.
@@ -354,15 +360,24 @@ fn translate_and_materialize(
         session_id,
     )?;
     // Department SaaS Connectors operator decisions F3 and E (M7f): a
-    // third-party session's credentialed connectors, and any connector with
-    // `shield_patterns` (nothing on this path hands them to the session's LLM
-    // proxy), are refused before anything is written. The executor refuses
-    // the same set earlier, before the workspace is provisioned
-    // ([`refuse_unlaunchable_connector_set`]); this check also covers a
-    // relaunch and every role set.
+    // third-party session's credentialed connectors are refused, and so is a
+    // connector with `shield_patterns` in a role's set (nothing hands those to
+    // a role session's LLM proxy), before anything is written. The task's own
+    // set has its patterns resolved here, so an unknown name refuses the
+    // launch before anything is written; the launcher this server spawns is
+    // handed those connectors and runs their patterns in the session's LLM
+    // proxy ([`ConsumedExtensions::handed_off_connectors`]). The executor runs the
+    // same checks earlier, before the workspace is provisioned
+    // ([`refuse_unlaunchable_connector_set`]); this one also covers a
+    // relaunch.
     refuse_connector_set_on_server_launch(
         resolved,
         ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        if for_launch {
+            ConnectorSetUse::TaskSet(ServerLaunchRoute::ThisServer)
+        } else {
+            ConnectorSetUse::RoleSet
+        },
     )?;
     let sources: Vec<extensions_translate::ExtensionPayload<'_>> = resolved
         .iter()
@@ -404,46 +419,120 @@ fn translate_and_materialize(
     Ok((artifacts, launch_servers))
 }
 
-/// What routes a REST-server-launched session's LLM traffic around a
-/// shielding proxy, for the M7f refusal
-/// ([`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
-///
-/// The server materializes the task's Extension set itself and launches the
-/// agent through `ah <agent>` / `ah acp client` / `ah agent start` (or hands
-/// the task to a remote REST executor or a delegated VM). None of those routes
-/// carries the server-resolved set's patterns to the session's `llm-api-proxy`:
-/// the launcher's capture wrapper receives only the patterns of the Extensions
-/// the launcher itself resolves (`specs/Department-SaaS-Connectors.md`
-/// § "Where the patterns run: the session's LLM proxy").
-pub const SERVER_LAUNCH_UNSHIELDED_WHY: &str = "the task was created through the REST server, which launches its agent without handing \
-     the task's connector shield patterns to the session's LLM proxy";
+/// Where a REST server's task runs its agent, as far as the server can tell
+/// before the session's workspace is provisioned (Department SaaS Connectors
+/// M7f, operator decision E; `TaskExecutor::connector_check_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerLaunchRoute {
+    /// This server launches the agent itself, through the launcher it spawns
+    /// (`ah <agent>`, `ah agent start` or `ah acp client`). It is handed the
+    /// task's connectors ([`ConsumedExtensions::handed_off_connectors`]) and runs
+    /// their `shield_patterns` in the session's LLM proxy. This is also the
+    /// route of a task another server handed to this one over REST: this
+    /// server receives it as a task of its own.
+    ThisServer,
+    /// The task's image starting point is launched by a launcher that returns
+    /// a local workspace (this server then launches the agent, as on
+    /// [`Self::ThisServer`]) or a remote REST access point, and never runs the
+    /// session itself. The remote REST hand-off (`dispatch_remote_rest_task`)
+    /// delivers the task's Extension selection as the target task's
+    /// `extensions` (SaaS M8 slice B1), and the target server, which receives
+    /// it as a task of its own, resolves it and shields it on
+    /// [`Self::ThisServer`] (M7f S2). The patterns are resolved here too, so an
+    /// unknown name refuses the task before anything is launched.
+    MayHandOffOverRest,
+    /// The task's image starting point may be launched as a child session in
+    /// a cloud VM (a delegated VM: the launcher runs the agent in the guest,
+    /// whose executor daemon starts it), or its launch cannot be told before
+    /// provisioning (no launcher, or a starting point that does not resolve),
+    /// which fails closed. Nothing delivers the selection to the guest yet
+    /// (M7f S3, after SaaS M8 slice B2); see [`DELEGATED_VM_UNSHIELDED_WHY`].
+    MayRunInDelegatedVm,
+}
 
-/// Refuse `resolved` when the session is `third_party_no_store` (`grant`
-/// present) and any of its connectors declares a credential (decision F3), or
-/// when any of its connectors declares `shield_patterns` (M7f, decision E;
-/// see [`SERVER_LAUNCH_UNSHIELDED_WHY`]). The refusals are the CLI path's own
-/// functions, so the two paths cannot disagree.
+/// Which of a REST server's task's Extension sets a check is applied to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectorSetUse {
+    /// The task's own session set, launched on the route given.
+    TaskSet(ServerLaunchRoute),
+    /// A role's effective set, materialized for the role's sessions.
+    RoleSet,
+}
+
+/// Why a task that may run in a delegated VM
+/// ([`ServerLaunchRoute::MayRunInDelegatedVm`]) is refused a connector
+/// declaring `shield_patterns`, for the shared M7f refusal
+/// ([`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
+/// The remote REST hand-off is not refused: it delivers the selection, and
+/// the receiving server shields it (M7f S2).
+pub const DELEGATED_VM_UNSHIELDED_WHY: &str = "the task's image starting point may run the session as a child session in a cloud VM, \
+     and that hand-off does not yet deliver the task's Extension selection to the guest that \
+     runs the session's LLM proxy";
+
+/// Why a role's set is refused a connector declaring `shield_patterns`: the
+/// role's set is materialized for the role's sessions, and nothing hands its
+/// connectors (or their patterns) to a role session's LLM proxy, as nothing
+/// hands them its credentials.
+pub const ROLE_SET_UNSHIELDED_WHY: &str = "the connector is in a role's Extension set, which is materialized for the role's \
+     sessions, and nothing hands a role's connector shield patterns to those sessions' LLM \
+     proxies";
+
+/// The checks a REST server's task launch runs on a connector set before
+/// anything is written, as the CLI's launch runs them, through the same shared
+/// functions so the two paths cannot disagree:
+///
+/// - decision F3: a `third_party_no_store` session (`grant` present) is
+///   refused every connector that declares a credential;
+/// - M7f, decision E: on [`ServerLaunchRoute::ThisServer`] and
+///   [`ServerLaunchRoute::MayHandOffOverRest`] the task set's
+///   `shield_patterns` are resolved in the department registry (an unknown
+///   name refuses), since the launcher this server spawns, or the target
+///   server the remote REST hand-off delivers the selection to, runs them in
+///   the session's LLM proxy (S1, S2); a task that
+///   [`ServerLaunchRoute::MayRunInDelegatedVm`], and every role set, is
+///   refused any connector that declares one ([`DELEGATED_VM_UNSHIELDED_WHY`],
+///   [`ROLE_SET_UNSHIELDED_WHY`]).
 fn refuse_connector_set_on_server_launch(
     resolved: &[ResolvedExtension],
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
+    set: ConnectorSetUse,
 ) -> Result<()> {
+    let manifests = || resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest));
     ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
-        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+        manifests(),
         grant,
     )?;
-    ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
-        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
-        SERVER_LAUNCH_UNSHIELDED_WHY,
-    )?;
+    match set {
+        ConnectorSetUse::TaskSet(
+            ServerLaunchRoute::ThisServer | ServerLaunchRoute::MayHandOffOverRest,
+        ) => {
+            ah_extensions::gateway_launch::connector_shield_patterns(manifests())?;
+        }
+        ConnectorSetUse::TaskSet(ServerLaunchRoute::MayRunInDelegatedVm) => {
+            ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+                manifests(),
+                DELEGATED_VM_UNSHIELDED_WHY,
+            )?;
+        }
+        ConnectorSetUse::RoleSet => {
+            ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+                manifests(),
+                ROLE_SET_UNSHIELDED_WHY,
+            )?;
+        }
+    }
     Ok(())
 }
 
 /// Refuse a task whose effective Extension set — the task's session set and
 /// every role's set, resolved exactly as [`consume_task_extras_with_builtins`]
-/// resolves them — contains a connector this server cannot launch: one
-/// declaring a credential when `grant` is present (the session is
-/// `third_party_no_store`; operator decision F3), or one declaring
-/// `shield_patterns` (Department SaaS Connectors M7f, operator decision E).
+/// resolves them — contains a connector this server cannot launch on `route`
+/// ([`refuse_connector_set_on_server_launch`]): one declaring a credential
+/// when `grant` is present (the session is `third_party_no_store`; operator
+/// decision F3); one declaring an unknown shield pattern; and one declaring
+/// `shield_patterns` in a role's set, or in the task's set when the task
+/// [`ServerLaunchRoute::MayRunInDelegatedVm`] (Department SaaS Connectors M7f,
+/// operator decision E).
 ///
 /// The executor calls this before the session's workspace is provisioned and
 /// before the launch is routed (local, remote REST executor or delegated VM),
@@ -459,6 +548,7 @@ pub async fn refuse_unlaunchable_connector_set(
     store: &ah_extensions::builtin::InstalledWithBuiltins,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
+    route: ServerLaunchRoute,
 ) -> Result<()> {
     let Ok(ResolvedSessionSet {
         enablement: Some(enablement),
@@ -476,7 +566,7 @@ pub async fn refuse_unlaunchable_connector_set(
         return Ok(());
     };
     let facts = |name: &str| ExtensionFacts::from_store(store, name);
-    let mut names: Vec<String> = enablement.session_extras.clone();
+    let mut role_names: Vec<String> = Vec::new();
     for (role, selection) in role_selections(request) {
         let role_set = resolve_role_extensions(
             &role,
@@ -486,8 +576,8 @@ pub async fn refuse_unlaunchable_connector_set(
             facts,
         );
         for name in role_set.effective {
-            if !names.contains(&name) {
-                names.push(name);
+            if !role_names.contains(&name) {
+                role_names.push(name);
             }
         }
     }
@@ -495,12 +585,19 @@ pub async fn refuse_unlaunchable_connector_set(
     // to report, and must not hide a connector beside it that does load and
     // would be refused (a remote or delegated route never runs consumption
     // here).
-    let resolved: Vec<ResolvedExtension> = names
-        .iter()
-        .filter_map(|name| load_resolved(std::slice::from_ref(name), store).ok())
-        .flatten()
-        .collect();
-    refuse_connector_set_on_server_launch(&resolved, grant)
+    let load_each = |names: &[String]| -> Vec<ResolvedExtension> {
+        names
+            .iter()
+            .filter_map(|name| load_resolved(std::slice::from_ref(name), store).ok())
+            .flatten()
+            .collect()
+    };
+    refuse_connector_set_on_server_launch(
+        &load_each(&enablement.session_extras),
+        grant,
+        ConnectorSetUse::TaskSet(route),
+    )?;
+    refuse_connector_set_on_server_launch(&load_each(&role_names), grant, ConnectorSetUse::RoleSet)
 }
 
 /// Pre-resolve the paid-SKU entitlement decisions the EX12 resolver would query,
@@ -981,12 +1078,9 @@ async fn consume_task_extras_in(
         );
     }
 
-    let brokered_connectors = resolved
+    let handed_off_connectors = resolved
         .iter()
-        .filter(|item| {
-            item.extra.manifest.connector_policy.is_some()
-                && !item.extra.manifest.credentials.is_empty()
-        })
+        .filter(|item| ah_extensions::gateway_launch::is_handed_off_connector(&item.extra.manifest))
         .map(|item| item.dir.clone())
         .collect();
 
@@ -997,6 +1091,6 @@ async fn consume_task_extras_in(
         disabled: enablement.disabled,
         root,
         launch_mcp_servers,
-        brokered_connectors,
+        handed_off_connectors,
     }))
 }

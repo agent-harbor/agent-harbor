@@ -77,7 +77,10 @@ BEHAVIOR:
   confirmations) go to stderr, so `ah profile badge --snippet >> README.md` appends the
   snippet alone.
 - **`--orgs`** prints one row per organization, `ORGANIZATION  STATUS`, the status being
-  `included`, `hidden by you` or `opted out by the organization (cannot be shown)`.
+  `included`, `hidden by you` or `opted out by the organization (cannot be shown)`, followed
+  by `, no longer a member` for an organization the user had sessions in and has left (its
+  sessions still feed the badge unless it is hidden or opted out). _Approved 2026-12-06 by ZK
+  (badges M9: `--orgs` marks a former membership)._
 - **`--snippet`** prints the snippet of
   [Embed Snippet](../Public-Telemetry-Badges.md#embed-snippet) for the saved handle; it needs a
   handle and notes on stderr when the badge is disabled.

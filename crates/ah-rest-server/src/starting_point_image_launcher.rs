@@ -152,6 +152,32 @@ pub trait ProviderNativeImageLauncher: Send + Sync {
     async fn cleanup_image_launch(&self, _session_id: &str) -> Result<bool> {
         Ok(false)
     }
+
+    /// Whether a launch of an artifact of this shape (the request's
+    /// `runtime_type`, `artifact_kind` and `provider_ref.provider`) may return
+    /// [`ProviderNativeImageLaunchHandoff::DelegatedVmSession`], that is, run
+    /// the session's agent itself in a cloud VM before the executor sees the
+    /// outcome.
+    ///
+    /// The executor asks before it launches (Department SaaS Connectors M7f
+    /// S2): a remote REST access point receives the task's Extension
+    /// selection (`dispatch_remote_rest_task`) and its server shields the
+    /// connectors' data in the session's LLM proxy, but a delegated VM's
+    /// guest is delivered no selection, so a task whose connectors declare
+    /// `shield_patterns` is refused on a launch that may delegate.
+    ///
+    /// The default is `true`, so a launcher that does not say fails closed.
+    /// A launcher returns `false` only when no launch it makes for that shape
+    /// can return a delegated VM session (it returns a local workspace or a
+    /// remote REST access point).
+    fn may_run_in_delegated_vm(
+        &self,
+        _runtime_type: &RuntimeType,
+        _artifact_kind: StartingPointArtifactKind,
+        _provider: &str,
+    ) -> bool {
+        true
+    }
 }
 
 /// Cloud VM orchestrator identifiers accepted by the provider-native cloud image route.
@@ -246,14 +272,27 @@ impl ProviderNativeImageLauncherRoute {
     }
 
     fn matches(&self, request: &ProviderNativeImageLaunchRequest) -> bool {
-        if self.runtime_type != request.runtime_type || self.artifact_kind != request.artifact_kind
-        {
+        self.matches_shape(
+            &request.runtime_type,
+            request.artifact_kind,
+            &request.provider_ref.provider,
+        )
+    }
+
+    /// [`Self::matches`] over the fields of a request it reads.
+    fn matches_shape(
+        &self,
+        runtime_type: &RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+    ) -> bool {
+        if &self.runtime_type != runtime_type || self.artifact_kind != artifact_kind {
             return false;
         }
 
         match &self.provider_allowlist {
             Some(providers) => {
-                let provider = normalize_provider(&request.provider_ref.provider);
+                let provider = normalize_provider(provider);
                 providers.iter().any(|candidate| candidate == &provider)
             }
             None => true,
@@ -347,6 +386,23 @@ impl ProviderNativeImageLauncher for RoutedProviderNativeImageLauncher {
             self.session_routes.write().await.insert(session_id, route_index);
         }
         Ok(outcome)
+    }
+
+    /// The answer of the launcher the shape is routed to. A shape no route
+    /// serves is answered `true` (fail closed), although its launch fails
+    /// before anything runs.
+    fn may_run_in_delegated_vm(
+        &self,
+        runtime_type: &RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+    ) -> bool {
+        self.routes
+            .iter()
+            .find(|route| route.matches_shape(runtime_type, artifact_kind, provider))
+            .is_none_or(|route| {
+                route.launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
+            })
     }
 
     async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {

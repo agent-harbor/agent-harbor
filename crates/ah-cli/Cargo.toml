@@ -531,6 +531,7 @@ ah-ipc = { workspace = true }
 # budget it tightens to (`health::key_custody`).
 ah-key-custody = { workspace = true }
 ah-lib-loader = { workspace = true }
+ah-link-surface = { workspace = true }
 ah-llm-cost = { workspace = true }
 # `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true }
@@ -605,6 +606,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# HSS3: `ah search --sessions` parses its query with the session-search
+# language's one parser before it asks the hub.
+ah-search-query = { workspace = true }
 # CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
 ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
@@ -963,6 +967,9 @@ llm-api-proxy = { workspace = true, features = [
   "connector-broker-test-upstream",
 ] }
 mailparse = "0.14"
+# APR-AREQ12 (`tests/approvals_front_ends.rs`): a software decision key stands in
+# for the platform key store.
+p256 = { version = "0.13", features = ["ecdsa"] }
 pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.

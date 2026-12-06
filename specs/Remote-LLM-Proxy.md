@@ -28,7 +28,8 @@
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> their verification on a Mac; ⚠ RLP-AREQ6 is implemented except for provider
+> restrictions on Goose and Qwen Code accounts; 🚧 RLP-AREQ5 is
 > implemented for host-network devcontainers and local QEMU VMs through a
 > per-session guest relay on the host (decisions Q63-Q66), verified in a real
 > container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
@@ -233,7 +234,10 @@ real provider credential enters the guest.
 
 ### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
 
-✓ Implemented (G12 closed). Design:
+⚠ Partial: a policy that restricts providers refuses every Goose and Qwen
+Code account, whose provider is per account
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Not served](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#not-served));
+every other agent is served (G12 closed). Design:
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
 and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
 (decisions Q35-Q36).
@@ -428,12 +432,12 @@ surface, and an admin credential never launches or carries a session:
 `--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
 configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
 
-| Mode                  | Meaning                                                                                                                                                                                  |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`. |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                  |
-| `none`                | No authentication. Only when asked for by name; meant for a loopback `--admin-listen` scraped by a local collector. A warning is logged on a non-loopback listener.                      |
+| Mode                  | Meaning                                                                                                                                                                                                  |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                 |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                  |
+| `none`                | No authentication, on the `--admin-listen` socket only. Only when asked for by name, and only with `--admin-listen` (without it, a start failure). A warning is logged on a non-loopback admin listener. |
 
 The token is presented as `Authorization: Bearer <token>`, or as
 `Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
@@ -450,9 +454,11 @@ status documents and the metrics still carry neither.
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
 configuration) adds a plain-HTTP socket serving the admin routes, in both
 spellings, and nothing else (`404` for every other path). It needs an enabled
-mode: `--admin-listen` with the surface disabled is a start failure. The
-routes are served on the main listener too whenever the mode is not
-`disabled`.
+mode: `--admin-listen` with the surface disabled is a start failure. Under a
+token mode the routes are served on the main listener too; under `none` they
+are served on the `--admin-listen` socket only, and the main listener answers
+them `404` `admin_surface_disabled`, so an unauthenticated scrape target never
+opens the device-facing listener.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials
@@ -602,12 +608,62 @@ digest, credential, device id or capture session id is exported.
 | `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; the served accounts at 0 for every cause from the first scrape)        | counter        | serve-remote |
 | `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
 | `account_tokens_total{agent,account,plan,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                          | counter        | serve-remote |
-| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total{reason}` (`full_plain`, `full_transition`; the sum is every dropped observation, LSM8-D14), `ingest_rejected_total`                                                                                            | gauge; counter | serve-remote |
 | `usage_feed_dropped_total{reason}` (LRC-AREQ1 "Record numbers"; `queue_full`, `backlog_full`, `refused`, `backlog_file`, each at 0 once the usage feed exists)                                                                                                | counter        | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
+| `http_requests_total{method,route,status_class,credential_kind}`, `http_requests_in_flight{route,credential_kind}` (OBS-AREQ19)                                                                                                                               | counter; gauge | serve-remote |
+| `http_request_duration_seconds{method,route,credential_kind}` (`_bucket`, `_sum`, `_count`; OBS-AREQ19)                                                                                                                                                       | histogram      | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+#### Request accounting
+
+<a id="request-accounting"></a>
+
+Every HTTP request `serve-remote` answers, on its listener and on its
+`--admin-listen` socket, is counted, timed and attributed (OBS-AREQ19, the
+fleet-observability requirement "Every request to the hub and the LLM proxy is
+counted, timed and attributed"), in the shape of the hub's own request
+families (`ah_hub_http_*`), so one dashboard covers both services:
+
+- `http_requests_total{method,route,status_class,credential_kind}` counts a
+  request when it ends: a `CONNECT` tunnel or a credential-shim link when it
+  closes. As on the hub, it counts answered requests: one that ends with no
+  response head (the client went away) leaves the in-flight gauge only.
+- `http_request_duration_seconds{method,route,credential_kind}` is a
+  histogram of the time from the request's head to its response head, not to
+  the end of a tunnel or a stream, in the hub's buckets (1 ms to 60 s).
+- `http_requests_in_flight{route,credential_kind}` is the number of requests
+  whose response has not finished, open tunnels and shim links included.
+
+Every label value comes from a closed set, so the number of series is bounded
+whatever the traffic:
+
+- `route` is the template of what answers the request, never the target:
+  `{authority}` for every `CONNECT`, `/p/{host}/{path}` for every base-URL
+  request, `/.well-known/agent-harbor/capture-sessions/{id}/requests`, the
+  fixed well-known paths, the admin socket's `/health`, `/status` and
+  `/metrics`, and `unmatched` for anything else (a head that could not be
+  read included).
+- `method` is a standard method name, or `other`.
+- `status_class` is `1xx`, `2xx`, `3xx`, `404`, `409`, `4xx` (the other
+  client errors) or `5xx`.
+- `credential_kind` is the hub's set (`webui`, `sdk`, `recording`, `api_key`,
+  `service`, `share`, `bearer`, `none`, `other`), read from the form of the
+  credential as presented, never verified: a device token in either
+  `Proxy-Authorization` form and an admin token on the admin surface are
+  `bearer`, no credential is `none`, and a credential of another scheme, or
+  more than one, is `other`. The route tells the device relay's requests (a
+  tunnel, a base-URL request, the shim link) from the device side's (a
+  capture session). A device route reads `Proxy-Authorization` only, since
+  `Authorization` is the provider's header the proxy forwards.
+
+No label carries a device, a token or its digest, a capture session, an
+account or a provider host. The accounting is atomic counters and histograms
+on the request path, and the response status is read from the first bytes the
+listener writes, so it adds no per-request log line, no verification and no
+change to how a request is answered.
 
 The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
 `usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
@@ -1008,7 +1064,7 @@ separate network namespaces, decision Q16):
   admin token reads a status and an exposition that report the capture
   session, its live load, the exchange, the account's health and the
   provider's limit window; `--admin-auth none --admin-listen` serves only the
-  admin routes on its socket; `--admin-listen` without a mode and a
+  admin routes on its socket, and the main listener answers them `404`; `--admin-listen` without a mode and a
   group-readable admin token file refuse to start. A session switched off a
   limited account, through the real device relay's shim link and without a
   shim, is counted in `switching.switches` and `switching.shim_outcomes` and
@@ -1052,9 +1108,11 @@ separate network namespaces, decision Q16):
   (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
   phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack
+  rejected by every TLS verifier an agent checks the proxy CA with
   (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
-  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`): rustls, curl, Node.js, Bun, and
+  Go's verifier on Linux and, on macOS, through the system trust settings the
+  launch installs the CA into (`agy`).
 - An unreachable proxy fails the launch with no direct provider request
   (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
   recorded launch records the proxy and its capture session in the AHR

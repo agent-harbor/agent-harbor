@@ -1,10 +1,11 @@
 ---
 title: Direct (no-agent) Sandbox Launch — REST API
 status: Draft
-last_updated: 2026-10-14
+last_updated: 2026-12-01
 ---
 
-<!-- cspell:words GARM GOSTI JIT pgid starttime -->
+<!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost runquota -->
+<!-- cspell:ignore conmon -->
 <!-- JJZCI is not a word: it is a fragment the tokenizer finds inside the
      base64 `cleanupToken` example below, so it is ignored here rather than
      added to the shared dictionary. -->
@@ -505,7 +506,9 @@ Signing rules:
   chars. Used for filtering and as owner tags (R1).
 - `sandbox` — the non-interactive subset of the `ah sandbox` options.
   Jobs always run in `static` mode with the escape hatch disabled
-  (`--no-escape`); dynamic mode is rejected.
+  (`--no-escape`); dynamic mode is rejected. `[status:approved]` It gains
+  `dockerApi` (`--docker-api`), and an omitted `allowKvm` means `false` for a
+  job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved)).
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
   `local-sandbox` and rejected (`422`) when set for it.
 - `startingPoint` (optional) — start the job's workspace from an existing
@@ -561,7 +564,10 @@ or, resolved by the server at launch:
   execution environment the job runs in. Freshness is the server's
   [Tracked Branch Maintenance](../Session-Starting-Points.md#tracked-branch-maintenance)
   loop's job: a caller that wants `ref` kept warm configures it as a tracked
-  ref. A launch never builds a starting point inline. It either finds one or
+  ref. That loop does not yet build `local-sandbox` (host filesystem-snapshot)
+  starting points; doing so is planned in
+  [Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](../Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)
+  `[status:approved]`. A launch never builds a starting point inline. It either finds one or
   fails, so launch latency stays bounded.
   A starting point is "for" `ref` when it records `ref` as its source ref, or
   when `ref` is the commit it was made from; it must be stored by this server's
@@ -607,6 +613,183 @@ or, resolved by the server at launch:
 
 What a starting point should _contain_ for a given kind of job is decided by the
 caller (the starting point's project and its `build-command`), not by this API.
+
+### Docker and KVM in a job `[status:approved]`
+
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr), with per-container resource-governor leasing opt-in (a configured
+> admission program; RunQuota through the `runquota` preset). Proposed
+> 2026-12-01, for the deliverable that makes every Linux CI runner a sandbox
+> job. The mechanics and the operator's four answers (podman, a per-job
+> subordinate-id slice, the `docker-container` buildx driver only, a
+> container without `--memory` measured rather than capped) are in
+> [Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusapproved)
+> and [§ 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusapproved).
+> `allowKvm` is not offered until the host-`/dev` exposure is fixed
+> ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
+
+Today's container CI runners serve jobs that call `docker` (`pull`, `run`,
+`buildx build`, `compose`, sometimes `--privileged` with `/dev/fuse`) and jobs
+that need `/dev/kvm` (NixOS VM tests, QEMU). A `local-sandbox` job on Linux
+gets both as follows. The host's own Docker, Podman, containerd, libvirt and
+Incus daemons stay unreachable in every case.
+
+**How a job asks for Docker.** It sets `sandbox.dockerApi: true`.
+
+- `dockerApi` requires `allowContainers` not to be `false`. A request with
+  `dockerApi: true` and `allowContainers: false` is refused with
+  `422 invalid-sandbox-option`.
+- A job usually also sets `allowNetwork: true`, because pulling images needs
+  egress. Without it, only images the job loads itself (`docker load`) are
+  available.
+- `allowContainers` alone (the `ah sandbox` default) still starts no service.
+  Agent sessions also run with containers allowed by default, and must not
+  get a daemon nobody asked for.
+
+**What the job gets.**
+
+- A per‑job `podman system service` serving the Docker‑compatible API at
+  `/run/docker.sock`. `/var/run/docker.sock` is the same socket.
+- `DOCKER_HOST=unix:///run/docker.sock`, `CONTAINER_HOST` set to the same
+  value, and `DOCKER_CONFIG` pointing into the job's container state. These
+  are set before the request's `env` is applied, so the request may override
+  them; that does not make a host daemon reachable.
+- `AH_SANDBOX_DOCKER_API=podman`, so a job can tell which implementation
+  answers.
+- Container storage only in `<job directory>/containers/`, and a
+  subordinate‑id slice of its own (§23.1).
+
+**GitHub runner features.** The runner drives these through the `docker` CLI
+([container jobs](https://docs.github.com/en/actions/writing-workflows/choosing-where-your-workflow-runs/running-jobs-in-a-container),
+[service containers](https://docs.github.com/en/actions/using-containerized-services/about-service-containers);
+the commands are those of the runner's
+[`DockerCommandManager`](https://github.com/actions/runner/blob/main/src/Runner.Worker/Container/DockerCommandManager.cs)).
+
+| Feature                                                                    | Supported?                                                                                                                        |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `container:` (job runs in a container; the runner binds the Docker socket) | yes; the bound socket is the job's own                                                                                            |
+| `services:` without health options                                         | yes; `ports:` publish inside the job's network namespace only                                                                     |
+| `services:` with `--health-cmd` options                                    | **only if** `t_ah_sandbox_job_docker_healthcheck_turns_healthy` passes; otherwise this choice returns to a human (§23.1 reversal) |
+| `uses: docker://…` and Dockerfile actions                                  | yes; Dockerfile actions build with `docker build` (Buildah behind the compat API)                                                 |
+| `docker buildx build`                                                      | with the `docker-container` driver (what `docker/setup-buildx-action` creates), not with buildx's default `docker` driver         |
+| `docker compose`                                                           | yes                                                                                                                               |
+| `docker run --privileged`, `--device /dev/fuse`                            | yes, confined to the job (§23.1)                                                                                                  |
+| per‑container `--memory`, `--cpus`, `--pids-limit`                         | not enforced; the job's own limits bound every container                                                                          |
+| host networking or devices beyond the job's                                | never                                                                                                                             |
+
+**`/dev/kvm`.**
+
+- `allowKvm: true` makes the host's `/dev/kvm` reachable in the job. Nothing
+  else is added: no `vhost` or `vsock` device. A VM in the job uses QEMU
+  user‑mode networking.
+- `allowKvm: false` hides `/dev/kvm`.
+- For a job, an omitted `allowKvm` means `false`. This differs from the
+  interactive `ah sandbox` default, which grants KVM when the host has it. A
+  CI job states what it needs, and the runner pool that serves KVM jobs is
+  labelled for it.
+
+**Capability manifest.** The `local-sandbox` substrate entry gains a
+`features` object:
+
+```json
+"features": {
+  "dockerApi": { "available": true, "implementation": "podman", "version": "5.8.7" },
+  "kvm": { "available": false, "reason": "/dev/kvm is absent on this host" }
+}
+```
+
+- A feature is available only when its prerequisites hold at manifest time:
+  - `dockerApi`: podman, `newuidmap` and `newgidmap`, and a subordinate range
+    of at least 65536 ids for the service user.
+  - `kvm`: a `/dev/kvm` the service user can open.
+- Each available feature adds a label: `ah-docker` or `ah-kvm`. As with
+  substrates, a consumer must not advertise a label for a feature that is not
+  available.
+- A request for an unavailable feature is refused with
+  `422 invalid-sandbox-option`, naming the feature and the manifest's reason.
+- A request for `dockerApi` when every subordinate slice is held by a live job
+  answers `503 capacity-exhausted`.
+
+**Teardown and residue.**
+
+- The no‑residue invariant ([Isolation status](#isolation-status-linux-local-sandbox))
+  extends to containers.
+- Before a job reaches `destroyed` or `exited`, teardown has done all of this:
+  - removed `<job directory>/containers/`, from inside a namespace that maps
+    the job's slice;
+  - left no process with a uid of the slice;
+  - left no file with an id of the slice under the daemon's state directory or
+    the service user's home.
+- A cleanup‑token teardown and the reapers do the same from the slice the
+  token records.
+
+**Tests.** These live in `crates/ah-cli/tests/sandbox_jobs_docker_linux.rs`
+and `crates/ah-cli/tests/sandbox_jobs_kvm_linux.rs`.
+
+- **How they run.** Each test launches its job with a raw `POST` to a daemon
+  the test owns, and runs in the blocking `Sandbox isolation | x86_64-linux`
+  job.
+- **Missing prerequisites fail.** A host without podman, subordinate ids or
+  `/dev/kvm` fails these tests and names what is missing; they never pass
+  silently.
+- **Images and payloads** come from a registry mirror the test starts, or
+  from `docker load` of a Nix‑built image, so the tests need no internet.
+- **Each test fails before the implementation.** Today nothing serves
+  `/run/docker.sock`, and `allowKvm: false` does not hide `/dev/kvm`.
+
+The tests:
+
+- `t_ah_sandbox_job_docker_run_small_image`: `docker run --rm <busybox> true`
+  exits 0.
+- `t_ah_sandbox_job_docker_buildx_build_trivial_dockerfile`:
+  `docker buildx create --driver docker-container --use`, then
+  `docker buildx build --load` of a two‑line Dockerfile. The built image runs.
+- `t_ah_sandbox_job_docker_compose_up_one_service`: `docker compose up -d` of
+  a one‑service file reaches `running`; `docker compose down` succeeds.
+- `t_ah_sandbox_job_docker_healthcheck_turns_healthy`: a container with
+  `--health-cmd true --health-interval 1s` reaches `healthy` within 30 s.
+  This is the §23.1 reversal condition.
+- `t_ah_sandbox_job_runs_the_github_runner_container_sequence`: the runner's
+  sequence for a `container:` job with one service:
+  1. `network create`;
+  2. `create` with `-v /var/run/docker.sock:/var/run/docker.sock`, the
+     workspace bind and `--network-alias`;
+  3. `start`, then `exec` in the job container, which reaches the service by
+     its alias;
+  4. `rm --force` and `network rm`.
+- `t_ah_sandbox_job_docker_privileged_stays_in_the_job`: a
+  `--privileged -v /:/host` container is confined to the job:
+  - its `/proc/self/uid_map` maps 0 to an id of the job's slice;
+  - writing `/host/etc` fails with `EROFS`;
+  - `/host/var/lib/incus` and the host's runtime directory are absent;
+  - writing its cgroup's `memory.max` fails.
+- `t_ah_sandbox_job_host_docker_socket_unreachable`: the job's
+  `/run/docker.sock` and `/var/run/docker.sock` answer `GET /info` as the
+  job's podman. A sentinel container is started on a podman service the test
+  runs outside the sandbox. It is absent from the job's
+  `docker ps --all`, and that service's socket path is absent in the job.
+- `t_ah_sandbox_job_docker_resource_flags_are_bounded_by_the_job`:
+  `docker run --memory 64m` is reported as the compat API reports it. A
+  container that allocates more than the job's `memoryMax` is killed by the
+  job's own limit.
+- `t_ah_sandbox_job_docker_leaves_no_residue`: a job pulls an image whose
+  entrypoint drops to uid 999 and writes a volume. After `DELETE`:
+  - `<job directory>/containers/` is gone;
+  - no process has a uid of the job's slice;
+  - no file with a slice id remains under the daemon's state directory, the
+    service user's home or `/tmp`;
+  - a second job gets the slice back.
+- `t_ah_sandbox_job_docker_api_refused_without_containers`: `dockerApi: true`
+  with `allowContainers: false` answers `422`.
+- `t_ah_sandbox_job_kvm_boots_tiny_guest`: with `allowKvm: true`, the job runs
+  `qemu-system-x86_64 -accel kvm -nographic -no-reboot` with a Nix‑built
+  kernel and initramfs, with no TCG fallback:
+  - the guest prints a marker and powers off;
+  - QMP `query-kvm` returns `{"enabled": true, "present": true}`
+    ([QMP reference](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html),
+    [`-accel`](https://www.qemu.org/docs/master/system/invocation.html)).
+- `t_ah_sandbox_job_kvm_hidden_without_allow_kvm`: with `allowKvm` omitted and
+  with `false`, `open("/dev/kvm")` fails in the job, and the same QEMU
+  invocation exits non‑zero.
 
 ### Get
 
@@ -753,3 +936,4 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 | ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)                                                   |
 | RESUME branch of R4                                            | not planned for v1                                                                                    |
 | `startingPoint` on launch (per-job branch of a starting point) | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet) |
+| `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)    | approved — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved); not implemented        |

@@ -56,7 +56,7 @@ use axum::{
     },
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+        header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
     },
     response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
@@ -264,6 +264,37 @@ fn session_share_capability_token(
 /// [`session_team_scope_middleware`] applies it at the HTTP boundary. The ACP
 /// gateway applies the same rule to every method that names a session
 /// (`acp::transport`), so the two surfaces cannot drift apart.
+/// The first lookup's facts about `session_id` in `org` on one pooled
+/// connection ([`ah_local_db::SessionWaitStateStore::session_presence`]),
+/// the legacy traces included on a single-user server. Its card row is
+/// remembered for the request under [`crate::wait_state::card_row_of`]'s key,
+/// so the handler's own card read is answered from memory. `None` when the
+/// read failed: the caller then asks the store, as before.
+async fn session_presence_of(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+) -> Option<ah_local_db::SessionPresence> {
+    let presence = ah_local_db::SessionWaitStateStore::session_presence(
+        &state.db,
+        org,
+        session_id,
+        allow_unscoped_sessions(state),
+    )
+    .await
+    .map_err(|error| tracing::warn!(session_id, "reading a session's presence failed: {error:#}"))
+    .ok()?;
+    if let Some(context) = ah_hub_metrics::context::current() {
+        let row: Option<std::sync::Arc<ah_local_db::SessionCardRow>> =
+            presence.card.clone().map(std::sync::Arc::new);
+        context.remember(
+            &format!("card_row:{org}:{session_id}"),
+            std::sync::Arc::new(row),
+        );
+    }
+    Some(presence)
+}
+
 pub(crate) async fn caller_may_address_session(
     state: &AppState,
     team_ctx: &ah_local_db::TeamContext,
@@ -297,20 +328,34 @@ pub(crate) async fn caller_may_address_session(
     }
     let lookup_started = std::time::Instant::now();
     // HHP-M6: a row the roster does not hold, read once on the read pool
-    // with its team (memoized for the request); a row with no organization,
-    // or none at all, asks the store.
+    // with its team (memoized for the request). M2f: that one read also
+    // brings, for a session with no row on a single-user server, the traces
+    // the legacy check below needs, so a first lookup of an unknown session
+    // takes one pooled connection ([`ah_local_db::SessionWaitStateStore::session_presence`]).
+    let mut presence: Option<ah_local_db::SessionPresence> = None;
     let held = match held {
         Some(team) => Some(team),
         None => {
             let org = tenant_ctx.org_id().as_ref();
-            match crate::wait_state::card_row_of(state, org, session_id, true).await {
-                Some(Some(row)) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
+            presence = session_presence_of(state, org, session_id).await;
+            match presence.as_ref().and_then(|presence| presence.card.as_ref()) {
+                Some(row) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
                 _ => None,
             }
         }
     };
+    // No row at all: whether the store holds the session in memory before its
+    // row, asked without a read. A row of no organization, an answer the
+    // store cannot give, or a failed read keeps asking the store.
+    let cached = match (&held, &presence) {
+        (None, Some(presence)) if presence.card.is_none() => {
+            state.session_store.cached_session_facts(session_id).await
+        }
+        _ => None,
+    };
     let scope = match held {
         Some(team) => Some(team),
+        None if cached.is_some_and(|facts| !facts.held) => None,
         None => state
             .session_store
             .session_team_scope_for_tenant(
@@ -336,7 +381,10 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+            let known = presence.zip(cached);
+            if legacy_session_material_exists_given(state, tenant_ctx, session_id, known.as_ref())
+                .await?
+            {
                 return Ok(true);
             }
             // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
@@ -1672,6 +1720,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
     }
 }
 
@@ -1914,6 +1965,21 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
+        SessionEvent::CommandHandedToPerson(event) => format!(
+            "Command {} handed to a person: {}",
+            String::from_utf8_lossy(&event.command.id),
+            String::from_utf8_lossy(&event.command.reason)
+        ),
+        SessionEvent::CommandReturned(event) => format!(
+            "Command {} returned: {}",
+            String::from_utf8_lossy(&event.command_id),
+            match event.outcome {
+                ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed back",
+                ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+            }
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -2676,6 +2742,23 @@ pub(crate) async fn legacy_session_material_exists(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<bool> {
+    legacy_session_material_exists_given(state, tenant_ctx, session_id, None).await
+}
+
+/// [`legacy_session_material_exists`], with the database's and the store's
+/// facts about the id already read (`known`: one connection's
+/// [`ah_local_db::SessionPresence`] and the store's in-memory
+/// [`crate::models::CachedSessionFacts`]), so the check reads no database
+/// again; `None` reads them as before.
+async fn legacy_session_material_exists_given(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    known: Option<&(
+        ah_local_db::SessionPresence,
+        crate::models::CachedSessionFacts,
+    )>,
+) -> ServerResult<bool> {
     if !allow_unscoped_sessions(state) {
         return Ok(false);
     }
@@ -2684,15 +2767,23 @@ pub(crate) async fn legacy_session_material_exists(
     // behind; none of it is a session again (NI-OD6,
     // `crate::session_deletion`). Only reached when the store holds no row
     // for the id.
-    if state.config.recordings_dir.as_deref().is_some_and(|recordings_dir| {
-        crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
-    }) {
+    // A deleted session is not found again by what it left behind.
+    if crate::session_deletion::deleted_on(state, session_id) {
         return Ok(false);
     }
 
-    if let Ok(events) = state.session_store.get_session_events(session_id).await {
-        if !events.is_empty() {
-            return Ok(true);
+    match known {
+        Some((presence, facts)) => {
+            if presence.has_stored_events || facts.has_events {
+                return Ok(true);
+            }
+        }
+        None => {
+            if let Ok(events) = state.session_store.get_session_events(session_id).await {
+                if !events.is_empty() {
+                    return Ok(true);
+                }
+            }
         }
     }
 
@@ -2704,7 +2795,18 @@ pub(crate) async fn legacy_session_material_exists(
             return Ok(true);
         }
 
-        if recordings_index_material_exists(state, recordings_dir, session_id).await? {
+        let indexed = match known {
+            Some((presence, _)) => {
+                ahr_events::is_safe_session_id_component(session_id)
+                    && presence.recording_events_path.as_deref()
+                        == Some(
+                            &*ahr_events::events_ahr_path(recordings_dir, session_id)
+                                .to_string_lossy(),
+                        )
+            }
+            None => recordings_index_material_exists(state, recordings_dir, session_id).await?,
+        };
+        if indexed {
             return Ok(true);
         }
     }
@@ -4995,6 +5097,7 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
     // SH-AREQ2: the refusal names the rule broken, never the name sent.
     if let Some(name) = request.name.as_deref() {
         ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {
@@ -8731,25 +8834,34 @@ async fn download_session_recording_ahr(
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     }
     require_tenant_session_row(state, tenant_ctx, session_id).await?;
-    let bytes = match (
-        state.ahr_event_writers.as_ref(),
-        state.config.recordings_dir.as_ref(),
-    ) {
-        (Some(registry), _) => registry.read_session_file(session_id),
+    let registry = state.ahr_event_writers.clone();
+    let recordings_dir = state.config.recordings_dir.clone();
+    if registry.is_none() && recordings_dir.is_none() {
+        return Err(ServerError::NotImplemented(
+            "recordings_dir not configured on this server".into(),
+        ));
+    }
+    // HHP-M2 F10: the recording is opened, its writer flushed and its length
+    // taken under the session's events lock on the blocking pool, then
+    // streamed; it is never read into memory or on an async worker.
+    let owned_id = session_id.to_string();
+    let (file, len) = tokio::task::spawn_blocking(move || match (registry, recordings_dir) {
+        (Some(registry), _) => registry.flushed_session_file(&owned_id),
         (None, Some(recordings_dir)) => {
-            let path = ahr_events::events_ahr_path(recordings_dir, session_id);
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
+            let path = ahr_events::events_ahr_path(&recordings_dir, &owned_id);
+            match std::fs::File::open(&path) {
+                Ok(file) => {
+                    let len = file.metadata().map_err(anyhow::Error::new)?.len();
+                    Ok(Some((file, len)))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(anyhow::Error::new(error)),
             }
         }
-        (None, None) => {
-            return Err(ServerError::NotImplemented(
-                "recordings_dir not configured on this server".into(),
-            ));
-        }
-    }
+        (None, None) => Ok(None),
+    })
+    .await
+    .map_err(|error| ServerError::Internal(format!("opening the recording: {error}")))?
     .map_err(|error| {
         ServerError::Internal(format!(
             "failed to read the recording of session {session_id}: {error:#}"
@@ -8773,7 +8885,33 @@ async fn download_session_recording_ahr(
         named_header_value("x-ah-session-id", session_id)?,
     );
     headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
-    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    Ok((
+        StatusCode::OK,
+        headers,
+        Body::from_stream(file_prefix_stream(file, len)),
+    )
+        .into_response())
+}
+
+/// The first `len` bytes of `file`, as a body stream read in chunks by the
+/// runtime's file reader (off the async workers), never held whole in memory.
+fn file_prefix_stream(
+    file: std::fs::File,
+    len: u64,
+) -> impl futures::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + 'static {
+    use tokio::io::AsyncReadExt as _;
+    const CHUNK: usize = 64 * 1024;
+    let reader = tokio::fs::File::from_std(file).take(len);
+    futures::stream::try_unfold(reader, |mut reader| async move {
+        let mut chunk = vec![0u8; CHUNK];
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        chunk.truncate(read);
+        Ok(Some((axum::body::Bytes::from(chunk), reader)))
+    })
 }
 
 /// Download durable session recording data reconstructed from AHR events.
@@ -11423,12 +11561,14 @@ pub async fn update_session(
         }
         // SH-AREQ8 under SH-AREQ5: a held name is a conflict naming its
         // holder, an ended session cannot be renamed.
-        crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
+        let binding = crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
             .await
             .map_err(ServerError::Database)?;
         // The sessions' lists and the inbox read the handle per request; the
-        // ingest facts of the session cache its row.
+        // ingest facts of the session cache its row; a follower of the
+        // lifecycle feed learns the new name from a frame.
         crate::ingest_facts::invalidate(&state, &session_id);
+        crate::session_handles::announce_rename(&state, &session_id, &binding);
     }
     let Some(priority) = request.priority else {
         return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
@@ -11714,6 +11854,23 @@ async fn delete_held_session(
         origin => origin,
     };
 
+    // A session's stored usage records go with it (LRC-AREQ7, "A retention
+    // bound"). A failed delete is logged; the retention sweep removes them
+    // later.
+    if deleted.is_ok() && state.config.llm_proxy_persist_usage {
+        if let Err(error) = ah_local_db::ProxyUsageRecordStore::new(state.db.pool())
+            .delete_session(tenant_ctx.org_id().as_str(), session_id)
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "deleting a deleted session's stored usage records failed; the retention \
+                 sweep removes them"
+            );
+        }
+    }
+
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
     crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
@@ -11978,6 +12135,16 @@ fn session_prompt_delivery_response(
         SessionDeliveryState::Rejected if structured_prompt_unavailable => {
             (false, Some("structured_prompt_unavailable".to_string()))
         }
+        // A resume refused before launch (a generic ACP agent that cannot load
+        // its session): `specs/REST-Service/API.md` § Send Prompt to Existing
+        // Session, the proposed amendment of 2026-12-02.
+        SessionDeliveryState::Rejected
+            if recorded_error
+                .as_deref()
+                .is_some_and(|error| error.contains("resume_unsupported")) =>
+        {
+            (false, Some("resume_unsupported".to_string()))
+        }
         SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
         // The exact payload is durably reserved and may still be completed by
         // the request which owns this live pre-transport claim. A stable retry
@@ -12010,6 +12177,7 @@ fn session_prompt_delivery_response(
         current_chars: None,
         over_limit_by: None,
         remaining_chars: None,
+        origin_queued: false,
     }
 }
 
@@ -12110,7 +12278,24 @@ pub async fn prompt_session_here(
 ) -> ServerResult<Json<SessionPromptResponse>> {
     let (session, participant) =
         admit_prompt(state, tenant_ctx, principal, &session_id, &payload).await?;
-    deliver_admitted_prompt(state, tenant_ctx, session_id, session, participant, payload).await
+    // The relaying server took the send as the user's, and so does the
+    // origin, which holds the item's claims: the user's send wins over a
+    // Manager composing for the session here (`specs/Manager-Agent.md`
+    // § The evaluation scheduler, "The user's send wins").
+    crate::handlers::inbox::the_user_answers(state, &session_id);
+    let delivered = deliver_admitted_prompt(
+        state,
+        tenant_ctx,
+        session_id.clone(),
+        session,
+        participant,
+        payload,
+    )
+    .await;
+    if delivered.is_err() {
+        state.config.inbox_claims.operator_withdraws(&session_id);
+    }
+    delivered
 }
 
 /// The checks every prompt passes before it is delivered or relayed: a
@@ -12155,6 +12340,35 @@ async fn admit_prompt(
 /// carries an operation id, so a `503` names the operation a retry must
 /// repeat; after `origin_no_answer` the prompt may or may not have been
 /// delivered, and the origin's journal answers that retry.
+/// How the origin answered a relayed prompt, for
+/// `ah_hub_direct_prompt_relays_total{outcome}` (G1 f4).
+fn direct_prompt_relay_outcome(
+    status: axum::http::StatusCode,
+    body: &serde_json::Value,
+) -> &'static str {
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        return "busy";
+    }
+    if !status.is_success() || !body.is_object() {
+        return if status.is_success() {
+            "error"
+        } else {
+            "refused"
+        };
+    }
+    if body["accepted"].as_bool() == Some(true) {
+        "answered"
+    } else if body["originQueued"].as_bool() == Some(true) {
+        "queued"
+    } else {
+        "refused"
+    }
+}
+
+fn count_direct_prompt_relay(outcome: &'static str) {
+    ah_hub_metrics::hub().direct_prompt_relays_total.with(&[outcome]).inc();
+}
+
 async fn relay_direct_session_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -12178,6 +12392,7 @@ async fn relay_direct_session_prompt(
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
+            count_direct_prompt_relay("error");
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -12191,6 +12406,7 @@ async fn relay_direct_session_prompt(
     };
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    count_direct_prompt_relay(direct_prompt_relay_outcome(status, &answer.body));
     if status.is_success() {
         // Passed through as the origin sent it, so fields this server does
         // not know survive. An answer that is not a JSON object cannot be a
@@ -12284,6 +12500,7 @@ async fn deliver_admitted_prompt(
             current_chars: Some(0),
             over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
             remaining_chars: Some(0),
+            origin_queued: false,
         }));
     }
     if !is_stable_retry {
@@ -12303,6 +12520,7 @@ async fn deliver_admitted_prompt(
                 current_chars: Some(current_context),
                 over_limit_by: Some(over_by),
                 remaining_chars: Some(remaining),
+                origin_queued: false,
             }));
         }
     }
@@ -14845,7 +15063,8 @@ fn proxy_usage_sse_frames(
     Box::pin(
         state
             .proxy_usage
-            .stream(
+            .stream_with_stored(
+                crate::proxy_usage::stored_usage_pool(state),
                 tenant_ctx.org_id().as_str(),
                 session_id,
                 pinned,
@@ -19768,6 +19987,64 @@ mod tests {
             ids.iter().map(|id| maintainer.usage_fills_of(id)).collect::<Vec<_>>(),
             vec![1; ids.len()],
             "repeated pages over the same rows fill each one once"
+        );
+    }
+
+    /// HHP-M2 F10: `GET …/recording?format=ahr` streams the recording as the
+    /// writer has it, flushed first, with its exact length: the body is the
+    /// file byte for byte and `Content-Length` is its length.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_ahr_download_streams_the_flushed_recording() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.clone()),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let registry = state.ahr_event_writers.clone().expect("a writer registry");
+        let id = "hhp-m2-f10-download";
+        for index in 0..200_u32 {
+            registry
+                .write_event(
+                    id,
+                    &SessionEvent::status(
+                        SessionStatus::Running,
+                        1_786_000_000_000 + u64::from(index),
+                    ),
+                    index,
+                )
+                .expect("write event");
+        }
+        // Not flushed: the download flushes the writer's buffered block.
+        let response = download_session_recording_ahr(&state, &TenantContext::default(), id)
+            .await
+            .expect("the download");
+        assert_eq!(response.status(), StatusCode::OK);
+        let length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("a Content-Length");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("the body");
+        let on_disk =
+            std::fs::read(ahr_events::events_ahr_path(&recordings_dir, id)).expect("read");
+        assert!(!on_disk.is_empty());
+        assert_eq!(
+            length,
+            on_disk.len() as u64,
+            "Content-Length is the flushed length"
+        );
+        assert_eq!(
+            body.as_ref(),
+            on_disk.as_slice(),
+            "the body is the file, byte for byte"
         );
     }
 

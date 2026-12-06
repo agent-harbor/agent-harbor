@@ -14,8 +14,9 @@ Commands that reach the workspace catalog (`list`, `show`, `enroll`,
 `register`, `unenroll`, `delete`) use the server when one is configured and this
 machine's local catalog otherwise. `enroll`, `register`, `unenroll` and `delete`
 refuse a server named only by the checkout's own configuration (its repository
-scopes), which could vouch for any revision. They accept the common REST target
-options:
+scopes), which could vouch for any revision. `approve-breaker` always asks a
+server: the configured one, else this machine's running daemon. They accept the
+common REST target options:
 
 ```text
   --remote-server <URL>      Server to use (default: the `remote-server` setting,
@@ -276,6 +277,55 @@ OPTIONS
 ARGUMENTS
   [PATH]                     Workspace path (default: the workspace of the
                              current directory)
+```
+
+### ah workspace approve-breaker
+
+```text
+ah workspace approve-breaker <WORKSPACE_ID> --window <daily|monthly>
+                             --approve-budget <DELTA>
+                             [--top-up org=<DELTA>] [--reason <NOTE>] [--json]
+
+DESCRIPTION
+  Approve a top-up of a window of the workspace's tripped spend circuit
+  breaker (POST /api/v1/workspaces/{id}/breaker/approve;
+  Spend-Circuit-Breakers.md § "Workspace-Template Circuit Breaker", item
+  11). It is the approval a breaker's trip page offers: the page names the
+  workspace and the window, and quotes no amount. The approval raises the
+  organization's window, which raises the breaker's ceiling for it, and the
+  breaker is then measured again, so the window reads armed and dispatch
+  into the workspace is admitted again.
+
+  DELTA is the --approve-budget grammar of `ah session resume`, in USD:
+  `+$50`, `+$12.50` or `+50usd` add to the ceiling, `$3000` or `3000usd` set
+  it (above what the window spent and above the ceiling in force; never a
+  lowering). When the breaker's other window is tripped too, raising this
+  one alone would leave the breaker tripped: the approval is refused naming
+  the other window's minimum, and --top-up org=<DELTA> raises it with this
+  one (an addition, or a new ceiling). Nothing is written by a refused
+  approval. A window that is not tripped is refused as breaker_not_tripped.
+
+  The approver needs `spend.approve` in the workspace's organization
+  context within their `[org.spend]` monthly envelope, which is charged the
+  approval's largest single top-up, as for any budget approval. Sessions
+  paused by budget on the organization's [spend] cap of the same window are
+  resumed. --reason is kept in the override's audit row. On this machine's
+  daemon the local approver credential is presented, as
+  `ah session resume --approve-budget` does.
+
+ARGUMENTS
+  <WORKSPACE_ID>             The workspace's identity (ws_<ULID>), the trip
+                             page's workspaceId
+
+OPTIONS
+  --server <NAME|URL>        The server (see ah login --server)
+  --window <WINDOW>          The tripped window: daily or monthly
+  --approve-budget <DELTA>   The top-up of the window's ceiling
+  --top-up <LEVEL=DELTA>     The top-up of the breaker's other window, as the
+                             org level (org=+$50 or org=$3000)
+  --reason <NOTE>            The approval's note, kept in the
+                             `spend_budget_overrides` audit row
+  --json                     Print the server's answer as JSON
 ```
 
 ### ah workspace create

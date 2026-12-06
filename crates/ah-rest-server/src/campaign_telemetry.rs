@@ -39,12 +39,12 @@
 //!   shield (credential patterns and URL credentials; the executor holds no
 //!   session secret values).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_config_types::telemetry::OtelConfig;
-use ah_otel::{ContentPolicy, ExportPipeline, SpanKind, SpanRecord, TelemetryEmitter};
+use ah_otel::{ContentPolicy, SpanKind, SpanRecord, TelemetryEmitter};
 use ah_rest_api_contract::{Session, SessionStatus};
 
 /// How long the executor waits, in the background, for a campaign span's
@@ -56,7 +56,7 @@ const CAMPAIGN_FLUSH: Duration = Duration::from_secs(5);
 /// is emitted once).
 #[derive(Default)]
 pub(crate) struct CampaignTelemetry {
-    pipelines: std::sync::Mutex<HashMap<String, Arc<ExportPipeline>>>,
+    exporters: crate::session_otel::SessionTableExporters,
     emitted: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -114,30 +114,15 @@ impl CampaignTelemetry {
         if !table.enabled {
             return;
         }
-        let key = serde_json::to_string(table).unwrap_or_default();
-        let pipeline = {
-            let mut pipelines =
-                self.pipelines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            match pipelines.get(&key) {
-                Some(pipeline) => Arc::clone(pipeline),
-                None => match ah_otel::launch::start_pipeline(
-                    table,
-                    ah_otel::launch::component::SERVER,
-                    env,
-                ) {
-                    Ok(Some(pipeline)) => {
-                        pipelines.insert(key, Arc::clone(&pipeline));
-                        pipeline
-                    }
-                    Ok(None) => return,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "cannot start the exporter for the campaign span; it is not exported"
-                        );
-                        return;
-                    }
-                },
+        let pipeline = match self.exporters.pipeline_for(table, env) {
+            Ok(Some(pipeline)) => pipeline,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot start the exporter for the campaign span; it is not exported"
+                );
+                return;
             }
         };
         let emitter = TelemetryEmitter::new(
