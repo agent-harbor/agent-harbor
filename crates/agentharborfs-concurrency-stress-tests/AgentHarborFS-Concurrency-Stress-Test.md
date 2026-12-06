@@ -153,6 +153,11 @@ POSIX defines:
 The generator opens one file twice in a worker, takes a lock through one handle and closes the
 other, for both kinds. The chaos phase kills workers that hold locks.
 
+The generator issues a waiting `Lock` only from a worker that holds no lock, and every lock a
+worker takes is released later in its own sequence. A waiter therefore never waits on itself or
+on another waiter. A waiting `Lock` that has gone the deadlock timeout with no conflicting lock
+held and is still not granted is a daemon deadlock.
+
 The lifecycle operations run on a coordinator worker while the other workers write. A
 `SnapshotCreate` targets a branch that has writers. A `BranchCreate` starts a branch from a
 snapshot taken during the run, and workers then write to it too. A `BranchDelete` targets a
