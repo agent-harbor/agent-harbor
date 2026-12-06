@@ -661,9 +661,15 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
     }
     // Codex's approval overlay draws the same `›` numbered menu as a question,
     // so the title above the menu is what tells a permission gate apart.
-    let approval_title = codex_approval_title(&lines[..start]);
-    let gate = approval_title.is_some();
-    let prompt = approval_title.or_else(|| nearest_question_prompt(&lines[..start]));
+    let approval = codex_approval_title(&lines[..start]);
+    let gate = approval.is_some();
+    let context = approval
+        .as_ref()
+        .map(|approval| codex_approval_context(lines, approval, start))
+        .unwrap_or_default();
+    let prompt = approval
+        .map(|approval| approval.title)
+        .or_else(|| nearest_question_prompt(&lines[..start]));
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),
@@ -673,7 +679,7 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
         },
         gate,
         review_step: false,
-        context: PromptContext::default(),
+        context,
     })
 }
 
@@ -693,6 +699,16 @@ const CODEX_APPROVAL_TITLE_PREFIXES: &[&str] = &[
     "Would you like to make the following edits?",
 ];
 
+/// A Codex approval overlay's title and where it is drawn.
+struct CodexApprovalTitle {
+    /// The title, its wrapped rows rejoined.
+    title: String,
+    /// The title's first row.
+    row: usize,
+    /// The row after the title's last, where the overlay's header begins.
+    header: usize,
+}
+
 /// The title of the Codex approval overlay whose menu starts below `lines`, if
 /// the menu belongs to one.
 ///
@@ -701,7 +717,7 @@ const CODEX_APPROVAL_TITLE_PREFIXES: &[&str] = &[
 /// begin with `•` (the agent) or `›` (the submitted prompt), so the search
 /// stops at the first such row: a title quoted in the transcript never turns a
 /// later question into a gate.
-fn codex_approval_title(lines: &[String]) -> Option<String> {
+fn codex_approval_title(lines: &[String]) -> Option<CodexApprovalTitle> {
     for (index, line) in lines.iter().enumerate().rev() {
         let trimmed = line.trim();
         if trimmed.starts_with('•') || trimmed.starts_with('›') {
@@ -713,6 +729,7 @@ fn codex_approval_title(lines: &[String]) -> Option<String> {
         // Codex wraps a long title (a network host, a terminal id) onto the
         // rows below it; the title ends at its question mark.
         let mut title = trimmed.to_string();
+        let mut header = index + 1;
         for next in &lines[index + 1..] {
             let next = next.trim();
             if title.ends_with('?') || next.is_empty() {
@@ -720,10 +737,94 @@ fn codex_approval_title(lines: &[String]) -> Option<String> {
             }
             title.push(' ');
             title.push_str(next);
+            header += 1;
         }
-        return title.ends_with('?').then_some(title);
+        return title.ends_with('?').then_some(CodexApprovalTitle {
+            title,
+            row: index,
+            header,
+        });
     }
     None
+}
+
+/// The labels Codex gives the rows of an approval's header above the command
+/// (`build_header` in Codex's `codex-rs/tui/src/bottom_pane/approval_overlay.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex draws each as one paragraph, wrapped to the overlay's width, with a
+/// blank row after it.
+const CODEX_HEADER_LABELS: &[&str] =
+    &["Thread: ", "Environment: ", "Reason: ", "Permission rule: "];
+
+/// What a Codex approval guards, read from its header: the rows between its
+/// title and its menu, which starts at row `menu`.
+///
+/// The labelled paragraphs at the top of the header are the text, each one's
+/// wrapped rows rejoined with a space; the first unlabelled row (a command,
+/// an edit's diff, a terminal's input) ends it. The title is the prompt, so
+/// the gate has no other heading.
+///
+/// The command a command approval draws under the text (`$ ` and its lines)
+/// is not reported: it cannot be read exactly. Codex leaves out of the row
+/// every character it cannot draw, a tab or another control character, so
+/// `rm -rf ./build<TAB>~` is drawn `$ rm -rf ./build~`; it wraps a long line
+/// with nothing to mark the break; and a run of spaces can end a row while
+/// drawing nothing. A person approves a tool by its command, and the screen
+/// cannot show that a command read from it is the one Codex runs.
+///
+/// The command's text is drawn in the header and can itself draw a title
+/// under the real one, so the title found nearest the menu is the overlay's
+/// only when no other row above it reads as one. Codex keeps the overlay's
+/// title on screen (a header too tall is cut at its end), so with a second
+/// title on screen nothing is read.
+fn codex_approval_context(
+    lines: &[String],
+    approval: &CodexApprovalTitle,
+    menu: usize,
+) -> PromptContext {
+    let reads_as_title = |row: &String| {
+        let row = row.trim();
+        CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| row.starts_with(prefix))
+    };
+    if lines[..approval.row].iter().any(reads_as_title) {
+        return PromptContext::default();
+    }
+    let rows = lines.get(approval.header..menu).unwrap_or_default();
+    let blank = |row: &String| row.trim().is_empty();
+    let mut paragraphs = Vec::new();
+    let mut at = 0;
+    loop {
+        while rows.get(at).is_some_and(blank) {
+            at += 1;
+        }
+        let Some(row) = rows.get(at) else {
+            break;
+        };
+        if !CODEX_HEADER_LABELS.iter().any(|label| row.trim().starts_with(label)) {
+            break;
+        }
+        // A paragraph ends at a blank row, or at the row Codex draws where it
+        // cut the header, which ends the header too.
+        let end = rows[at..]
+            .iter()
+            .position(|row| blank(row) || is_codex_elision(row.trim()))
+            .map_or(rows.len(), |gap| at + gap);
+        paragraphs.push(rows[at..end].iter().map(|row| row.trim()).collect::<Vec<_>>().join(" "));
+        at = end;
+    }
+    PromptContext {
+        title: None,
+        detail: (!paragraphs.is_empty()).then(|| paragraphs.join("\n")),
+        command: None,
+    }
+}
+
+/// The row Codex draws in place of a header's last rows when the header is
+/// taller than its space: `[… N lines] ctrl + o view all`
+/// (`ListSelectionView::render` in Codex's
+/// `codex-rs/tui/src/bottom_pane/list_selection_view.rs`).
+fn is_codex_elision(text: &str) -> bool {
+    text.starts_with("[… ") && text.contains(" lines]")
 }
 
 /// Claude Code `AskUserQuestion`: a header chip + prompt, an arrow-cursor option
