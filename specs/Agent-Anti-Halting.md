@@ -87,7 +87,7 @@ agent is given `pty-snapshot`, `send-keys` and `kill`, and the command is termin
 timeout (5 min) if the agent does nothing. Nothing routes it to a person. Stated as an outcome:
 
 - **The agent hands it over.** `ah agent ask-user <COMMAND_ID> [--reason "<why a person is
-needed>"]` ([CLI/server.md](CLI/server.md#proposed-handing-a-command-to-a-person-ah-agent-ask-user))
+needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   makes the command an `interactive_command` item in the inbox
   ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
   auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
@@ -1920,15 +1920,17 @@ holds that id — refused when more than one does.
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
 the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
-session events the recorder records for it (ICH1 D0). The CLI, the inbox item, the monitor
-event and the REST routes are not.
+session events the recorder records for it (ICH1 D0) and `ah agent ask-user` itself (ICH1 D1,
+[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)). The inbox item, the
+monitor event and the REST routes are not.
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
 
 - **Hand-over** (`ask-user`) suspends the auto-termination deadline. The watchdog never
-  terminates a command with a person, and `list-background` reports the full timeout as
-  the time left, which is what the command gets back.
+  terminates a command with a person. `list-background` says the command is with a person
+  and names the item instead of a time left; its `--json` form reports the full timeout as
+  `auto_terminate_in_secs`, which is what the command gets back.
 - **Hand-back** makes the command the agent's again, with the **full** timeout counted from
   the hand-back. The time it spent with the person is not held against it.
 - **Ending while with a person.** The command exits by itself, which the watchdog notices on
