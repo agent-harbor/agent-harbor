@@ -1561,7 +1561,15 @@ pub const PERMISSION_RECORDS: &[ConfigFacetEntry] = &[
     ),
     // The mode is the catch-all `"*"` permission placed before the
     // rules: `"*": "ask"` asked before `touch`; `"*": "allow"` is
-    // OpenCode's own default (its rule list began with it).
+    // OpenCode's own default (its rule list began with it). OpenCode 1.19.5
+    // appends the configuration's `permission` rules after each agent's own
+    // (`build`: `plan_exit` deny, `.env` reads ask; `plan`: every edit
+    // deny; `explore`: every tool but the read-only ones deny) and the
+    // last matching rule decides (`findLast`; a tool whose last `*` rule is
+    // `deny` is removed), so the catch-all also overrides those rules and
+    // any of the user's own rules merged before it. `"*": "ask"` turns them
+    // into questions; `"*": "allow"` would allow what they deny, which is
+    // wider than "never ask", so `never-ask` is unsupported.
     permission(
         AgentSoftware::Opencode,
         VersionScope::From("1.19.5"),
@@ -1573,7 +1581,15 @@ pub const PERMISSION_RECORDS: &[ConfigFacetEntry] = &[
             mapping: ValueMapping::Converted("ask / — / — / — / allow"),
         }),
         &[
-            ("ask", ConfigSupport::Supported),
+            (
+                "ask",
+                ConfigSupport::Partial(
+                    "the catch-all `\"*\": \"ask\"` also turns OpenCode's own deny rules (the plan \
+                     agent's edits, the explore subagent's other tools) and the user's own \
+                     OpenCode rules into questions: OpenCode applies the configured permission \
+                     after them, and the last matching rule decides",
+                ),
+            ),
             ("accept-edits", NOT_MEASURED),
             (
                 "plan",
@@ -1583,7 +1599,16 @@ pub const PERMISSION_RECORDS: &[ConfigFacetEntry] = &[
                 ),
             ),
             ("auto", NO_SUCH_APPROVAL_MODE),
-            ("never-ask", ConfigSupport::Supported),
+            (
+                "never-ask",
+                ConfigSupport::Unsupported(
+                    "OpenCode's only spelling, the catch-all `\"*\": \"allow\"`, would also allow \
+                     what OpenCode's own rules deny (the plan agent's edits, the explore \
+                     subagent's other tools) and override the user's own OpenCode rules, since \
+                     OpenCode applies it after them and the last matching rule decides; never \
+                     wider",
+                ),
+            ),
         ],
         measured_permissions("1.19.5"),
     ),

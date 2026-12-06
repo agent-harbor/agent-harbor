@@ -468,7 +468,10 @@ facet of the agent, not of a mode.
     `unsupported`;
   - `approval-mode` `supported` for Claude Code, Gemini CLI and OpenCode,
     with `ask` and `never-ask` measured and the other modes unverified or
-    unsupported; `unverified` for Codex and Grok Build;
+    unsupported; OpenCode's `ask` is `partial` and its `never-ask`
+    `unsupported` (its catch-all `"*"` also overrides OpenCode's own agent
+    rules, so `"*": "allow"` would be wider than asked); `unverified` for
+    Codex and Grok Build;
   - every key `unverified`, `Any`, with the reason, for Qwen Code, GitHub
     Copilot CLI, Goose (not installed), the Cursor CLI, Amp, Muse, ZCode,
     MiniMax Code, Antigravity CLI and the two GUI launchers; `strict`

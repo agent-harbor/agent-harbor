@@ -31,9 +31,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ah_agents::agent_config::delivery::{AgentHome, DeliveryContext};
+use ah_agents::agent_config::permissions::launcher_approval;
 use ah_agents::agent_config::permissions::{KIND, WEAKENING};
 use ah_agents::agent_config::report::ReportResult;
-use ah_agents::agent_config::permissions::launcher_approval;
 use ah_agents::agent_config::{
     AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
 };
@@ -785,5 +785,146 @@ fn sac_m6_allow_rule_never_wider() {
     assert_eq!(
         claude.permissions().and_then(|p| p.setting("permissions")),
         Some(r#"{"allow":["Read(src/**)"],"deny":["Edit(**/.env)"]}"#)
+    );
+}
+
+/// OpenCode's approval mode is the catch-all `"*"` permission, which OpenCode
+/// applies after each agent's own rules (the plan agent's edit `deny`, the
+/// explore subagent's refused tools) with the last matching rule deciding.
+/// So `never-ask` (`"*": "allow"`) would allow what those rules deny, wider
+/// than "never ask": it is refused, and nothing reaches the agent. `ask`
+/// (`"*": "ask"`) is delivered `partial`, naming that it turns those denials
+/// into questions.
+#[test]
+fn sac_m6_opencode_catch_all_never_widens() {
+    let mut log = TestLog::new("sac_m6_opencode_catch_all_never_widens");
+    let launch = Launch::new();
+    let target = TargetAgent::new(AgentSoftware::Opencode, Some("1.19.5".into()));
+
+    let never_ask = resolve_user("[agent-config.permissions]\napproval-mode = \"never-ask\"\n");
+    let planned = launch.plan(&never_ask, &target);
+    log.record("never-ask", &planned.report);
+    let mode = planned
+        .report
+        .lines
+        .iter()
+        .find(|line| line.name == "approval-mode never-ask")
+        .expect("the mode is reported");
+    assert_eq!(mode.result, ReportResult::Unsupported, "{mode:?}");
+    assert!(mode.detail.contains("never wider"), "{mode:?}");
+    assert!(
+        planned.permissions().is_none() && !planned.delivery.affects_launch(),
+        "no catch-all allow reaches OpenCode: {:?}",
+        planned.delivery
+    );
+
+    let ask = resolve_user("[agent-config.permissions]\napproval-mode = \"ask\"\n");
+    let planned = launch.plan(&ask, &target);
+    log.record("ask", &planned.report);
+    let mode = planned
+        .report
+        .lines
+        .iter()
+        .find(|line| line.name == "approval-mode ask")
+        .expect("the mode is reported");
+    assert_eq!(mode.result, ReportResult::Partial, "{mode:?}");
+    assert!(mode.detail.contains("plan agent"), "{mode:?}");
+    assert_eq!(
+        planned.permissions().and_then(|p| p.setting("permission")),
+        Some(r#"{"*":"ask"}"#)
+    );
+}
+
+/// `--policy` replaces Gemini CLI's user policy directory, so a launch that
+/// names the session's policy directory also names the user's own
+/// `~/.gemini/policies` (of the launch's home, here a temporary managed
+/// home) when it exists, and only then.
+#[test]
+fn sac_m6_gemini_policy_keeps_the_users_own_policies() {
+    let mut log = TestLog::new("sac_m6_gemini_policy_keeps_the_users_own_policies");
+    let deny = resolve_user("[agent-config.permissions]\ndeny = [\"shell(git push*)\"]\n");
+    let target = TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into()));
+    let user_policies = |launch: &Launch| launch.root.path().join("home/.gemini/policies");
+
+    let launch = Launch::new();
+    let planned = launch.plan(&deny, &target);
+    log.record("without user policies", planned.launch_args());
+    let policies: Vec<&String> = planned
+        .launch_args()
+        .iter()
+        .zip(planned.launch_args().iter().skip(1))
+        .filter(|(flag, _)| *flag == "--policy")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(policies.len(), 1, "{:?}", planned.launch_args());
+    assert!(
+        policies[0].ends_with("gemini-policies"),
+        "{:?}",
+        planned.launch_args()
+    );
+
+    let launch = Launch::new();
+    fs::create_dir_all(user_policies(&launch)).unwrap();
+    let planned = launch.plan(&deny, &target);
+    log.record("with user policies", planned.launch_args());
+    let expected = user_policies(&launch).display().to_string();
+    assert!(
+        planned
+            .launch_args()
+            .windows(2)
+            .any(|pair| pair[0] == "--policy" && pair[1] == expected),
+        "the user's own policies stay in effect: {:?}",
+        planned.launch_args()
+    );
+}
+
+/// An ACP stdio launch's command takes only the flags the facet records for
+/// it (SAC-M7's `acp_launch_flags`): Grok Build's `grok agent` takes no
+/// `--deny`, and no flag of Claude Code's ACP command is recorded, so a
+/// `deny` carried by a flag is a weakening there and nothing is passed. A
+/// form that rides no flag (OpenCode's variable) is still delivered.
+#[test]
+fn sac_m6_acp_launch_refuses_flags_its_command_lacks() {
+    let mut log = TestLog::new("sac_m6_acp_launch_refuses_flags_its_command_lacks");
+    let deny = resolve_user("[agent-config.permissions]\ndeny = [\"shell(git push*)\"]\n");
+    let acp = LaunchFacts {
+        acp_stdio: true,
+        ..LaunchFacts::default()
+    };
+    let launch = Launch::new();
+    for (agent, version) in [
+        (AgentSoftware::Grok, "1.0.77"),
+        (AgentSoftware::Claude, "2.1.322"),
+    ] {
+        let planned = launch.plan_with(&deny, &TargetAgent::new(agent, Some(version.into())), &acp);
+        log.record(agent.cli_arg(), &planned.report);
+        let line = planned
+            .report
+            .lines
+            .iter()
+            .find(|line| line.name == "deny shell(git push*)")
+            .expect("the rule is reported");
+        assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+        assert!(
+            line.detail.starts_with(WEAKENING) && line.detail.contains("ACP stdio launch"),
+            "{line:?}"
+        );
+        assert!(
+            planned.launch_args().is_empty()
+                && planned.permissions().is_none_or(|p| p.settings.is_empty()),
+            "{}: nothing rides the ACP command line: {:?}",
+            agent.cli_arg(),
+            planned.delivery
+        );
+    }
+    let planned = launch.plan_with(
+        &deny,
+        &TargetAgent::new(AgentSoftware::Opencode, Some("1.19.5".into())),
+        &acp,
+    );
+    log.record("opencode", &planned.report);
+    assert_eq!(
+        planned.permissions().and_then(|p| p.setting("permission")),
+        Some(r#"{"bash":{"git push*":"deny"}}"#)
     );
 }

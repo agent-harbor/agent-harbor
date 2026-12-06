@@ -124,8 +124,19 @@ own bypass flag after `--` counts as the launcher's choice.
 - **A present `approval-mode`** that the facet records for the agent is
   passed as the agent's own mode and **replaces** the unattended flag (Claude
   Code `--permission-mode`, Gemini CLI `--approval-mode`); for OpenCode it is
-  the catch-all permission `"*"` placed before the rules. A mode the agent
-  cannot take is `unsupported`, and the launcher's choice stays in effect.
+  the catch-all permission `"*"` placed before the rules. OpenCode applies
+  the configured permission after each agent's own rules (the plan agent's
+  edit `deny`, the explore subagent's refused tools) and after the user's
+  own OpenCode rules, and the last matching rule decides, so the catch-all
+  overrides them too: `ask` is `partial` (it turns those refusals into
+  questions), and `never-ask` (`"*": "allow"`) is `unsupported`, because it
+  would allow what they deny ("never wider"). A mode the agent cannot take
+  is `unsupported`, and the launcher's choice stays in effect.
+- **An ACP stdio launch** passes only the flags the facet records for the
+  agent's ACP command (SAC-M7): a rule or mode carried by another flag
+  (Claude Code's `--settings` and `--permission-mode`, Gemini CLI's
+  `--policy` and `--approval-mode`, Grok Build's `--deny`) is `unsupported`
+  there, and for a `deny` or `ask` rule a weakening.
 - **A tool allow-list launch** ignores `approval-mode` and `allow` rules
   (reported `ignored`): the list decides which calls run, and either would
   widen it. `deny` and `ask` rules still apply.
@@ -153,7 +164,7 @@ says `unverified`.
 | Qwen Code       | `permissions.{allow,ask,deny}` (Claude syntax) in the session's settings                                                                                                                            | `default`/`auto-edit`/`plan`/`auto`/`yolo`                                                                       | unverified: not installed on the measuring host                                                                                                                                           |
 | Copilot CLI     | `--allow-tool` / `--deny-tool` (`shell(git:*)`, `read(...)`, `write(...)`, `url(...)`); `ask` unsupported                                                                                           | `defaultPermissionMode` manual/assisted/allow-all; `plan` via `defaultMode`                                      | unverified: not installed on the measuring host                                                                                                                                           |
 | Cursor CLI      | `permissions.{allow,deny}` in the session's `cli-config.json` (`Shell(...)`, `Read(...)`, `Write(...)`)                                                                                             | `allowlist`/—/`--mode plan`/`--auto-review`/`--yolo`                                                             | unverified: its agent stream is protobuf and no capture server for it was available                                                                                                       |
-| OpenCode        | the `permission` object of `OPENCODE_CONFIG_CONTENT` (`"bash": {"<glob>": "deny"}`, `"edit": "ask"`), the last matching rule deciding, so `allow`, `ask` and `deny` rules are written in that order | the catch-all `"*"`: `ask`/—/—/—/`allow`; `--auto` is not used                                                   | 1.19.5: bare-tool and shell rules supported; path, MCP and domain rules unverified; modes `ask` and `never-ask` supported                                                                 |
+| OpenCode        | the `permission` object of `OPENCODE_CONFIG_CONTENT` (`"bash": {"<glob>": "deny"}`, `"edit": "ask"`), the last matching rule deciding, so `allow`, `ask` and `deny` rules are written in that order | the catch-all `"*"`: `ask`/—/—/—/—; `--auto` is not used                                                         | 1.19.5: bare-tool and shell rules supported; path, MCP and domain rules unverified; mode `ask` partial, `never-ask` unsupported ([above](#the-launchers-unattended-flags))                |
 | Amp             | `amp.permissions` in the session's settings (`tool`, `matches`, `action`)                                                                                                                           | —/—/—/—/`amp.dangerouslyAllowAll`                                                                                | unverified: a run needs a logged-in Amp                                                                                                                                                   |
 | Goose           | `permission.yaml` in the session's config dir (`always_allow`/`ask_before`/`never_allow`, per tool, no patterns)                                                                                    | `approve`/—/—/`smart_approve`/`auto`                                                                             | unverified: not installed on the measuring host                                                                                                                                           |
 | Grok Build      | `--deny <rule>` (`Bash(<glob>)`); `--allow`; no ask rule                                                                                                                                            | `--permission-mode` `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`                                    | 1.0.77: `deny` shell rules supported (hold under `--always-approve`); `allow` unverified (a headless run asks nothing); `ask` unsupported; modes unverified                               |
