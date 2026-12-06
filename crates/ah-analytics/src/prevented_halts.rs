@@ -867,18 +867,21 @@ impl SessionPreventedHalts {
     /// prevented-halt episode not yet counted, or a refinement moved an
     /// episode counted earlier to another leaf.
     pub fn fold(&mut self, event: &SessionEvent) -> bool {
-        match self.derivation.sight(&self.ctx, event) {
-            Some(Sighting::Counted { leaf, .. }) => {
-                self.add(leaf, 1);
-                true
-            }
-            Some(Sighting::Moved { from, to, .. }) => {
+        self.fold_sighting(event).is_some()
+    }
+
+    /// [`Self::fold`], returning what the event did to the episodes: the
+    /// derivation's [`Sighting`], already applied to the level.
+    fn fold_sighting(&mut self, event: &SessionEvent) -> Option<Sighting> {
+        let sighting = self.derivation.sight(&self.ctx, event)?;
+        match &sighting {
+            Sighting::Counted { leaf, .. } => self.add(leaf, 1),
+            Sighting::Moved { from, to, .. } => {
                 self.add(from, -1);
                 self.add(to, 1);
-                true
             }
-            None => false,
         }
+        Some(sighting)
     }
 
     /// Move `leaf`'s count by `delta`. Every leaf the derivation names is a
@@ -900,13 +903,114 @@ impl SessionPreventedHalts {
     /// "nothing was prevented" is a known fact a surface should show, distinct
     /// from "not yet told".
     pub fn publish_history(&mut self, events: &[SessionEvent]) -> SessionEvent {
+        self.fold_history(events, |_, _| {})
+    }
+
+    /// Fold `events` like [`Self::publish_history`] and also return the
+    /// episodes the fold counted, each in the leaf it **ends** in: an episode a
+    /// later refinement moved is listed in the leaf it was moved to.
+    ///
+    /// This is the diagnostic view of the same fold — the developer tool of
+    /// `specs/Prevented-Halts-Metric.md` § "The developer tool" lists it — so
+    /// the episodes are exactly those behind the publication: one per counted
+    /// episode, and per leaf as many as the publication's count for that leaf.
+    pub fn episodes_of_history(&mut self, events: &[SessionEvent]) -> PreventedHaltEpisodes {
+        let mut episodes: Vec<FoldedEpisode> = Vec::new();
+        // Where each counted episode sits in `episodes`, by the derivation's
+        // episode key, so a later `Moved` finds it.
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let publication = self.fold_history(events, |event, sighting| match sighting {
+            Sighting::Counted {
+                leaf, episode_key, ..
+            } => {
+                // A `Counted` sighting comes only from an event
+                // `episode_of` selects (a refinement never counts), so this
+                // always matches; staying total costs nothing.
+                if let Some(episode) = PreventedHaltsDerivation::episode_of(event) {
+                    at.insert(episode_key.clone(), episodes.len());
+                    episodes.push(FoldedEpisode {
+                        timestamp: event.timestamp(),
+                        leaf,
+                        source: episode.source,
+                        dedup_key: episode.dedup_key,
+                    });
+                }
+            }
+            Sighting::Moved {
+                to, episode_key, ..
+            } => {
+                if let Some(episode) = at.get(episode_key).and_then(|i| episodes.get_mut(*i)) {
+                    episode.leaf = *to;
+                }
+            }
+        });
+        PreventedHaltEpisodes {
+            session_id: self.ctx.session_id.clone(),
+            episodes,
+            publication,
+        }
+    }
+
+    /// Fold `events`, telling `observe` about every sighting, and return the
+    /// publication of the resulting level stamped with the latest folded
+    /// event's timestamp. The one history fold behind
+    /// [`Self::publish_history`] and [`Self::episodes_of_history`].
+    fn fold_history(
+        &mut self,
+        events: &[SessionEvent],
+        mut observe: impl FnMut(&SessionEvent, &Sighting),
+    ) -> SessionEvent {
         let mut timestamp = 0;
         for event in events {
-            self.fold(event);
+            if let Some(sighting) = self.fold_sighting(event) {
+                observe(event, &sighting);
+            }
             timestamp = timestamp.max(event.timestamp());
         }
         self.publication(timestamp)
     }
+}
+
+/// One counted prevented-halt episode as a whole fold leaves it
+/// ([`SessionPreventedHalts::episodes_of_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedEpisode {
+    /// The timestamp of the event the episode was counted from (its first
+    /// sighting; a retried record of it is not listed again).
+    pub timestamp: u64,
+    /// The leaf the episode is counted in at the end of the fold, after any
+    /// refinement moved it.
+    pub leaf: &'static leaf::Leaf,
+    /// The Counted-Events row it was selected by ([`source`]).
+    pub source: &'static str,
+    /// Its identity within the session and source, as
+    /// [`Episode::dedup_key`]: the dedup key's components after the session
+    /// id, joined by `U+001F` ([`Self::dedup_key_parts`] splits them).
+    pub dedup_key: String,
+}
+
+impl FoldedEpisode {
+    /// The components of [`Self::dedup_key`] (one for most sources; the
+    /// rotated-to account and the restart sequence add a second).
+    pub fn dedup_key_parts(&self) -> Vec<&str> {
+        self.dedup_key.split('\u{1f}').collect()
+    }
+}
+
+/// The episodes a session's history counted and the level they publish
+/// ([`SessionPreventedHalts::episodes_of_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreventedHaltEpisodes {
+    /// The session the episodes are attributed to (empty when the host did
+    /// not know it).
+    pub session_id: String,
+    /// Every counted episode, in the order it was first sighted, each in its
+    /// final leaf.
+    pub episodes: Vec<FoldedEpisode>,
+    /// The publication of the level at the end of the fold — exactly what
+    /// [`SessionPreventedHalts::publish_history`] returns for the same
+    /// history: the non-zero leaves in table order, and their sum.
+    pub publication: SessionEvent,
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,6 +1266,79 @@ mod tests {
         let mut store = AnalyticsStore::new();
         processor.process(&ctx, &events, &mut store);
         assert_eq!(count(&store, "s1", leaf::MANAGER_CONTINUE), 2);
+    }
+
+    /// The episode list of a history is the fold behind its publication: one
+    /// entry per counted episode (a retried record is not listed again), each
+    /// in its **final** leaf — a hold whose reason arrives after other
+    /// episodes is listed as the overload it was moved to — and the
+    /// publication is exactly `publish_history`'s for the same history.
+    ///
+    /// @spec specs/Prevented-Halts-Metric.md#the-developer-tool
+    #[test]
+    fn episodes_of_history_lists_final_leaves_behind_the_publication() {
+        use ah_rest_api_contract::{AwaitingInputKind, ProxyHoldReason};
+        let history = vec![
+            SessionEvent::proxy_rate_limit_absorbed("req-o", 2, 1_500, 10),
+            SessionEvent::anti_halting_resume_confirmed("iv-1", "deadlock", 11),
+            SessionEvent::anti_halting_resume_confirmed("iv-1", "deadlock", 12),
+            SessionEvent::dispatcher_restarted("camp", 3, 13),
+            manager_resume(14),
+            SessionEvent::session_resumed_kind(AwaitingInputKind::QuestionPending, 14),
+            SessionEvent::proxy_rate_limit_absorbed_reason("req-o", ProxyHoldReason::Overload, 15),
+        ];
+
+        let listed = SessionPreventedHalts::new("s1").episodes_of_history(&history);
+        let published = SessionPreventedHalts::new("s1").publish_history(&history);
+        assert_eq!(listed.publication, published, "the same fold publishes");
+        assert_eq!(listed.session_id, "s1");
+
+        let rows: Vec<(u64, &str, &str, Vec<&str>)> = listed
+            .episodes
+            .iter()
+            .map(|e| (e.timestamp, e.leaf.key, e.source, e.dedup_key_parts()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    10,
+                    leaf::PROXY_OVERLOAD,
+                    source::PROXY_RATE_LIMIT,
+                    vec!["req-o"]
+                ),
+                (11, leaf::STALL_DEADLOCK, source::ANTI_HALTING, vec!["iv-1"]),
+                (
+                    13,
+                    leaf::LOOP_DISPATCHER_RESTART,
+                    source::DISPATCHER_RESTART,
+                    vec!["camp", "3"]
+                ),
+                (14, leaf::MANAGER_ANSWER, source::MANAGER_RESUME, vec!["14"]),
+            ]
+        );
+
+        // Per leaf, the listed episodes add up to the published counts.
+        let SessionEvent::PreventedHalts(level) = &listed.publication else {
+            panic!("a prevented-halts publication: {:?}", listed.publication);
+        };
+        assert_eq!(level.count, listed.episodes.len() as u64);
+        for entry in &level.leaves {
+            let key = String::from_utf8_lossy(&entry.leaf);
+            let listed_here = listed.episodes.iter().filter(|e| e.leaf.key == key).count();
+            assert_eq!(listed_here as u64, entry.count, "leaf {key}");
+        }
+    }
+
+    /// A history with no prevented halt lists none and publishes zero.
+    #[test]
+    fn episodes_of_history_of_a_quiet_session_is_empty() {
+        let listed = SessionPreventedHalts::new("s1").episodes_of_history(&[human_resume(1)]);
+        assert!(listed.episodes.is_empty());
+        assert_eq!(
+            listed.publication,
+            SessionPreventedHalts::new("s1").publish_history(&[human_resume(1)])
+        );
     }
 }
 

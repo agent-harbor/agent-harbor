@@ -132,6 +132,16 @@ test.describe('SVSB-AREQ19 halts popup', () => {
     expect(horizontalOverlap, 'the popup spans part of the chip').toBeGreaterThan(0);
     const viewportHeight = page.viewportSize()!.height;
     const above = c.y > viewportHeight / 2;
+    // At 1920×1080 the chip sits in the instruction card's bottom row, in the
+    // lower half of the viewport, so this story's popup opens above it. Assert
+    // the case rather than only deriving it, so a layout change that moves
+    // the chip (and with it the placement) fails here instead of silently
+    // checking the other branch.
+    expect(
+      above,
+      `the chip is in the lower half, so the popup opens above it (chip ${JSON.stringify(c)}, viewport height ${viewportHeight})`,
+    ).toBe(true);
+    expect(p.y + p.height, 'the popup is above the chip').toBeLessThanOrEqual(c.y + 0.5);
     const gap = above ? c.y - (p.y + p.height) : p.y - (c.y + c.height);
     const where = `chip ${JSON.stringify(c)}, popup ${JSON.stringify(p)}`;
     expect(gap, `the popup does not cover the chip (${where})`).toBeGreaterThanOrEqual(-0.5);

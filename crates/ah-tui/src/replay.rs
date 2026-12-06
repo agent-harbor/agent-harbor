@@ -494,6 +494,22 @@ pub fn recording_prevented_halts(events: &[ah_recorder::AhrEvent]) -> ah_core::S
     ah_core::rest_task_manager::session_event_from_contract(publication)
 }
 
+/// The prevented-halt episodes of a recording, each in its final leaf, and
+/// the level they publish: the same fold as [`recording_prevented_halts`]
+/// (the same session id, the same recorded contract events, the one
+/// [`ah_analytics::SessionPreventedHalts`]), with the episodes behind it.
+///
+/// The developer tool `ah session-file inspect-ahr --prevented-halts`
+/// (`specs/Prevented-Halts-Metric.md` § "The developer tool") prints this, so
+/// its totals are the replay host's publication for the recording.
+pub fn recording_prevented_halt_episodes(
+    events: &[ah_recorder::AhrEvent],
+) -> ah_analytics::PreventedHaltEpisodes {
+    let mut halts =
+        ah_analytics::SessionPreventedHalts::new(recorded_session_id(events).unwrap_or_default());
+    halts.episodes_of_history(&recorded_contract_events(events))
+}
+
 /// The `N% ctx` of a recording ([`recording_usage`]); `None` when it holds no
 /// usage records.
 pub fn recording_context_percent(events: &[ah_recorder::AhrEvent]) -> Option<u8> {
