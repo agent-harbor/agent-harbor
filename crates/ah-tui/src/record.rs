@@ -6036,6 +6036,20 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         .ok()
         .and_then(|raw| raw.parse::<u16>().ok())
         .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
+    // The boot the pid and start time count in: a supervisor reading this
+    // manifest after a host restart knows the process is gone.
+    #[cfg(target_os = "linux")]
+    let host_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let host_boot_id: Option<String> = None;
+    // Every field below is identity, path or version, never a secret (Agent
+    // Session Supervision M4 deliverable 4, `specs/Daemon-Hot-Upgrades.md`
+    // § Session Runner Manifest): the agent's arguments are redacted as a
+    // launch capsule's are, so an inline key or token on the command line is
+    // absent, and no environment value is written.
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
@@ -6043,13 +6057,23 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         // time), so a reused pid is not mistaken for the runner.
         "process_start_ticks": ah_server::session_adoption::RecorderProcess::of(std::process::id())
             .start_ticks,
+        "host_boot_id": host_boot_id,
         "session_id": args.session_id,
+        // The supervised execution this runner serves, as the daemon's launch
+        // handed it: written before the agent starts, so a daemon that lost
+        // its memory validates a reconnecting runner against the obligation's
+        // current epoch and published execution (§4 step 3).
+        "execution_epoch": args.supervision.execution_epoch,
+        "execution_id": args.supervision.execution_id,
+        // A runner is a local process: it has no native or remote substrate
+        // identity (a VM, container or provider job) of its own.
+        "substrate": { "kind": "local_process" },
         "payload_version": runtime_version,
         "payload_root": runtime_root,
         "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
-        "args": args.args,
+        "args": ah_local_db::redact_launch_arguments(&args.args),
         "task_manager_socket": args.task_manager_socket,
         "session_socket": args.session_socket,
         // The runner's generation, and whether it is still writing: a
@@ -9522,6 +9546,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     &supervision,
                     args.runner_manifest.as_deref(),
                     session_id,
+                    args.supervision.daemon_sockets(),
                 ),
                 questions: None,
             })
@@ -11881,7 +11906,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 use crate::recorder_control_link as link;
                 let manifest = args.runner_manifest.as_deref();
                 let spool = runner_supervision::report_spool(&supervision, manifest, session_id);
-                Some(link::RecorderControlLink::spawn_reporting(
+                Some(link::RecorderControlLink::spawn_supervised(
                     link::LinkConfig {
                         socket: PathBuf::from(task_manager_socket),
                         session_id: session_id.clone(),
@@ -11899,6 +11924,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
+                    args.supervision.daemon_sockets(),
                 ))
             }
             (Some(_), None) => {

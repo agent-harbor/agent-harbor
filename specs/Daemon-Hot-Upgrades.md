@@ -629,6 +629,22 @@ the execution, fence it, and collect its OOM evidence
 ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
 _Amendment (Agent Session Supervision M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
 
+The manifest also names the execution the runner serves and the boot it
+counts in, written before the agent starts: `host_boot_id`, and, for a
+runner of a supervised launch, `execution_epoch` and `execution_id` (from
+the runner's `--execution-epoch` and `--execution-id`, which the daemon's
+launch passes from the consumed launch fence and its allocation), with
+`substrate` `{"kind": "local_process"}` (a runner has no native or remote
+substrate identity of its own). The manifest is owner-only (`0600`, written
+through a temporary file renamed into place) and secret-free: the agent's
+arguments are redacted as a launch capsule's are
+(`ah_local_db::redact_launch_arguments`: an inline key, token or credential
+option is absent) and no environment value is written. A daemon that
+restarts validates a reconnecting runner against it
+([Agent-Session-Supervision.md §4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery),
+"Validating a reconnecting runner"). _Amendment (Agent Session Supervision
+M4 deliverable 4, 2026-12-05), pending the operator's review._
+
 The runner's reports
 ([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports))
 may also be spooled, in `{session_id}.reports.jsonl` beside the manifest or

@@ -287,8 +287,14 @@ impl TaskExecutor {
             coordinator
                 .run_attested_spawn_with_identity(attested, |authorization| async move {
                     let (started, root) = tokio::sync::oneshot::channel();
-                    let runner_args =
-                        runner_supervision.runner_args(Some(authorization.execution_epoch()));
+                    // The epoch and the execution id go to the runner's
+                    // manifest, which a daemon that restarts validates the
+                    // reconnecting runner against (Agent Session Supervision
+                    // §4 step 3, M4 deliverable 4).
+                    let runner_args = runner_supervision.runner_args_for_execution(
+                        authorization.execution_epoch(),
+                        &authorization.allocation().execution_id,
+                    );
                     let handle = start(
                         Some(Box::new(move |root| {
                             let _ = started.send(root);

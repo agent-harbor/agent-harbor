@@ -58,6 +58,12 @@ pub const KEY_REPORT_SPOOL_RETENTION: &str = "supervision.report-spool-retention
 /// configuration key: the epoch is the launch's, read from its consumed
 /// launch fence (§3.1 rule 4).
 pub const FLAG_EXECUTION_EPOCH: &str = "--execution-epoch";
+/// The runner flag that gives the runner the execution id of its launch's
+/// allocation, which it writes to its manifest beside the epoch so that a
+/// supervisor that lost its memory can tell the execution the obligation
+/// published (§4 step 3; milestone M4, deliverable 4). Not a configuration
+/// key either.
+pub const FLAG_EXECUTION_ID: &str = "--execution-id";
 /// The runner flag of [`KEY_REPORT_SPOOL`].
 pub const FLAG_REPORT_SPOOL: &str = "--report-spool";
 /// The runner flag of [`KEY_REPORT_SPOOL_MAX_BYTES`].
@@ -262,6 +268,24 @@ impl RunnerSupervisionSettings {
                 args.push(dir.to_string_lossy().into_owned());
             }
         }
+        args
+    }
+
+    /// [`Self::runner_args`] for a supervised launch that published its
+    /// execution: the epoch, then the execution id ([`FLAG_EXECUTION_ID`]),
+    /// then the settings.
+    #[must_use]
+    pub fn runner_args_for_execution(
+        &self,
+        execution_epoch: u64,
+        execution_id: &str,
+    ) -> Vec<String> {
+        let mut args = self.runner_args(Some(execution_epoch));
+        // After the epoch's flag and value, which `runner_args` puts first.
+        args.splice(
+            2..2,
+            [FLAG_EXECUTION_ID.to_string(), execution_id.to_string()],
+        );
         args
     }
 
@@ -544,6 +568,11 @@ mod tests {
                 stale_after: Duration::from_secs(6),
                 ..settings.clone()
             }
+        );
+        // The execution id travels after the epoch, as its own flag.
+        assert_eq!(
+            settings.runner_args_for_execution(7, "exec-1")[..4],
+            ["--execution-epoch", "7", "--execution-id", "exec-1"]
         );
         // The spool off, nothing about it is passed.
         let off = RunnerSupervisionSettings::default().runner_args(None);

@@ -168,8 +168,28 @@ impl RecorderControlLink {
         routes: InboundRoutes,
         spool: Option<RunnerReportSpool>,
     ) -> Self {
+        Self::spawn_supervised(config, routes, spool, Vec::new())
+    }
+
+    /// [`Self::spawn_reporting`] for the runner of a supervised launch,
+    /// which also reconnects to `daemon_sockets` (its daemon's own
+    /// task-manager sockets) when the socket it was handed is gone.
+    ///
+    /// The daemon hands the runner it launches its task executor's socket,
+    /// whose path names the daemon's process and goes with it. A daemon that
+    /// restarts after a crash serves another one, so a runner that only
+    /// retried the socket it was handed would never reach it; it reaches the
+    /// successor on the daemon's stable socket instead, where the successor
+    /// validates and adopts it (Agent Session Supervision §4 step 3, §9.2).
+    /// The handed socket is always tried first.
+    pub fn spawn_supervised(
+        config: LinkConfig,
+        routes: InboundRoutes,
+        spool: Option<RunnerReportSpool>,
+        daemon_sockets: Vec<PathBuf>,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(QUEUE_FRAMES);
-        let task = tokio::spawn(run(config, routes, receiver, spool));
+        let task = tokio::spawn(run(config, routes, receiver, spool, daemon_sockets));
         Self { commands, task }
     }
 
@@ -379,6 +399,9 @@ struct Link {
     latest_report: Option<RunnerReport>,
     /// The runner's report spool, when it has one.
     spool: Option<RunnerReportSpool>,
+    /// Where a runner of a supervised launch reconnects once the socket it
+    /// was handed is gone ([`RecorderControlLink::spawn_supervised`]).
+    daemon_sockets: Vec<PathBuf>,
 }
 
 enum Outcome {
@@ -393,6 +416,7 @@ async fn run(
     routes: InboundRoutes,
     commands: mpsc::Receiver<Command>,
     spool: Option<RunnerReportSpool>,
+    daemon_sockets: Vec<PathBuf>,
 ) {
     // A report an earlier runner of this session spooled and never delivered
     // goes first.
@@ -414,6 +438,7 @@ async fn run(
         refused_before: false,
         latest_report,
         spool,
+        daemon_sockets,
     };
     let mut backoff = RECONNECT_MIN;
     let mut connected_before = false;
@@ -549,8 +574,13 @@ impl Link {
     /// registration's verdict is the answer waited for: a `run/` socket that
     /// listens with nobody accepting completes the connect and never answers.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let candidates =
+        let mut candidates =
             ah_core::task_manager_wire::task_manager_socket_fallbacks(&self.config.socket);
+        for socket in &self.daemon_sockets {
+            if !candidates.contains(socket) {
+                candidates.push(socket.clone());
+            }
+        }
         let (last, earlier) = candidates.split_last().expect("at least the handed socket");
         for candidate in earlier {
             match tokio::time::timeout(

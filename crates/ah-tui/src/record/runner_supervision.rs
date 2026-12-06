@@ -30,6 +30,12 @@ pub struct RunnerSupervisionArgs {
     #[arg(long = "execution-epoch", value_name = "EPOCH", hide = true)]
     pub execution_epoch: Option<u64>,
 
+    /// The execution id of the supervised launch's allocation, written to
+    /// the runner manifest beside the epoch (Agent Session Supervision §4
+    /// step 3: a daemon that restarts validates the runner against it).
+    #[arg(long = "execution-id", value_name = "ID", hide = true)]
+    pub execution_id: Option<String>,
+
     /// Spool the runner's reports to disk while no daemon takes them
     /// (`supervision.report-spool`).
     #[arg(long = "report-spool", hide = true)]
@@ -64,6 +70,21 @@ impl RunnerSupervisionArgs {
     /// runner's identity (macOS and Windows, milestones M4m and M4w).
     pub(crate) fn serves_supervised_launch(&self) -> bool {
         self.execution_epoch.is_some()
+    }
+
+    /// The daemon's own task-manager sockets, which the control link of a
+    /// runner serving a supervised launch reconnects to once the socket it
+    /// was handed (its daemon's task executor's, gone with that daemon's
+    /// process) no longer answers; empty for any other runner
+    /// (`RecorderControlLink::spawn_supervised`). The runner runs in its
+    /// daemon's environment (Live-Upgrades.md § Who starts the runner, rule
+    /// 2), so these name that daemon's namespace.
+    pub(crate) fn daemon_sockets(&self) -> Vec<PathBuf> {
+        if self.serves_supervised_launch() {
+            ah_core::task_manager_wire::task_manager_socket_candidates()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The settings these flags give (`ah_session_supervision::runner_settings`).
@@ -141,11 +162,13 @@ impl BridgeReportChannel {
         settings: &RunnerSupervisionSettings,
         manifest: Option<&Path>,
         session_id: &str,
+        daemon_sockets: Vec<PathBuf>,
     ) -> Option<crate::passthrough_control_bridge::BridgeReports> {
         let reports = self.receiver.take()?;
         Some(crate::passthrough_control_bridge::BridgeReports {
             spool: report_spool(settings, manifest, session_id),
             reports,
+            daemon_sockets,
         })
     }
 

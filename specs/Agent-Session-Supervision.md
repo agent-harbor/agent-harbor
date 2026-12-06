@@ -767,6 +767,10 @@ The details below were settled in implementing these requirements (M4 P3,
   under a sequence number of its own) is dropped on any connection, never
   stored, written, uploaded or served: it carries PIDs and a cgroup path,
   which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
+  A daemon stores no report of a runner it refused to adopt (§4,
+  "Validating a reconnecting runner"): a runner that is not the obligation's
+  validated execution must not keep it looking alive. _Amendment (M4
+  deliverable 4, 2026-12-05), pending the operator's review._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -897,6 +901,40 @@ sequence:
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
+
+**Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
+deliverable 4, 2026-12-05), pending the operator's review._ A runner writes
+its manifest before its agent starts
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)):
+its PID, start time and host boot, the session, and the execution epoch and
+execution id the daemon's launch hands it (`--execution-epoch`,
+`--execution-id`). The daemon hands the runner its task executor's socket,
+whose path names the daemon's process and goes with it; the control link of
+a runner serving a supervised launch therefore also tries the daemon's own
+task-manager sockets (`task_manager_socket_candidates` of the runner's
+environment, which is the daemon's) whenever the socket it was handed does
+not answer, and so reaches a daemon that restarted after a crash. When a
+runner's recorder control link registers with a daemon that did not launch
+it (the obligation's published identity names another daemon boot id, or
+none is published for a session the daemon found at its start), the daemon
+validates the runner before treating it as the obligation's execution
+(`ah_session_supervision::runner_adoption`, called by the aggregator's
+`admit_runner`): the manifest is a regular, owner-only file of this user; it
+names the obligation's session, its current epoch and its published
+execution id; its PID and start time are the published `process_id` and
+`process_birth_identity`, the process holding that PID has that start time,
+and it is the process the kernel attests on the connection; the manifest's
+and the obligation's boot are this boot; the process runs the executable the
+manifest names; and the recorded agent execution, when there is one, is not
+outside its session cgroup or unreadable (§3.4). Adoption writes nothing:
+the epoch and identity stay as they are and no recovery instruction is made
+(§5, "Same current-epoch execution reconnects during salvage"); the daemon
+logs `execution_adopted`. A refused runner is logged
+(`execution_not_adopted`), its reports are not stored (§3.3), and its
+connection is still served: fencing it is the reconciliation's decision
+(milestone M5). A runner of a hand-over's later generation is not the
+identity the obligation published, so a daemon that restarted after a
+hand-over refuses it until the hand-over publishes its successor's identity.
 
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
