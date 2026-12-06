@@ -7329,6 +7329,16 @@ async fn apply_manager_feed_stage(
     if !crate::manager_feed::is_messages_inference(method, path) {
         return FeedStageOutcome::Forward(body);
     }
+    // A fork of a baseline whose seed failed never reaches the model (FM20
+    // follow-up 3A).
+    if let Some(reason) = stage.fork_refusal() {
+        tracing::warn!(
+            component = "llm-api-proxy",
+            operation = "manager_feed",
+            "refusing a fork's turn: {reason}"
+        );
+        return FeedStageOutcome::Refuse(400, reason);
+    }
     let feed_conversation = match stage.feed_conversation(method, path, headers) {
         Ok(conversation) => conversation,
         Err(error) => {

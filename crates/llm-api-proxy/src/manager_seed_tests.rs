@@ -423,13 +423,16 @@ fn a_tool_less_request_carrying_the_start_prompt_fails_the_seed() {
         payload.as_object_mut().unwrap().remove("tools");
         payload
     };
-    let not_offered = SeedDecision::Fail(SeedFailure {
-        step: 0,
-        call: Some(0),
-        tool: Some("Read".into()),
-        reason: SeedFailureReason::ToolNotOffered,
-        excerpt: Some("The request offered no tools.".into()),
-    });
+    let not_offered = |decision: SeedDecision| match decision {
+        SeedDecision::Fail(SeedFailure {
+            step: 0,
+            call: Some(0),
+            tool: Some(tool),
+            reason: SeedFailureReason::ToolNotOffered,
+            excerpt: Some(excerpt),
+        }) => tool == "Read" && excerpt.starts_with("The request offered no tools."),
+        _ => false,
+    };
     // The prompt as its own text block after Claude Code's reminders, with
     // `tools` absent or empty, or as a string content.
     let blocks = json!([
@@ -437,13 +440,14 @@ fn a_tool_less_request_carrying_the_start_prompt_fails_the_seed() {
         {"type": "text", "text": SEED_START_PROMPT}
     ]);
     let mut payload = first_turn(blocks.clone());
-    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
+    assert!(not_offered(decide(&script(), FRESH, &payload)));
     payload["tools"] = json!([]);
-    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
-    assert_eq!(
-        decide(&script(), FRESH, &first_turn(json!(SEED_START_PROMPT))),
-        not_offered
-    );
+    assert!(not_offered(decide(&script(), FRESH, &payload)));
+    assert!(not_offered(decide(
+        &script(),
+        FRESH,
+        &first_turn(json!(SEED_START_PROMPT))
+    )));
     // A script with no steps needs no tool: the hand-off.
     let mut empty = script();
     empty.steps.clear();
@@ -465,4 +469,48 @@ fn a_tool_less_request_carrying_the_start_prompt_fails_the_seed() {
         decide(&script(), FRESH, &first_turn(json!("quota"))),
         SeedDecision::FixedReply
     );
+}
+
+/// A request that offers no tools the stage reads fails with its structure in
+/// the excerpt: keys, how `tools` is set, roles and block types (a tool
+/// change's tool type and keys), never text, so a form of offering tools the
+/// stage does not read shows in the ledger record.
+#[test]
+fn a_tool_not_offered_failure_shows_the_request_structure() {
+    let secret = "the operator's private journal line";
+    let payload = json!({
+        "model": "claude-opus-4-7",
+        "system": [{"type": "text", "text": secret}],
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": secret}, {"type": "text", "text": secret}]},
+            step_message(0),
+            results(0, &[]),
+            {"role": "system", "content": [
+                {"type": "tool_declaration", "tools": [{"name": "Read"}]},
+                {"type": "tool_addition", "tool": {"type": "tool_spec", "spec": {"name": "Bash"}}}]}
+        ]
+    });
+    let SeedDecision::Fail(failure) = decide(&script(), FRESH, &payload) else {
+        panic!("step 2 offers none of its tools");
+    };
+    assert_eq!(failure.reason, SeedFailureReason::ToolNotOffered);
+    let excerpt = failure.excerpt.expect("an excerpt");
+    assert!(
+        excerpt.starts_with("The request offered no tools. Request keys: "),
+        "{excerpt}"
+    );
+    for part in [
+        "tools: absent",
+        "system: array",
+        "user[text×2]",
+        "assistant[",
+        "user[tool_result]",
+        "system[tool_declaration{",
+        "tool_addition(tool tool_spec{",
+    ] {
+        assert!(excerpt.contains(part), "{part} in {excerpt}");
+    }
+    assert!(!excerpt.contains(secret), "no text: {excerpt}");
+    assert!(excerpt.len() <= MAX_ERROR_EXCERPT_BYTES + "…".len());
 }
