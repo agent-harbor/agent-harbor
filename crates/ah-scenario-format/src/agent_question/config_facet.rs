@@ -18,14 +18,19 @@
 //!   template's `positional` or `shell` placeholders, its per-command
 //!   `model`);
 //! - the basis of the record ([`Basis`]): measured on a version, or
-//!   documented in a source.
+//!   documented in a source;
+//! - for the Cursor CLI's `native` pass-through, the native paths its
+//!   settings schema accepts (`known_paths`).
 //!
 //! The Shared Agent Configuration translator (`ah_agents::agent_config`), the
-//! launch report and `ah agent-config preview` read support and the native
-//! form **only** through [`config_facet`]. Where a form is written (the
-//! locations under the three delivery rules) and how its bytes are spelled
-//! stay with the translator, which renders a value but never decides whether
-//! it is delivered.
+//! launch report, `ah agent-config preview` and the Extensions translator's
+//! skill and MCP-server facets (`ah_agents::extensions_translate`) read
+//! support and the native form **only** through a [`ConfigFacets`] table:
+//! [`CONFIG_FACETS`], the authored one, unless a caller passes another (the
+//! translator takes the table as a parameter of its target, so a test can
+//! flip one record). Where a form is written (the locations under the three
+//! delivery rules) and how its bytes are spelled stay with the translator,
+//! which renders a value but never decides whether it is delivered.
 //!
 //! Versions resolve by the question registry's rules
 //! ([`super::capabilities::resolve_version_scoped`]): an `Exact` entry wins,
@@ -34,8 +39,12 @@
 //! entries only, and a key no entry records all answer
 //! [`ConfigSupport::Unverified`]: the honest default, which delivers nothing.
 //!
-//! SAC-M2 records the `commands` key; the records of every other key and
-//! agent are SAC-M10's (the plan's SAC-M10 section).
+//! The keys are [`CONFIG_KEYS`], each covering one or more paths of the
+//! `agent-config` schema; every launcher agent has a record for every key
+//! (SAC-M10). The `commands` records are below; every other key's are in
+//! [`super::config_facet_records`]. [`config_facet_diff`] is the upkeep
+//! workflow's configuration-facet check (ACM-AREQ1 step (b)): it compares
+//! what a release was observed to do with the record.
 
 use ah_domain_types::AgentSoftware;
 
@@ -124,8 +133,7 @@ pub enum CommandFile {
     FlatMarkdown,
 }
 
-/// The native form a value is delivered as. Each later concept adds its
-/// variant (a settings path, a flag, a file) when its records are added.
+/// The native form a value is delivered as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NativeForm {
@@ -136,6 +144,55 @@ pub enum NativeForm {
         /// The template syntax inside it.
         dialect: TemplateDialect,
     },
+    /// Every other key's form: the channel, where in it, and how a value maps
+    /// to the native one (`specs/Agent-Capability-Model.md` § Configuration
+    /// Facet: "a settings path, a flag, a file kind and the syntax inside it,
+    /// with the value mapping where it is not the identity").
+    Native {
+        /// The channel the value travels through.
+        via: Via,
+        /// Where in it, as the agent spells it (`permissions.deny` in the
+        /// session's `--settings` file, `--effort`, `$CODEX_HOME/AGENTS.md`).
+        at: &'static str,
+        /// How a value maps to the native one.
+        mapping: ValueMapping,
+    },
+}
+
+impl NativeForm {
+    /// Where a non-command form is delivered, as the agent spells it; `None`
+    /// for a command form (its file kind and dialect say it).
+    pub fn at(self) -> Option<&'static str> {
+        match self {
+            NativeForm::Native { at, .. } => Some(at),
+            NativeForm::Command { .. } => None,
+        }
+    }
+}
+
+/// The channel a non-command value travels through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Via {
+    /// A file of its own (an instruction file, a rule file, a skill, a
+    /// generated plugin).
+    File,
+    /// A key in a settings document the launch owns.
+    Setting,
+    /// A launch argument.
+    Argument,
+    /// A variable in the agent process's environment.
+    Environment,
+}
+
+/// How an Agent Harbor value maps to the native one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueMapping {
+    /// The same value.
+    Identity,
+    /// A boolean inverted (`tips = false` is `hideTips = true`).
+    Inverted,
+    /// A conversion, described (an effort level renamed, a unit converted).
+    Converted(&'static str),
 }
 
 /// What a record rests on.
@@ -175,9 +232,17 @@ pub struct ConfigFacetEntry {
     pub native_form: Option<NativeForm>,
     /// Each sub-feature's support; a feature not listed is unverified.
     pub features: &'static [(&'static str, ConfigSupport)],
+    /// For the Cursor CLI's `native` pass-through: the native paths its
+    /// settings schema accepts at these versions, to which the pass-through is
+    /// limited (Cursor discards its whole `cli-config.json` on one unknown
+    /// value). Empty for every other record.
+    pub known_paths: &'static [&'static str],
     /// What the record rests on.
     pub basis: Basis,
 }
+
+/// No `known_paths`.
+pub(super) const NO_PATHS: &[&str] = &[];
 
 /// Where the SAC-M2 measurements are recorded.
 const SAC_M2_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M2 Implementation \
@@ -207,10 +272,10 @@ const NO_FEATURES: &[(&str, ConfigSupport)] = &[];
 const NO_COMMAND_MODEL: ConfigSupport =
     ConfigSupport::Unsupported("the agent's command form has no per-command model");
 
-/// The authored records (`specs/Agent-Capability-Model.md` § Configuration
-/// Facet). An `(agent, key)` pair with no entry has no record and is
-/// unverified.
-pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
+/// The authored `commands` records (`specs/Agent-Capability-Model.md`
+/// § Configuration Facet), measured in SAC-M2. Every other key's records are
+/// [`super::config_facet_records::RECORDS`]; [`CONFIG_FACETS`] reads both.
+pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
     // Claude Code: `.claude/commands/` of a directory named with `--add-dir`
     // lists bare `/<name>` and expands the template.
     ConfigFacetEntry {
@@ -231,6 +296,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             ),
             ("model", ConfigSupport::Supported),
         ],
+        known_paths: NO_PATHS,
         basis: measured("2.1.322 (Claude Code)"),
     },
     // Codex removed custom prompts in rust-v0.118.0 (openai/codex
@@ -245,6 +311,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: None,
         features: NO_FEATURES,
+        known_paths: NO_PATHS,
         basis: measured("codex-cli 0.167.1"),
     },
     ConfigFacetEntry {
@@ -257,6 +324,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: command(CommandFile::CodexPrompt, TemplateDialect::Codex),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: Basis::Documented {
             source: "openai/codex 48144a7fa4 (custom prompts removed in rust-v0.118.0)",
             date: "2026-12-04",
@@ -284,6 +352,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             ("file", ConfigSupport::Supported),
             ("model", NO_COMMAND_MODEL),
         ],
+        known_paths: NO_PATHS,
         basis: measured("0.68.0"),
     },
     ConfigFacetEntry {
@@ -293,6 +362,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         support: ConfigSupport::Unverified("Qwen Code is not installed on the measuring host"),
         native_form: command(CommandFile::QwenMarkdown, TemplateDialect::Gemini),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -317,6 +387,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             ),
             ("model", NO_COMMAND_MODEL),
         ],
+        known_paths: NO_PATHS,
         basis: measured("2026.11.10-731fb78"),
     },
     ConfigFacetEntry {
@@ -326,6 +397,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         support: ConfigSupport::Unverified("the Cursor GUI launcher is measured on macOS (SAC-M9)"),
         native_form: command(CommandFile::CursorMarkdown, TemplateDialect::Cursor),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -349,6 +421,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             ),
             ("model", ConfigSupport::Supported),
         ],
+        known_paths: NO_PATHS,
         basis: measured("1.19.5"),
     },
     ConfigFacetEntry {
@@ -361,6 +434,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: command(CommandFile::GooseRecipe, TemplateDialect::Goose),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -375,6 +449,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             TemplateDialect::ArgumentsOnly,
         ),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -391,6 +466,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             TemplateDialect::Verbatim,
         ),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -402,6 +478,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: command(CommandFile::FlatMarkdown, TemplateDialect::ArgumentsOnly),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -426,6 +503,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             ),
             ("model", NO_COMMAND_MODEL),
         ],
+        known_paths: NO_PATHS,
         basis: measured("1.0.77"),
     },
     ConfigFacetEntry {
@@ -441,6 +519,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             TemplateDialect::Verbatim,
         ),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     ConfigFacetEntry {
@@ -455,6 +534,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
             TemplateDialect::Verbatim,
         ),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
     // Muse expands only an installed plugin's commands; the form is the one
@@ -470,6 +550,7 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: command(CommandFile::FlatMarkdown, TemplateDialect::ArgumentsOnly),
         features: &[("model", NO_COMMAND_MODEL)],
+        known_paths: NO_PATHS,
         basis: measured("1.4.15"),
     },
     ConfigFacetEntry {
@@ -483,9 +564,96 @@ pub const CONFIG_FACETS: &[ConfigFacetEntry] = &[
         ),
         native_form: None,
         features: NO_FEATURES,
+        known_paths: NO_PATHS,
         basis: measured("0.7.6"),
     },
 ];
+
+/// A table of configuration-facet records: the authored one
+/// ([`CONFIG_FACETS`]) or, in a test, one with a record changed. Readers take
+/// it as a value (the translator's target carries it), so a test of "the
+/// translator refuses what the facet does not support" flips a record without
+/// any switch in production code.
+#[derive(Clone, Copy)]
+pub struct ConfigFacets {
+    tables: &'static [&'static [ConfigFacetEntry]],
+}
+
+impl ConfigFacets {
+    /// A table made of these record lists, read in order.
+    pub const fn new(tables: &'static [&'static [ConfigFacetEntry]]) -> Self {
+        Self { tables }
+    }
+
+    /// Every record.
+    pub fn entries(self) -> impl Iterator<Item = &'static ConfigFacetEntry> + Clone {
+        self.tables.iter().flat_map(|table| table.iter())
+    }
+
+    /// The facet of `key` (relative to `agent-config.`) in `agent` at
+    /// `version` (as the agent prints it; see [`normalize_agent_version`]).
+    /// A pair no record covers is [`ConfigSupport::Unverified`] with no
+    /// native form and no basis.
+    pub fn lookup(self, agent: AgentSoftware, version: Option<&str>, key: &str) -> ConfigFacet {
+        let normalized = version.and_then(normalize_agent_version);
+        let entries = self.entries().filter(move |entry| entry.agent == agent && entry.key == key);
+        match resolve_version_scoped(entries, normalized, |entry| &entry.versions) {
+            Some(entry) => ConfigFacet {
+                support: entry.support,
+                native_form: entry.native_form,
+                features: entry.features,
+                known_paths: entry.known_paths,
+                basis: Some(entry.basis),
+            },
+            None => ConfigFacet {
+                support: ConfigSupport::Unverified(NO_RECORD),
+                native_form: None,
+                features: &[],
+                known_paths: &[],
+                basis: None,
+            },
+        }
+    }
+
+    /// Whether any record of `agent`, for any key, covers `version`. A
+    /// release no record covers is what the upkeep check reports as "no
+    /// record" (ACM § Configuration Facet, Version scopes).
+    pub fn covers(self, agent: AgentSoftware, version: Option<&str>) -> bool {
+        let normalized = version.and_then(normalize_agent_version);
+        let mut keys: Vec<&'static str> = self
+            .entries()
+            .filter(|entry| entry.agent == agent)
+            .map(|entry| entry.key)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter().any(|key| {
+            let entries =
+                self.entries().filter(move |entry| entry.agent == agent && entry.key == key);
+            resolve_version_scoped(entries, normalized, |entry| &entry.versions).is_some()
+        })
+    }
+}
+
+/// Two tables are equal when they are the same record lists (by address).
+impl PartialEq for ConfigFacets {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.tables, other.tables)
+    }
+}
+
+impl Eq for ConfigFacets {}
+
+impl std::fmt::Debug for ConfigFacets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ConfigFacets({} records)", self.entries().count())
+    }
+}
+
+/// The authored configuration facet: the records every production reader
+/// uses. A `static`, so every copy of it compares equal.
+pub static CONFIG_FACETS: ConfigFacets =
+    ConfigFacets::new(&[COMMAND_RECORDS, super::config_facet_records::RECORDS]);
 
 /// What the model says of one key in one agent version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,6 +664,8 @@ pub struct ConfigFacet {
     pub native_form: Option<NativeForm>,
     /// The record's features; empty when no record covers the version.
     pub features: &'static [(&'static str, ConfigSupport)],
+    /// The record's `known_paths` (the Cursor CLI's `native` key).
+    pub known_paths: &'static [&'static str],
     /// The record's basis; `None` when no record covers the version.
     pub basis: Option<Basis>,
 }
@@ -518,28 +688,343 @@ pub const NO_RECORD: &str = "no capability record covers this agent version";
 pub const FEATURE_NOT_RECORDED: &str = "the capability record does not list this feature";
 
 /// The facet of `key` (relative to `agent-config.`) in `agent` at `version`
-/// (a version string as the agent prints it; see [`normalize_agent_version`]).
-/// A pair no record covers is [`ConfigSupport::Unverified`] with no native
-/// form.
+/// in the authored records ([`CONFIG_FACETS`]); see [`ConfigFacets::lookup`].
 pub fn config_facet(agent: AgentSoftware, version: Option<&str>, key: &str) -> ConfigFacet {
-    let normalized = version.and_then(normalize_agent_version);
-    let entries = CONFIG_FACETS
-        .iter()
-        .filter(move |entry| entry.agent == agent && entry.key == key);
-    match resolve_version_scoped(entries, normalized, |entry| &entry.versions) {
-        Some(entry) => ConfigFacet {
-            support: entry.support,
-            native_form: entry.native_form,
-            features: entry.features,
-            basis: Some(entry.basis),
-        },
-        None => ConfigFacet {
-            support: ConfigSupport::Unverified(NO_RECORD),
-            native_form: None,
-            features: &[],
-            basis: None,
-        },
+    CONFIG_FACETS.lookup(agent, version, key)
+}
+
+/// One key of the facet and the `agent-config` schema paths it covers.
+///
+/// A key is a concept the facet records support for: most cover one schema
+/// path; `instructions` covers its text, files and the `inherit` switch that
+/// only steers their merge; `model-tiers` covers its three tiers. A per-agent
+/// key is spelled with `<agent>`, which stands for the agent's `--agent`
+/// spelling ([`AgentSoftware::cli_arg`]) in both the key and its paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigKey {
+    /// The key, relative to `agent-config.`.
+    pub key: &'static str,
+    /// The schema paths (relative to `agent-config.`) it covers. A named-item
+    /// table (`commands`, `env`, …) is one path; its items are not separate
+    /// paths.
+    pub covers: &'static [&'static str],
+}
+
+impl ConfigKey {
+    /// The placeholder for the agent in a per-agent key.
+    pub const AGENT: &'static str = "<agent>";
+
+    /// Whether the key is per agent (`agents.<agent>.…`).
+    pub fn is_per_agent(&self) -> bool {
+        self.key.contains(Self::AGENT)
     }
+
+    /// The key as the facet records it for `agent`.
+    pub fn for_agent(&self, agent: AgentSoftware) -> String {
+        self.key.replace(Self::AGENT, agent.cli_arg())
+    }
+}
+
+/// A key covering exactly its own schema path.
+macro_rules! key {
+    ($key:expr) => {
+        ConfigKey {
+            key: $key,
+            covers: &[$key],
+        }
+    };
+}
+
+/// Every key the facet records (`specs/Agent-Capability-Model.md`
+/// § Configuration Facet, Shape), covering every path of the `agent-config`
+/// schema (`specs/config.schema.expected.json`). A schema path no key covers,
+/// or a key a launcher agent has no record for, fails
+/// `sac_m10_facet_entry_for_every_agent_and_concept`.
+///
+/// ☐ The keys SAC-M11 promotes (`agent-sandbox`, `checkpointing`, `lsp`, …)
+/// and SAC-M12's agent-specific keys, `native` and `native-files.<id>` join
+/// this list with their schema keys.
+pub const CONFIG_KEYS: &[ConfigKey] = &[
+    key!(COMMANDS),
+    ConfigKey {
+        key: "instructions",
+        covers: &[
+            "instructions.text",
+            "instructions.files",
+            "instructions.inherit",
+        ],
+    },
+    key!("instructions.agents-md"),
+    key!("rules"),
+    key!("skills"),
+    key!("mcp-servers"),
+    key!("subagents"),
+    ConfigKey {
+        key: "model-tiers",
+        covers: &[
+            "model-tiers.fast",
+            "model-tiers.balanced",
+            "model-tiers.strongest",
+        ],
+    },
+    key!("hooks"),
+    key!("permissions.allow"),
+    key!("permissions.ask"),
+    key!("permissions.deny"),
+    key!("permissions.approval-mode"),
+    key!("permissions.strict"),
+    key!("effort"),
+    key!("agents.<agent>.model"),
+    key!("agents.<agent>.effort"),
+    key!("env"),
+    key!("context.ignore"),
+    key!("context.respect-gitignore"),
+    key!("telemetry"),
+    key!("auto-memory"),
+    key!("commit-attribution"),
+    key!("ui.theme"),
+    key!("ui.notifications"),
+    key!("ui.status-line"),
+];
+
+/// What the upkeep check observed for one key of a release
+/// (`specs/Agent-Capability-Model.md` § Configuration Facet, The upkeep
+/// check).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observed {
+    /// A value launched with the release was in effect (the expanded command
+    /// in the model request, the setting read back, the hook's side effect).
+    InEffect,
+    /// A value launched with the release had no observable effect.
+    NoEffect,
+    /// The release's own validator accepts the key (it stopped reporting it
+    /// unknown), with no effect observed.
+    Accepted,
+    /// The release's own validator reports the key unknown or invalid.
+    Rejected,
+}
+
+impl Observed {
+    /// The word a facet-diff line uses.
+    pub fn label(self) -> &'static str {
+        match self {
+            Observed::InEffect => "in effect",
+            Observed::NoEffect => "no effect",
+            Observed::Accepted => "accepted",
+            Observed::Rejected => "rejected",
+        }
+    }
+}
+
+/// One observation of the upkeep check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigObservation {
+    /// The key, relative to `agent-config.`.
+    pub key: String,
+    /// What was observed.
+    pub observed: Observed,
+}
+
+/// What the upkeep check expects to observe for a key
+/// ([`config_facet_check_plan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckExpectation {
+    /// Recorded `supported` or `partial`: launch a value and look for its
+    /// effect.
+    Effect,
+    /// Recorded `unsupported`: ask the agent's own validator whether it now
+    /// accepts the key.
+    Validator,
+    /// Recorded `unverified` (or no record): launch a value; an effect is a
+    /// finding to record.
+    Probe,
+}
+
+/// The keys step (b) checks for `agent` at a new release `version`, and how
+/// (one entry per key of [`CONFIG_KEYS`]). ZCode is checked from its
+/// documentation and source only, since running it opens its desktop
+/// application; the runner skips it.
+pub fn config_facet_check_plan(
+    facets: ConfigFacets,
+    agent: AgentSoftware,
+    version: Option<&str>,
+) -> Vec<(String, CheckExpectation)> {
+    CONFIG_KEYS
+        .iter()
+        .map(|config_key| {
+            let key = config_key.for_agent(agent);
+            let expectation = match facets.lookup(agent, version, &key).support {
+                ConfigSupport::Supported | ConfigSupport::Partial(_) => CheckExpectation::Effect,
+                ConfigSupport::Unsupported(_) => CheckExpectation::Validator,
+                ConfigSupport::Unverified(_) => CheckExpectation::Probe,
+            };
+            (key, expectation)
+        })
+        .collect()
+}
+
+/// One difference between a release's observed behaviour and the record: a
+/// facet-diff line of the upkeep check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFacetDiff {
+    /// The agent.
+    pub agent: AgentSoftware,
+    /// The release, as observed (`None` when its version is unknown).
+    pub version: Option<String>,
+    /// What differs.
+    pub kind: ConfigFacetDiffKind,
+}
+
+/// What a [`ConfigFacetDiff`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigFacetDiffKind {
+    /// No record of the agent covers the release: every key is unverified
+    /// for it, and the release in use is reported.
+    NoRecord,
+    /// A key's observation contradicts its record.
+    Key {
+        /// The key, relative to `agent-config.`.
+        key: String,
+        /// The recorded support.
+        recorded: ConfigSupport,
+        /// What was observed.
+        observed: Observed,
+    },
+}
+
+impl ConfigFacetDiff {
+    /// The support the record should change to, as the proposal of step (c)
+    /// states it.
+    pub fn proposed_support(&self) -> &'static str {
+        match &self.kind {
+            ConfigFacetDiffKind::NoRecord => "a record for this release",
+            ConfigFacetDiffKind::Key { observed, .. } => match observed {
+                Observed::InEffect => "supported (re-measure its features)",
+                Observed::Accepted => "unverified until a value is observed in effect",
+                Observed::NoEffect | Observed::Rejected => {
+                    "unsupported, with the observation as the reason"
+                }
+            },
+        }
+    }
+
+    /// The edit step (c) proposes: which record to change, from which
+    /// version, to what.
+    pub fn proposed_edit(&self) -> String {
+        let release = self.release();
+        match &self.kind {
+            ConfigFacetDiffKind::NoRecord => format!(
+                "{CONFIG_FACET_RECORDS_FILE}: add {release} records for every key (none covers \
+                 this release)"
+            ),
+            ConfigFacetDiffKind::Key { key, .. } => format!(
+                "{CONFIG_FACET_RECORDS_FILE}: record agent-config.{key} for {release} onwards \
+                 as {}",
+                self.proposed_support()
+            ),
+        }
+    }
+
+    fn release(&self) -> String {
+        format!(
+            "{} {}",
+            self.agent.cli_arg(),
+            self.version.as_deref().unwrap_or("(unknown version)")
+        )
+    }
+}
+
+/// The file the authored records live in, which step (c)'s proposal edits
+/// (the `commands` records are in `config_facet.rs` beside it).
+pub const CONFIG_FACET_RECORDS_FILE: &str =
+    "crates/ah-scenario-format/src/agent_question/config_facet_records.rs";
+
+impl std::fmt::Display for ConfigFacetDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let release = self.release();
+        match &self.kind {
+            ConfigFacetDiffKind::NoRecord => {
+                write!(
+                    f,
+                    "{release}: no configuration-facet record covers this version"
+                )
+            }
+            ConfigFacetDiffKind::Key {
+                key,
+                recorded,
+                observed,
+            } => write!(
+                f,
+                "{release}: agent-config.{key}, recorded: {}, observed: {}",
+                support_label(*recorded),
+                observed.label()
+            ),
+        }
+    }
+}
+
+/// The word for a support in a facet-diff line.
+pub fn support_label(support: ConfigSupport) -> &'static str {
+    match support {
+        ConfigSupport::Supported => "supported",
+        ConfigSupport::Partial(_) => "partial",
+        ConfigSupport::Unsupported(_) => "unsupported",
+        ConfigSupport::Unverified(_) => "unverified",
+    }
+}
+
+/// The configuration-facet check of the upkeep workflow (ACM-AREQ1 step
+/// (b)): the facet-diff lines for `agent` at `version` given what the release
+/// was observed to do. Empty when the observations agree with the record.
+///
+/// - No record of the agent covers the release: one line saying so, whatever
+///   was observed (the release in use is reported).
+/// - Recorded `supported` or `partial`: a line when the value had no effect
+///   or the validator rejected it.
+/// - Recorded `unsupported`: a line when the release accepts the key or the
+///   value took effect.
+/// - Recorded `unverified` (or no record for the key): a line when the value
+///   took effect, which is a finding to record.
+pub fn config_facet_diff(
+    facets: ConfigFacets,
+    agent: AgentSoftware,
+    version: Option<&str>,
+    observations: &[ConfigObservation],
+) -> Vec<ConfigFacetDiff> {
+    let release = version.map(str::to_string);
+    if !facets.covers(agent, version) {
+        return vec![ConfigFacetDiff {
+            agent,
+            version: release,
+            kind: ConfigFacetDiffKind::NoRecord,
+        }];
+    }
+    observations
+        .iter()
+        .filter_map(|observation| {
+            let recorded = facets.lookup(agent, version, &observation.key).support;
+            let differs = match recorded {
+                ConfigSupport::Supported | ConfigSupport::Partial(_) => matches!(
+                    observation.observed,
+                    Observed::NoEffect | Observed::Rejected
+                ),
+                ConfigSupport::Unsupported(_) => matches!(
+                    observation.observed,
+                    Observed::InEffect | Observed::Accepted
+                ),
+                ConfigSupport::Unverified(_) => observation.observed == Observed::InEffect,
+            };
+            differs.then(|| ConfigFacetDiff {
+                agent,
+                version: release.clone(),
+                kind: ConfigFacetDiffKind::Key {
+                    key: observation.key.clone(),
+                    recorded,
+                    observed: observation.observed,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The version in an agent's `--version` output: the first
@@ -608,11 +1093,10 @@ mod tests {
     #[test]
     fn a_key_without_a_record_is_unverified_in_every_agent() {
         for &agent in AgentSoftware::all() {
+            // Keys no schema declares yet (SAC-M11 and SAC-M12 add them).
             for key in [
-                "rules",
-                "subagents",
-                "hooks",
-                "effort",
+                "no-such-key",
+                "agent-sandbox",
                 "agents.codex.model-verbosity",
             ] {
                 let facet = config_facet(agent, Some("99.0.0"), key);
@@ -641,7 +1125,7 @@ mod tests {
     #[test]
     fn the_supported_records_are_the_measured_rows() {
         let mut supported: Vec<&str> = Vec::new();
-        for entry in CONFIG_FACETS.iter().filter(|entry| entry.support.delivers()) {
+        for entry in COMMAND_RECORDS.iter().filter(|entry| entry.support.delivers()) {
             assert!(entry.native_form.is_some(), "{entry:?}");
             for feature in ["arguments", "positional", "shell", "file", "model"] {
                 assert!(
@@ -700,5 +1184,89 @@ mod tests {
             COMMANDS,
         );
         assert!(!older.support.delivers(), "{older:?}");
+    }
+
+    /// Permissions.md's table says "none documented" for MiniMax Code's
+    /// rules. An absent document is no evidence the agent lacks them, so the
+    /// records are unverified (as Muse's), not unsupported.
+    #[test]
+    fn undocumented_minimax_permission_rules_are_unverified() {
+        for key in ["permissions.allow", "permissions.ask", "permissions.deny"] {
+            let facet = config_facet(AgentSoftware::MinimaxCode, Some("0.7.6"), key);
+            assert!(
+                matches!(facet.support, ConfigSupport::Unverified(reason) if reason != NO_RECORD),
+                "{key}: {facet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_agent_keys_are_spelled_with_the_agents_cli_name() {
+        let model = CONFIG_KEYS
+            .iter()
+            .find(|key| key.key == "agents.<agent>.model")
+            .expect("the per-agent model key");
+        assert!(model.is_per_agent());
+        assert_eq!(
+            model.for_agent(AgentSoftware::MinimaxCode),
+            "agents.minimax-code.model"
+        );
+        let facet = config_facet(
+            AgentSoftware::Claude,
+            Some("2.1.322"),
+            "agents.claude.model",
+        );
+        assert_eq!(facet.support, ConfigSupport::Supported);
+        assert_eq!(
+            facet.native_form.and_then(NativeForm::at),
+            Some("--model"),
+            "{facet:?}"
+        );
+    }
+
+    /// A release no record covers gets one line, whatever was observed; a
+    /// covered release gets a line per contradicted record only.
+    #[test]
+    fn the_configuration_facet_check_reports_contradictions_only() {
+        let observe = |key: &str, observed| ConfigObservation {
+            key: key.to_string(),
+            observed,
+        };
+        let uncovered = config_facet_diff(
+            CONFIG_FACETS,
+            AgentSoftware::Gemini,
+            Some("0.1.0"),
+            &[observe(COMMANDS, Observed::InEffect)],
+        );
+        assert_eq!(uncovered.len(), 1);
+        assert_eq!(uncovered[0].kind, ConfigFacetDiffKind::NoRecord);
+        assert_eq!(
+            uncovered[0].to_string(),
+            "gemini 0.1.0: no configuration-facet record covers this version"
+        );
+        assert_eq!(
+            uncovered[0].proposed_edit(),
+            format!(
+                "{CONFIG_FACET_RECORDS_FILE}: add gemini 0.1.0 records for every key (none \
+                 covers this release)"
+            )
+        );
+        let covered = config_facet_diff(
+            CONFIG_FACETS,
+            AgentSoftware::Gemini,
+            Some("0.70.0"),
+            &[
+                observe(COMMANDS, Observed::InEffect),
+                observe("effort", Observed::Rejected),
+                observe("model-tiers", Observed::InEffect),
+                observe("model-tiers", Observed::NoEffect),
+            ],
+        );
+        let lines: Vec<String> = covered.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            ["gemini 0.70.0: agent-config.model-tiers, recorded: unverified, observed: in effect"]
+        );
+        assert!(covered[0].proposed_edit().starts_with(CONFIG_FACET_RECORDS_FILE));
     }
 }

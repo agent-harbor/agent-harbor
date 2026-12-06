@@ -130,6 +130,7 @@ fn m16_screen_facts_records_and_upkeep_check() {
         recognizer_pass: true,
         matrices_pass: true,
         facet_diff: diff.clone(),
+        config_facet_diff: Vec::new(),
     };
     let proposal = propose_model_update(&record, &report);
     for line in &diff {

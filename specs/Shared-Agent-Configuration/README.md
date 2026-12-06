@@ -549,12 +549,19 @@ implemented:
   `crates/ah-cli/src/agent/start.rs` (`apply_agent_config`), and Claude Code's
   adapter appends rule 1's `--add-dir` (`AgentLaunchConfig::agent_config_args`).
 
+SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
+approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
+`config_facet_records.rs` beside it hold an entry for every launcher agent and
+every key of the schema (`CONFIG_KEYS`), the upkeep check
+(`config_facet_check_plan`, `config_facet_diff`) and its proposal; the
+translator reads the facet through its target (`TargetAgent::facet`), and the
+Extensions translator reads its skill and MCP facets from it
+(`extension_piece_support`).
+
 ☐ The rest extends:
 
 - the translator, with one module per concept (SAC-M3..M7);
-- the configuration facet (SAC-AREQ5):
-  `crates/ah-scenario-format/src/agent_question/config_facet.rs`, beside
-  `screen_facts.rs`, populated for every agent and key (SAC-M10);
+- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
   specificity resolution in `agent_config::resolve`, and the native merge and
@@ -577,7 +584,14 @@ SAC-M2: `sac_m2_command_golden_per_agent`,
 `sac_m2_unwrapped_launch_tears_down_its_delivery`,
 `sac_m2_required_command_fails_launch` and
 `sac_m2_preview_reports_without_writing`
-(`crates/ah-cli/tests/agent_config_sac_m2.rs`). The later milestones name
-theirs, including the proposed SAC-M10 (configuration facet), SAC-M11
+(`crates/ah-cli/tests/agent_config_sac_m2.rs`).
+
+SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
+`sac_m10_facet_entry_for_every_agent_and_concept`,
+`sac_m10_translator_refuses_what_facet_does_not_support`,
+`sac_m10_upkeep_facet_diff_for_synthetic_version` and
+`sac_m10_unknown_version_reads_unverified`.
+
+The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
 native pass-through).

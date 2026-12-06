@@ -303,7 +303,7 @@ fn sac_m2_command_golden_per_agent() {
             home: AgentHome::Managed(home),
             workspace,
         };
-        let target = TargetAgent { agent, version };
+        let target = TargetAgent::new(agent, version);
         let launch = plan(&inputs, &target, &context);
         log.record(&format!("{agent:?} report"), &launch.report);
         let line = launch
@@ -357,10 +357,7 @@ fn sac_m2_command_golden_per_agent() {
         };
         let launch = plan(
             &inputs,
-            &TargetAgent {
-                agent,
-                version: measured_version(agent),
-            },
+            &TargetAgent::new(agent, measured_version(agent)),
             &context,
         );
         log.record(&format!("{agent:?} report"), &launch.report);
@@ -415,10 +412,7 @@ prompt = "Summarise $ARGUMENTS."
     };
     let launch = plan(
         &inputs,
-        &TargetAgent {
-            agent: AgentSoftware::Gemini,
-            version: Some("0.68.0".into()),
-        },
+        &TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into())),
         &context,
     );
     log.record("report", &launch.report);
@@ -494,10 +488,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
     };
     let launch = plan(
         &inputs,
-        &TargetAgent {
-            agent: AgentSoftware::Claude,
-            version: Some("2.1.322".into()),
-        },
+        &TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into())),
         &context,
     );
     log.record("report", &launch.report);
@@ -574,10 +565,7 @@ required = true
         };
         let launch = plan(
             &inputs,
-            &TargetAgent {
-                agent,
-                version: measured_version(agent),
-            },
+            &TargetAgent::new(agent, measured_version(agent)),
             &context,
         );
         log.record(&format!("{agent:?} report"), &launch.report);
