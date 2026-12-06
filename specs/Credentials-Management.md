@@ -1602,10 +1602,13 @@ operator can tune a single provider without disturbing the others. The current d
 "subject to change" — they should be revised once we have operational data on which signals are
 dominant in practice for each provider.
 
-`Auto` falls back to most-recently-used when every candidate is hard-excluded (everything in
-back-off / past expiry / at the concurrency cap), surfaced via
-`SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
-happy" from "policy gave up and we picked the least-bad option".
+When the scored selection places nothing, `Auto` falls back to the most-recently-used account
+among those it may still bind: below its concurrency bound and not refused by admission
+([§ Five-hour admission](#mas-admission), "Every binding path"), so an account in back-off or past
+`telemetry.expires_at` can be chosen and an account at its bound never is. The choice is surfaced
+via `SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
+happy" from "policy gave up and we picked the least-bad option". With no such account the launch
+ends as "When no account passes" in [§ Five-hour admission](#mas-admission) says.
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
