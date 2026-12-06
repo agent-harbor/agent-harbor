@@ -59,6 +59,23 @@ pub enum RecognizedKind {
     Confirmation,
 }
 
+/// What a prompt shows besides its question and its options: the agent's
+/// heading, the rest of its text, and the command a gate guards
+/// (`specs/REST-Service/API.md` § "The held prompt": `title`, `detail`,
+/// `command`). Each is `None` when the screen does not show it; none is
+/// guessed from anything else on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptContext {
+    /// The agent's heading for the prompt: Claude's `Bash command` panel
+    /// header, Amp's tool line (`Bash:`).
+    pub title: Option<String>,
+    /// The prompt's text between its heading and its question (or, with no
+    /// question line, its options), the command excluded, one row per line.
+    pub detail: Option<String>,
+    /// The exact command the gate guards, as the agent shows it.
+    pub command: Option<String>,
+}
+
 /// A question detected on the settled screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizedQuestion {
@@ -80,6 +97,9 @@ pub struct RecognizedQuestion {
     /// screen ([`review_step_visible`]). Sent in the same write as the answer,
     /// it reaches ZCode before the panel exists and is lost (measured).
     pub review_step: bool,
+    /// The prompt's heading, text and guarded command, as far as the screen
+    /// shows them.
+    pub context: PromptContext,
 }
 
 impl RecognizedQuestion {
@@ -112,6 +132,10 @@ pub enum Keystroke {
     Down,
     /// Move the selection cursor up one option.
     Up,
+    /// Move the focus right one button, in a horizontal button row.
+    Right,
+    /// Move the focus left one button, in a horizontal button row.
+    Left,
     /// Confirm / submit (Enter / carriage return).
     Enter,
     /// Toggle the current option (Space) — multi-select.
@@ -127,6 +151,8 @@ impl Keystroke {
             // ANSI cursor keys, matching what a real terminal sends.
             Keystroke::Down => b"\x1b[B".to_vec(),
             Keystroke::Up => b"\x1b[A".to_vec(),
+            Keystroke::Right => b"\x1b[C".to_vec(),
+            Keystroke::Left => b"\x1b[D".to_vec(),
             Keystroke::Enter => b"\r".to_vec(),
             Keystroke::Space => b" ".to_vec(),
             Keystroke::Type(text) => text.as_bytes().to_vec(),
@@ -247,28 +273,22 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // (permission `ask`). Captured first-hand from opencode 1.14.31 under a PTY:
         // a boxed "△ Permission required" dialog with a horizontal button row
         // "Allow once  Allow always  Reject" (default focus on "Allow once", Enter
-        // confirms). We recognize that approval gate as a Confirmation so the M12
-        // recorder pipe can answer it — an honest FALLBACK approval surface (RA-
-        // OpenCode consent round-trip), NOT the structured `question` tool.
-        QuestionAgent::OpenCode => recognize_approval_prompt(agent, &lines),
+        // confirms). It is recognized as a gate whose options are those buttons, so
+        // each of them, "Allow always" and "Reject" included, can be chosen
+        // (`specs/Agent-Question-Automation.md` AQA-AREQ4).
+        QuestionAgent::OpenCode => recognize_opencode_permission_prompt(&lines)
+            .or_else(|| recognize_opencode_permission_confirmation(&lines))
+            .or_else(|| recognize_approval_prompt(agent, &lines)),
         // Goose has NO structured question tool bridged to a native-TUI list (its
         // elicitation is a schema form, not a scrapeable choice list). But under a
         // gating `GOOSE_MODE` (`approve`/`smart_approve`) goose-cli renders an
         // on-screen TOOL-CONFIRMATION prompt before running a gated tool — its
-        // genuine native consent surface. We recognize that approval gate as a
-        // Confirmation (like opencode/copilot), an honest FALLBACK approval surface
-        // (RA-Goose consent round-trip), NOT the structured question tool. Returns
+        // genuine native consent surface. It is recognized as a gate whose options
+        // are the select's own items, in the order goose draws them (which differs
+        // between goose releases), NOT as the structured question tool. Returns
         // None when goose is not gating (no dialog), so goose stays "no
         // structured-choice surface" for questions.
-        QuestionAgent::Goose => {
-            recognize_goose_tool_confirmation(&lines).map(|prompt| RecognizedQuestion {
-                agent,
-                prompt,
-                kind: RecognizedKind::Confirmation,
-                gate: true,
-                review_step: false,
-            })
-        }
+        QuestionAgent::Goose => recognize_goose_tool_confirmation(&lines),
         QuestionAgent::Grok => recognize_grok(&lines),
         QuestionAgent::MinimaxCode => recognize_minimax_code(&lines),
         QuestionAgent::AntiGravity => recognize_approval_prompt(agent, &lines),
@@ -306,12 +326,15 @@ fn screen_lines(screen: &Screen) -> Vec<String> {
 fn strip_border(line: &str) -> String {
     let mut s = line;
     // Leading border + optional single padding space.
+    let ascii_box = s.trim_start().starts_with('|');
     if let Some(rest) = s.strip_prefix('│').or_else(|| s.strip_prefix('|')) {
         s = rest.strip_prefix(' ').unwrap_or(rest);
     }
-    // Trailing border + optional single padding space.
+    // Trailing border + optional single padding space. An ASCII `|` is a
+    // border only on a row an ASCII box began: elsewhere it is text, such as
+    // a shell pipe at the end of a command's line.
     let mut owned = s.to_string();
-    if owned.ends_with('│') || owned.ends_with('|') {
+    if owned.ends_with('│') || (ascii_box && owned.ends_with('|')) {
         owned.pop();
         owned = owned.trim_end().to_string();
     }
@@ -327,18 +350,14 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
     match (&recognized.kind, question.kind) {
         (RecognizedKind::Confirmation, QuestionKind::Confirmation) => {
             let yes = question.expected_answer.confirm.unwrap_or(false);
-            // Goose's tool-confirmation is a cliclack `select` (a vertical option
-            // list navigated with arrows + Enter), NOT a `(y/n)` text prompt — it
-            // does not accept a typed "y"/"n". Its options render in the order
-            // "Allow" (first, the default focus) / "Deny" / "Cancel" / "Always
-            // Allow" (captured first-hand from the goose 1.28.0 binary). So an
-            // affirmative answer is a bare Enter on the default-focused "Allow"; a
-            // negative answer moves Down once to "Deny" then Enter.
-            if recognized.agent == QuestionAgent::Goose {
+            // OpenCode's permission dialog, seen as a yes/no when its buttons are
+            // not one row, ignores typed letters: Enter takes its default "Allow
+            // once", and Left wraps from that first button to the last, "Reject".
+            if recognized.agent == QuestionAgent::OpenCode {
                 return if yes {
                     vec![Keystroke::Enter]
                 } else {
-                    vec![Keystroke::Down, Keystroke::Enter]
+                    vec![Keystroke::Left, Keystroke::Enter]
                 };
             }
             vec![
@@ -368,7 +387,13 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
                     return keys;
                 }
             }
-            drive_choice(options, *multi_select, question)
+            let keystrokes = drive_choice(options, *multi_select, question);
+            // OpenCode's permission buttons sit in one row ("⇆ select"), so the
+            // focus moves with Left / Right rather than Up / Down.
+            if recognized.agent == QuestionAgent::OpenCode {
+                return keystrokes.into_iter().map(horizontal).collect();
+            }
+            keystrokes
         }
         // A confirmation asked as a choice list (allow/reject), or a free-form
         // asked via a choice screen — resolve against the recognized options.
@@ -383,11 +408,11 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
     }
 }
 
-/// Cursor's shell-approval dialog accepts single-key shortcuts (shown inline as
-/// `Run (once) (y)`, `Skip (esc or n)`, etc.). Map the recognized target option
-/// to its shortcut keystroke. Returns `None` when the target isn't one of the
-/// shortcut-answerable options (allowlist / auto-run use `tab`/`shift+tab`, which
-/// this test path doesn't drive), so the caller falls back to arrow+Enter.
+/// Cursor's shell-approval dialog accepts single-key shortcuts, shown inline
+/// after each option: `Run (once) (y)`, `Add Shell(…) to allowlist? (tab)`,
+/// `Auto-run everything (shift+tab)`, `Skip (esc or n)`. Map the recognized
+/// target option to its shortcut keystroke. Returns `None` when the target is
+/// none of them, so the caller falls back to arrow+Enter.
 fn cursor_approval_keystrokes(
     options: &[RecognizedOption],
     question: &QuestionSpec,
@@ -400,6 +425,9 @@ fn cursor_approval_keystrokes(
     }
     let key = match target.trim() {
         label if label.starts_with("Run (once)") => "y",
+        label if label.starts_with("Add Shell(") => "\t",
+        // Shift+Tab is the back-tab sequence (CSI Z), as a terminal sends it.
+        label if label.starts_with("Auto-run everything") => "\x1b[Z",
         label if label.starts_with("Skip") => "n",
         _ => return None,
     };
@@ -415,6 +443,17 @@ fn drive_choice(
 ) -> Vec<Keystroke> {
     let targets = target_labels(question);
     let cursor = options.iter().position(|o| o.focused).unwrap_or(0);
+
+    // An answer naming an option the screen does not show is not driven at all:
+    // Enter alone would choose whatever is focused, which on a permission gate
+    // is its allowing default.
+    if targets.iter().any(|label| option_position(options, label).is_none()) {
+        return Vec::new();
+    }
+    // A refusal with no option named has nothing safe to press either.
+    if targets.is_empty() && question.expected_answer.confirm == Some(false) {
+        return Vec::new();
+    }
 
     let mut keystrokes = Vec::new();
 
@@ -476,6 +515,16 @@ fn option_position(options: &[RecognizedOption], label: &str) -> Option<usize> {
 fn labels_match(on_screen: &str, target: &str) -> bool {
     let strip = |s: &str| s.trim().trim_end_matches("(Recommended)").trim().to_string();
     strip(on_screen) == strip(target)
+}
+
+/// The keystroke that moves along a horizontal button row where `keystroke`
+/// moves down or up a vertical list.
+fn horizontal(keystroke: Keystroke) -> Keystroke {
+    match keystroke {
+        Keystroke::Down => Keystroke::Right,
+        Keystroke::Up => Keystroke::Left,
+        other => other,
+    }
 }
 
 /// The up/down arrow presses to move the selection cursor from `from` to `to`.
@@ -620,6 +669,7 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -693,6 +743,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 },
                 gate: false,
                 review_step: false,
+                context: PromptContext::default(),
             });
         }
 
@@ -757,6 +808,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             },
             gate: false,
             review_step: false,
+            context: PromptContext::default(),
         });
     }
 
@@ -823,6 +875,7 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -868,6 +921,7 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -940,6 +994,7 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1036,6 +1091,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: current == total,
+        context: PromptContext::default(),
     })
 }
 
@@ -1115,6 +1171,7 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
         gate: false,
         // Enter on MiniMax Code's card submits it: there is no review panel.
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1206,25 +1263,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 kind: RecognizedKind::Confirmation,
                 gate: true,
                 review_step: false,
-            });
-        }
-    }
-
-    // OpenCode's genuine tool-approval layout (captured first-hand from opencode
-    // 1.14.31 under a PTY): a boxed dialog titled "△ Permission required" with a
-    // section label (e.g. "# Shell command") and a HORIZONTAL button row
-    //   Allow once   Allow always   Reject      ⇆ select  enter confirm
-    // (default focus on "Allow once", Enter confirms). This is not a numbered list
-    // and carries no y/N marker, so the generic heuristics below never match it;
-    // recognize the "Permission required" + "Allow …/Reject" button row explicitly.
-    if agent == QuestionAgent::OpenCode {
-        if let Some(prompt) = recognize_opencode_permission_prompt(lines) {
-            return Some(RecognizedQuestion {
-                agent,
-                prompt,
-                kind: RecognizedKind::Confirmation,
-                gate: true,
-                review_step: false,
+                context: PromptContext::default(),
             });
         }
     }
@@ -1242,6 +1281,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             kind: RecognizedKind::Confirmation,
             gate: true,
             review_step: false,
+            context: PromptContext::default(),
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
@@ -1250,6 +1290,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             kind: RecognizedKind::FreeForm,
             gate: true,
             review_step: false,
+            context: PromptContext::default(),
         })
     } else {
         None
@@ -1355,59 +1396,122 @@ fn recognize_copilot_numbered_approval(lines: &[String]) -> Option<String> {
     None
 }
 
-/// Recognize OpenCode's tool-execution permission dialog.
+/// Recognize OpenCode's "△ Permission required" tool-approval dialog.
 ///
-/// Captured first-hand from opencode 1.14.31 driven under a PTY pointed at a mock
-/// OpenAI-compatible provider (the model called `bash`, which the config gated via
-/// `permission: { bash: "ask" }`). OpenCode renders the approval as a boxed dialog
-/// with a title line "△ Permission required", a section label naming the pending
-/// action (e.g. "# Shell command"), and a HORIZONTAL button row of choices:
-///   Allow once   Allow always   Reject                 ⇆ select  enter confirm
-/// The default focus is on "Allow once" and a bare Enter confirms it (verified by
-/// answering the live dialog: the SAME opencode continued to run the gated bash).
+/// Captured first-hand from opencode 1.14.31 under a PTY: a boxed dialog with a
+/// section label naming the pending action (`# Shell command`), the command, and
+/// a HORIZONTAL button row followed by its key hint:
 ///
-/// Unlike Copilot's numbered list this carries no `N.` prefixes and no y/N marker,
-/// so it is recognized by the "Permission required" title together with an
-/// affirmative "Allow …" button and a "Reject"/"Deny" button on the same screen.
-/// Returns the pending-action label (the section title, else a generic label) so
-/// the caller can carry it as evidence. The recognizer is width-agnostic: the
-/// button row and title can wrap or be truncated by the emulated geometry, so we
-/// scan for the marker substrings across the whole screen (not a single line).
-fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
-    let joined = lines.join("\n");
-    let lower = joined.to_ascii_lowercase();
-
-    // The dialog title. OpenCode uses "Permission required" (with a "△" glyph).
+/// ```text
+///   Allow once   Allow always   Reject      ⇆ select  enter confirm
+/// ```
+///
+/// The dialog needs its title AND a button row with an allowing and a refusing
+/// button: the title alone could be help text, the buttons alone a settings
+/// screen. The buttons become the options, in their order and wording. The
+/// focused button is drawn by colour only, which the text of the screen does not
+/// carry, so the first button is reported as focused: every new dialog starts on
+/// it ("Allow once"). The driver moves from it with Left / Right, and OpenCode's
+/// row wraps around at both ends, so a focus someone moved at the terminal before
+/// the answer arrives shifts the driven button by as much.
+fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<RecognizedQuestion> {
+    let lower = lines.join("\n").to_ascii_lowercase();
     let has_title = lower.contains("permission required")
         || lower.contains("permission requested")
         || lower.contains("requires permission");
-    // The affirmative button ("Allow once" / "Allow always" / "Allow").
-    let has_allow = lower.contains("allow once")
-        || lower.contains("allow always")
-        || lower.contains("allow all")
-        || lower.contains("allow");
-    // A negative button confirms this is an approval gate, not incidental text.
-    let has_reject = lower.contains("reject") || lower.contains("deny");
-
-    // Require the title AND the allow/reject button pair. The title alone is not
-    // enough (it could appear in help text); the button pair alone is not enough
-    // (avoid matching a settings screen). Together they are the approval gate.
-    if !(has_title && has_allow && has_reject) {
+    if !has_title {
         return None;
     }
 
+    let (row, buttons) = lines.iter().enumerate().find_map(|(row, line)| {
+        let buttons = opencode_button_row(line);
+        let allows = buttons.iter().any(|b| b.to_ascii_lowercase().starts_with("allow"));
+        let refuses = buttons.iter().any(|b| {
+            let b = b.to_ascii_lowercase();
+            b.starts_with("reject") || b.starts_with("deny")
+        });
+        (allows && refuses).then_some((row, buttons))
+    })?;
+
     // Prefer the section label naming the pending action (e.g. "# Shell command",
     // "# Edit file"), which opencode prints between the title and the buttons.
-    for line in lines {
-        let cleaned = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)).trim();
-        if let Some(rest) = cleaned.strip_prefix('#') {
-            let label = rest.trim();
-            if !label.is_empty() {
-                return Some(label.to_string());
-            }
-        }
+    let prompt = lines
+        .iter()
+        .find_map(|line| {
+            let cleaned = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)).trim();
+            cleaned.strip_prefix('#').map(str::trim).filter(|label| !label.is_empty())
+        })
+        .unwrap_or("Permission required")
+        .to_string();
+
+    let options = buttons
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| RecognizedOption {
+            row,
+            label,
+            focused: index == 0,
+            selected: index == 0,
+        })
+        .collect();
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::OpenCode,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: true,
+        review_step: false,
+        context: PromptContext::default(),
+    })
+}
+
+/// OpenCode's permission dialog when its buttons are not one row of text (under
+/// 80 columns OpenCode stacks the dialog's footer, `flexDirection: column`), seen
+/// as the yes/no it stands for: its title and an allowing and a refusing button
+/// anywhere on screen. [`drive`] answers it with keys the dialog takes: Enter on
+/// the default "Allow once" for a yes, Left (to "Reject") and Enter for a no.
+fn recognize_opencode_permission_confirmation(lines: &[String]) -> Option<RecognizedQuestion> {
+    let lower = lines.join("\n").to_ascii_lowercase();
+    let has_title = lower.contains("permission required")
+        || lower.contains("permission requested")
+        || lower.contains("requires permission");
+    let has_allow = lower.contains("allow");
+    let has_reject = lower.contains("reject") || lower.contains("deny");
+    if !(has_title && has_allow && has_reject) {
+        return None;
     }
-    Some("Permission required".to_string())
+    let prompt = lines
+        .iter()
+        .find_map(|line| {
+            let cleaned = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)).trim();
+            cleaned.strip_prefix('#').map(str::trim).filter(|label| !label.is_empty())
+        })
+        .unwrap_or("Permission required")
+        .to_string();
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::OpenCode,
+        prompt,
+        kind: RecognizedKind::Confirmation,
+        gate: true,
+        review_step: false,
+        context: PromptContext::default(),
+    })
+}
+
+/// The buttons of an OpenCode button row: the runs of text separated by two or
+/// more spaces, up to the key hint (`⇆ select  enter confirm`).
+fn opencode_button_row(line: &str) -> Vec<String> {
+    let line = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━".contains(c));
+    line.split("  ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .take_while(|part| {
+            !part.starts_with('⇆') && !part.to_ascii_lowercase().starts_with("enter")
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Recognize goose-cli's interactive tool-confirmation (approval) dialog.
@@ -1418,46 +1522,83 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
 /// goose-cli's tool-confirmation UI) are:
 ///   - the question line "Goose would like to call the above tool, do you allow?"
 ///     (or the shorter "Do you allow this tool call?"), and
-///   - a vertical option list "Allow" / "Deny" / "Cancel" / "Always Allow"
-///     (labels "Allow the tool call once" / "Deny the tool call" / "Cancel the AI
-///     response and tool call" / "Always allow the tool call").
+///   - a vertical option list "Allow" / "Deny" / "Cancel" / "Always Allow", each
+///     with a hint ("Allow the tool call once", "Deny the tool call", "Cancel the
+///     AI response and tool call", "Always allow the tool call"). Later goose-cli
+///     draws "Always Allow" second (`crates/goose-cli/src/session/mod.rs`,
+///     `prompt_tool_confirmation`).
 ///
-/// Unlike opencode's boxed "Permission required" or copilot's numbered list, this
-/// is a cliclack select with an affirmative "Allow" and a negative "Deny". We
-/// require the goose question line together with the Allow+Deny option pair so an
-/// incidental "Allow" in help text never matches. Returns the question line (the
-/// pending-approval prompt) as evidence. Width-agnostic: we scan for the marker
-/// substrings across the whole screen, tolerating wrap/truncation.
-fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<String> {
-    let joined = lines.join("\n");
-    let lower = joined.to_ascii_lowercase();
+/// The dialog needs the goose question line AND a select (`●` on the focused
+/// item, `○` on the others) offering "Allow" and "Deny", so an incidental "Allow"
+/// in help text never matches. The items become the options, in the order goose
+/// drew them, so each is driven by where it is on screen. The question line is
+/// the prompt.
+fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<RecognizedQuestion> {
+    let lower = lines.join("\n").to_ascii_lowercase();
 
     // Goose's tool-confirmation question line (either phrasing).
     let has_question = lower.contains("would like to call the above tool")
         || lower.contains("do you allow this tool call");
-    // The affirmative option ("Allow" / "Allow the tool call once").
-    let has_allow = lower.contains("allow");
-    // A negative option confirms this is an approval gate, not incidental text.
-    let has_deny = lower.contains("deny");
+    if !has_question {
+        return None;
+    }
 
-    if !(has_question && has_allow && has_deny) {
+    // The select's items: `●` marks the focused one, `○` the others. cliclack
+    // adds the focused item's hint after its label in parentheses; goose's labels
+    // carry none, so a parenthesis starts the hint, wrapped or not.
+    let options: Vec<RecognizedOption> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| {
+            let item = line.trim().trim_start_matches(|c| "│┃".contains(c)).trim_start();
+            let (focused, label) = if let Some(rest) = item.strip_prefix('●') {
+                (true, rest)
+            } else {
+                (false, item.strip_prefix('○')?)
+            };
+            let label = label.trim();
+            let label = label.find(" (").map_or(label, |hint| label[..hint].trim());
+            (!label.is_empty()).then(|| RecognizedOption {
+                row,
+                label: label.to_string(),
+                focused,
+                selected: focused,
+            })
+        })
+        .collect();
+
+    // A gate offers an allowing and a refusing item; anything else on a screen
+    // that merely quotes goose's question is not its dialog.
+    let has = |word: &str| options.iter().any(|o| o.label.eq_ignore_ascii_case(word));
+    if !has("Allow") || !has("Deny") || options.iter().filter(|o| o.focused).count() != 1 {
         return None;
     }
 
     // Prefer the explicit question line as the carried prompt.
-    for line in lines {
-        let cleaned = line.trim();
-        let cl = cleaned.to_ascii_lowercase();
-        if cl.contains("would like to call the above tool")
-            || cl.contains("do you allow this tool call")
-        {
-            let stripped = cleaned.trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━◇◆●○◍◐> ".contains(c)).trim();
-            if !stripped.is_empty() {
-                return Some(stripped.to_string());
-            }
-        }
-    }
-    Some("Goose would like to call the above tool, do you allow?".to_string())
+    let prompt = lines
+        .iter()
+        .find_map(|line| {
+            let cleaned = line.trim();
+            let lower = cleaned.to_ascii_lowercase();
+            (lower.contains("would like to call the above tool")
+                || lower.contains("do you allow this tool call"))
+            .then(|| cleaned.trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━◇◆●○◍◐> ".contains(c)).trim())
+            .filter(|prompt| !prompt.is_empty())
+        })
+        .unwrap_or("Goose would like to call the above tool, do you allow?")
+        .to_string();
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Goose,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: true,
+        review_step: false,
+        context: PromptContext::default(),
+    })
 }
 
 /// Recognize Amp's native "Approval Required" tool-permission dialog.
@@ -1524,6 +1665,19 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         return None;
     }
 
+    // The rows between the dialog's title and its first option, with only the
+    // box's sides removed: a command's own edge characters are its text. A
+    // first option above the last title is a stale dialog, and reads nothing.
+    let title_row = cleaned.iter().rposition(|l| l.eq_ignore_ascii_case("Approval Required"))?;
+    let first_option = options[0].row;
+    let rows: Vec<&str> = lines
+        .get(title_row + 1..first_option)
+        .unwrap_or_default()
+        .iter()
+        .map(|row| row.trim_end())
+        .collect();
+    let context = amp_context(&rows);
+
     Some(RecognizedQuestion {
         agent: QuestionAgent::Amp,
         prompt: "Approval Required".to_string(),
@@ -1533,7 +1687,81 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: true,
         review_step: false,
+        context,
     })
+}
+
+/// The heading, command and text of Amp's approval dialog, from `rows`, the
+/// de-chromed rows between its title and its first option:
+///
+/// ```text
+/// Bash:
+///   touch /tmp/amp-poc/marker
+///
+/// Matches user permissions rule 0: ask Bash
+/// ```
+///
+/// The tool line (`Bash:`) is the heading, at the box's margin. The command
+/// is the block Amp indents under it, one row per line with its relative
+/// indentation kept and blank rows between its lines included; the first row
+/// back at the margin ends it. That row and the rest are the text: the rule
+/// that asked (`Matches user permissions rule …`), wrapped or not, with or
+/// without a blank row before it. Without a tool line every row is text.
+///
+/// A command row too long for the box is taken to wrap inside the indented
+/// block, keeping its indentation; no capture shows one yet. Wrapped to the
+/// margin instead, its tail would read as text.
+fn amp_context(rows: &[&str]) -> PromptContext {
+    let Some(heading) = rows.iter().position(|row| !row.trim().is_empty()) else {
+        return PromptContext::default();
+    };
+    let tool = rows[heading]
+        .trim()
+        .strip_suffix(':')
+        .filter(|tool| !tool.is_empty() && !tool.contains(char::is_whitespace));
+    let Some(tool) = tool else {
+        return PromptContext {
+            detail: joined_rows(rows.iter().copied()),
+            ..PromptContext::default()
+        };
+    };
+    let body = &rows[heading + 1..];
+    let indent = |row: &str| row.chars().take_while(|c| c.is_whitespace()).count();
+    let indented = |row: &str| !row.trim().is_empty() && indent(row) > 0;
+    let end = body
+        .iter()
+        .position(|row| !row.trim().is_empty() && !indented(row))
+        .unwrap_or(body.len());
+    let block = &body[..end];
+    let command = match (
+        block.iter().position(|row| indented(row)),
+        block.iter().rposition(|row| indented(row)),
+    ) {
+        (Some(first), Some(last)) => {
+            let lines = &block[first..=last];
+            let margin = lines
+                .iter()
+                .filter(|row| indented(row))
+                .map(|row| indent(row))
+                .min()
+                .unwrap_or(0);
+            Some(
+                lines
+                    .iter()
+                    .map(|row| {
+                        row.char_indices().nth(margin).map_or("", |(at, _)| &row[at..]).trim_end()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        _ => None,
+    };
+    PromptContext {
+        title: Some(tool.to_string()),
+        command,
+        detail: joined_rows(body[end..].iter().copied()),
+    }
 }
 
 /// Recognize Cursor CLI's native shell-command approval dialog.
@@ -1575,48 +1803,38 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         return None;
     }
 
-    // Cursor's option label prefixes for a shell-approval gate. The focused row
-    // carries the `→` (U+2192) marker; unfocused rows are indented plain text.
-    // The affirmative/allow-always labels embed the (long) command, so match by
-    // PREFIX rather than exact-equality.
-    let classify = |label: &str| -> Option<&'static str> {
-        let l = label.trim();
-        if l.starts_with("Run (once)") {
-            Some("Run (once)")
-        } else if l.starts_with("Add Shell(") || l.contains("to allowlist?") {
-            Some("Add to allowlist")
-        } else if l.starts_with("Auto-run everything") {
-            Some("Auto-run everything")
-        } else if l.starts_with("Skip") {
-            Some("Skip")
-        } else {
-            None
-        }
-    };
+    // Each option starts its row with one of these. The labels are kept as the
+    // dialog shows them: the allowlist option names the command it would allow
+    // ("Add Shell(printf …) to allowlist?").
+    const STARTS: [&str; 4] = ["Run (once)", "Add Shell(", "Auto-run everything", "Skip"];
 
     let mut options: Vec<RecognizedOption> = Vec::new();
+    // Whether the last option's label wrapped onto the next row: the allowlist
+    // option's ends with "to allowlist?", the others fit on one row.
+    let mut continues = false;
     for (row, line) in cleaned.iter().enumerate() {
         let (focused, rest) = strip_cursor(line, '→');
-        if let Some(canonical) = classify(rest.trim()) {
-            // The "Add Shell(<long cmd>) to allowlist?" label wraps across several
-            // terminal rows, so its canonical form ("Add to allowlist") repeats on
-            // each continuation line. Collapse consecutive rows that map to the same
-            // canonical option so the option list mirrors the four logical choices
-            // cursor actually offers (any focus on a continuation row is folded up).
-            if let Some(last) = options.last_mut() {
-                if last.label == canonical {
-                    last.focused = last.focused || focused;
-                    last.selected = last.selected || focused;
-                    continue;
-                }
-            }
+        let text = rest.trim();
+        if STARTS.iter().any(|start| text.starts_with(start)) {
+            continues = text.starts_with("Add Shell(") && !text.contains("to allowlist?");
             options.push(RecognizedOption {
                 row,
-                label: canonical.to_string(),
+                label: text.to_string(),
                 focused,
                 selected: focused,
             });
+        } else if continues && !text.is_empty() {
+            // A continuation row of a wrapped label: rejoin it, and fold a focus
+            // drawn on it into the option.
+            let last = options.last_mut()?;
+            last.label = format!("{} {text}", last.label);
+            last.focused |= focused;
+            last.selected |= focused;
+            continues = !text.contains("to allowlist?");
         }
+    }
+    for option in &mut options {
+        option.label = cursor_option_label(&option.label);
     }
 
     // A genuine approval gate presents at least the affirmative + a reject option.
@@ -1625,6 +1843,25 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
     if !has_run || !has_skip {
         return None;
     }
+
+    // The dialog's text is the line between its question and its options
+    // ("Not in allowlist: …"), and the question is its only heading. The box
+    // Cursor draws above the dialog is not read as its command: the captured
+    // box does not show the whole command, and a dialog drawn without one
+    // sits under the box of the command before it.
+    let title_row = cleaned.iter().rposition(|l| l.eq_ignore_ascii_case("Run this command?"))?;
+    let first_option = options[0].row;
+    let context = PromptContext {
+        title: None,
+        detail: joined_rows(
+            cleaned
+                .get(title_row + 1..first_option)
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str),
+        ),
+        command: None,
+    };
 
     Some(RecognizedQuestion {
         agent: QuestionAgent::Cursor,
@@ -1635,7 +1872,21 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: true,
         review_step: false,
+        context,
     })
+}
+
+/// A Cursor approval option's label without the key hint Cursor draws after
+/// it: `Run (once) (y)` → `Run (once)`, `Skip (esc or n)` → `Skip`. The hint is
+/// the last parenthetical, and only these keys appear in one.
+fn cursor_option_label(text: &str) -> String {
+    const HINTS: [&str; 4] = ["(y)", "(tab)", "(shift+tab)", "(esc or n)"];
+    let text = text.trim();
+    HINTS
+        .iter()
+        .find_map(|hint| text.strip_suffix(hint))
+        .map_or(text, str::trim_end)
+        .to_string()
 }
 
 // ------------------------------------------------------------------------
@@ -2082,7 +2333,112 @@ fn recognize_claude_permission_prompt(lines: &[String], cols: usize) -> Option<R
         },
         gate: true,
         review_step: false,
+        context: claude_permission_context(&logical, question_index),
     })
+}
+
+/// The heading, text and command of Claude Code's permission dialog whose
+/// question is `logical[question_index]`.
+///
+/// The dialog starts under the last solid rule above its question, and its
+/// first row is its heading (`Bash command`, `Edit file`). Its other rows are
+/// its text: the call's description, and on 2.1.322 the permission rule that
+/// asked (`Permission rule Bash requires confirmation for this command.`).
+/// With no rule above the question nothing marks where the dialog starts, so
+/// nothing is read.
+///
+/// The command is reported only when it is certainly whole: under a `Bash
+/// command` heading, every row between the two dashed rules 2.1.300 and later
+/// draw around it, one row per line. The command's own text can draw rules
+/// too, so the frame counts only when those two are the only dashed rules
+/// above the question and both lie inside the dialog; otherwise, and on the
+/// unframed 2.1.272 layout, where nothing tells the command's last row from
+/// the description, no command is reported and its rows stay in the text.
+/// Any other tool guards no command.
+///
+/// A dialog taller than the screen has lost its top, and what is left can be
+/// rows the command itself drew to look like one, so the command is reported
+/// only with a transcript row (`●`, `⏺`) above the dialog's rule. A command
+/// that also draws such a row can still pass this; the screen's text alone
+/// cannot tell it from the real one.
+fn claude_permission_context(logical: &[(usize, String)], question_index: usize) -> PromptContext {
+    let Some(rule) = logical[..question_index]
+        .iter()
+        .rposition(|(_, line)| is_horizontal_rule(line) && !is_claude_dashed_rule(line))
+    else {
+        return PromptContext::default();
+    };
+    // A rule one cell wider than the screen wraps, leaving its last characters
+    // on a row of their own (the captured 2.1.272 screen: 81 `─` on 80
+    // columns). That row is the rule's, neither the heading nor the command.
+    let body: Vec<&str> = (rule + 1..question_index)
+        .filter(|&index| !is_wrapped_rule_tail(&logical[index - 1].1, &logical[index].1))
+        .map(|index| logical[index].1.trim())
+        .collect();
+    let Some(heading) = body.iter().position(|line| !line.is_empty() && !is_chrome(line)) else {
+        return PromptContext::default();
+    };
+    let title = body[heading];
+    let rest = &body[heading + 1..];
+    let dashed: Vec<usize> =
+        (0..rest.len()).filter(|&row| is_claude_dashed_rule(rest[row])).collect();
+    let dashed_above_question = logical[..question_index]
+        .iter()
+        .filter(|(_, line)| is_claude_dashed_rule(line))
+        .count();
+    let top_on_screen = logical[..rule]
+        .iter()
+        .any(|(_, line)| line.trim_start().starts_with(['●', '⏺']));
+    let frame = match dashed[..] {
+        [open, close]
+            if title == CLAUDE_COMMAND_PANEL_HEADER
+                && dashed_above_question == 2
+                && top_on_screen =>
+        {
+            Some((open, close))
+        }
+        _ => None,
+    };
+    let command = frame.and_then(|(open, close)| {
+        let rows = &rest[open + 1..close];
+        let first = rows.iter().position(|row| !row.is_empty())?;
+        let last = rows.iter().rposition(|row| !row.is_empty())?;
+        Some(rows[first..=last].join("\n"))
+    });
+    let in_command = |row: usize| {
+        command.is_some() && frame.is_some_and(|(open, close)| (open..=close).contains(&row))
+    };
+    let detail = joined_rows(
+        rest.iter()
+            .enumerate()
+            .filter(|(row, line)| {
+                !in_command(*row) && !is_claude_dashed_rule(line) && !is_chrome(line)
+            })
+            .map(|(_, line)| *line),
+    );
+    PromptContext {
+        title: Some(title.to_string()),
+        detail,
+        command,
+    }
+}
+
+/// Whether `line` is the wrapped tail of the rule `above`: only the
+/// character the rule is drawn with, on the row right under it.
+fn is_wrapped_rule_tail(above: &str, line: &str) -> bool {
+    let line = line.trim();
+    let Some(rule_char) = above.trim().chars().last() else {
+        return false;
+    };
+    (is_horizontal_rule(above) || is_claude_dashed_rule(above))
+        && !line.is_empty()
+        && line.chars().all(|c| c == rule_char)
+}
+
+/// The non-empty `rows`, one per line, or `None` when there are none.
+fn joined_rows<'a>(rows: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let rows: Vec<&str> = rows.into_iter().map(str::trim).filter(|row| !row.is_empty()).collect();
+    (!rows.is_empty()).then(|| rows.join("\n"))
 }
 
 /// How Claude Code's tool-permission dialog begins its question line.
@@ -2165,6 +2521,23 @@ fn recognize_claude_safety_prompt_lines(
 /// The header of Claude Code's command panel, on both measured layouts.
 const CLAUDE_COMMAND_PANEL_HEADER: &str = "Bash command";
 
+/// The index of the command among `body`, the rows under Claude Code's `Bash
+/// command` header, on both measured layouts ([`claude_proposed_command`]):
+/// the first row inside the dashed frame when there is one (2.1.300 and
+/// later), else the first content row (2.1.272). `None` when that row is
+/// chrome rather than a command.
+fn claude_command_row(body: &[&str]) -> Option<usize> {
+    let start = body
+        .iter()
+        .position(|line| is_claude_dashed_rule(line))
+        .map_or(0, |rule| rule + 1);
+    let row = (start..body.len()).find(|&row| {
+        let line = body[row].trim();
+        !line.is_empty() && !is_claude_dashed_rule(line)
+    })?;
+    (!is_chrome(body[row].trim())).then_some(row)
+}
+
 /// The tool-call line Claude Code prints above the panel, `● Bash(<command>)`.
 const CLAUDE_TOOL_CALL_PREFIX: &str = "Bash(";
 
@@ -2196,19 +2569,10 @@ fn claude_proposed_command(logical: &[(usize, String)], reason_index: usize) -> 
         .iter()
         .rposition(|(_, line)| line.trim() == CLAUDE_COMMAND_PANEL_HEADER);
     if let Some(header) = header {
-        let body = &logical[header + 1..reason_index];
-        let framed = body.iter().position(|(_, line)| is_claude_dashed_rule(line));
-        let command = match framed {
-            // 2.1.300: the first row inside the frame.
-            Some(rule) => body[rule + 1..]
-                .iter()
-                .map(|(_, line)| line.trim())
-                .find(|line| !line.is_empty() && !is_claude_dashed_rule(line)),
-            // 2.1.272: the first content row under the header.
-            None => body.iter().map(|(_, line)| line.trim()).find(|line| !line.is_empty()),
-        };
-        if let Some(command) = command.filter(|command| !is_chrome(command)) {
-            return Some(command.to_string());
+        let body: Vec<&str> =
+            logical[header + 1..reason_index].iter().map(|(_, line)| line.trim()).collect();
+        if let Some(row) = claude_command_row(&body) {
+            return Some(body[row].to_string());
         }
     }
     // Fall back to the tool-call line the agent printed before the panel.

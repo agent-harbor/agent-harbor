@@ -2467,6 +2467,11 @@ pub struct AppState {
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
 
+    /// The exporters of the session telemetry ingest
+    /// ([`crate::handlers::telemetry_ingest`]): one per distinct session
+    /// `[telemetry.otel]` table, started on first use.
+    pub session_exporters: Arc<crate::session_otel::SessionTableExporters>,
+
     /// The daemon's UI credentials (WebUI login codes and sessions, the
     /// Electron GUI's token), minted only over the control socket and checked
     /// by `crate::data_auth` on data endpoints (SDS5).
@@ -2480,6 +2485,12 @@ pub struct AppState {
     /// one request and one UI credential (`crate::person_credential`,
     /// APR-AREQ6).
     pub person_credentials: Arc<crate::person_credential::PersonCredentials>,
+
+    /// The decision challenges this server issued to enrolled approval
+    /// front-ends and has not seen used
+    /// (`crate::handlers::approval_front_ends`, APR-AREQ12).
+    pub approval_front_end_challenges:
+        Arc<crate::handlers::approval_front_ends::DecisionChallenges>,
 
     /// The browsers hosting approval requests' surfaces, driven over their
     /// debugging pipes (`crate::approval_surface_hosts`, APR-AREQ6).

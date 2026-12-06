@@ -423,6 +423,10 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             .await;
             SessionWriteReply::Done
         }
+        SessionOp::RecordSandboxSpec { spec, digest } => {
+            runs.record_sandbox_spec_text(&spec, &digest).await;
+            SessionWriteReply::Done
+        }
         SessionOp::RecordSeed { seed, affinity } => {
             runs.record_seed(&seed, affinity).await;
             SessionWriteReply::Done

@@ -665,7 +665,6 @@ _Implementation status (completed in commit 825ef947):_
    - Implements `AgentActivitySource` trait for unified event interface
    - Integrates terminal execution via `TerminalCommandExecutor`
    - Uses `MessageRewriter` for ID rewriting
-   - ⚠️ **Gap**: ACP message → SessionEvent translation is incomplete (see gaps below)
 2. ✅ `AcpAgentPool` implemented in `crates/ah-agents/src/acp_pool.rs`
    - Multi-session pool management
    - Cross-session event polling
@@ -675,7 +674,7 @@ _Implementation status (completed in commit 825ef947):_
 4. ✅ `TerminalCommandExecutor` implemented in `crates/ah-agents/src/terminal_executor.rs`
    - Wraps `PassthroughRecorder` with thread-spawning pattern
    - Shared between access point and ACP session
-   - ⚠️ **Gap**: Exit code and output stats not exposed (hardcoded in `SandboxCommandCompleted`)
+   - ⚠️ **Gap**: output stats and signal of a command it did not observe (see gaps below)
 5. ✅ `TaskManagerSink` implemented in `crates/ah-agents/src/task_manager_sink.rs`
    - Adapter from `AgentActivitySource` to TaskManager broadcast channels
 

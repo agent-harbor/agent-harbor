@@ -146,6 +146,17 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Send a person's decision on a sudo or egress request the session's
+    /// launcher parked down to its recorder, as this machine's own decision
+    /// route does (the `gateDecision` request). The default serves none.
+    async fn gate_decision(
+        &self,
+        _session_id: &str,
+        _decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// Deliver the decided `intent` to the live viewers of the session through
     /// this machine's viewer registry, a delivery a server relays (the
     /// `viewerIntent` request). The default serves none.
@@ -355,6 +366,22 @@ pub struct DirectUpstreamConfig {
     pub poll_interval: Duration,
     /// The most records one append carries.
     pub batch_records: usize,
+    /// The most appends one pass sends for one session before it turns to
+    /// the next (G1 f2). A session's whole backlog was once sent in one go,
+    /// so a pass, and every session waiting behind it, lasted as long as the
+    /// largest backlog: about 196 appends for 50,000 records, over an hour
+    /// at a slow hub's 24 s per request. A capped session goes on in the
+    /// next pass, which then starts without waiting for the poll.
+    pub upload_batches_per_pass: usize,
+    /// The longest a prompt relayed down the reverse stream waits for its
+    /// delivery before its answer goes back (G1 f4): past it, the server is
+    /// told the prompt is still being delivered (`delivery_uncertain`,
+    /// `originQueued`), and the delivery goes on. Under the server's own
+    /// 30 s wait for an answer, with room to spare.
+    pub relayed_prompt_answer_budget: Duration,
+    /// The most relayed prompts this daemon delivers at once (G1 f4); one
+    /// more is refused `429 origin_busy` with nothing started.
+    pub relayed_prompts_max_in_flight: usize,
     /// How many times a session the server lost is registered again.
     pub max_reregistrations: u32,
     /// The longest one request to a server may take.
@@ -386,6 +413,9 @@ impl Default for DirectUpstreamConfig {
         Self {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
+            upload_batches_per_pass: 4,
+            relayed_prompt_answer_budget: Duration::from_secs(10),
+            relayed_prompts_max_in_flight: 64,
             max_reregistrations: 3,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
@@ -607,6 +637,19 @@ struct Inner {
     /// otherwise reach it only at its next poll; the worker compares this
     /// count before it waits instead (HHP-M5).
     wakes: std::sync::atomic::AtomicU64,
+    /// How many times a session became owed ([`DirectUpstream::session_started`]).
+    /// Unlike `wakes`, which every recorded event bumps, this changes only
+    /// when a session is newly owed: an upload checks it between its
+    /// appends and gives way, so the new session is registered before the
+    /// rest of the backlog (G1 f2).
+    owed: std::sync::atomic::AtomicU64,
+    /// When each (session, server) pair became owed and the server has not
+    /// accepted the session's registration yet: the first accepted one logs
+    /// the wait (`upstream_session_owed_registered`).
+    owed_at: Mutex<HashMap<(String, String), Instant>>,
+    /// The prompts relayed down the reverse streams still being delivered
+    /// (G1 f4).
+    relayed_prompts: Arc<RelayedPrompts>,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -724,6 +767,10 @@ impl DirectUpstream {
         local: Arc<dyn LocalSessions>,
         config: DirectUpstreamConfig,
     ) -> Self {
+        let relayed_prompts = Arc::new(RelayedPrompts::new(
+            config.relayed_prompt_answer_budget,
+            config.relayed_prompts_max_in_flight,
+        ));
         let this = Self {
             inner: Arc::new(Inner {
                 pool,
@@ -733,6 +780,9 @@ impl DirectUpstream {
                 config,
                 wake: Notify::new(),
                 wakes: std::sync::atomic::AtomicU64::new(0),
+                owed: std::sync::atomic::AtomicU64::new(0),
+                owed_at: Mutex::new(HashMap::new()),
+                relayed_prompts,
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -763,15 +813,72 @@ impl DirectUpstream {
     /// A session registered on the daemon: it is owed to every server the
     /// pool holds (connected or not). Never blocks on a server.
     pub fn session_started(&self, session_id: &str) {
+        let servers = self.owe(session_id, true);
+        // Where this session will be sent, as the pool stands now. A server
+        // that joins while the session runs is owed it too, from then on: its
+        // worker logs `upstream_session_owed_late`.
+        match servers {
+            None => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %"",
+                "the session stays on this machine: no server is configured"
+            ),
+            Some(servers) => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                "the session is owed to these servers"
+            ),
+        }
+        self.inner.owed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_workers();
+    }
+
+    /// The sessions the daemon's start-up reconciliation left running
+    /// (G1 f1): owed to every server now, not only once each recorder
+    /// registers again, which an idle session does with its next event. They
+    /// are tracked but not live (no recorder is connected yet), so the upload
+    /// worker registers them in its pass; a recorder that registers later
+    /// makes the session live as [`Self::session_started`] does. Never blocks
+    /// on a server.
+    pub fn sessions_owed_at_start(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        for session_id in session_ids {
+            let servers = self.owe(session_id, false).unwrap_or_default();
+            info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                reason = "start",
+                "the session the daemon's start left running is owed to these servers"
+            );
+        }
+        // One count per session, as `session_started` makes.
+        self.inner.owed.fetch_add(
+            session_ids.len() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.inner.wake_workers();
+    }
+
+    /// Owe `session_id` to every server the pool holds: write its outboxes,
+    /// track it, and note when each server became owed it. With `live`, the
+    /// session also becomes live, under the same hold of `live` as the
+    /// outboxes are written, so a server's worker never sees it live without
+    /// the outbox (see `owed_outbox`). `None` when no server is configured;
+    /// otherwise the servers whose outbox was written.
+    fn owe(&self, session_id: &str, live: bool) -> Option<Vec<String>> {
         let mut servers: Vec<String> =
             self.inner.pool.status().into_iter().map(|status| status.name).collect();
         servers.sort();
         let configured = !servers.is_empty();
-        // The session becomes live and its outboxes are written under one
-        // hold of `live`, so a server's worker never sees it live without the
-        // outbox this writes for that server (see `owed_outbox`).
-        let mut live = lock(&self.inner.live);
-        live.insert(session_id.to_string());
+        let mut live_sessions = lock(&self.inner.live);
+        if live {
+            live_sessions.insert(session_id.to_string());
+        }
         // Only a server whose outbox was written is owed the session.
         servers.retain(|server| {
             match ensure_outbox(&self.inner.recordings_dir, session_id, server) {
@@ -788,27 +895,27 @@ impl DirectUpstream {
                 }
             }
         });
-        drop(live);
-        // Where this session will be sent, as the pool stands now. A server
-        // that joins while the session runs is owed it too, from then on: its
-        // worker logs `upstream_session_owed_late`.
-        if !configured {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %"",
-                "the session stays on this machine: no server is configured"
-            );
-        } else {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %servers.join(","),
-                "the session is owed to these servers"
-            );
+        drop(live_sessions);
+        {
+            let now = Instant::now();
+            let mut owed_at = lock(&self.inner.owed_at);
+            for server in &servers {
+                owed_at.entry((session_id.to_string(), server.clone())).or_insert(now);
+            }
         }
         lock(&self.inner.tracked).insert(session_id.to_string());
-        self.inner.wake_workers();
+        configured.then_some(servers)
+    }
+
+    /// How many times a session became owed since the start
+    /// ([`Self::session_started`], [`Self::sessions_owed_at_start`]).
+    pub fn sessions_owed(&self) -> u64 {
+        self.inner.owed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many relayed prompts are being delivered now (G1 f4).
+    pub fn relayed_prompts_in_flight(&self) -> usize {
+        self.inner.relayed_prompts.len()
     }
 
     /// The session's recording grew.
@@ -939,6 +1046,15 @@ enum Pass {
     /// sorted after it from the server for as long as it lasted (issue
     /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
     RetrySession,
+    /// The session's upload stopped with records still owed: it sent
+    /// [`DirectUpstreamConfig::upload_batches_per_pass`] appends, or another
+    /// session became owed meanwhile ([`Inner::owed`]). It goes on in the
+    /// next pass, which starts at once (G1 f2).
+    MoreOwed {
+        /// Another session became owed: the pass ends here so the next one
+        /// registers it first.
+        newly_owed: bool,
+    },
 }
 
 /// How to retry a request that failed with `err`. A `5xx` answer the server
@@ -1307,10 +1423,13 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     let mut answered = weak.upgrade().map_or(0, |inner| {
         inner.wakes.load(std::sync::atomic::Ordering::SeqCst)
     });
+    // The last pass left a session's upload unfinished on purpose
+    // ([`Pass::MoreOwed`]): the next pass starts without waiting.
+    let mut more_owed = false;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let wait = inner.config.poll_interval + backoff;
-        {
+        if !std::mem::take(&mut more_owed) {
             // Armed before the count is read: a wake after the read is caught
             // by the waiter, one before it (during the last pass, say) by the
             // count, so the worker never waits out the poll for it (HHP-M5).
@@ -1325,6 +1444,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             }
         }
         answered = inner.wakes.load(std::sync::atomic::Ordering::SeqCst);
+        // Read before this pass looks at the sessions: one owed after it
+        // makes an upload give way ([`Pass::MoreOwed`]).
+        let owed_seen = inner.owed.load(std::sync::atomic::Ordering::SeqCst);
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
         let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
@@ -1404,10 +1526,26 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
-            match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
+            match pay_session(
+                &inner, &client, &server, session_id, outbox, entry, step, owed_seen,
+            )
+            .await
+            {
                 Pass::Done => {
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
+                }
+                Pass::MoreOwed { newly_owed } => {
+                    entry.retry_at = None;
+                    entry.retry_backoff = Duration::ZERO;
+                    more_owed = true;
+                    if newly_owed {
+                        // The next pass registers the new session first, and
+                        // starts after this one: a stream of new sessions
+                        // cannot hold one backlog at the head of every pass.
+                        stopped_at = Some(session_id.clone());
+                        break;
+                    }
                 }
                 Pass::Retry => {
                     failed = true;
@@ -1483,6 +1621,9 @@ fn untrack_settled(inner: &Inner) {
                 read_outbox(&inner.recordings_dir, session_id, server).is_some_and(|s| !s.settled())
             })
     });
+    // A session no longer tracked waits for no registration.
+    let tracked = lock(&inner.tracked).clone();
+    lock(&inner.owed_at).retain(|(session_id, _), _| tracked.contains(session_id));
 }
 
 /// The daemon's start stopped the session less than `window` ago and its
@@ -2131,6 +2272,7 @@ async fn registration_accepted(
     }
     let recovered = std::mem::take(&mut sent.registration_failing);
     log_registered(session_id, server, registration, local_record, recovered);
+    log_owed_registered(inner, session_id, server);
     // SH-AREQ3: the name the server gave the session, when it is another one,
     // becomes its name here; the next registration (with every server)
     // carries it.
@@ -2142,6 +2284,22 @@ async fn registration_accepted(
         answer,
     )
     .await;
+}
+
+/// The first registration `server` accepted for `session_id` since it became
+/// owed: how long that took, at INFO (G1: a session owed while a backlog
+/// uploaded waited for all of it).
+fn log_owed_registered(inner: &Inner, session_id: &str, server: &str) {
+    let owed_at = lock(&inner.owed_at).remove(&(session_id.to_string(), server.to_string()));
+    if let Some(owed_at) = owed_at {
+        info!(
+            event = "upstream_session_owed_registered",
+            session_id = %session_id,
+            server = %server,
+            latency_ms = owed_at.elapsed().as_millis() as u64,
+            "the server registered the session this long after it became owed"
+        );
+    }
 }
 
 /// The server refused the registration of `session_id` for good (`400`,
@@ -2163,6 +2321,7 @@ fn registration_refused(
 }
 
 /// Pay what `session_id` owes `server`, as far as possible now.
+#[allow(clippy::too_many_arguments)]
 async fn pay_session(
     inner: &Inner,
     client: &RestClient,
@@ -2171,6 +2330,7 @@ async fn pay_session(
     mut outbox: OutboxState,
     sent: &mut Sent,
     step: Step,
+    owed_seen: u64,
 ) -> Pass {
     let Prepared {
         events,
@@ -2242,9 +2402,21 @@ async fn pay_session(
     }
 
     // Step 1: upload the records past the server's acknowledgement, a batch
-    // at a time, each read from the blocks that hold it.
+    // at a time, each read from the blocks that hold it; at most
+    // `upload_batches_per_pass` of them, and none after another session
+    // became owed (G1 f2). At least one is sent, so every pass advances.
     let total = sent.tail.records();
+    let mut appends = 0usize;
     while outbox.acked < total {
+        if appends > 0 {
+            if inner.owed.load(std::sync::atomic::Ordering::SeqCst) != owed_seen {
+                return Pass::MoreOwed { newly_owed: true };
+            }
+            if appends >= inner.config.upload_batches_per_pass {
+                return Pass::MoreOwed { newly_owed: false };
+            }
+        }
+        appends += 1;
         let start = outbox.acked;
         let end = start.saturating_add(inner.config.batch_records as u64).min(total);
         let batch = match sent.tail.read(&events, start, end) {
@@ -2594,6 +2766,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
             &server,
         );
+        let relayed_prompts = inner.relayed_prompts.clone();
         drop(inner);
         // This stream's hold on its hub for this daemon, and whether it found
         // another entry already holding it.
@@ -2646,6 +2819,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 server: &server,
                 same_server: &same_server,
                 recordings_dir: &recordings_dir,
+                relayed_prompts: &relayed_prompts,
             };
             handle_request(request, &stream, &local, &inputs);
         };
@@ -2699,6 +2873,7 @@ struct StreamContext<'a> {
     server: &'a str,
     same_server: &'a [String],
     recordings_dir: &'a Path,
+    relayed_prompts: &'a Arc<RelayedPrompts>,
 }
 
 /// The catalog names that name the same server as `server` (the same
@@ -2873,19 +3048,41 @@ fn handle_request(
         DaemonChannelRequest::Prompt {
             id,
             session_id,
-            request,
+            mut request,
+            sent_at_ms,
         } => {
+            // The server always names the operation; one that predates that
+            // gets an id from its request, so its answer can name it too.
+            let operation_id =
+                request.operation_id.get_or_insert_with(|| format!("relay-{id}")).clone();
+            // When it arrived, beside when the server sent it (G1 f4): the
+            // reverse stream's carry time, the two hosts' clock skew included.
+            let received_at_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            info!(
+                event = "upstream_relayed_prompt_arrived",
+                server = %stream.server,
+                request_id = %id,
+                operation_id = %operation_id,
+                session_id = %session_id,
+                sent_at_ms = ?sent_at_ms,
+                received_at_ms,
+                carry_ms_including_clock_skew =
+                    ?sent_at_ms.map(|sent| received_at_ms as i64 - sent as i64),
+                "a prompt relayed by the server arrived"
+            );
             // A delivery, not a read: not run as a relayed read, which only
             // shortens inspection waits. Only a session this machine sends to
             // this server, as for `sessionDeleted`: a server may write only to
             // what it was given, or any server in this machine's catalog could
             // drive any of its sessions.
             let local = local.clone();
+            let prompts = stream.relayed_prompts.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "prompt", async move {
-                prompt_for_server(sent_there, async move {
-                    local.prompt(&session_id, request).await
-                })
+                prompt_for_server(
+                    sent_there,
+                    relay_prompt(prompts, local, session_id, operation_id, request),
+                )
                 .await
             });
         }
@@ -2903,6 +3100,22 @@ fn handle_request(
             answer_json(client, device_id, id, "manager decision", async move {
                 prompt_for_server(sent_there, async move {
                     local.manager_decision(&session_id, request).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::GateDecision {
+            id,
+            session_id,
+            decision,
+        } => {
+            // A delivery, as a manager decision is, and only for a session
+            // this machine sends to this server. Never relayed further.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "gate decision", async move {
+                prompt_for_server(sent_there, async move {
+                    local.gate_decision(&session_id, decision).await
                 })
                 .await
             });
@@ -3005,13 +3218,177 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
-/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
-/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
-/// `stopManager`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `gateDecision`,
+/// `claimItem`, `releaseClaim` or `stopManager` (specs/REST-Service/API.md,
+/// daemon-channel kinds of those names): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
+/// The prompts relayed down the reverse streams that are still being
+/// delivered (G1 f4), by operation id, and the bounds on them.
+pub(crate) struct RelayedPrompts {
+    in_flight: Mutex<HashSet<String>>,
+    budget: Duration,
+    max_in_flight: usize,
+}
+
+/// How [`RelayedPrompts::admit`] took a relayed prompt.
+enum RelayAdmission {
+    /// Deliver it; the guard ends its entry however the delivery ends.
+    Deliver(InFlightPrompt),
+    /// The same operation is still being delivered: no second delivery.
+    AlreadyInFlight,
+    /// At [`RelayedPrompts::max_in_flight`]: nothing is started.
+    Busy,
+}
+
+/// An operation's entry in [`RelayedPrompts`], removed when this drops: on
+/// the delivery's success, its error, a panic and a cancellation alike.
+struct InFlightPrompt {
+    prompts: Arc<RelayedPrompts>,
+    operation_id: String,
+}
+
+impl Drop for InFlightPrompt {
+    fn drop(&mut self) {
+        lock(&self.prompts.in_flight).remove(&self.operation_id);
+    }
+}
+
+impl RelayedPrompts {
+    fn new(budget: Duration, max_in_flight: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(HashSet::new()),
+            budget,
+            max_in_flight,
+        }
+    }
+
+    fn admit(self: &Arc<Self>, operation_id: &str) -> RelayAdmission {
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.contains(operation_id) {
+            return RelayAdmission::AlreadyInFlight;
+        }
+        if in_flight.len() >= self.max_in_flight {
+            return RelayAdmission::Busy;
+        }
+        in_flight.insert(operation_id.to_string());
+        RelayAdmission::Deliver(InFlightPrompt {
+            prompts: self.clone(),
+            operation_id: operation_id.to_string(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        lock(&self.in_flight).len()
+    }
+}
+
+/// How long a refused relayed prompt's sender waits before it retries
+/// ([`RelayAdmission::Busy`]).
+const RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS: u64 = 5;
+
+/// Deliver a relayed prompt, answering within the answer budget (G1 f4).
+///
+/// The delivery runs as a task of its own: the local delivery path (its
+/// admission, its journal, the wait for an earlier ordered input, a resume)
+/// took longer than the server's 30 s wait on a busy machine, and the
+/// server reported no answer though the prompt went on to be delivered. Past
+/// the budget the answer says the delivery is under way (`delivery_uncertain`,
+/// `originQueued`), and a retry with the same operation id gets the settled
+/// outcome from the journal. While the operation is still being delivered
+/// here, a retry gets the same answer without a second delivery. A daemon
+/// stopped before the delivery settles leaves what the journal holds: a
+/// prompt not yet in it is delivered by the next retry; one in it is
+/// delivered when its session's consumer registers or by the next retry; one
+/// in flight stays uncertain until an operator reconciles it.
+async fn relay_prompt(
+    prompts: Arc<RelayedPrompts>,
+    local: Arc<dyn LocalSessions>,
+    session_id: String,
+    operation_id: String,
+    request: SessionPromptRequest,
+) -> DaemonDiffAnswer {
+    let entry = match prompts.admit(&operation_id) {
+        RelayAdmission::Deliver(entry) => entry,
+        RelayAdmission::AlreadyInFlight => {
+            return still_delivering(&session_id, &operation_id, prompts.budget);
+        }
+        RelayAdmission::Busy => {
+            warn!(
+                event = "upstream_relayed_prompt_busy",
+                operation_id = %operation_id,
+                session_id = %session_id,
+                in_flight = prompts.len(),
+                "a relayed prompt was refused: as many are being delivered as this daemon takes"
+            );
+            return DaemonDiffAnswer {
+                status: 429,
+                body: serde_json::json!({
+                    "code": "origin_busy",
+                    "message": "the machine running this session is delivering as many relayed \
+                                prompts as it takes; nothing was sent, retry",
+                    "retryAfterSeconds": RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS,
+                    "operationId": operation_id,
+                }),
+            };
+        }
+    };
+    let started = Instant::now();
+    let budget = prompts.budget;
+    let (task_session, task_operation) = (session_id.clone(), operation_id.clone());
+    let mut delivery = tokio::spawn(async move {
+        let _entry = entry;
+        let answer = local.prompt(&task_session, request).await;
+        let elapsed = started.elapsed();
+        info!(
+            event = "upstream_relayed_prompt_settled",
+            operation_id = %task_operation,
+            session_id = %task_session,
+            status = answer.status,
+            accepted = ?answer.body.get("accepted").and_then(serde_json::Value::as_bool),
+            elapsed_ms = elapsed.as_millis() as u64,
+            over_budget = elapsed > budget,
+            "a relayed prompt's delivery settled"
+        );
+        answer
+    });
+    match tokio::time::timeout(budget, &mut delivery).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(err)) => DaemonDiffAnswer {
+            status: 500,
+            body: serde_json::json!({
+                "code": "origin_delivery_failed",
+                "message": format!("the delivery ended without an answer: {err}"),
+                "operationId": operation_id,
+            }),
+        },
+        // The delivery goes on: dropping the handle does not cancel it.
+        Err(_) => still_delivering(&session_id, &operation_id, budget),
+    }
+}
+
+/// The answer for a relayed prompt still being delivered here (G1 f4): not
+/// accepted yet, the delivery uncertain, and the operation to ask about.
+fn still_delivering(session_id: &str, operation_id: &str, budget: Duration) -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::json!({
+            "sessionId": session_id,
+            "accepted": false,
+            "operationId": operation_id,
+            "deliveryState": "pending",
+            "stopReason": "delivery_uncertain",
+            "stopDetail": format!(
+                "the machine running this session is still delivering it (its answer budget is \
+                 {} s); retry with this operationId for the outcome",
+                budget.as_secs()
+            ),
+            "originQueued": true,
+        }),
+    }
+}
+
 async fn prompt_for_server(
     sent_there: bool,
     deliver: impl std::future::Future<Output = DaemonDiffAnswer>,
@@ -3640,6 +4017,37 @@ impl LocalSessions for AppStateLocalSessions {
             .map(axum::response::IntoResponse::into_response),
         )
         .await
+    }
+
+    /// A relayed gate decision is sent down to the session's recorder as
+    /// this machine's own decision route sends it (`404` when the request is
+    /// not parked here, `503` when its recorder cannot be reached), and is
+    /// never relayed further (specs/Sandboxing/Sudo-Broker.md § Approval
+    /// transport).
+    async fn gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        use axum::response::IntoResponse as _;
+        let gate = match decision.gate.as_str() {
+            "sudo" => ah_rest_api_contract::InboxSecurityGate::Sudo,
+            "egress" => ah_rest_api_contract::InboxSecurityGate::Egress,
+            _ => return not_served(),
+        };
+        let request_id = decision.request_id;
+        let decided = ah_rest_server::gate_decisions::decide_here(
+            &self.state,
+            session_id,
+            gate,
+            request_id,
+            decision.into(),
+        )
+        .await
+        .map(|()| {
+            axum::Json(serde_json::json!({"id": request_id, "resolved": true})).into_response()
+        });
+        json_answer(decided).await
     }
 
     /// A relayed Manager decision is answered as this machine's own

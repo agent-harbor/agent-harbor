@@ -1720,6 +1720,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
     }
 }
 
@@ -1962,6 +1965,21 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
+        SessionEvent::CommandHandedToPerson(event) => format!(
+            "Command {} handed to a person: {}",
+            String::from_utf8_lossy(&event.command.id),
+            String::from_utf8_lossy(&event.command.reason)
+        ),
+        SessionEvent::CommandReturned(event) => format!(
+            "Command {} returned: {}",
+            String::from_utf8_lossy(&event.command_id),
+            match event.outcome {
+                ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed back",
+                ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+            }
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -2749,9 +2767,8 @@ async fn legacy_session_material_exists_given(
     // behind; none of it is a session again (NI-OD6,
     // `crate::session_deletion`). Only reached when the store holds no row
     // for the id.
-    if state.config.recordings_dir.as_deref().is_some_and(|recordings_dir| {
-        crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
-    }) {
+    // A deleted session is not found again by what it left behind.
+    if crate::session_deletion::deleted_on(state, session_id) {
         return Ok(false);
     }
 
@@ -5080,6 +5097,7 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
     // SH-AREQ2: the refusal names the rule broken, never the name sent.
     if let Some(name) = request.name.as_deref() {
         ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {
@@ -12159,6 +12177,7 @@ fn session_prompt_delivery_response(
         current_chars: None,
         over_limit_by: None,
         remaining_chars: None,
+        origin_queued: false,
     }
 }
 
@@ -12321,6 +12340,35 @@ async fn admit_prompt(
 /// carries an operation id, so a `503` names the operation a retry must
 /// repeat; after `origin_no_answer` the prompt may or may not have been
 /// delivered, and the origin's journal answers that retry.
+/// How the origin answered a relayed prompt, for
+/// `ah_hub_direct_prompt_relays_total{outcome}` (G1 f4).
+fn direct_prompt_relay_outcome(
+    status: axum::http::StatusCode,
+    body: &serde_json::Value,
+) -> &'static str {
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        return "busy";
+    }
+    if !status.is_success() || !body.is_object() {
+        return if status.is_success() {
+            "error"
+        } else {
+            "refused"
+        };
+    }
+    if body["accepted"].as_bool() == Some(true) {
+        "answered"
+    } else if body["originQueued"].as_bool() == Some(true) {
+        "queued"
+    } else {
+        "refused"
+    }
+}
+
+fn count_direct_prompt_relay(outcome: &'static str) {
+    ah_hub_metrics::hub().direct_prompt_relays_total.with(&[outcome]).inc();
+}
+
 async fn relay_direct_session_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -12344,6 +12392,7 @@ async fn relay_direct_session_prompt(
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
+            count_direct_prompt_relay("error");
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -12357,6 +12406,7 @@ async fn relay_direct_session_prompt(
     };
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    count_direct_prompt_relay(direct_prompt_relay_outcome(status, &answer.body));
     if status.is_success() {
         // Passed through as the origin sent it, so fields this server does
         // not know survive. An answer that is not a JSON object cannot be a
@@ -12450,6 +12500,7 @@ async fn deliver_admitted_prompt(
             current_chars: Some(0),
             over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
             remaining_chars: Some(0),
+            origin_queued: false,
         }));
     }
     if !is_stable_retry {
@@ -12469,6 +12520,7 @@ async fn deliver_admitted_prompt(
                 current_chars: Some(current_context),
                 over_limit_by: Some(over_by),
                 remaining_chars: Some(remaining),
+                origin_queued: false,
             }));
         }
     }

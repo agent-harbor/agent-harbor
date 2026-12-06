@@ -100,6 +100,13 @@ Every forced relation carries the same floor:
 4. Any further policy is named and scoped `TO` one role. Examples are the
    platform `ah_worker_cross_org` policies, the delivery worker's policies and
    the gateway's policies.
+5. A role whose own policy is constant `true` (`ah_executor_gateway`,
+   `ah_badge_service`) holds EXECUTE on `ah_security.current_org_id()` and
+   `current_user_id()`, and on no other `ah_security` function (never
+   `set_org_context` or `set_user_context`), so the PUBLIC floor evaluates for
+   it whatever plan PostgreSQL chooses; its own policy is what admits its rows.
+   The platform's audited EXECUTE ACL of the two accessors is exactly the
+   request, worker, maintenance, executor gateway and badge service roles.
 
 In ah-migrate this is `converge_forced_tenant_isolation`
 (`crates/ah-migrate/src/lib.rs`), which takes the tenant column as a
@@ -224,6 +231,7 @@ through inheritance. "gated" means maintenance reads only through
 | `imported_sessions`                   | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | imported sessions' provenance and registration state (Fleet-Session-Archive.md §3): registered, read and given new native-file values by `POST /api/v1/sessions/import`, read by the recording routes to admit an executor's `session_import` token (the key's `origin_node`) and by the session index for the provenance; the recording generation is `sessions.recording_generation` since FSA10 (this table's `recording_generation` column is unread); deleted only by the cascade of its session's deletion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `inbound_login_mailbox_owners`        | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        | owners of the inbound email bridge's login mailboxes (Email-Login-Link-Forwarding "Production Login-Mailbox Entry Point"); set up, read, rotated, given their open login's profile and revoked by `/api/v1/login-mailboxes`, all through the request login; the two tenant-less login tables it keys by `mailbox_id` (`inbound_login_addresses`, `inbound_login_requests`) are not tenant relations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `login_requests`                      | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | request USAGE, SELECT on `login_requests_id_seq`; `ah_owner_compute_order_enrollment` (owner SELECT) and `ah_owner_compute_order_enrollment_update` (owner UPDATE of `approval`) for the gateway's compute-order definers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `manager_session_installers`          | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | the installer of each Manager session (Manager-Agent FM-AREQ52, FM23 step 5); one row per session, written once when the Manager session is launched and read whenever its credential is minted (a dispatch, a recovered dispatch, a resume), through the request login (never the worker)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `org_executor_policies`               | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | an absent row is the default policy, so reads must be signed; no hosted writer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `policy_decision_log`                 | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | append-only trigger; per-org chain lock; also appended by the session search and excerpt (`data-source.read`, one record per read in the caller's organization's chain, Sensitive-Data-Sources.md § "Read budgets on a multi-tenant server")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `resource_branches`                   | `owner_org_id` (nullable)                   | R     | yes        | S/I + U(`last_seen`)  | —             | —                             | —                     | S (gated)        | NULL owner = local or deployment row; no request DELETE (it would cascade into intents); the schema owner holds S/D + U(`last_seen`) for `org_resource_ledger_clear`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -312,8 +320,8 @@ ledger and materialized rollup, and each organization's badge opt-out. They are 
 the ledger, its per-organization observations and the opt-out carry `org_id`, the settings
 and rollups are keyed by user alone, and the one reader of all eight is the badge service,
 which works across users and across organizations by design. The owner's badge projection
-(amended in M9, approval: pending) carries both a user and `org_id`, and takes the tenant
-floor on `org_id`.
+carries both a user and `org_id`, and takes the tenant floor on `org_id`. _Approved
+2026-12-06 by ZK (badges M9: the badge projection's isolation class)._
 
 | Relation                        | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                                   |
 | ------------------------------- | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -336,9 +344,8 @@ table or column privilege, and the floor admits no row to any other principal.
 The badge service is a **path**, not a login. `ah_badge_service` is NOLOGIN; the request
 login is its only member, with SET but without INHERIT, so an ordinary request statement
 gets "permission denied" on every badge relation, and only the badge service's own pool,
-whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
-executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+whose connections run `SET ROLE ah_badge_service` when they open, reaches them. The role
+holds the floor accessors as § "The forced tenant floor" item 5 says. The badge service reads a user's
 sessions in the organizations
 [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
 Organizations" names, each in that organization's signed transaction on the request login
@@ -651,15 +658,9 @@ These are known and scheduled
   scope, or a revoke.
 - The `audit_events` sequence ACL is converged against
   `acldefault('S', owner)`; the sequence object type is `'s'`.
-- The gateway's constant-`true` policies on relations that also carry the
-  PUBLIC tenant floor (those shared with tenant traffic, and since Batch 11d
-  its own `executor_gateways`) rely on the planner folding away the PUBLIC
-  tenant predicate. The
-  gateway has no EXECUTE on `current_org_id()`. The policies fail closed, and
-  the gateway's startup probe catches a regression, but the dependency is on
-  an undocumented optimisation. Either the gateway gets audited EXECUTE on
-  `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
-  sign.
+- The floor-accessor grants of § "The forced tenant floor" item 5 are not
+  issued yet, so the gateway's and the badge service's statements still
+  depend on the planner folding `floor_predicate OR true`.
 
 - **What a hosted workspace does not do yet (Batches E1, E2).** Task state,
   snapshots, seek, branches and the workspace inspections are served by the

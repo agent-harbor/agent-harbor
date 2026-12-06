@@ -208,3 +208,24 @@
   - Either read the 2.1.312 bundle and extend the pin, which is cheap but
     breaks again at the next release, or stop treating an unknown
     background status as foreground once the takeover exists.
+
+* Amendment 2026-12-06: the stall detector concludes Agent Harbor's own event monitor is deadlocked
+
+  On a relaunch, Agent Harbor (CLI 0.6.22, nixos-ci-bare-002) told the
+  Claude Code session to run =ah agent monitor --session=<id>= in a Claude
+  Code Monitor tool, and the session did. Five minutes after the session
+  re-armed that monitor, the same session's event stream delivered
+  =stall.concluded= for it: "lock contention or deadlock, concluded at L1
+  (detailed) after 5m0s", 95% confidence, on =futex= / =futex_do_wait=
+  with 0 ms CPU and 0 bytes of output. The recommended actions were "Generate
+  thread dump for deadlock analysis", "Reduce number of concurrent threads"
+  and "Terminate deadlocked process and restart". The monitor was a healthy
+  idle wait: its process kept running and kept delivering events, the stall
+  report among them.
+
+  So the Monitor-tool workaround above does not keep a wait out of the
+  stall detector, and Agent Harbor's own watcher is judged by it. An idle
+  async runtime parks its workers on futexes, which this classifier reads as
+  a deadlock. The long-wait declaration proposed above would cover this
+  case, and =ah agent monitor= is a command Agent Harbor could mark as a wait
+  on its own, since it injects that command itself.

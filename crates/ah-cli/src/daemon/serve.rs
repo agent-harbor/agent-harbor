@@ -410,6 +410,10 @@ pub(super) struct HostManagerSettings {
     /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy`,
     /// `conversation-stickiness-secs`).
     pub event_forks: ah_rest_server::manager_event_forks::EventForkSettings,
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias`; a key no layer sets, or one whose value is
+    /// malformed, is left unset and the scheduler's default applies.
+    pub schedule: ah_rest_server::evaluation_scheduler::ManagerScheduleSettings,
 }
 
 pub(super) fn configured_manager(
@@ -447,6 +451,10 @@ pub(super) fn configured_manager(
 ///   ([`crate::manager_session_agent::resolve_event_forks`]); a malformed
 ///   value is logged and its default applies, as is every default when the
 ///   configuration did not load.
+/// - The evaluation scheduler's acting lifetime and acting bias
+///   (`manager.acting-lifetime`, `manager.acting-bias`). A malformed value
+///   is logged naming its layer and the scheduler's default applies, as for
+///   `manager.claim-lifetime`.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
@@ -467,6 +475,7 @@ fn manager_from_host_config(
                 acp_command: None,
                 agent_ui_style: Default::default(),
                 event_forks: Default::default(),
+                schedule: Default::default(),
             };
         }
     };
@@ -523,6 +532,21 @@ fn manager_from_host_config(
         Default::default()
     });
     let event_forks = crate::manager_session_agent::resolve_event_forks(flags, &config);
+    let schedule = ah_rest_server::evaluation_scheduler::ManagerScheduleSettings {
+        acting_lifetime: crate::manager_session_agent::layered_acting_lifetime(&config.provenance)
+            .unwrap_or_else(|err| {
+                warn!(
+                    error = %format!("{err:#}"),
+                    "manager.acting-lifetime: the 1-hour default applies"
+                );
+                None
+            }),
+        acting_bias: crate::manager_session_agent::layered_acting_bias(&config.provenance)
+            .unwrap_or_else(|err| {
+                warn!(error = %format!("{err:#}"), "manager.acting-bias: the 0.5 default applies");
+                None
+            }),
+    };
     HostManagerSettings {
         agent,
         claims,
@@ -531,6 +555,7 @@ fn manager_from_host_config(
         acp_command,
         agent_ui_style,
         event_forks,
+        schedule,
     }
 }
 
@@ -654,6 +679,8 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_EVENT_FORKING_TTL_ENV_VAR,
             crate::manager_session_agent::MANAGER_MAX_TOKENS_IN_FORK_ENV_VAR,
             crate::manager_session_agent::MANAGER_BUSY_FORK_POLICY_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACTING_LIFETIME_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACTING_BIAS_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
         }
@@ -667,8 +694,9 @@ mod manager_config_tests {
 
     /// The daemon reads `manager.agent`, `manager.model`,
     /// `manager.claim-lifetime`, `manager.account`, `manager.acp-command`,
-    /// the event-fork keys and the fleet manager's
-    /// `conversation-stickiness-secs` from the host's user layer.
+    /// the event-fork keys, `manager.acting-lifetime`, `manager.acting-bias`
+    /// and the fleet manager's `conversation-stickiness-secs` from the
+    /// host's user layer.
     ///
     /// @tag inbox-prioritization
     /// @spec specs/Configuration.md#manager-section
@@ -683,11 +711,12 @@ mod manager_config_tests {
             acp_command,
             agent_ui_style,
             event_forks,
+            schedule,
         } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
              account = \"work\"\nexecutor = \"box-1\"\nacp-command = \"claude-code-acp\"\n\
              event-forking-ttl = \"10m\"\nmax-tokens-in-fork = 30000\n\
-             busy-fork-policy = \"queue\"\n\
+             busy-fork-policy = \"queue\"\nacting-lifetime = \"30s\"\nacting-bias = 0.25\n\
              [fleet_manager]\nconversation-stickiness-secs = 600\n\
              [task]\nagent-ui-style = \"ah\"\n",
         );
@@ -708,6 +737,13 @@ mod manager_config_tests {
         assert_eq!(executor.as_deref(), Some("box-1"));
         assert_eq!(acp_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(agent_ui_style, ah_domain_types::AgentUiStyle::Ah);
+        assert_eq!(
+            schedule,
+            ah_rest_server::evaluation_scheduler::ManagerScheduleSettings {
+                acting_lifetime: Some(Duration::from_secs(30)),
+                acting_bias: Some(0.25),
+            }
+        );
 
         // A blank account or ACP command names none, and the server still
         // starts.
@@ -722,14 +758,24 @@ mod manager_config_tests {
             Default::default(),
             "unset: the defaults"
         );
+        assert!(
+            settings.schedule.is_empty(),
+            "unset: the scheduler's defaults"
+        );
 
         // A malformed or zero value is logged and its default applies.
         let settings = from_user_file(
             "[manager]\nagent = \"codex\"\nevent-forking-ttl = \"soon\"\n\
-             max-tokens-in-fork = 0\nbusy-fork-policy = \"wait\"\n",
+             max-tokens-in-fork = 0\nbusy-fork-policy = \"wait\"\n\
+             acting-lifetime = \"0s\"\nacting-bias = 2\n",
         );
         assert!(settings.agent.is_ok(), "{:?}", settings.agent);
         assert_eq!(settings.event_forks, Default::default());
+        assert!(
+            settings.schedule.is_empty(),
+            "a malformed acting key: the scheduler's default, {:?}",
+            settings.schedule
+        );
     }
 
     /// A `--manager-*` flag outranks the layers, and a malformed one is

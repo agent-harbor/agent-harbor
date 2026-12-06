@@ -194,8 +194,9 @@ pub async fn prepare(
         check_engine_gpus(&cfg.gpus, budget, &gpus, &processes, own_pids)?;
     }
     let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
-    // A fronted engine (one with no key support of its own) binds to
-    // loopback on its internal port; the node's front owns its public port.
+    // On a node reachable from the network every engine is fronted: it binds
+    // to loopback on its internal port, and the node's front owns its public
+    // port (IN-AREQ9).
     let (effective, listen) = crate::front::effective(node, cfg);
     let extras: Vec<(&crate::catalog::ModelEntry, &std::path::Path)> =
         extra_entries.iter().zip(&extra_leases).map(|(m, l)| (*m, l.dir())).collect();
@@ -207,14 +208,6 @@ pub async fn prepare(
         engines::apply_key(&mut launch, &cfg.engine, key_file, key.trim());
         if launch.key_enforced {
             engine_key = Some(key.trim().to_string());
-        }
-        if !launch.key_enforced && !node.is_loopback_only() && !crate::front::needs_front(node, cfg)
-        {
-            tracing::warn!(
-                engine = %cfg.engine,
-                port = cfg.port,
-                "this engine's port is not authenticated (IN-AREQ9)"
-            );
         }
     }
     engines::apply_plan(&launch)?;

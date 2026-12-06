@@ -1,0 +1,15 @@
+{
+  "description": "Reviews changes without editing them",
+  "disallowedTools": [
+    "Edit",
+    "NotebookEdit",
+    "Write",
+    "Bash"
+  ],
+  "maxTurns": 8,
+  "model": "model-of-the-tier",
+  "prompt": "You review changes.\nReport each finding with a file and a line.\n",
+  "skills": [
+    "review-checklist"
+  ]
+}

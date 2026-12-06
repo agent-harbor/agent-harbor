@@ -252,8 +252,7 @@ pub struct BoundServer {
         Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
     dependency_tasks: DependencyTaskGuard,
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_request_pool: sqlx::AnyPool,
-    product_worker_pool: sqlx::AnyPool,
+    product_pools: ProductPools,
     /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
     metrics_listen: Option<SocketAddr>,
 }
@@ -380,6 +379,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // A sudo or egress gate a person must decide is an inbox item: its
+        // park and its decision wake the inbox's readers.
+        state.sudo_approvals.wake_on_change(state.inbox.change_signal());
+        state.domain_approvals.wake_on_change(state.inbox.change_signal());
+        // So does an AREQ that comes to await approval, or stops awaiting it.
+        state.config.areq_ledger.wake_on_change(state.inbox.change_signal());
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).
@@ -1055,7 +1060,7 @@ impl Server {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(
                     hosted_cell,
-                    Some((state.db.pool().clone(), state.background_db.pool().clone())),
+                    Some(ProductPools::of(&state)),
                     "ACP gateway bind",
                     error.into(),
                 )
@@ -1112,6 +1117,46 @@ impl Server {
     ) -> Self {
         self.pending_handler = Some(handler);
         self
+    }
+
+    /// Serve `state`'s application on `listener` as a **session listener**
+    /// alone, behind the same token-only gate
+    /// ([`crate::data_auth::session_listener_gate`]) and with the same plain
+    /// loopback transport as [`BoundServer::with_session_listener`], for a
+    /// process that runs sessions but serves no REST port of its own: `ah acp
+    /// server`'s inline access point, which serves ACP over stdio. A session
+    /// its executor launches in the Linux or macOS local sandbox reaches the
+    /// daemon only through this listener (`AH_DAEMON_SESSION_URL`), so `state`
+    /// must have been built from a configuration whose `session_listener_addr`
+    /// is `listener`'s address. Serves until the returned task is aborted.
+    pub fn spawn_session_listener(
+        state: AppState,
+        config: &ServerConfig,
+        listener: TcpListener,
+    ) -> tokio::task::JoinHandle<()> {
+        let session_tokens = std::sync::Arc::clone(&state.sdk_tokens);
+        let gated = Self::build_app(state, config, None)
+            .layer(axum::middleware::from_fn(
+                crate::tls_serve::strip_tls_marker,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                session_tokens,
+                crate::data_auth::session_listener_gate,
+            ));
+        if let Ok(addr) = listener.local_addr() {
+            info!("Serving the token-only session listener on {addr}");
+        }
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(
+                listener,
+                gated.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .tcp_nodelay(true)
+            .await
+            {
+                warn!(%error, "the session listener stopped");
+            }
+        })
     }
 
     /// Build the Axum application with routes and middleware.
@@ -1512,6 +1557,14 @@ impl Server {
             .route(
                 "/voice/calls/:call_id/hangup",
                 post(handlers::voice_engine_calls::hang_up_call),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts",
+                get(handlers::voice_engine_calls::list_verdicts),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts/:n",
+                post(handlers::voice_engine_calls::answer_verdict),
             )
             .route(
                 "/manager/context-snapshot",
@@ -2051,6 +2104,21 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // An operator-trusted front-end decides requests itself
+            // (APR-AREQ12): enrolled once, it signs a decision challenge.
+            .route(
+                "/approval-requests/:id/decision-challenge",
+                post(handlers::approval_front_ends::decision_challenge),
+            )
+            .route(
+                "/approval-front-ends",
+                post(handlers::approval_front_ends::enrol_front_end)
+                    .get(handlers::approval_front_ends::list_front_ends),
+            )
+            .route(
+                "/approval-front-ends/:name",
+                delete(handlers::approval_front_ends::revoke_front_end),
+            )
             // The hosted person credential (APR-AREQ6): a passkey assertion
             // with user verification confirms the person on a multi-tenant
             // deployment (`crate::person_passkey`).
@@ -2514,6 +2582,23 @@ impl Server {
             .route(
                 "/telemetry/otel/test-export",
                 post(handlers::telemetry_otel::post_otel_test_export),
+            )
+            // The session telemetry ingest: OTLP/HTTP a sandboxed session's
+            // processes export through the session listener, forwarded to
+            // the session's collector. Session capability token only
+            // (`data_auth::is_session_telemetry_route`). See
+            // handlers/telemetry_ingest.rs.
+            .route(
+                "/telemetry/otel/ingest/v1/traces",
+                post(handlers::telemetry_ingest::post_traces).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
+            )
+            .route(
+                "/telemetry/otel/ingest/v1/metrics",
+                post(handlers::telemetry_ingest::post_metrics).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/moments",
@@ -4482,8 +4567,7 @@ impl Server {
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
             self.pending_state.branch_maintenance_shutdown_tx.clone();
-        let product_request_pool = self.pending_state.db.pool().clone();
-        let product_worker_pool = self.pending_state.background_db.pool().clone();
+        let product_pools = ProductPools::of(&self.pending_state);
         // HHP-M1: the pools' occupancy, sampled at each scrape.
         crate::perf::register_database_pools(
             &self.pending_state.db,
@@ -4502,20 +4586,16 @@ impl Server {
             plugin_host_supervisor: self.plugin_host_supervisor,
             dependency_tasks: self.dependency_tasks,
             hosted_cell: self.hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen: self.config.metrics_listen,
         })
     }
 
-    fn stop_product_tasks_and_pools(&mut self) -> (sqlx::AnyPool, sqlx::AnyPool) {
+    fn stop_product_tasks_and_pools(&mut self) -> ProductPools {
         shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
         shutdown_branch_maintenance_worker_from_state(&self.pending_state);
         drop(std::mem::take(&mut self.dependency_tasks));
-        (
-            self.pending_state.db.pool().clone(),
-            self.pending_state.background_db.pool().clone(),
-        )
+        ProductPools::of(&self.pending_state)
     }
 
     /// Run the server (convenience method that calls `bind()` then `serve()`).
@@ -4720,19 +4800,51 @@ fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
     }
 }
 
+/// The database pools a server opens for its product: the request pool, the
+/// background worker pool and, on the real-hosted plane, the badge service's
+/// own pool (`AppState::badge_service_pool`). Shutdown closes every one, so no
+/// backend of a restricted login outlives the server, whoever still holds a
+/// clone of the state.
+struct ProductPools {
+    request: sqlx::AnyPool,
+    worker: sqlx::AnyPool,
+    badge_service: Option<sqlx::AnyPool>,
+}
+
+impl ProductPools {
+    fn of(state: &AppState) -> Self {
+        Self {
+            request: state.db.pool().clone(),
+            worker: state.background_db.pool().clone(),
+            badge_service: state.badge_service_pool.clone(),
+        }
+    }
+
+    async fn close(self) {
+        let close_badge_service = async {
+            if let Some(badge_service) = &self.badge_service {
+                badge_service.close().await;
+            }
+        };
+        tokio::join!(
+            self.request.close(),
+            self.worker.close(),
+            close_badge_service
+        );
+    }
+}
+
 /// Preserve the primary startup error while deterministically releasing a cell
 /// that was already composed before a later server step failed.
 async fn shutdown_hosted_cell_after_failure(
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_pools: Option<(sqlx::AnyPool, sqlx::AnyPool)>,
+    product_pools: Option<ProductPools>,
     operation: &'static str,
     primary: ServerError,
 ) -> ServerError {
     let close_product_pools = async {
-        if let Some((request_pool, worker_pool)) = product_pools {
-            let request_close = request_pool.close();
-            let worker_close = worker_pool.close();
-            tokio::join!(request_close, worker_close);
+        if let Some(product_pools) = product_pools {
+            product_pools.close().await;
         }
     };
     let close_hosted_cell = async {
@@ -5850,8 +5962,7 @@ impl BoundServer {
             plugin_host_supervisor,
             dependency_tasks,
             hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen,
         } = self;
 
@@ -5978,11 +6089,7 @@ impl BoundServer {
         drop(plugin_host_guard);
         drop(dependency_task_guard);
 
-        let close_product_pools = async {
-            let request_close = product_request_pool.close();
-            let worker_close = product_worker_pool.close();
-            tokio::join!(request_close, worker_close);
-        };
+        let close_product_pools = product_pools.close();
         let shutdown_hosted_cell = async {
             match hosted_cell {
                 Some(cell) => cell.shutdown().await.map_err(|error| error.to_string()),

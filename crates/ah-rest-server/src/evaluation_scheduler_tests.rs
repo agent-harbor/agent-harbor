@@ -155,6 +155,65 @@ fn test_the_first_evaluation_is_the_acting_point() {
     );
 }
 
+/// The host's `manager.acting-lifetime` and `manager.acting-bias`
+/// (`specs/Configuration.md` → `[manager]` Section) replace the installed
+/// setup's defaults when the scheduler starts, and a key left unset keeps
+/// the setup's own value. The schedule the scheduler then plans with acts
+/// at the configured lifetime's acting point; a lifetime shorter than the
+/// one-minute fire margin acts as the item enters.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn test_the_configured_schedule_replaces_the_setups_defaults() {
+    let setup = ManagerEvaluationSetup::new(Arc::new(
+        ah_manager_agent::decision::ScriptedManagerLlm::new(),
+    ));
+    assert!(ManagerScheduleSettings::default().is_empty());
+    let unset = ManagerScheduleSettings::default().apply(setup.clone());
+    assert_eq!(unset.acting_lifetime, DEFAULT_ACTING_LIFETIME);
+    assert_eq!(unset.acting_bias, DEFAULT_ACTING_BIAS);
+
+    let lifetime_only = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(10 * 60)),
+        acting_bias: None,
+    };
+    assert!(!lifetime_only.is_empty());
+    let configured = lifetime_only.apply(setup.clone());
+    assert_eq!(configured.acting_lifetime, Duration::from_secs(10 * 60));
+    assert_eq!(configured.acting_bias, DEFAULT_ACTING_BIAS, "unset: kept");
+    // What the scheduler plans with ([`run`]'s `Schedule`): the configured
+    // lifetime's acting point, 10 min minus the 1-minute margin.
+    let planned = |setup: &ManagerEvaluationSetup| {
+        let schedule = Schedule {
+            curve: setup.curve,
+            acting_bias: setup.acting_bias,
+            acting_lifetime: setup.acting_lifetime,
+            decision_p90: Duration::ZERO,
+        };
+        let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Earliest);
+        timer.plan(&schedule, None);
+        at(&timer)
+    };
+    assert_eq!(
+        planned(&configured),
+        Some((9 * MIN, EvaluationReason::Elapsed))
+    );
+
+    let both = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(30)),
+        acting_bias: Some(0.8),
+    }
+    .apply(setup);
+    assert_eq!(both.acting_lifetime, Duration::from_secs(30));
+    assert_eq!(both.acting_bias, 0.8);
+    assert_eq!(
+        planned(&both),
+        Some((0, EvaluationReason::Elapsed)),
+        "a lifetime below the margin acts as the item enters"
+    );
+}
+
 /// The acting point's lifetime is capped at `manager.acting-lifetime`
 /// (operator decision, 2026-11-11): an estimate longer than it acts as the
 /// cap would, a shorter one keeps its own lifetime. A cache deadline

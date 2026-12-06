@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_standings;
 pub mod active_team;
 pub mod admission;
+pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
@@ -68,6 +69,7 @@ pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
 pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
+pub mod manager_session_installers;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -399,6 +401,10 @@ pub use workspace_breakers::{
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 
+/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// FM23 step 5).
+pub use manager_session_installers::ManagerSessionInstallers;
+
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
@@ -420,6 +426,9 @@ pub use pending_drafts::{
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
 
+pub use approval_front_ends::{
+    ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
@@ -988,6 +997,7 @@ pub use models::{
     ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZFS_STARTING_POINT_CLOSURE_KIND,
     ZfsStartingPointClosureIdentity,
+    recorded_session_deletions,
     test_insert_minimal_session_row,
 };
 

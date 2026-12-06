@@ -81,7 +81,7 @@ use super::conflict::validate_review_loop_mode;
 use super::invocation::{
     home_isolation_arg, launcher_for_agent, resolve_per_reviewer_accounts, resolve_reviewers,
     review_ah_lib_for_repo, review_artifact_coordinate_paths, review_artifact_coordinates,
-    review_launcher_sandbox_type, review_repo_policy, review_run_dir, review_uses_multiplexer,
+    review_launcher_sandbox_kind, review_repo_policy, review_run_dir, review_uses_multiplexer,
     starting_point_arg, uses_remote_review_sandbox, validate_review_configuration,
     validate_reviewers,
 };
@@ -491,11 +491,16 @@ pub(crate) fn launch_envelope_with_accounts(
             )
         })
         .collect();
-    let sandbox_type = review_launcher_sandbox_type(common);
+    // Validated before any reviewer is planned (`validate_review_execution_target`).
+    let sandbox_kind = review_launcher_sandbox_kind(common)?;
     let envelope = SubSessionLaunchEnvelope {
-        sandbox: !common.no_sandbox,
-        sandbox_type: (!common.no_sandbox && sandbox_type != "local")
-            .then(|| sandbox_type.to_string()),
+        sandbox: sandbox_kind != ah_domain_types::sandbox::SandboxKind::Disabled,
+        sandbox_type: matches!(
+            sandbox_kind,
+            ah_domain_types::sandbox::SandboxKind::Vm
+                | ah_domain_types::sandbox::SandboxKind::Devcontainer
+        )
+        .then(|| sandbox_kind.as_str().to_string()),
         allow_network: super::invocation::effective_review_allow_network(common),
         allow_containers: common.allow_containers,
         allow_vms: common.allow_vms,
@@ -566,9 +571,8 @@ fn launch_display(
         launcher.subcommand.to_string(),
         "--non-interactive".to_string(),
     ];
-    if common.no_sandbox {
-        args.push("--no-sandbox".to_string());
-    }
+    // The envelope renders the sandbox selection (`--no-sandbox` when the
+    // review resolved to no sandbox), so it is not repeated here.
     if let Some(model) = &common.model {
         args.extend(["--model".to_string(), model.clone()]);
     }
@@ -1211,7 +1215,7 @@ mod tests {
         let unsandboxed = envelope_for(&["--agent=claude", "--no-sandbox"], &["security"], &[None]);
         assert_eq!(
             rendered(&unsandboxed, "security"),
-            strings(&["--home-isolation", "isolated"])
+            strings(&["--home-isolation", "isolated", "--no-sandbox"])
         );
     }
 

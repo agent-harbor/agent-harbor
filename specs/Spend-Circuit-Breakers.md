@@ -423,12 +423,26 @@ product-owner = { monthly_usd = 500 }
      `subscription_window_max_percent` when `subscription_accounting` is
      `"quota_only"` or `"both"`).
 
+   **Funding.** Every ledger entry records how its turn was paid for,
+   `funding`: `subscription` for a turn a subscription credential served,
+   `metered` for any other. The API-equivalent cost of a `subscription` turn
+   is recorded in every mode, so usage reports stay whole, and the rollups
+   keep it apart from the metered cost (`subscription_microdollars`, § "Database
+   Tables"). A USD cap weighs the cost its mode enforces: under `"quota_only"`
+   the metered cost alone (`spent_microdollars - subscription_microdollars`),
+   under `"api_equivalent"` and `"both"` the whole of `spent_microdollars`.
+   Because both sums are kept, a change of `subscription_accounting` applies
+   to the next check, to the window's turns before it as well.
+
    **The primary window.** `AccountLimitStore::subscription_window_used_percent`
    reads the account's most used account-wide plan window: of its latest
    window rows with scope `""` and a period kind (`rolling_5h`, `daily`,
    `weekly`, `monthly`), the highest `used_percent` as shown at the time of
    the check, where a window that has rolled over reads 0
-   (`ah_account_limits::peak_used_percent`). Per-model and per-feature
+   (`ah_account_limits::peak_used_percent`). The `rolling_5h` row of an
+   account whose five-hour limit is `absent` is superseded and is not one of
+   them ([Account Limits Dashboard § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+   Per-model and per-feature
    windows, per-minute API windows, balances, overage and load reports are
    not counted. A turn trips the cap when that reading is at or above
    `subscription_window_max_percent`.
@@ -452,7 +466,7 @@ product-owner = { monthly_usd = 500 }
      only if every scope that carries a USD cap also carries a finite token cap
      (on any window).
 5. **Order of the pre-turn checks** (`SpendEnforcer::check_turn_admission` in
-   `crates/ah-llm-cost/src/spend.rs`, a pure function over committed spend and
+   `crates/ah-llm-cost/src/spend.rs`, a pure function over the scopes' spend (Boundary 1, item 1) and
    the live reading the caller passes in): first every USD and token cap (the
    most used tripped cap is reported, `budget_exhausted`), then the
    subscription window cap (`budget_exhausted`, unit
@@ -470,11 +484,19 @@ transactions):
 1. **Pre-turn admission check (`check_turn_admission`)**:
    Before opening or forwarding an upstream LLM request for `(session_id, task_id,
 role, team_id, org_id)`:
-   - Look up the cached/shared `SpendSnapshot` for the session's hierarchy.
+   - Read the spend of every applicable scope of the session's hierarchy from
+     the shared ledger's rollups, which hold the committed turns and the pending
+     entries of the turns in flight (item 3, "Attempts with unknown usage").
      The task's own ceiling, the `budget` of
      [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
-     is one of the applicable scopes, with the task's committed spend in that
+     is one of the applicable scopes, with the task's spend in that
      ceiling's unit.
+   - The check and the insert of the admitted turn's pending entry are one
+     transaction, under the organization's admission lock of Boundary 2, so a
+     turn admitted on one process or server is counted by every check that
+     follows it. Concurrent turns therefore cannot all pass on one total: a
+     scope's spend exceeds its hard limit by at most the cost of the last turn
+     admitted below it.
    - If the session is already in `SessionStatus::PausedByBudget` or any applicable
      scope's `effective_spent >= effective_hard_limit`:
      - Do **not** forward the request upstream.
@@ -1562,8 +1584,12 @@ response's `ancestors` field keep their round D names.
 #### Authority Check and Audit Trail
 
 Every budget approval — whether from `ah session resume --approve-budget`, the
-Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — executes inside
-a single database transaction:
+Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — writes its
+ledger part (steps 1 and 2, and the ceiling check of step 3) in a single
+database transaction. The resume of step 3 follows the commit. An approval
+whose commit is not followed by its resume, because the server stopped in
+between, is completed by the next start of the server: no cap blocks the
+session any more, so § "Release when no cap blocks" releases it.
 
 1. **Authenticate principal and resolve `OrgContext`**:
    - In solo-developer mode (no `[org]` configuration), the local operator holds
@@ -1908,7 +1934,8 @@ A `paused_by_budget` session resumes by itself once no cap blocks it. The
 server re-evaluates every current cap of each paused session, in the window
 instances of now, when a window the session was paused by rolls over (a
 `daily`, `weekly` or `monthly` window reaching its next UTC calendar
-instance) and when the session's effective policy changes. A session that no
+instance), when the session's effective policy changes, when an approval of a
+ceiling it is paused on commits, and when the server starts. A session that no
 cap blocks (its tripped window has rolled over, or the policy no longer caps
 that window in the tripped unit) has its budget hold cleared: it leaves
 `paused_by_budget` in one conditional write and gets
@@ -1967,6 +1994,8 @@ The milestone that first serves them on the hosted plane designs their grants.
      `cache_write_5m_tokens BIGINT NOT NULL`, `cache_write_1h_tokens BIGINT NOT NULL`,
      `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
    - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
+   - `funding TEXT NOT NULL` (`metered` | `subscription`; §"Precision and
+     Accounting Rules", item 3, "Funding")
    - `recorded_at_ms BIGINT NOT NULL`
    - `usage_state TEXT NOT NULL` (`settled` | `pending` | `usage_unknown`)
    - `UNIQUE (session_id, request_id)` for idempotent replay. The insert is
@@ -1990,6 +2019,8 @@ The milestone that first serves them on the hosted plane designs their grants.
      (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
      `window_id TEXT NOT NULL DEFAULT ''`, `window_start_ms BIGINT NOT NULL`
    - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
+   - `subscription_microdollars BIGINT NOT NULL DEFAULT 0` (the part of
+     `spent_microdollars` from `subscription` entries)
    - `spent_tokens BIGINT NOT NULL DEFAULT 0`
    - `unpriced_requests BIGINT NOT NULL DEFAULT 0`
    - `last_warned_percent INT NOT NULL DEFAULT 0`

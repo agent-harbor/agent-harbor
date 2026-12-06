@@ -115,6 +115,12 @@ Hooks are shell commands or HTTP endpoints invoked at key session events. Releva
 | `Stop`                        | Agent turn ends       | No                 | Turn boundary marker             |
 | `SessionStart` / `SessionEnd` | Session lifecycle     | No                 | Session boundary                 |
 
+The full event set (bundled `10-hooks.md`, grok 1.0.77, checked 2026-12-04)
+is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`,
+`Notification`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`,
+`Stop`, `StopFailure`. The Claude `if` field is unsupported.
+
 **Configuration locations** (merged):
 
 | Scope         | Path                                    | Trust required                   |
@@ -182,6 +188,40 @@ Documented in `~/.grok/docs/user-guide/12-project-rules.md`, `10-hooks.md`, and 
 A skill that reuses a built-in name does not replace it. The built-in keeps `/name` and the skill is offered as `/local:name`, `/user:name`, or `/plugin:name`. `/m` is a fixed alias of `/model`, not a user alias. `disable-model-invocation: true` stops the model from auto-invoking the skill. `argument-hint` is autocomplete only. The guide does not document `$ARGUMENTS` substitution, and a shell snippet written in the skill body is literal text, not something the harness executes.
 
 Documented in `08-skills.md`, `04-slash-commands.md`, and `09-plugins.md` (read 2026-10-29).
+
+---
+
+### Subagents, permission modes and the sandbox
+
+Sources: <https://docs.x.ai/build/settings> and the user guide bundled with
+grok 1.0.77 (`~/.grok/docs/user-guide/16-subagents.md`,
+`22-permissions-and-safety.md`, `18-sandbox.md`, `12-project-rules.md`),
+checked 2026-12-04.
+
+- **Instruction files:** `AGENTS.md`/`Agents.md` and
+  `CLAUDE.md`/`Claude.md`/`CLAUDE.local.md` from the git root down to the
+  working directory; `.grok/rules/*.md`, and through compatibility
+  `.claude/rules` and `.cursor/rules`; `$GROK_HOME/rules/` and
+  `~/.claude/rules/` for the user. Loading them at startup requires folder
+  trust, and every matching file loads (see
+  [Path-triggered instruction rules](#path-triggered-instruction-rules)).
+- **Custom agents:** Markdown files in `.grok/agents/` and `~/.grok/agents/`
+  with frontmatter `tools`, `model`, `mcpServers`, `mcpInheritance`;
+  `--agent <name|path>` selects one and `--agents <JSON>` adds them for one
+  run. Built-ins: general-purpose, explore, plan. `--no-subagents` and
+  `[subagents] enabled/max_depth` limit them.
+- **Personas:** `[subagents.personas.<name>]` in `config.toml`, or
+  `.grok/personas/*.toml` (project) and `~/.grok/personas/*.toml` (user),
+  applied when a subagent is resolved.
+- **Permission modes:** `default`, `acceptEdits`, `auto`, `dontAsk`,
+  `bypassPermissions`, `plan` (`--permission-mode`, `--always-approve`,
+  `[ui] permission_mode`). Rules `allow`/`ask`/`deny` (`Read(glob)`,
+  `Bash(…)`, `MCPTool(server__*)`); deny wins.
+- **Sandbox:** `--sandbox off|workspace|devbox|read-only|strict`, plus custom
+  profiles in `sandbox.toml` (`extends` a built-in) with a kernel-enforced
+  `deny`. Managed `requirements.toml` constrains all of these.
+- **Ignore files:** none. `[tools] respect_gitignore` (default false) or
+  `GROK_RESPECT_GITIGNORE` makes tools honour `.gitignore`.
 
 ---
 
@@ -276,6 +316,7 @@ recommended for permission and project-picker guarantees but is not required whe
 | `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
 | `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
 | `--no-subagents`                           | Disable subagent spawning (deterministic smoke)       | Non-interactive headless default in adapter          |
+| `--no-memory`                              | Disable cross-session memory (deterministic smoke)    | Headless default unless `GROK_MEMORY` is set         |
 | `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
 | `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
 | `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |

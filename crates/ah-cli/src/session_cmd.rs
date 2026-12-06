@@ -1276,8 +1276,9 @@ pub struct ImportArgs {
     #[arg(long, requires = "upload")]
     pub dry_run: bool,
     /// Count this host's sessions that the import would upload against what
-    /// the server holds of each (held as it is now, held but older, upload
-    /// unfinished, missing), with the import's local markers. Read-only:
+    /// the server holds of each (held as it is now, held but older, growing
+    /// with its finalize deferred, upload unfinished, missing), with the
+    /// import's local markers. Read-only:
     /// uploads nothing and writes nothing (Fleet-Session-Archive.md §3,
     /// "Which of a host's sessions the server holds").
     #[arg(long, conflicts_with_all = ["upload", "output", "all", "since", "dry_run", "agent"])]
@@ -1501,7 +1502,17 @@ pub async fn handle_session_command(
                             target.rest_client().prompt_session(&args.session_id, &request).await?,
                         )
                     };
-                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                    let result = Box::pin(usual).await;
+                    if let Err(err) = &result {
+                        if let Some(retry_after) = origin_busy_retry_after(err) {
+                            crate::rest_cli::write_stderr_line(origin_busy_message(
+                                &args.session_id,
+                                retry_after,
+                            ))?;
+                            std::process::exit(EXIT_PROMPT_ORIGIN_BUSY);
+                        }
+                    }
+                    crate::session_broker::with_unknown_note(result, unknown)?
                 }
             };
             if json {
@@ -6167,6 +6178,37 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
 /// (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
 /// Under `--json` the document has already been printed; the exit status is the
 /// same either way, so a machine caller can branch on it without parsing.
+/// `ah session prompt`'s exit status when the machine running the session
+/// refused the prompt as busy (G1 f4): nothing was sent, so a retry is safe
+/// (`EX_TEMPFAIL`, as the browser commands use it).
+pub const EXIT_PROMPT_ORIGIN_BUSY: i32 = 75;
+
+/// The seconds to wait before a retry when `err` is the origin's
+/// `429 origin_busy` refusal of a relayed prompt (G1 f4), else `None`.
+fn origin_busy_retry_after(err: &anyhow::Error) -> Option<u64> {
+    let ah_rest_client::RestClientError::ServerError { status, details } = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ah_rest_client::RestClientError>())?
+    else {
+        return None;
+    };
+    if status.as_u16() != 429 {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    if body["code"].as_str() != Some("origin_busy") {
+        return None;
+    }
+    Some(body["retryAfterSeconds"].as_u64().unwrap_or(5))
+}
+
+fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
+    format!(
+        "the prompt was not sent to session {session_id}: origin busy (the machine running it \
+         is delivering as many relayed prompts as it takes); retry in {retry_after} s"
+    )
+}
+
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {
     if response.accepted {
         return Ok(());
@@ -6726,6 +6768,42 @@ fn listed_session_id(id: &str, listed: &[&str]) -> String {
 /// that the turn ended, so it reads `awaiting input (estimated)`. The label
 /// is an implementation detail: it stays on `--json` and on `show`'s
 /// secondary `signal:` line, and this is the only place that interprets it.
+/// A session's `manager` block in words, for `ah session show` and the inbox
+/// rows: the categories the Manager may answer, then the timing and the
+/// question automation when they are not the defaults (`elapsed`,
+/// `manager`). An empty set is "no explicit set" (the engine's default
+/// applies, `ManagerRequest::effective_auto_answer`), not "none"; a set of
+/// only `none` grants nothing, so the Manager drafts only.
+pub(crate) fn format_manager_consent(manager: &ah_rest_api_contract::ManagerRequest) -> String {
+    use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
+    let granted: Vec<String> = manager
+        .auto_answer
+        .iter()
+        .filter(|category| **category != AutoAnswerCategory::None)
+        .map(ToString::to_string)
+        .collect();
+    let mut out = if manager.auto_answer.is_empty() {
+        "the engine's default set (no explicit auto-answer set)".to_string()
+    } else if granted.is_empty() {
+        "drafts only (consents to nothing)".to_string()
+    } else {
+        format!("may answer {}", granted.join(", "))
+    };
+    let mut details = Vec::new();
+    if let Some(timing) = manager.auto_answer_timing.filter(|t| *t != AutoAnswerTiming::default()) {
+        details.push(format!("timing: {timing}"));
+    }
+    if let Some(mode) =
+        manager.question_automation.filter(|m| *m != QuestionAutomationMode::default())
+    {
+        details.push(format!("question automation: {mode}"));
+    }
+    if !details.is_empty() {
+        out.push_str(&format!(" ({})", details.join("; ")));
+    }
+    out
+}
+
 fn format_awaiting_input(session: &Session) -> Option<&'static str> {
     if !session.activity.awaiting_input {
         return None;
@@ -6804,6 +6882,10 @@ fn format_session_detail_with(
     // under the phrase, never as the state itself.
     if let Some(phrase) = format_awaiting_input(session) {
         out.push_str(&format!("Input:     {phrase}\n"));
+    }
+    // The session's consent to the Manager (FM-AREQ8; `Session.manager`).
+    if let Some(consent) = session.manager.as_ref().map(format_manager_consent) {
+        out.push_str(&format!("Manager:   {consent}\n"));
     }
     if let Some(source) = &session.activity.awaiting_input_source {
         out.push_str(&format!(
@@ -7788,6 +7870,81 @@ pub(crate) mod tests {
         );
         // A session no other machine registered has no origin.
         assert_eq!(format_session_origin(None), "");
+    }
+
+    /// G4 of the Bridge Manager step-0 smoke (2026-12-04): the operator
+    /// could not tell which sessions consented to the Manager. `ah session
+    /// show` prints the session's `manager` block (`Session.manager`, FM25
+    /// S2) as a `Manager:` line: the categories the Manager may answer, then
+    /// the timing and the question automation when they are not the
+    /// defaults; an empty set as the engine's default set (an empty
+    /// `autoAnswer` means "no explicit set", `ManagerRequest` docs). A
+    /// session without a block shows no line, since an absent block is also
+    /// what an older server sends. The JSON keeps the block as stored.
+    ///
+    /// Fails if the line is missing, misstates the categories, timing or
+    /// mode, shows for a session without a block, or if `--json`'s value
+    /// (the serialized view) loses `manager`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn show_prints_the_sessions_consent_to_the_manager() {
+        use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
+        use ah_rest_api_contract::ManagerRequest;
+
+        let mut session = sample_session();
+        let detail = format_session_detail(&session);
+        assert!(
+            !detail.contains("Manager:"),
+            "a session without a manager block shows no Manager line:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        });
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains("Manager:   may answer questions\n"),
+            "consent to questions, default timing:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![
+                AutoAnswerCategory::Questions,
+                AutoAnswerCategory::Permissions,
+            ],
+            question_automation: Some(QuestionAutomationMode::OracleConsensus),
+            auto_answer_timing: Some(AutoAnswerTiming::Earliest),
+        });
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains(
+                "Manager:   may answer questions, permissions (timing: earliest; question \
+                 automation: oracle-consensus)\n"
+            ),
+            "consent with a timing and a question automation:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest::default());
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains("Manager:   the engine's default set (no explicit auto-answer set)\n"),
+            "an empty set:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![AutoAnswerCategory::Questions],
+            auto_answer_timing: Some(AutoAnswerTiming::Earliest),
+            ..ManagerRequest::default()
+        });
+        // `--json` serializes the server's `SessionView`, which flattens the
+        // session into its own object.
+        let value = serde_json::to_value(&session).expect("serialize the session");
+        assert_eq!(
+            value.get("manager"),
+            Some(&serde_json::json!({"autoAnswer": ["questions"], "autoAnswerTiming": "earliest"})),
+            "--json keeps the manager block as stored: {value}"
+        );
     }
 
     /// A session another machine registered with the server (its working
@@ -10483,4 +10640,44 @@ async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {
 async fn handle_session_switch_account(args: SessionSwitchAccountArgs) -> Result<()> {
     let intent = ah_core::dashboard_wire::ViewerIntent::SwitchAccount { to: args.to };
     deliver_session_intent(&args.session_id, intent).await
+}
+
+#[cfg(test)]
+mod origin_busy_tests {
+    use super::*;
+
+    fn refusal(status: u16, body: &str) -> anyhow::Error {
+        anyhow::Error::new(ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "Too Many Requests".to_string(),
+                status: Some(status),
+                detail: body.to_string(),
+                errors: Default::default(),
+            }),
+        })
+    }
+
+    /// G1 f4: the origin's `429 origin_busy` is recognized, with its retry
+    /// time, and only that refusal.
+    #[test]
+    fn an_origin_busy_refusal_is_told_apart_with_its_retry_time() {
+        let busy = refusal(
+            429,
+            r#"{"code":"origin_busy","retryAfterSeconds":5,"operationId":"op"}"#,
+        );
+        assert_eq!(origin_busy_retry_after(&busy), Some(5));
+        assert!(origin_busy_message("s1", 5).contains("not sent"));
+        assert_eq!(
+            origin_busy_retry_after(&refusal(429, r#"{"code":"rate_limited"}"#)),
+            None
+        );
+        assert_eq!(
+            origin_busy_retry_after(&refusal(503, r#"{"code":"origin_busy"}"#)),
+            None
+        );
+        assert_eq!(origin_busy_retry_after(&refusal(429, "not json")), None);
+        assert_eq!(EXIT_PROMPT_ORIGIN_BUSY, 75);
+    }
 }

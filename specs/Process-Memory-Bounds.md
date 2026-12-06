@@ -360,6 +360,16 @@ transcript, which grows for as long as the session does.
    footprint and the cap. It sheds and warns again only after the footprint
    has gone back below the soft limit. No component registers a shedder yet,
    so shedding is the allocator trim alone.
+   _Amended (2026-12-05, issue
+   `2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds`):_
+   while the footprint stays above the soft limit, the guard also returns
+   freed heap to the system at every check, not only when the limit is
+   crossed. glibc keeps freed heap in its arenas, and one recorder on
+   nixos-ci-bare-003 fell from 8.7 GB to 4.7 GB on its first trim, at its
+   cap. The crossing is also told to the process's warning listeners
+   (`ah_memory_guard::add_warning_listener`). The recorder records it in its
+   session as a warning log event, so the operator sees it before any stop
+   at the cap.
 2. _Cap_: the guard sheds, measures again, and if the footprint is still at
    or above the cap it logs an error and asks the process to stop the way an
    operator would: it sends the process `SIGTERM`, but only once the process
