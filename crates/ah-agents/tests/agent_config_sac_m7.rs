@@ -146,6 +146,7 @@ impl Launch {
             session_dir: root.join("session"),
             home: AgentHome::Managed(root.join("home")),
             workspace,
+            first_turn: true,
         };
         Self {
             _root: root_dir,
@@ -340,10 +341,18 @@ fn sac_m7_session_settings_golden_per_agent() {
         let text = render(&launch, &plan);
         check_golden(&format!("{}.txt.golden", agent.cli_arg()), &text, &mut log);
         let values = 4 + 1 + 3 + 3; // switches+effort, env, context, ui
-        assert_eq!(
-            plan.report.lines.len(),
-            values,
-            "{agent:?}: one line per value"
+        // The instructions emitter (SAC-M3) runs in the same plan: the
+        // default `agents-md = true` gives a line wherever it delivers
+        // something or cannot be delivered (Gemini CLI's workspace
+        // settings, Qwen Code's `unsupported`). Every other line is one of
+        // this layer's values, exactly one each; the golden pins the text.
+        let (instructions, session): (Vec<_>, Vec<_>) =
+            plan.report.lines.iter().partition(|line| line.name.starts_with("instructions"));
+        assert_eq!(session.len(), values, "{agent:?}: one line per value");
+        assert!(
+            instructions.len() <= 1
+                && instructions.iter().all(|line| line.name == "instructions.agents-md"),
+            "{agent:?}: only the default agents-md line besides the values: {instructions:#?}"
         );
         for file in &plan.delivery.files {
             assert!(

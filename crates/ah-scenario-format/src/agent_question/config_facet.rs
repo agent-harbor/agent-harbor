@@ -147,6 +147,36 @@ pub enum CommandFile {
     FlatMarkdown,
 }
 
+/// The form a scoped rule (`agent-config.rules.<name>`) becomes
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md` § Native
+/// forms). Each names the file kind and the frontmatter that carries the
+/// rule's `apply` value; which `apply` values the agent honours is the
+/// entry's `features` (`always`, `paths`, `model-decision`, `manual`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuleFile {
+    /// The agent has no scoped rules: an `always` rule is folded into the
+    /// user-level instructions.
+    Folded,
+    /// Claude Code `rules/<name>.md`, `paths:` (a list of globs) for a
+    /// path-scoped rule.
+    ClaudeRule,
+    /// GitHub Copilot CLI `instructions/<name>.instructions.md`, `applyTo:`
+    /// (comma-separated globs; `**` for an `always` rule).
+    CopilotInstructions,
+    /// Cursor `rules/<name>.mdc`: `description`, `globs` (comma-separated) and
+    /// `alwaysApply`.
+    CursorMdc,
+    /// Amp: a file `@`-mentioned from the user-level `AGENTS.md`, with
+    /// `globs:` for a path-scoped rule (an `always` rule is folded).
+    AmpInclude,
+    /// Grok Build `rules/<name>.md`: plain Markdown, always loaded.
+    GrokRule,
+    /// Antigravity `rules/<name>.md` with `trigger:` (`always_on`, `glob`,
+    /// `model_decision`, `manual`), plus `globs` or `description`; agy drops a
+    /// rule without `trigger:`.
+    AntigravityRule,
+}
+
 /// The native form a value is delivered as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -157,6 +187,11 @@ pub enum NativeForm {
         file: CommandFile,
         /// The template syntax inside it.
         dialect: TemplateDialect,
+    },
+    /// A scoped rule's file kind.
+    Rule {
+        /// The file the rule becomes.
+        file: RuleFile,
     },
     /// Every other key's form: the channel, where in it, and how a value maps
     /// to the native one (`specs/Agent-Capability-Model.md` § Configuration
@@ -191,7 +226,9 @@ impl NativeForm {
         match self {
             NativeForm::Native { at, .. } => Some(at),
             NativeForm::Session(form) => Some(form.at()),
-            NativeForm::Command { .. } | NativeForm::Subagent { .. } => None,
+            NativeForm::Command { .. } | NativeForm::Subagent { .. } | NativeForm::Rule { .. } => {
+                None
+            }
         }
     }
 }

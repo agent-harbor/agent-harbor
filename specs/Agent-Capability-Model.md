@@ -305,6 +305,11 @@ facet of the agent, not of a mode.
     switch, or none). Which native tool names spell each neutral tool is
     the launcher's per-agent tool mapping, not the facet's
     ([Subagents.md § Neutral tool names](Shared-Agent-Configuration/Subagents.md#neutral-tool-names)).
+    For scoped rules it is the rule file kind (`RuleFile`: folded into the
+    instructions, a Claude Code rule, a Copilot instructions file, a Cursor
+    `.mdc`, an Amp included file, a Grok Build rule, an Antigravity rule),
+    which fixes the frontmatter that carries each `apply` value
+    ([Instructions-and-Rules.md § Rules](Shared-Agent-Configuration/Instructions-and-Rules.md#rules)).
     The launcher (`ah-agents`) renders the form and owns the locations it is
     written to under the three delivery rules; it never decides whether a
     value is delivered or in which form. An `unsupported` entry may name the
@@ -313,9 +318,12 @@ facet of the agent, not of a mode.
   - `features`: for a concept with sub-features, each one's support (a command
     template's `arguments`, `positional`, `shell` and `file` placeholders, its
     per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
-    `max-turns`, `skills` and `mcp-servers`, a hook's events, a sandbox's
-    `network` field); a
-    feature the entry does not list is `unverified`;
+    `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
+    instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
+    a sandbox's `network` field); a feature the entry does not list is
+    `unverified`. A `partial` `instructions` entry with no `native_form`
+    delivers only through its fallbacks (the Cursor CLI, Muse, MiniMax Code:
+    the first user turn);
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema

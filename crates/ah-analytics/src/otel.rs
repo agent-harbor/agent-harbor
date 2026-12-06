@@ -142,11 +142,29 @@ impl SessionMetricsBridge {
     }
 
     /// Observe one recorded event: a prevented-halt episode increments
-    /// `ah.prevented_halts.count` (once per dedup key) and an `LlmRequest`
-    /// records its tokens and cost. Returns the `ah.recovery.source` of a
-    /// newly counted prevented halt.
-    pub fn observe(&self, event: &SessionEvent) -> Option<&'static str> {
+    /// `ah.prevented_halts.count` (once per dedup key, once its leaf is
+    /// final) and an `LlmRequest` records its tokens and cost. Returns the
+    /// leaves of the prevented halts this event exported (each one's
+    /// `ah.prevented_halts.leaf`; its `ah.recovery.source` is
+    /// [`crate::prevented_halts::recovery_source`] of it): an episode whose
+    /// cause a refinement may still record is exported when that refinement,
+    /// or the next other event, is observed, or at [`Self::flush`]
+    /// ([`crate::PreventedHaltsExporter`]).
+    pub fn observe(
+        &self,
+        event: &SessionEvent,
+    ) -> Vec<&'static crate::prevented_halts::leaf::Leaf> {
         self.observe_in(event, None)
+    }
+
+    /// Export the prevented halt still waiting for its refinement, if any:
+    /// called once the session's last event has been observed. Returns its
+    /// leaf.
+    pub fn flush(
+        &self,
+        context: Option<&ah_otel::TraceContext>,
+    ) -> Option<&'static crate::prevented_halts::leaf::Leaf> {
+        self.prevented.flush(&self.ctx, Some(&self.emitter), context)
     }
 
     /// [`Self::observe`] for an event recorded inside the trace `context`
@@ -157,7 +175,7 @@ impl SessionMetricsBridge {
         &self,
         event: &SessionEvent,
         context: Option<&ah_otel::TraceContext>,
-    ) -> Option<&'static str> {
+    ) -> Vec<&'static crate::prevented_halts::leaf::Leaf> {
         if let SessionEvent::LlmRequest(request) = event {
             self.observe_llm_request(request, context);
         }

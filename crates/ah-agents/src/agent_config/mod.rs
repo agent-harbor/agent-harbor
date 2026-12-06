@@ -23,9 +23,10 @@
 //!
 //! # Adding a concept
 //!
-//! Each concept lives in its own module (`commands.rs`, `subagents.rs` and
-//! `session_settings.rs` here; SAC-M3, M5 and M6 add `instructions.rs`,
-//! `hooks.rs`, `permissions.rs`) implementing [`ConceptEmitter`], and is listed once in
+//! Each concept lives in its own module (`commands.rs`, `instructions.rs`
+//! with `rules.rs`, `subagents.rs` and `session_settings.rs` here; SAC-M5
+//! and M6 add `hooks.rs`, `permissions.rs`) implementing [`ConceptEmitter`],
+//! and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -38,10 +39,12 @@
 
 pub mod commands;
 pub mod delivery;
+pub mod instructions;
 pub mod keyed_files;
 pub mod model_tiers;
 pub mod pending;
 pub mod report;
+pub mod rules;
 pub mod session_settings;
 pub mod subagents;
 pub mod tools;
@@ -272,7 +275,7 @@ pub trait ConceptEmitter: Sync {
 /// reported by [`pending`] (see the module documentation).
 pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
-    &pending::INSTRUCTIONS,
+    &instructions::InstructionsAndRules,
     &subagents::Subagents,
     &pending::HOOKS,
     &pending::SKILLS_AND_MCP,

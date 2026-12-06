@@ -1898,7 +1898,11 @@ pub fn render_agent_session(
             model.as_deref().and_then(|model| {
                 StatusWidget::model(model, theme, AgentSessionMouseAction::OpenCostPopup)
             }),
-            Some(StatusWidget::halts(&indicators, theme)),
+            Some(StatusWidget::halts(
+                &indicators,
+                theme,
+                Some(AgentSessionMouseAction::OpenHaltsPopup),
+            )),
             StatusWidget::changes(&indicators, theme),
             cost.as_ref().map(|segment| {
                 StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)

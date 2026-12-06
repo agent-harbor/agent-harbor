@@ -552,6 +552,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)

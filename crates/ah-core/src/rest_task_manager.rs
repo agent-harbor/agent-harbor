@@ -659,6 +659,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         // and the TUI holds no counting rule of its own.
         ah_rest_api_contract::SessionEvent::PreventedHalts(event) => SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         },
         ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {
@@ -869,6 +870,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         ah_rest_api_contract::SessionEvent::SessionAwaitingInputKind(event) => SessionEvent::Log {
             level: LogLevel::Debug,
             message: format!("session awaiting input kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: format!("proxy rate-limit absorbed, reason: {:?}", event.reason),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionResumedKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session resumed after wait kind: {:?}", event.kind),
             tool_execution_id: None,
             ts: datetime_ts,
         },

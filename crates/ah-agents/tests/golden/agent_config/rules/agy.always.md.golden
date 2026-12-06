@@ -1,0 +1,4 @@
+---
+trigger: always_on
+---
+RULE-ALWAYS: prefer small functions.

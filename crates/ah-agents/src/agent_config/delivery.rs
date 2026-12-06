@@ -89,6 +89,11 @@ pub struct DeliveryContext {
     pub home: AgentHome,
     /// The directory the agent runs in (rule 3's project root).
     pub workspace: PathBuf,
+    /// Whether the launch has an initial user turn that text can be prepended
+    /// to (a prompt given at launch). Without one, the last step of the
+    /// instructions' fallback chain (`Instructions-and-Rules.md` § Delivery:
+    /// "prepended to the first user turn") has nowhere to go.
+    pub first_turn: bool,
 }
 
 /// A rule-1 site: a subdirectory of the session directory and the launch
@@ -182,6 +187,8 @@ pub struct DeliveryPlanner<'a> {
     model: Option<String>,
     launch: super::LaunchFacts,
     keyed_files: Vec<super::keyed_files::KeyedFile>,
+    system_prompt: Vec<String>,
+    first_turn: Vec<String>,
     named_launch_dirs: BTreeSet<&'static str>,
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
@@ -199,6 +206,8 @@ impl<'a> DeliveryPlanner<'a> {
             model: None,
             launch: super::LaunchFacts::default(),
             keyed_files: Vec::new(),
+            system_prompt: Vec::new(),
+            first_turn: Vec::new(),
             named_launch_dirs: BTreeSet::new(),
             exclude_entries: BTreeSet::new(),
             git: None,
@@ -366,6 +375,40 @@ impl<'a> DeliveryPlanner<'a> {
         DeliveryRule::LaunchArgument
     }
 
+    /// Append `text` to the agent's system prompt through Agent Harbor's
+    /// system-prompt delivery (`lite`, `specs/Configuration.md` § "System
+    /// Prompt Modes & Delivery Channels"). The caller has read from the
+    /// capability model that the agent's launcher carries one; texts are
+    /// joined in the order they are added.
+    pub fn append_system_prompt(&mut self, text: String) {
+        self.system_prompt.push(text);
+    }
+
+    /// Prepend `text` to the launch's initial user turn, or `false` when the
+    /// launch has none ([`DeliveryContext::first_turn`]).
+    pub fn prepend_first_turn(&mut self, text: String) -> bool {
+        if !self.context.first_turn {
+            return false;
+        }
+        self.first_turn.push(text);
+        true
+    }
+
+    /// Withdraw a file placed earlier in this plan (an artifact that turned
+    /// out to be unusable once a later artifact it depends on could not be
+    /// placed). Its launch arguments stay: they name a directory that may
+    /// hold other files.
+    pub fn withdraw(&mut self, placement: &Placement) {
+        self.files.retain(|file| file.path != placement.path);
+        if placement.rule == DeliveryRule::Workspace {
+            if let Some(entry) =
+                self.git.as_ref().and_then(|git| git.exclude_entry(&placement.path))
+            {
+                self.exclude_entries.remove(&entry);
+            }
+        }
+    }
+
     fn claimed(&self, path: &Path) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -394,6 +437,7 @@ impl<'a> DeliveryPlanner<'a> {
         } else {
             self.git_workspace().map(|git| git.exclude_file.clone())
         };
+        let join = |texts: Vec<String>| (!texts.is_empty()).then(|| texts.join("\n\n"));
         DeliveryPlan {
             session_dir: self.context.session_dir.clone(),
             files: self.files,
@@ -401,6 +445,8 @@ impl<'a> DeliveryPlanner<'a> {
             env: self.env,
             model: self.model,
             keyed_files: self.keyed_files,
+            system_prompt: join(self.system_prompt),
+            first_turn: join(self.first_turn),
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
         }
@@ -422,6 +468,10 @@ pub struct DeliveryPlan {
     pub model: Option<String>,
     /// Session values merged into settings files of the managed home.
     pub keyed_files: Vec<super::keyed_files::KeyedFile>,
+    /// Text appended to the agent's system prompt (`lite`).
+    pub system_prompt: Option<String>,
+    /// Text prepended to the launch's initial user turn.
+    pub first_turn: Option<String>,
     /// The repository's `info/exclude` file, when rule 3 placed anything.
     pub exclude_file: Option<PathBuf>,
     /// The workspace paths excluded for the session (`/`-rooted gitignore
@@ -430,19 +480,26 @@ pub struct DeliveryPlan {
 }
 
 impl DeliveryPlan {
-    /// Whether nothing is to be written or passed to the launch.
+    /// Whether nothing is to be written, passed to the launch or handed to
+    /// it as prompt text.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.launch_args.is_empty()
+        self.files.is_empty()
+            && self.launch_args.is_empty()
+            && self.system_prompt.is_none()
+            && self.first_turn.is_none()
     }
 
     /// Whether the plan changes the launch at all: a file, a launch argument,
-    /// a variable or a default model.
+    /// a variable, a default model, a settings-file value, or text for the
+    /// system prompt or the initial user turn.
     pub fn affects_launch(&self) -> bool {
         !self.files.is_empty()
             || !self.launch_args.is_empty()
             || !self.env.is_empty()
             || self.model.is_some()
             || !self.keyed_files.is_empty()
+            || self.system_prompt.is_some()
+            || self.first_turn.is_some()
     }
 }
 
@@ -829,6 +886,7 @@ mod tests {
             session_dir: root.join("session"),
             home,
             workspace: root.join("ws"),
+            first_turn: true,
         }
     }
 
@@ -889,6 +947,27 @@ mod tests {
             Err(NotPlaced::NoSessionPrivateLocation)
         );
         assert!(planner.finish().keyed_files.is_empty());
+    }
+
+    /// A plan whose only effect is prompt text (instructions in a host-home
+    /// launch, the Cursor CLI's first turn) still changes the launch: the
+    /// launch skips delivery entirely when `affects_launch` is false, so the
+    /// text would otherwise be dropped. Each kind of text counts on its own.
+    #[test]
+    fn prompt_text_alone_affects_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), AgentHome::Host(root.path().join("home")));
+        assert!(!DeliveryPlanner::new(&ctx).finish().affects_launch());
+
+        let mut planner = DeliveryPlanner::new(&ctx);
+        planner.append_system_prompt("SYSTEM".to_string());
+        let plan = planner.finish();
+        assert!(plan.affects_launch() && !plan.is_empty(), "{plan:?}");
+
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert!(planner.prepend_first_turn("FIRST".to_string()));
+        let plan = planner.finish();
+        assert!(plan.affects_launch() && !plan.is_empty(), "{plan:?}");
     }
 
     #[test]
