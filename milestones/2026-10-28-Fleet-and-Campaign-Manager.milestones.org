@@ -2368,6 +2368,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: FM20 follow-up 4. S's first main-loop turn is one that offers tools or holds =SEED_START_PROMPT= as a user text block of its own; one that offers no tools fails at step 1 as =tool_not_offered= ("The request offered no tools."), never answered with the fixed reply. A title request quotes the prompt inside its own text and stays a side request.
       commits: 3cc4dd8e93
       approval: _Approved 2026-12-05 by ZK (FM20 follow-up 4: a tool-less first seed turn fails visibly)._
+    - spec: specs/Active-Proxy.md, specs/REST-Service/API.md
+      sections: Journal-feed turns (The seed script: a failed seed's forks); Manager Agent → Adopt a Seeded Baseline
+      summary: FM20 Follow-ups 3, both layers. A fork's stage reads the baseline's kept seed state and, while it says the seed failed (or cannot be read), refuses every Messages request of the fork with =400=; =POST /api/v1/manager/baseline= refuses (=409=) to adopt such a baseline. API.md documents the baseline route.
+      commits: 46746d73ff
+      approval: _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
 
 *** Deliverables
     - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
@@ -2406,6 +2411,20 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Follow-up 4. A first turn holding the start prompt as its own text block (or string content) with =tools= absent or empty fails step 1 as =tool_not_offered= ("The request offered no tools."); a script with no steps hands off; Claude Code 2.1.322's title request, which wraps the prompt in =<session>=, and a quota probe get the fixed reply.
       status: passing
       falsifying_mutation: the code before the change answers the first case with the fixed reply (checked 2026-12-05).
+    - test_name: a_fork_of_a_failed_seed_is_refused
+      file: crates/llm-api-proxy/src/manager_feed.rs
+      description: Follow-ups 3A. A fork's stage refuses once the baseline's kept state says its seed failed; with no kept state or a hand-off it does not, and the baseline's own stage never refuses this way.
+      status: passing
+      falsifying_mutation: =fork_refusal= returning =None= (the stub it was written against) makes it fail (checked 2026-12-06).
+    - test_name: a_failed_seed_is_not_adopted
+      file: crates/ah-rest-server/src/handlers/manager_baseline.rs
+      description: Follow-ups 3B. Adoption is refused (=Conflict=, =409=) when the baseline's kept seed state says it failed; with no kept state or a hand-off it is not.
+      status: passing
+      falsifying_mutation: =refuse_a_failed_seed= returning =Ok= (the stub) makes it fail (checked 2026-12-06).
+    - test_name: a_tool_not_offered_failure_shows_the_request_structure
+      file: crates/llm-api-proxy/src/manager_seed_tests.rs
+      description: A request that offers no tools the stage reads fails with its structure in the excerpt (keys, =tools=, roles, block types, a tool change's tool type and keys), never its text, within the excerpt bound.
+      status: passing
     - test_name: a_failed_seed_is_refused_without_its_script
       file: crates/llm-api-proxy/src/manager_feed.rs
       description: A baseline whose seed failed is refused (=400=) even by a launch whose spec carries no script, from the kept state; an unseeded baseline with no kept state gets the ordinary feed reply.
@@ -2418,8 +2437,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     Found by fm-mgr's audit of FM20 (2026-11-27).
     1. Done (2026-12-05): fleet mode is shown end to end by =e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code= (Verification). It found that a launch of a failed S whose spec carried no script was answered; the kept failed state now refuses it.
     2. Found by the m4 step-0 smoke (2026-12-04, Smoke 3): under Claude Code's subscription betas (mid-conversation-tool-changes, inline-tools) a tool can be offered by a system-role =tool_addition=, which the stage did not read, so step 2 failed as "Read not offered". Fixed: the offered tools include mid-conversation additions and removals, and a =tool_not_offered= failure names what was offered (=tools_offered_mid_conversation_count=). The hub and m4 need a build with the fix before the smoke is rerun.
-    3. Open, pending the operator: refusing a FORK of a baseline whose seed failed, at the proxy or at =POST /manager/baseline= (see ~/fm-mgr-status/mgr-seed-proxy.md on m4).
-    4. Done (approved 2026-12-05, commit 3cc4dd8e93; =a_tool_less_request_carrying_the_start_prompt_fails_the_seed=). Proposed 2026-12-05 by mgr-seed-proxy and mgr-seed-launch: a seeded baseline's request that carries =SEED_START_PROMPT= but offers no tools records =manager_seed_failed= (=tool_not_offered=, naming what was offered) and is refused, instead of getting the feed's fixed reply. Found by fm-mgr's smoke 4 on m4 (2026-12-05, 0.6.21, local mode): that build predates the fix of item 2. Claude Code's first main-loop turn offered its tools only inline, the stage read it as a side request and answered "Noted.", and S exited "without handing off" with only a =manager_feed_turn= in its ledger. The fix of item 2 (e58efb5307) covers that turn; FM21's first-turn regression test (mgr-seed-launch) guards it. This proposal makes any future misreading of the tools fail visibly. If approved, it needs a spec line in =specs/Active-Proxy.md= § Journal-feed turns and a unit test.
+    3. Done (2026-12-06, commit 46746d73ff; =a_fork_of_a_failed_seed_is_refused=, =a_failed_seed_is_not_adopted=). _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._ Both layers: the proxy refuses a failed seed's forks (3A), and =POST /manager/baseline= refuses to adopt it (3B). The kept-state reader moved to =ah_domain_types::manager_seed= for the server.
+    4. _Approved 2026-12-05 by ZK (FM20 Follow-ups 4)._ Done (approved 2026-12-05, commit 3cc4dd8e93; =a_tool_less_request_carrying_the_start_prompt_fails_the_seed=). Proposed 2026-12-05 by mgr-seed-proxy and mgr-seed-launch: a seeded baseline's request that carries =SEED_START_PROMPT= but offers no tools records =manager_seed_failed= (=tool_not_offered=, naming what was offered) and is refused, instead of getting the feed's fixed reply. Found by fm-mgr's smoke 4 on m4 (2026-12-05, 0.6.21, local mode): that build predates the fix of item 2. Claude Code's first main-loop turn offered its tools only inline, the stage read it as a side request and answered "Noted.", and S exited "without handing off" with only a =manager_feed_turn= in its ledger. The fix of item 2 (e58efb5307) covers that turn; FM21's first-turn regression test (mgr-seed-launch) guards it. This proposal makes any future misreading of the tools fail visibly. If approved, it needs a spec line in =specs/Active-Proxy.md= § Journal-feed turns and a unit test.
+    5. Done (2026-12-06, landed as 4d38e6a35d, commit d74307c6d3; =every_process_runs_this_ah_whatever_ah_bin_says=, falsified: without the fix neither process gets =AH_BIN=): smokes 4 and 5 on m4 (2026-12-05) ended "without handing off" because a recorded =ah claude= re-runs itself as =$AH_BIN=, and the operator's shell inherited a Home Manager =AH_BIN= naming 0.6.17, whose feed spec drops the seed script (Claude Code's own transcript showed the first request offering top-level tools, so the stage had no script). The seeded launch runs this build's =ah= wrapper for the baseline and the operator's fork and exports it as =AH_BIN=. Event forks run under the daemon's own =AH_BIN= (on m4 a 0.6.17 daemon until it is redeployed).
+    6. Open: mgr-seed-launch's remote smoke (2026-12-05, S 4ae683a1) failed at step 2 as =tool_not_offered= ("The request offered no tools.") although Claude Code's transcript records the step-2 request with top-level tools (Bash, DeferredToolPlaceholder, Read). Its inner launch was 0.6.17 (item 5). The next smoke on a build with 46746d73ff carries the request's structure in the failure excerpt if it recurs.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
