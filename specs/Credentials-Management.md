@@ -4562,8 +4562,15 @@ to the accounts of its agent), seen in the last 7 days and kept as an opaque cla
 names; a session with no restriction is in its agent's full-pool class. The classes
 share accounts, so they are planned **jointly**: one computation places every class's floor, each
 class's holds only on accounts that class permits, and an account that several classes share
-carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what
-the account can hold, as in § Shared windows). The `reserve_plan` rows are keyed by class
+carries the sum of their holds on it. The placement funds every floor whenever some placement can:
+at each checkpoint it is a flow from each class's floor to the accounts the class permits, bounded
+by what each account can hold (in shares of a shared window, as in § Shared windows), solved for
+the largest total placed; among the placements that reach it, the one that holds on the latest
+resets is taken (the order of § Where the floor is held as the cost, its ties, then class id), so
+the result does not depend on the order in which classes are listed. A flexible class's hold
+therefore moves to another account it permits before a restricted class's floor is cut. Only what
+no placement can fund is a shortfall: those holds are scaled down in proportion to value, and
+`reserve_infeasible` names the classes cut and the saturated accounts they permit. The `reserve_plan` rows are keyed by class
 (`class_id`), so the plan says which class each hold protects. **Every selector honours every
 class's holds:** in rule 2 of [Integration](#mas-integration), $h_a$ is the sum of all classes'
 holds on the account, and a hold on model $M$ is drawn only by an $M$-pinned slot of the class it

@@ -568,6 +568,11 @@
       $h_a$ sums every class's holds, and a hold on $M$ is drawn only by an
       $M$-pinned slot of its own class; a class first seen since the last plan
       honours every hold, draws none and triggers a recomputation.
+    - [ ] The joint placement funds every class's floor whenever a placement can
+      (Credentials-Management.md § Placement, Policy classes): a largest flow from class floors
+      to permitted accounts per checkpoint, latest resets first among those, deterministic in the
+      class order; a shortfall only for what no placement funds, with =reserve_infeasible= naming
+      the classes cut and the saturated accounts.
     - [ ] Both selection sites read the plan through the library (MAS-CON1,
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
@@ -603,6 +608,12 @@
       status: pending
       allowed_mocks: none (pure functions)
       falsifying_mutation: rule 2's h_a restricted to the slot's own class (the independent plans) turns it red.
+    - test_name: test_reserve_policy_classes_joint_placement_is_feasible
+      file: crates/ah-capacity-planner/tests/reserve.rs
+      description: Accounts A and B each hold 100 units and A resets later; class X permits only A and class Y permits A and B, each with a floor of 80. The plan holds X:80 on A and Y:80 on B with no =reserve_infeasible=, for both orders in which the classes are listed. Control: with B removed, 60 of the 160 units are a shortfall and =reserve_infeasible= names the classes cut and A.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: placing each class latest-reset-first in turn and scaling the sum on A (no relocation) turns it red.
 
 ** MRP9: The hub holds no state outside its database (MAS-INV29): design and simulation
    :PROPERTIES:
