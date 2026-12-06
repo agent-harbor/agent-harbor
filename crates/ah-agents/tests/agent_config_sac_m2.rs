@@ -303,6 +303,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(home),
             workspace,
+            first_turn: true,
         };
         let target = TargetAgent::new(agent, version);
         let launch = plan(&inputs, &target, &context);
@@ -355,6 +356,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,
@@ -410,6 +412,7 @@ prompt = "Summarise $ARGUMENTS."
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(home.clone()),
         workspace,
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -486,6 +489,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(root.path().join("home")),
         workspace: root.path().join("workspace"),
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -563,6 +567,7 @@ required = true
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,

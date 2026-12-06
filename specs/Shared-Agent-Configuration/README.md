@@ -584,9 +584,39 @@ translator reads the facet through its target (`TargetAgent::facet`), and the
 Extensions translator reads its skill and MCP facets from it
 (`extension_piece_support`).
 
+SAC-M7 (session settings) adds `crates/ah-agents/src/agent_config/session_settings.rs`
+(the emitter: model and effort, `env`, context exclusion, the behaviour
+switches and the user-scope `ui.theme`, `ui.notifications`,
+`ui.status-line`), its facet records in
+`crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs`
+(the Session form; they replace SAC-M10's seeded entries of those agent and
+key pairs, and the emitter reads them through `TargetAgent::facet`),
+the launcher-owned variable table in
+`crates/ah-config-types/src/agent_config/launcher_env.rs`, rule 1 without a
+file in `delivery.rs` (launch arguments, process variables, the default
+model), `keyed_files.rs` (session values merged key by key into a managed
+home's settings file and put back at teardown; Copilot, Grok and Qwen
+adapters merge them into their own rewrite of the file), and
+`agent_config_args` in the Codex, Copilot, Grok,
+Muse, Antigravity CLI and Amp adapters; the Claude adapter merges the
+session's `--settings` document into its own
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
+SAC-M3 (instructions and scoped rules) is implemented, awaiting approval:
+`crates/ah-agents/src/agent_config/instructions.rs` delivers the
+instructions through the fallback chain of
+[Instructions-and-Rules.md § Delivery](Instructions-and-Rules.md#delivery)
+(the native file, the `lite` system prompt, the first user turn) and
+translates `agents-md`; `rules.rs` beside it renders each rule form and folds
+`always` rules into the instructions. Both read support, form and `apply`
+values only from the configuration facet's `instructions`,
+`instructions.agents-md` and `rules` records. The delivery plan carries the
+system-prompt and first-turn text, which the launch hands to the agent
+(`crates/ah-cli/src/agent_config_launch.rs`).
+
 ☐ The rest extends:
 
-- the translator, with one module per concept (SAC-M3, SAC-M5..M7);
+- the translator, with one module per concept (SAC-M5 and SAC-M6);
 - the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
@@ -626,11 +656,29 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 `shipped_model_tiers_are_the_lowest_layer`
 (`crates/config-core/tests/builtin_model_tiers.rs`).
 
+SAC-M7: `sac_m7_effort_mapping_per_agent`,
+`sac_m7_env_refuses_launcher_owned_names`,
+`sac_m7_commit_attribution_none_for_claude` and
+`sac_m7_session_settings_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m7.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/session_settings/`), and the
+launch-level `sac_m7_commit_attribution_none_for_claude`,
+`sac_m7_gemini_session_settings_file_lives_with_the_session` and
+`sac_m7_launch_refuses_a_launcher_owned_variable`
+(`crates/ah-cli/tests/agent_config_sac_m7.rs`).
+
 SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
 `sac_m10_facet_entry_for_every_agent_and_concept`,
 `sac_m10_translator_refuses_what_facet_does_not_support`,
 `sac_m10_upkeep_facet_diff_for_synthetic_version` and
 `sac_m10_unknown_version_reads_unverified`.
+
+SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/rules/`):
+`sac_m3_rules_apply_mapping_per_agent`,
+`sac_m3_agents_md_read_by_gemini_and_claude`,
+`sac_m3_instructions_fall_back_to_the_first_turn` and
+`sac_m3_agents_md_report_agrees_with_the_facet`.
 
 The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,

@@ -4878,13 +4878,11 @@ impl AgentLaunch {
         if let (Some(seed), Some(plan)) = (&written_seed, self.seed_plan.as_deref()) {
             match crate::run_sessions::RunSessions::open(&session_id).await {
                 Some(sessions) => {
-                    let affinity = plan.source.affinity.as_ref().map(|parent| {
-                        crate::session_seed::seed_affinity(
-                            parent,
-                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
-                        )
-                    });
-                    sessions.record_seed(&seed.record, affinity).await;
+                    let affinity = crate::session_seed::seed_affinity(
+                        &plan.affinity,
+                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    );
+                    sessions.record_seed(&seed.record, Some(affinity)).await;
                 }
                 None => tracing::warn!(
                     session_id = %session_id,

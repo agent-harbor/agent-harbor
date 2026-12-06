@@ -440,6 +440,7 @@ mod tests {
             agent,
             gate,
             review_step: false,
+            context: Default::default(),
             prompt: "Run this command?".into(),
             kind: RecognizedKind::Choice {
                 options: labels
@@ -513,6 +514,7 @@ mod tests {
             agent: QuestionAgent::OpenCode,
             gate: true,
             review_step: false,
+            context: Default::default(),
             prompt: "Permission required".into(),
             kind: RecognizedKind::Confirmation,
         };
@@ -584,6 +586,7 @@ mod tests {
             agent: QuestionAgent::OpenCode,
             gate: true,
             review_step: false,
+            context: Default::default(),
             prompt: "Permission required".into(),
             kind: RecognizedKind::Confirmation,
         };
@@ -610,6 +613,7 @@ mod tests {
             agent: QuestionAgent::Goose,
             gate: true,
             review_step: false,
+            context: Default::default(),
             prompt: "Goose would like to call the above tool, do you allow?".into(),
             kind: RecognizedKind::Choice {
                 options: labels

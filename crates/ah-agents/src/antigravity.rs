@@ -1156,6 +1156,9 @@ impl AgentExecutor for AntiGravityAgent {
 
         // The operator's arguments after `--`, verbatim. The prompt below
         // travels as an option value, so their relative order is immaterial.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&config.agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         if non_interactive {

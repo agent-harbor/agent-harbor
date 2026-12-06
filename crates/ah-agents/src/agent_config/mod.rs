@@ -23,9 +23,10 @@
 //!
 //! # Adding a concept
 //!
-//! Each concept lives in its own module (`commands.rs` and `subagents.rs`
-//! here; SAC-M3, M5..M7 add `instructions.rs`, `hooks.rs`, `permissions.rs`,
-//! `session.rs`) implementing [`ConceptEmitter`], and is listed once in
+//! Each concept lives in its own module (`commands.rs`, `instructions.rs`
+//! with `rules.rs`, `subagents.rs` and `session_settings.rs` here; SAC-M5
+//! and M6 add `hooks.rs`, `permissions.rs`) implementing [`ConceptEmitter`],
+//! and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -38,9 +39,13 @@
 
 pub mod commands;
 pub mod delivery;
+pub mod instructions;
+pub mod keyed_files;
 pub mod model_tiers;
 pub mod pending;
 pub mod report;
+pub mod rules;
+pub mod session_settings;
 pub mod subagents;
 pub mod tools;
 
@@ -270,12 +275,12 @@ pub trait ConceptEmitter: Sync {
 /// reported by [`pending`] (see the module documentation).
 pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
-    &pending::INSTRUCTIONS,
+    &instructions::InstructionsAndRules,
     &subagents::Subagents,
     &pending::HOOKS,
     &pending::SKILLS_AND_MCP,
     &pending::PERMISSIONS,
-    &pending::SESSION_SETTINGS,
+    &session_settings::SessionSettings,
 ];
 
 /// The translation of one launch: the report and what to write.
@@ -299,14 +304,41 @@ impl AgentConfigPlan {
     }
 }
 
+/// What a launch tells the emitters beyond where it runs
+/// ([`delivery::DeliveryContext`]).
+#[derive(Clone, Debug, Default)]
+pub struct LaunchFacts {
+    /// The model the launch itself names (`--model`, a `default-agents`
+    /// entry's `model`): a configured default model then stays unused, and
+    /// the effort is clamped to this model's levels
+    /// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+    /// reasoning effort).
+    pub model: Option<String>,
+    /// The launch drives the agent over ACP on stdio (an `acp_binary` or
+    /// `acp_stdio_command` launch), whose command line takes only the flags
+    /// the facet records for it (`session_settings::ACP_LAUNCH_FLAGS`).
+    pub acp_stdio: bool,
+}
+
 /// Translate everything for `target` under `context`, writing nothing.
 pub fn plan(
     inputs: &AgentConfigInputs<'_>,
     target: &TargetAgent,
     context: &DeliveryContext,
 ) -> AgentConfigPlan {
+    plan_for_launch(inputs, target, context, &LaunchFacts::default())
+}
+
+/// [`plan`] with what the launch knows ([`LaunchFacts`]).
+pub fn plan_for_launch(
+    inputs: &AgentConfigInputs<'_>,
+    target: &TargetAgent,
+    context: &DeliveryContext,
+    launch: &LaunchFacts,
+) -> AgentConfigPlan {
     let mut report = LaunchReport::new(target.agent.cli_arg(), target.version.clone());
     let mut planner = DeliveryPlanner::new(context);
+    planner.set_launch(launch.clone());
     for emitter in EMITTERS {
         emitter.plan(inputs, target, &mut planner, &mut report);
     }

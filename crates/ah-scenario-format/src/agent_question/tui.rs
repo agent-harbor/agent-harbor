@@ -59,6 +59,23 @@ pub enum RecognizedKind {
     Confirmation,
 }
 
+/// What a prompt shows besides its question and its options: the agent's
+/// heading, the rest of its text, and the command a gate guards
+/// (`specs/REST-Service/API.md` § "The held prompt": `title`, `detail`,
+/// `command`). Each is `None` when the screen does not show it; none is
+/// guessed from anything else on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptContext {
+    /// The agent's heading for the prompt: Claude's `Bash command` panel
+    /// header, Amp's tool line (`Bash:`).
+    pub title: Option<String>,
+    /// The prompt's text between its heading and its question (or, with no
+    /// question line, its options), the command excluded, one row per line.
+    pub detail: Option<String>,
+    /// The exact command the gate guards, as the agent shows it.
+    pub command: Option<String>,
+}
+
 /// A question detected on the settled screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizedQuestion {
@@ -80,6 +97,9 @@ pub struct RecognizedQuestion {
     /// screen ([`review_step_visible`]). Sent in the same write as the answer,
     /// it reaches ZCode before the panel exists and is lost (measured).
     pub review_step: bool,
+    /// The prompt's heading, text and guarded command, as far as the screen
+    /// shows them.
+    pub context: PromptContext,
 }
 
 impl RecognizedQuestion {
@@ -306,12 +326,15 @@ fn screen_lines(screen: &Screen) -> Vec<String> {
 fn strip_border(line: &str) -> String {
     let mut s = line;
     // Leading border + optional single padding space.
+    let ascii_box = s.trim_start().starts_with('|');
     if let Some(rest) = s.strip_prefix('│').or_else(|| s.strip_prefix('|')) {
         s = rest.strip_prefix(' ').unwrap_or(rest);
     }
-    // Trailing border + optional single padding space.
+    // Trailing border + optional single padding space. An ASCII `|` is a
+    // border only on a row an ASCII box began: elsewhere it is text, such as
+    // a shell pipe at the end of a command's line.
     let mut owned = s.to_string();
-    if owned.ends_with('│') || owned.ends_with('|') {
+    if owned.ends_with('│') || (ascii_box && owned.ends_with('|')) {
         owned.pop();
         owned = owned.trim_end().to_string();
     }
@@ -636,7 +659,17 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
     if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
         return None;
     }
-    let prompt = nearest_question_prompt(&lines[..start]);
+    // Codex's approval overlay draws the same `›` numbered menu as a question,
+    // so the title above the menu is what tells a permission gate apart.
+    let approval = codex_approval_title(&lines[..start]);
+    let gate = approval.is_some();
+    let context = approval
+        .as_ref()
+        .map(|approval| codex_approval_context(lines, approval, start))
+        .unwrap_or_default();
+    let prompt = approval
+        .map(|approval| approval.title)
+        .or_else(|| nearest_question_prompt(&lines[..start]));
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),
@@ -644,9 +677,154 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             options,
             multi_select: false,
         },
-        gate: false,
+        gate,
         review_step: false,
+        context,
     })
+}
+
+/// How Codex CLI titles its approval overlay for each kind of request it holds
+/// until the operator approves: a command (or input to a running terminal, or
+/// network access for a command), extra permissions, and file edits. See
+/// `ApprovalOverlay::build_options` in Codex's
+/// `codex-rs/tui/src/bottom_pane/approval_overlay.rs`
+/// (<https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex's MCP elicitation ("<server> needs your approval.") is left out: Codex
+/// itself reports it as a question, not an approval.
+const CODEX_APPROVAL_TITLE_PREFIXES: &[&str] = &[
+    "Would you like to run the following command?",
+    "Would you like to send input to ",
+    "Do you want to approve network access to ",
+    "Would you like to grant these permissions?",
+    "Would you like to make the following edits?",
+];
+
+/// A Codex approval overlay's title and where it is drawn.
+struct CodexApprovalTitle {
+    /// The title, its wrapped rows rejoined.
+    title: String,
+    /// The title's first row.
+    row: usize,
+    /// The row after the title's last, where the overlay's header begins.
+    header: usize,
+}
+
+/// The title of the Codex approval overlay whose menu starts below `lines`, if
+/// the menu belongs to one.
+///
+/// The title is the overlay's first row; the reason, the command or the diff
+/// sit between it and the menu. Above the title is the transcript, whose cells
+/// begin with `•` (the agent) or `›` (the submitted prompt), so the search
+/// stops at the first such row: a title quoted in the transcript never turns a
+/// later question into a gate.
+fn codex_approval_title(lines: &[String]) -> Option<CodexApprovalTitle> {
+    for (index, line) in lines.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('•') || trimmed.starts_with('›') {
+            return None;
+        }
+        if !CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            continue;
+        }
+        // Codex wraps a long title (a network host, a terminal id) onto the
+        // rows below it; the title ends at its question mark.
+        let mut title = trimmed.to_string();
+        let mut header = index + 1;
+        for next in &lines[index + 1..] {
+            let next = next.trim();
+            if title.ends_with('?') || next.is_empty() {
+                break;
+            }
+            title.push(' ');
+            title.push_str(next);
+            header += 1;
+        }
+        return title.ends_with('?').then_some(CodexApprovalTitle {
+            title,
+            row: index,
+            header,
+        });
+    }
+    None
+}
+
+/// The labels Codex gives the rows of an approval's header above the command
+/// (`build_header` in Codex's `codex-rs/tui/src/bottom_pane/approval_overlay.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex draws each as one paragraph, wrapped to the overlay's width, with a
+/// blank row after it.
+const CODEX_HEADER_LABELS: &[&str] =
+    &["Thread: ", "Environment: ", "Reason: ", "Permission rule: "];
+
+/// What a Codex approval guards, read from its header: the rows between its
+/// title and its menu, which starts at row `menu`.
+///
+/// The labelled paragraphs at the top of the header are the text, each one's
+/// wrapped rows rejoined with a space; the first unlabelled row (a command,
+/// an edit's diff, a terminal's input) ends it. The title is the prompt, so
+/// the gate has no other heading.
+///
+/// The command a command approval draws under the text (`$ ` and its lines)
+/// is not reported: it cannot be read exactly. Codex leaves out of the row
+/// every character it cannot draw, a tab or another control character, so
+/// `rm -rf ./build<TAB>~` is drawn `$ rm -rf ./build~`; it wraps a long line
+/// with nothing to mark the break; and a run of spaces can end a row while
+/// drawing nothing. A person approves a tool by its command, and the screen
+/// cannot show that a command read from it is the one Codex runs.
+///
+/// The command's text is drawn in the header and can itself draw a title
+/// under the real one, so the title found nearest the menu is the overlay's
+/// only when no other row above it reads as one. Codex keeps the overlay's
+/// title on screen (a header too tall is cut at its end), so with a second
+/// title on screen nothing is read.
+fn codex_approval_context(
+    lines: &[String],
+    approval: &CodexApprovalTitle,
+    menu: usize,
+) -> PromptContext {
+    let reads_as_title = |row: &String| {
+        let row = row.trim();
+        CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| row.starts_with(prefix))
+    };
+    if lines[..approval.row].iter().any(reads_as_title) {
+        return PromptContext::default();
+    }
+    let rows = lines.get(approval.header..menu).unwrap_or_default();
+    let blank = |row: &String| row.trim().is_empty();
+    let mut paragraphs = Vec::new();
+    let mut at = 0;
+    loop {
+        while rows.get(at).is_some_and(blank) {
+            at += 1;
+        }
+        let Some(row) = rows.get(at) else {
+            break;
+        };
+        if !CODEX_HEADER_LABELS.iter().any(|label| row.trim().starts_with(label)) {
+            break;
+        }
+        // A paragraph ends at a blank row, or at the row Codex draws where it
+        // cut the header, which ends the header too.
+        let end = rows[at..]
+            .iter()
+            .position(|row| blank(row) || is_codex_elision(row.trim()))
+            .map_or(rows.len(), |gap| at + gap);
+        paragraphs.push(rows[at..end].iter().map(|row| row.trim()).collect::<Vec<_>>().join(" "));
+        at = end;
+    }
+    PromptContext {
+        title: None,
+        detail: (!paragraphs.is_empty()).then(|| paragraphs.join("\n")),
+        command: None,
+    }
+}
+
+/// The row Codex draws in place of a header's last rows when the header is
+/// taller than its space: `[… N lines] ctrl + o view all`
+/// (`ListSelectionView::render` in Codex's
+/// `codex-rs/tui/src/bottom_pane/list_selection_view.rs`).
+fn is_codex_elision(text: &str) -> bool {
+    text.starts_with("[… ") && text.contains(" lines]")
 }
 
 /// Claude Code `AskUserQuestion`: a header chip + prompt, an arrow-cursor option
@@ -719,6 +897,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 },
                 gate: false,
                 review_step: false,
+                context: PromptContext::default(),
             });
         }
 
@@ -783,6 +962,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             },
             gate: false,
             review_step: false,
+            context: PromptContext::default(),
         });
     }
 
@@ -849,6 +1029,7 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -894,6 +1075,7 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -966,6 +1148,7 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1062,6 +1245,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: current == total,
+        context: PromptContext::default(),
     })
 }
 
@@ -1141,6 +1325,7 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
         gate: false,
         // Enter on MiniMax Code's card submits it: there is no review panel.
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1225,6 +1410,11 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     // shape). The generic last-line y/N heuristic below never matches this, so
     // recognize the numbered-Yes approval explicitly. Only Copilot uses this shape.
     if agent == QuestionAgent::Copilot {
+        // The folder-trust dialog shares the numbered shape but is not a gate,
+        // so it is recognized first.
+        if let Some(question) = recognize_copilot_folder_trust(lines) {
+            return Some(question);
+        }
         if let Some(prompt) = recognize_copilot_numbered_approval(lines) {
             return Some(RecognizedQuestion {
                 agent,
@@ -1232,6 +1422,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 kind: RecognizedKind::Confirmation,
                 gate: true,
                 review_step: false,
+                context: PromptContext::default(),
             });
         }
     }
@@ -1249,6 +1440,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             kind: RecognizedKind::Confirmation,
             gate: true,
             review_step: false,
+            context: PromptContext::default(),
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
@@ -1257,10 +1449,61 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             kind: RecognizedKind::FreeForm,
             gate: true,
             review_step: false,
+            context: PromptContext::default(),
         })
     } else {
         None
     }
+}
+
+/// The question GitHub Copilot CLI asks in its "Confirm folder trust" dialog.
+const COPILOT_FOLDER_TRUST_QUESTION: &str = "Do you trust the files in this folder?";
+
+/// Recognize GitHub Copilot CLI's folder-trust dialog (captured from 1.0.40 in a
+/// folder it had not seen): a boxed "Confirm folder trust" dialog whose question
+/// is [`COPILOT_FOLDER_TRUST_QUESTION`], above a numbered `❯` menu
+///   ❯ 1. Yes
+///     2. Yes, and remember this folder for future sessions
+///     3. No (Esc)
+///
+/// It asks whether to trust the working folder before any operation is pending,
+/// so it is a dialog, not a permission gate: a gate is an approval the agent
+/// waits on before it runs an operation (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). Its options are kept as Copilot words them
+/// so the browser can show the dialog whole (AQA-AREQ4).
+fn recognize_copilot_folder_trust(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<String> =
+        lines.iter().map(|line| strip_border(line.trim()).trim().to_string()).collect();
+    let question = rows.iter().rposition(|row| row == COPILOT_FOLDER_TRUST_QUESTION)?;
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, text) in rows.iter().enumerate().skip(question + 1) {
+        if text.is_empty() && options.is_empty() {
+            continue;
+        }
+        let Some((focused, label)) = parse_numbered_option(text, '❯') else {
+            break;
+        };
+        options.push(RecognizedOption {
+            row,
+            label,
+            focused,
+            selected: focused,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Copilot,
+        prompt: COPILOT_FOLDER_TRUST_QUESTION.to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext::default(),
+    })
 }
 
 /// Recognize GitHub Copilot CLI's numbered tool-approval dialog.
@@ -1429,6 +1672,7 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<RecognizedQu
         },
         gate: true,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1461,6 +1705,7 @@ fn recognize_opencode_permission_confirmation(lines: &[String]) -> Option<Recogn
         kind: RecognizedKind::Confirmation,
         gate: true,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1561,6 +1806,7 @@ fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<RecognizedQuest
         },
         gate: true,
         review_step: false,
+        context: PromptContext::default(),
     })
 }
 
@@ -1628,6 +1874,19 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         return None;
     }
 
+    // The rows between the dialog's title and its first option, with only the
+    // box's sides removed: a command's own edge characters are its text. A
+    // first option above the last title is a stale dialog, and reads nothing.
+    let title_row = cleaned.iter().rposition(|l| l.eq_ignore_ascii_case("Approval Required"))?;
+    let first_option = options[0].row;
+    let rows: Vec<&str> = lines
+        .get(title_row + 1..first_option)
+        .unwrap_or_default()
+        .iter()
+        .map(|row| row.trim_end())
+        .collect();
+    let context = amp_context(&rows);
+
     Some(RecognizedQuestion {
         agent: QuestionAgent::Amp,
         prompt: "Approval Required".to_string(),
@@ -1637,7 +1896,81 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: true,
         review_step: false,
+        context,
     })
+}
+
+/// The heading, command and text of Amp's approval dialog, from `rows`, the
+/// de-chromed rows between its title and its first option:
+///
+/// ```text
+/// Bash:
+///   touch /tmp/amp-poc/marker
+///
+/// Matches user permissions rule 0: ask Bash
+/// ```
+///
+/// The tool line (`Bash:`) is the heading, at the box's margin. The command
+/// is the block Amp indents under it, one row per line with its relative
+/// indentation kept and blank rows between its lines included; the first row
+/// back at the margin ends it. That row and the rest are the text: the rule
+/// that asked (`Matches user permissions rule …`), wrapped or not, with or
+/// without a blank row before it. Without a tool line every row is text.
+///
+/// A command row too long for the box is taken to wrap inside the indented
+/// block, keeping its indentation; no capture shows one yet. Wrapped to the
+/// margin instead, its tail would read as text.
+fn amp_context(rows: &[&str]) -> PromptContext {
+    let Some(heading) = rows.iter().position(|row| !row.trim().is_empty()) else {
+        return PromptContext::default();
+    };
+    let tool = rows[heading]
+        .trim()
+        .strip_suffix(':')
+        .filter(|tool| !tool.is_empty() && !tool.contains(char::is_whitespace));
+    let Some(tool) = tool else {
+        return PromptContext {
+            detail: joined_rows(rows.iter().copied()),
+            ..PromptContext::default()
+        };
+    };
+    let body = &rows[heading + 1..];
+    let indent = |row: &str| row.chars().take_while(|c| c.is_whitespace()).count();
+    let indented = |row: &str| !row.trim().is_empty() && indent(row) > 0;
+    let end = body
+        .iter()
+        .position(|row| !row.trim().is_empty() && !indented(row))
+        .unwrap_or(body.len());
+    let block = &body[..end];
+    let command = match (
+        block.iter().position(|row| indented(row)),
+        block.iter().rposition(|row| indented(row)),
+    ) {
+        (Some(first), Some(last)) => {
+            let lines = &block[first..=last];
+            let margin = lines
+                .iter()
+                .filter(|row| indented(row))
+                .map(|row| indent(row))
+                .min()
+                .unwrap_or(0);
+            Some(
+                lines
+                    .iter()
+                    .map(|row| {
+                        row.char_indices().nth(margin).map_or("", |(at, _)| &row[at..]).trim_end()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        _ => None,
+    };
+    PromptContext {
+        title: Some(tool.to_string()),
+        command,
+        detail: joined_rows(body[end..].iter().copied()),
+    }
 }
 
 /// Recognize Cursor CLI's native shell-command approval dialog.
@@ -1720,6 +2053,25 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         return None;
     }
 
+    // The dialog's text is the line between its question and its options
+    // ("Not in allowlist: …"), and the question is its only heading. The box
+    // Cursor draws above the dialog is not read as its command: the captured
+    // box does not show the whole command, and a dialog drawn without one
+    // sits under the box of the command before it.
+    let title_row = cleaned.iter().rposition(|l| l.eq_ignore_ascii_case("Run this command?"))?;
+    let first_option = options[0].row;
+    let context = PromptContext {
+        title: None,
+        detail: joined_rows(
+            cleaned
+                .get(title_row + 1..first_option)
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str),
+        ),
+        command: None,
+    };
+
     Some(RecognizedQuestion {
         agent: QuestionAgent::Cursor,
         prompt: "Run this command?".to_string(),
@@ -1729,6 +2081,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: true,
         review_step: false,
+        context,
     })
 }
 
@@ -2189,7 +2542,112 @@ fn recognize_claude_permission_prompt(lines: &[String], cols: usize) -> Option<R
         },
         gate: true,
         review_step: false,
+        context: claude_permission_context(&logical, question_index),
     })
+}
+
+/// The heading, text and command of Claude Code's permission dialog whose
+/// question is `logical[question_index]`.
+///
+/// The dialog starts under the last solid rule above its question, and its
+/// first row is its heading (`Bash command`, `Edit file`). Its other rows are
+/// its text: the call's description, and on 2.1.322 the permission rule that
+/// asked (`Permission rule Bash requires confirmation for this command.`).
+/// With no rule above the question nothing marks where the dialog starts, so
+/// nothing is read.
+///
+/// The command is reported only when it is certainly whole: under a `Bash
+/// command` heading, every row between the two dashed rules 2.1.300 and later
+/// draw around it, one row per line. The command's own text can draw rules
+/// too, so the frame counts only when those two are the only dashed rules
+/// above the question and both lie inside the dialog; otherwise, and on the
+/// unframed 2.1.272 layout, where nothing tells the command's last row from
+/// the description, no command is reported and its rows stay in the text.
+/// Any other tool guards no command.
+///
+/// A dialog taller than the screen has lost its top, and what is left can be
+/// rows the command itself drew to look like one, so the command is reported
+/// only with a transcript row (`●`, `⏺`) above the dialog's rule. A command
+/// that also draws such a row can still pass this; the screen's text alone
+/// cannot tell it from the real one.
+fn claude_permission_context(logical: &[(usize, String)], question_index: usize) -> PromptContext {
+    let Some(rule) = logical[..question_index]
+        .iter()
+        .rposition(|(_, line)| is_horizontal_rule(line) && !is_claude_dashed_rule(line))
+    else {
+        return PromptContext::default();
+    };
+    // A rule one cell wider than the screen wraps, leaving its last characters
+    // on a row of their own (the captured 2.1.272 screen: 81 `─` on 80
+    // columns). That row is the rule's, neither the heading nor the command.
+    let body: Vec<&str> = (rule + 1..question_index)
+        .filter(|&index| !is_wrapped_rule_tail(&logical[index - 1].1, &logical[index].1))
+        .map(|index| logical[index].1.trim())
+        .collect();
+    let Some(heading) = body.iter().position(|line| !line.is_empty() && !is_chrome(line)) else {
+        return PromptContext::default();
+    };
+    let title = body[heading];
+    let rest = &body[heading + 1..];
+    let dashed: Vec<usize> =
+        (0..rest.len()).filter(|&row| is_claude_dashed_rule(rest[row])).collect();
+    let dashed_above_question = logical[..question_index]
+        .iter()
+        .filter(|(_, line)| is_claude_dashed_rule(line))
+        .count();
+    let top_on_screen = logical[..rule]
+        .iter()
+        .any(|(_, line)| line.trim_start().starts_with(['●', '⏺']));
+    let frame = match dashed[..] {
+        [open, close]
+            if title == CLAUDE_COMMAND_PANEL_HEADER
+                && dashed_above_question == 2
+                && top_on_screen =>
+        {
+            Some((open, close))
+        }
+        _ => None,
+    };
+    let command = frame.and_then(|(open, close)| {
+        let rows = &rest[open + 1..close];
+        let first = rows.iter().position(|row| !row.is_empty())?;
+        let last = rows.iter().rposition(|row| !row.is_empty())?;
+        Some(rows[first..=last].join("\n"))
+    });
+    let in_command = |row: usize| {
+        command.is_some() && frame.is_some_and(|(open, close)| (open..=close).contains(&row))
+    };
+    let detail = joined_rows(
+        rest.iter()
+            .enumerate()
+            .filter(|(row, line)| {
+                !in_command(*row) && !is_claude_dashed_rule(line) && !is_chrome(line)
+            })
+            .map(|(_, line)| *line),
+    );
+    PromptContext {
+        title: Some(title.to_string()),
+        detail,
+        command,
+    }
+}
+
+/// Whether `line` is the wrapped tail of the rule `above`: only the
+/// character the rule is drawn with, on the row right under it.
+fn is_wrapped_rule_tail(above: &str, line: &str) -> bool {
+    let line = line.trim();
+    let Some(rule_char) = above.trim().chars().last() else {
+        return false;
+    };
+    (is_horizontal_rule(above) || is_claude_dashed_rule(above))
+        && !line.is_empty()
+        && line.chars().all(|c| c == rule_char)
+}
+
+/// The non-empty `rows`, one per line, or `None` when there are none.
+fn joined_rows<'a>(rows: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let rows: Vec<&str> = rows.into_iter().map(str::trim).filter(|row| !row.is_empty()).collect();
+    (!rows.is_empty()).then(|| rows.join("\n"))
 }
 
 /// How Claude Code's tool-permission dialog begins its question line.
@@ -2272,6 +2730,23 @@ fn recognize_claude_safety_prompt_lines(
 /// The header of Claude Code's command panel, on both measured layouts.
 const CLAUDE_COMMAND_PANEL_HEADER: &str = "Bash command";
 
+/// The index of the command among `body`, the rows under Claude Code's `Bash
+/// command` header, on both measured layouts ([`claude_proposed_command`]):
+/// the first row inside the dashed frame when there is one (2.1.300 and
+/// later), else the first content row (2.1.272). `None` when that row is
+/// chrome rather than a command.
+fn claude_command_row(body: &[&str]) -> Option<usize> {
+    let start = body
+        .iter()
+        .position(|line| is_claude_dashed_rule(line))
+        .map_or(0, |rule| rule + 1);
+    let row = (start..body.len()).find(|&row| {
+        let line = body[row].trim();
+        !line.is_empty() && !is_claude_dashed_rule(line)
+    })?;
+    (!is_chrome(body[row].trim())).then_some(row)
+}
+
 /// The tool-call line Claude Code prints above the panel, `● Bash(<command>)`.
 const CLAUDE_TOOL_CALL_PREFIX: &str = "Bash(";
 
@@ -2303,19 +2778,10 @@ fn claude_proposed_command(logical: &[(usize, String)], reason_index: usize) -> 
         .iter()
         .rposition(|(_, line)| line.trim() == CLAUDE_COMMAND_PANEL_HEADER);
     if let Some(header) = header {
-        let body = &logical[header + 1..reason_index];
-        let framed = body.iter().position(|(_, line)| is_claude_dashed_rule(line));
-        let command = match framed {
-            // 2.1.300: the first row inside the frame.
-            Some(rule) => body[rule + 1..]
-                .iter()
-                .map(|(_, line)| line.trim())
-                .find(|line| !line.is_empty() && !is_claude_dashed_rule(line)),
-            // 2.1.272: the first content row under the header.
-            None => body.iter().map(|(_, line)| line.trim()).find(|line| !line.is_empty()),
-        };
-        if let Some(command) = command.filter(|command| !is_chrome(command)) {
-            return Some(command.to_string());
+        let body: Vec<&str> =
+            logical[header + 1..reason_index].iter().map(|(_, line)| line.trim()).collect();
+        if let Some(row) = claude_command_row(&body) {
+            return Some(body[row].to_string());
         }
     }
     // Fall back to the tool-call line the agent printed before the panel.

@@ -10936,6 +10936,17 @@
             },
             "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The waiting item a Manager's reframed question stands in for\n(`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by\nthe caller; the server checks only that the named inbox item is an\nitem of the caller's organization, and refuses one that is not with\n`400`. Reads carry it as stored."
+              }
+            ]
+          },
           "sessionId": {
             "type": [
               "string",
@@ -10993,6 +11004,17 @@
               {
                 "$ref": "#/components/schemas/ChannelOrigin",
                 "description": "The channel recorded on the request: the channel its task arrived on."
+              }
+            ]
+          },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The item this request reframes, as stored\n([`CreateFeedbackRequest::reframes`])."
               }
             ]
           },
@@ -15717,6 +15739,31 @@
           }
         }
       },
+      "FeedbackReframes": {
+        "type": "object",
+        "description": "The original waiting item a reframed question stands in for\n(`specs/REST-Service/API.md` § Feedback, `reframes`): the inbox item, the\nsession that waits on it and, for a question or a permission gate, the\nrequest it waits on.",
+        "required": [
+          "inboxItemId",
+          "sessionId"
+        ],
+        "properties": {
+          "inboxItemId": {
+            "type": "string",
+            "description": "The original item's inbox id (`<sessionId>@<entered ms>`)."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the original item waits on, when it waits on one (a\nblocked question or a permission gate; an ended turn has none)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session that waits on the original item."
+          }
+        }
+      },
       "FeedbackRequires": {
         "oneOf": [
           {
@@ -15863,6 +15910,17 @@
               "$ref": "#/components/schemas/FeedbackQuestion"
             },
             "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
+          },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The item this request reframes, as stored\n([`CreateFeedbackRequest::reframes`])."
+              }
+            ]
           },
           "respondedBy": {
             "type": [
