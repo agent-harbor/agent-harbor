@@ -10,7 +10,8 @@
 //!   the restored, promoted database before the node takes the leader key, as
 //!   `<command> --restore-id <ID> --horizon <TIME|latest>`. It applies the
 //!   hub's migrations first (opening the hub database does), so a backup from
-//!   before the barrier table is raised too, then writes the row closed.
+//!   before the barrier table is raised too, then writes the row closed. The
+//!   time is the restore's recovery target as given, read by PostgreSQL.
 //! - `status` reports the rows; exit 4 while the barrier is closed. For an
 //!   operator or a script after the restore, never inside the hook.
 //! - `approve` is the operator's step 5, refused until the restore is
@@ -61,8 +62,10 @@ enum RestoreBarrierCommand {
         /// The restore's id (the hook passes a UUID).
         #[arg(long)]
         restore_id: String,
-        /// The point in time the database was restored to (RFC-3339), or
-        /// `latest` when every archived change was replayed.
+        /// The point in time the database was restored to, as the restore's
+        /// recovery target names it (RFC 3339 or PostgreSQL's form, such as
+        /// `2026-12-01 10:15:00+00`), or `latest` when every archived change
+        /// was replayed.
         #[arg(long)]
         horizon: String,
         #[arg(long)]
@@ -87,12 +90,31 @@ enum RestoreBarrierCommand {
     },
 }
 
-/// `latest`, or an RFC-3339 timestamp.
-fn check_horizon(horizon: &str) -> Result<()> {
-    if horizon == "latest" || chrono::DateTime::parse_from_rfc3339(horizon).is_ok() {
-        return Ok(());
+/// The horizon as the row records it: `latest`, or the point in time in UTC
+/// RFC 3339 with microseconds. The width is fixed so rows compare as text
+/// (the reconciler takes the earliest).
+///
+/// PostgreSQL reads the value, with the `timestamptz` input rules of the
+/// restore's `recovery_target_time`, because the restore hook passes the
+/// target verbatim and an operator writes it in PostgreSQL's form
+/// (`2026-12-01 10:15:00+00`; <https://www.postgresql.org/docs/17/datatype-datetime.html#DATATYPE-DATETIME-INPUT>).
+/// Reading it ourselves, with RFC 3339 only, failed every such restore closed.
+async fn normalize_horizon(pool: &sqlx::AnyPool, horizon: &str) -> Result<String> {
+    if horizon == "latest" {
+        return Ok(horizon.to_string());
     }
-    anyhow::bail!("--horizon {horizon:?} is neither `latest` nor an RFC-3339 point in time")
+    let micros: i64 = sqlx::query_scalar(
+        "SELECT CAST(EXTRACT(EPOCH FROM CAST($1 AS timestamptz)) * 1000000 AS bigint)",
+    )
+    .bind(horizon)
+    .fetch_one(pool)
+    .await
+    .with_context(|| {
+        format!("--horizon {horizon:?} is neither `latest` nor a point in time PostgreSQL reads")
+    })?;
+    let at = chrono::DateTime::from_timestamp_micros(micros)
+        .with_context(|| format!("--horizon {horizon:?} is out of range"))?;
+    Ok(at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
 impl RestoreBarrierArgs {
@@ -121,7 +143,8 @@ impl RestoreBarrierArgs {
                 horizon,
                 json,
             } => {
-                check_horizon(horizon)?;
+                let given = horizon;
+                let horizon = &normalize_horizon(db.pool(), given).await?;
                 match store.raise(restore_id, horizon).await? {
                     Raise::Raised => {
                         info!(restore_id, horizon, "restore barrier raised");
@@ -135,8 +158,8 @@ impl RestoreBarrierArgs {
                     Raise::HorizonMismatch { recorded } => Err(RestoreBarrierExit {
                         code: REFUSED_EXIT,
                         message: format!(
-                            "restore {restore_id} was raised at horizon {recorded}, not {horizon}; \
-                             nothing changed"
+                            "restore {restore_id} was raised at horizon {recorded}, not {given} \
+                             ({horizon}); nothing changed"
                         ),
                     }
                     .into()),

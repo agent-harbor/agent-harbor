@@ -1113,7 +1113,7 @@ It never skips verification. The certificates the first-start init creates cover
 ### ah server restore-barrier
 
 ```text
-ah server restore-barrier raise --restore-id <ID> --horizon <RFC3339> [--json]
+ah server restore-barrier raise --restore-id <ID> --horizon <TIME|latest> [--json]
 ah server restore-barrier status [--json]
 ah server restore-barrier approve --restore-id <ID> --operator <NAME> [--note <TEXT>] [--json]
 ```
@@ -1134,9 +1134,17 @@ its lifecycle"). Each subcommand opens the hub's database from
   migrations, as a server start does, so a backup from before the barrier
   table existed is raised too. Then it writes the barrier row for
   `--restore-id`, closed, with `--horizon`: the point in time the database
-  was restored to (RFC-3339), or `latest` when every archived change was
-  replayed. The hook may run again after a failure: the same id with the
-  same horizon changes nothing and exits `0`; the same id with another
+  was restored to, or `latest` when every archived change was replayed.
+  The point in time is read by PostgreSQL's `timestamptz` input rules, the
+  ones the restore's `recovery_target_time` uses, so the hook can pass the
+  target verbatim (`2026-12-01 10:15:00+00`, or RFC 3339); the row records
+  it in UTC RFC 3339 with microseconds, and a value PostgreSQL cannot read
+  fails the command with nothing written. Objects the migrations create
+  belong to the role the command connects as, so `AH_HUB_POSTGRES_URL` must
+  act as the hub's role (a superuser connection sets it with
+  `options=-c role=<hub role>`). The hook may run again after a failure:
+  the same id with the same horizon, in any spelling of the same instant,
+  changes nothing and exits `0`; the same id with another
   horizon is refused with exit **3**, naming both horizons; another id while
   one is closed is refused with exit **3**, naming the open one.
 - `status`: the barrier's rows: each one's restore id, horizon, per-account

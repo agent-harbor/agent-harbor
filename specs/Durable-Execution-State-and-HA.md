@@ -584,17 +584,19 @@ any replica serves (the restore tooling writes it as part of the restore
 itself): `restore_id`, the restored horizon, per-account inventory
 progress, and a `deletion_enabled` generation. Every worker that would
 delete or stop a provider resource (the reaper, the unknown-resource
-quarantine, the operations worker for a destructive operation, the
-safety-action importer) reads the barrier in the same transaction as its
-claim and makes no destructive provider call while it is closed. Only the
+quarantine, the operations worker for a destructive operation) reads the
+barrier in the same transaction as its claim and makes no destructive
+provider call while it is closed. The safety-action importer makes no
+provider call; its `desired=terminated` follow-on is held back by the
+reaper, which is gated. Only the
 audited operator approval of step 5, recorded with the `restore_id` once
 steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
 replica that starts while it is closed runs quarantine-only whatever its
 local configuration says.
 
 **The barrier row and its lifecycle (plan milestone M20).** The barrier is a
-`restore_barriers` row: `restore_id` (the key), `restored_horizon` (RFC-3339
-UTC), `raised_at`, `inventory_progress` (one entry per provider
+`restore_barriers` row: `restore_id` (the key), `restored_horizon` (`latest`,
+or RFC-3339 UTC with microseconds, fixed width), `raised_at`, `inventory_progress` (one entry per provider
 account/region: inventoried or deferred, with when), `reconciled_at`,
 `approved_by`, `approved_at`, and the `deletion_enabled` generation, which
 starts at 0 and advances when the row is approved. The barrier is **closed**
@@ -613,7 +615,11 @@ reconciled.
   can still be raised (otherwise it would stay out of service). It then
   writes the row closed. The horizon is the restored point in time, or
   `latest` when every archived change was replayed (then no resource counts
-  as newer than the horizon). The database manager may run the hook again
+  as newer than the horizon). The hook passes the point in time as the
+  restore's recovery target names it, so `raise` reads it with PostgreSQL's
+  `timestamptz` input rules (`2026-12-01 10:15:00+00` as well as RFC 3339)
+  and records it in UTC; two spellings of one instant are the same horizon.
+  The database manager may run the hook again
   after a failure: raising the same `restore_id` with the same horizon
   changes nothing, with another horizon it is refused, and raising another
   restore while one is closed is refused, naming the open one.
@@ -630,11 +636,13 @@ reconciled.
   `deletion_enabled`. The approval is an audit event. Normal reaping resumes
   on each worker's next claim.
 - **Workers read it in the claim's transaction.** The reaper, the
-  unknown-resource quarantine's deletion, the operations worker for a
-  destructive operation and the safety-action importer read the barrier in
-  the same transaction as their claim; while it is closed they make no
-  destructive provider call and report the claim deferred by the barrier.
-  Creating, starting and renewing are not destructive and continue.
+  unknown-resource quarantine's deletion and the operations worker for a
+  destructive operation read the barrier in the same transaction as their
+  claim; while it is closed they make no destructive provider call and
+  report the claim deferred by the barrier. Creating, starting and renewing
+  are not destructive and continue. The safety-action importer is not among
+  them: it makes no provider call, and the `desired=terminated` it records
+  is acted on only by the reaper, which is gated.
 
 This is the operational counterpart of the `db_restore_with_live_cloud_resources`
 release gate in the milestones.

@@ -1365,6 +1365,11 @@ fn restore_barrier(
 /// hook's reruns are idempotent at the same horizon and refused at another;
 /// another restore is refused while one is closed; `status` reports a closed
 /// barrier with exit 4; and approval is refused before reconciliation.
+///
+/// The horizon is given as the module's hook passes it, the restore target in
+/// PostgreSQL's form with a non-UTC offset; the row records the instant in UTC,
+/// a rerun spelling it in RFC 3339 is the same horizon, and a value
+/// PostgreSQL cannot read writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
     let log = TestLog::create(
@@ -1387,19 +1392,38 @@ async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
             .execute(&pool)
             .await?;
 
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-0",
+                "--horizon",
+                "not-a-time",
+            ],
+        )?;
+        ensure!(
+            code == 1 && stderr.contains("not-a-time"),
+            "an unreadable horizon fails the hook: {code} {stderr}"
+        );
         let raise = [
             "raise",
             "--restore-id",
             "restore-1",
             "--horizon",
-            "2026-12-01T00:00:00Z",
+            "2026-12-01 02:00:00+02",
         ];
         let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
         ensure!(code == 0, "raise on a pre-table backup: {code} {stderr}");
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM restore_barriers")
-            .fetch_one(&pool)
-            .await?;
-        ensure!(rows == 1, "the row is written after the migration: {rows}");
+        let horizons: Vec<String> =
+            sqlx::query_scalar("SELECT restored_horizon FROM restore_barriers")
+                .fetch_all(&pool)
+                .await?;
+        ensure!(
+            horizons == ["2026-12-01T00:00:00.000000Z"],
+            "one row, written after the migration, at the instant in UTC: {horizons:?}"
+        );
 
         let (code, stderr) = restore_barrier(&cluster, &home, &["status"])?;
         ensure!(code == 4, "status while closed exits 4: {code} {stderr}");
@@ -1408,10 +1432,53 @@ async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
         let (code, stderr) = restore_barrier(
             &cluster,
             &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-1",
+                "--horizon",
+                "2026-12-01T00:00:00Z",
+            ],
+        )?;
+        ensure!(
+            code == 0,
+            "the same instant in RFC 3339 is the same horizon: {code} {stderr}"
+        );
+        // The module's documented example, exactly as written, on its own
+        // restore (emptying the table stands for another restored database).
+        sqlx::query("DELETE FROM restore_barriers").execute(&pool).await?;
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
+            &[
+                "raise",
+                "--restore-id",
+                "restore-m",
+                "--horizon",
+                "2026-12-01 10:15:00+00",
+            ],
+        )?;
+        ensure!(code == 0, "the module's example horizon: {code} {stderr}");
+        let horizons: Vec<String> =
+            sqlx::query_scalar("SELECT restored_horizon FROM restore_barriers")
+                .fetch_all(&pool)
+                .await?;
+        ensure!(
+            horizons == ["2026-12-01T10:15:00.000000Z"],
+            "the module's example, in UTC: {horizons:?}"
+        );
+        sqlx::query("DELETE FROM restore_barriers").execute(&pool).await?;
+        let (code, stderr) = restore_barrier(&cluster, &home, &raise)?;
+        ensure!(code == 0, "restore-1 raised again: {code} {stderr}");
+        let (code, stderr) = restore_barrier(
+            &cluster,
+            &home,
             &["raise", "--restore-id", "restore-1", "--horizon", "latest"],
         )?;
         ensure!(
-            code == 3 && stderr.contains("2026-12-01T00:00:00Z") && stderr.contains("latest"),
+            code == 3
+                && stderr.contains("2026-12-01T00:00:00.000000Z")
+                && stderr.contains("latest"),
             "a rerun at another horizon is refused naming both: {code} {stderr}"
         );
         let (code, stderr) = restore_barrier(
