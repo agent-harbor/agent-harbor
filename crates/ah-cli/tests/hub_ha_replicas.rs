@@ -945,6 +945,20 @@ async fn an_answer_from_another_device_is_refused_and_the_request_gets_the_real_
             );
         }
 
+        // An id naming a node that is not a live replica is refused: the
+        // target is resolved only through `server_nodes`, never from the id.
+        let ghost = format!(
+            "{}.{}",
+            uuid::Uuid::new_v4().simple(),
+            hex::encode("ghost-node")
+        );
+        let status = post_answer(&a, device, &ghost, &forged).await?;
+        ensure!(
+            status == reqwest::StatusCode::NOT_FOUND,
+            "an answer for an unknown node is refused: {status}; {}",
+            log.context()
+        );
+
         let body = json!({"type": "not_found", "detail": "the real device's answer"});
         let status = post_answer(
             &a,
@@ -1055,6 +1069,152 @@ async fn the_internal_routes_need_the_deployment_ca_and_are_not_on_the_public_li
         );
 
         a.stop(&mut log)?;
+        log.record("passed");
+        Ok(())
+    }
+    .await;
+    cluster.shutdown().await;
+    outcome
+}
+
+/// Follower-protocol framing of a task-manager message: a little-endian u32
+/// length, then its SSZ bytes.
+fn tm_frame(message: &ah_core::task_manager_wire::TaskManagerMessage) -> Vec<u8> {
+    use ssz::Encode;
+    let body = message.as_ssz_bytes();
+    let mut out = (body.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(&body);
+    out
+}
+
+fn tm_unframe(bytes: &[u8]) -> Option<ah_core::task_manager_wire::TaskManagerMessage> {
+    use ssz::Decode;
+    let len = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+    ah_core::task_manager_wire::TaskManagerMessage::from_ssz_bytes(bytes.get(4..4 + len)?).ok()
+}
+
+/// FHA-M9 (G2): a client attaching on replica A to a session whose daemon's
+/// stream replica B holds gets the session's terminal, and its typing reaches
+/// the daemon. The attach goes to B over mutual TLS; the daemon posts its
+/// streamed attach answer on A, which streams it on to B; the session bytes
+/// come back from B to A's client; the client's input goes from A to B and
+/// down B's stream; and the client leaving closes the attachment at the
+/// daemon. Fails with the attach refused while A cannot reach B's stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_on_a_reaches_a_daemon_connected_to_b() -> Result<()> {
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let mut log = TestLog::create(SUITE, "an_attachment_on_a_reaches_a_daemon_connected_to_b")?;
+    let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
+    let root = canonical_root(&tmp)?;
+    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL).await?;
+    let outcome = async {
+        let device = "device-on-b";
+        let (mut a, mut b, session_id, mut stream) =
+            daemon_on_b(&cluster, device, &mut log).await?;
+
+        // The client attaches on A.
+        let url = format!(
+            "{}/api/v1/sessions/{session_id}/terminal?framing=binary&mode=rw",
+            a.rest_base.replacen("http://", "ws://", 1)
+        );
+        let connect = tokio::spawn(tokio_tungstenite::connect_async(url));
+        let request = stream.next_request(Duration::from_secs(30)).await?;
+        log.record(format!("down b's stream: {request}"));
+        ensure!(
+            request["kind"] == "attach" && request["sessionId"] == session_id.as_str(),
+            "the attach reached the daemon through b: {request}; {}",
+            log.context()
+        );
+        let attach_id = request["id"].as_str().context("the attach's id")?.to_string();
+
+        // The daemon answers on A with a stream it keeps open: AttachOk, then
+        // the session's first bytes.
+        let ok = ah_connectivity::control_messages::ControlMessage::AttachOk(
+            ah_connectivity::control_messages::AttachOk {
+                execution_id: session_id.clone(),
+                cols: 80,
+                rows: 24,
+                connection_epoch: None,
+            },
+        );
+        let json = serde_json::to_vec(&ok)?;
+        let mut first = (json.len() as u32).to_le_bytes().to_vec();
+        first.extend_from_slice(&json);
+        first.extend_from_slice(&tm_frame(&TaskManagerMessage::PtyData(
+            b"painted-on-b".to_vec(),
+        )));
+        let (frames, frames_rx) =
+            futures::channel::mpsc::unbounded::<std::result::Result<Vec<u8>, std::io::Error>>();
+        frames.unbounded_send(Ok(first))?;
+        let answer_url = format!("{}/api/v1/daemon-channel/{attach_id}", a.rest_base);
+        let answer = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(answer_url)
+                .header(DEVICE_HEADER, device)
+                .header("Content-Type", "application/vnd.ah.attach-stream")
+                .body(reqwest::Body::wrap_stream(frames_rx))
+                .send()
+                .await
+                .map(|response| response.status())
+        });
+
+        let (mut socket, _) = connect.await??;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut painted = Vec::new();
+        while !String::from_utf8_lossy(&painted).contains("painted-on-b") {
+            let next = tokio::time::timeout_at(deadline, socket.next())
+                .await
+                .context("the session's bytes never reached a's client")?;
+            if let Some(Ok(WsMessage::Binary(bytes))) = next {
+                if let Some(TaskManagerMessage::PtyData(data)) = tm_unframe(&bytes) {
+                    painted.extend_from_slice(&data);
+                }
+            } else if next.is_none() {
+                anyhow::bail!("a's terminal closed; {}", log.context());
+            }
+        }
+        log.record("a's client sees the session painted on b's daemon");
+
+        // The client types on A; the daemon gets it down B's stream.
+        socket
+            .send(WsMessage::Binary(tm_frame(
+                &TaskManagerMessage::InjectInput(b"typed-on-a".to_vec()),
+            )))
+            .await?;
+        let input = stream.next_request(Duration::from_secs(20)).await?;
+        log.record(format!("down b's stream: {input}"));
+        ensure!(
+            input["kind"] == "attachInput" && input["id"] == attach_id.as_str(),
+            "the client's input reached the daemon: {input}; {}",
+            log.context()
+        );
+        let data = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(input["data"].as_str().context("the input's data")?)?
+        };
+        ensure!(
+            String::from_utf8_lossy(&data).contains("typed-on-a"),
+            "the daemon got the client's bytes; {}",
+            log.context()
+        );
+
+        // The client leaves: the daemon is told the attachment closed.
+        drop(socket);
+        let close = stream.next_request(Duration::from_secs(20)).await?;
+        ensure!(
+            close["kind"] == "attachClose" && close["id"] == attach_id.as_str(),
+            "the daemon is told the client left: {close}; {}",
+            log.context()
+        );
+        drop(frames);
+        let _ = tokio::time::timeout(Duration::from_secs(10), answer).await;
+
+        a.stop(&mut log)?;
+        b.stop(&mut log)?;
         log.record("passed");
         Ok(())
     }

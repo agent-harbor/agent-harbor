@@ -362,6 +362,8 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
   "blocking",
+  # FHA-M9 (G2): a forwarded attachment streams both ways between replicas.
+  "stream",
 ] }
 rusqlite = { workspace = true }
 rust-embed = { workspace = true }

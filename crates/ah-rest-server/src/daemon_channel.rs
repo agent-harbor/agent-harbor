@@ -407,6 +407,26 @@ pub trait PeerChannels: Send + Sync {
         request_id: &str,
         answer: DaemonDiffAnswer,
     ) -> Result<bool, ChannelError>;
+    /// Attach to `session_id` through the replica holding `device_id`'s
+    /// stream.
+    async fn forward_attach(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal>;
+    /// Hand a daemon's streamed attach answer to `node`, the replica awaiting
+    /// `request_id`, for as long as the attachment lasts. `Ok(false)`: that
+    /// replica awaits no such attachment from this device.
+    async fn forward_attach_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        body: AttachBody,
+    ) -> Result<bool, ChannelError>;
     /// A stream opened here: record this replica as holding it.
     fn stream_opened(&self, org_id: &str, device_id: &str, generation: u64);
     /// A stream that was still the newest of its daemon here ended.
@@ -420,6 +440,9 @@ pub struct DaemonChannels {
     next_generation: AtomicU64,
     /// Set on a hub replica of several (FHA-M9 G2).
     peers: std::sync::OnceLock<std::sync::Arc<dyn PeerChannels>>,
+    /// The input of each attachment a peer opened through this replica's
+    /// stream, by the daemon's attach id, with the device it belongs to.
+    forwarded_inputs: Mutex<HashMap<String, (OriginKey, AttachInput)>>,
 }
 
 /// The separator between a request id's random part and the hex of the node
@@ -498,39 +521,99 @@ pub struct DirectAttachment {
 /// Sends the attached client's input down the reverse stream; tells the
 /// daemon the client is gone when dropped.
 pub struct AttachInput {
-    channels: std::sync::Weak<DaemonChannels>,
-    origin: OriginKey,
-    id: String,
+    route: InputRoute,
+}
+
+/// Where an attachment's input goes.
+enum InputRoute {
+    /// Down this replica's own reverse stream of the daemon.
+    Local {
+        channels: std::sync::Weak<DaemonChannels>,
+        origin: OriginKey,
+        id: String,
+    },
+    /// To the replica holding the daemon's stream (FHA-M9 G2), in order, by
+    /// the task that forwards them; the attachment there ends when this
+    /// replica drops the attachment's body.
+    Forwarded { tx: mpsc::UnboundedSender<Vec<u8>> },
 }
 
 impl AttachInput {
+    /// An attachment's input forwarded to the replica holding the stream.
+    pub(crate) fn forwarded(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            route: InputRoute::Forwarded { tx },
+        }
+    }
+
+    /// The request id the daemon knows this attachment by, for one held on
+    /// this replica's own stream.
+    pub fn attach_id(&self) -> Option<&str> {
+        match &self.route {
+            InputRoute::Local { id, .. } => Some(id),
+            InputRoute::Forwarded { .. } => None,
+        }
+    }
+
     /// Forward follower-protocol bytes to the daemon. `false` when the reverse
     /// stream is gone.
     pub fn send(&self, bytes: &[u8]) -> bool {
         use base64::Engine as _;
-        let Some(channels) = self.channels.upgrade() else {
-            return false;
-        };
-        channels.send_to(
-            &self.origin,
-            DaemonChannelRequest::AttachInput {
-                id: self.id.clone(),
-                data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            },
-        )
+        match &self.route {
+            InputRoute::Local {
+                channels,
+                origin,
+                id,
+            } => {
+                let Some(channels) = channels.upgrade() else {
+                    return false;
+                };
+                channels.send_to(
+                    origin,
+                    DaemonChannelRequest::AttachInput {
+                        id: id.clone(),
+                        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    },
+                )
+            }
+            InputRoute::Forwarded { tx } => tx.send(bytes.to_vec()).is_ok(),
+        }
     }
 }
 
 impl Drop for AttachInput {
     fn drop(&mut self) {
+        if let InputRoute::Local {
+            channels,
+            origin,
+            id,
+        } = &self.route
+        {
+            if let Some(channels) = channels.upgrade() {
+                channels.lock().pending.remove(id);
+                channels.send_to(origin, DaemonChannelRequest::AttachClose { id: id.clone() });
+            }
+        }
+    }
+}
+
+/// Keeps a peer's forwarded attachment's input reachable while the
+/// attachment's stream lasts; dropping it ends the attachment (the input's
+/// own drop tells the daemon).
+pub struct ForwardedInputGuard {
+    channels: std::sync::Weak<DaemonChannels>,
+    id: String,
+}
+
+impl Drop for ForwardedInputGuard {
+    fn drop(&mut self) {
         if let Some(channels) = self.channels.upgrade() {
-            channels.lock().pending.remove(&self.id);
-            channels.send_to(
-                &self.origin,
-                DaemonChannelRequest::AttachClose {
-                    id: self.id.clone(),
-                },
-            );
+            let removed = channels
+                .forwarded_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            drop(removed);
         }
     }
 }
@@ -1027,11 +1110,85 @@ impl DaemonChannels {
         session_id: &str,
         attach: AttachSessionTerminal,
     ) -> Result<DirectAttachment, AttachRefusal> {
-        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach).await;
+        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach, true).await;
         if let Err(AttachRefusal::Channel(error)) = &outcome {
             log_request_failed(device_id, session_id, error);
         }
         outcome
+    }
+
+    /// Serve a peer's forwarded attach on this replica's own stream only: it
+    /// is never forwarded again.
+    pub async fn open_attach_here(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal> {
+        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach, false).await;
+        if let Err(AttachRefusal::Channel(error)) = &outcome {
+            log_request_failed(device_id, session_id, error);
+        }
+        outcome
+    }
+
+    /// Hold a peer's forwarded attachment's input, so the peer's input for it
+    /// reaches the daemon ([`Self::send_forwarded_input`]).
+    pub fn hold_forwarded_input(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        id: String,
+        input: AttachInput,
+    ) -> ForwardedInputGuard {
+        self.forwarded_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id.clone(),
+                ((org_id.to_string(), device_id.to_string()), input),
+            );
+        ForwardedInputGuard {
+            channels: std::sync::Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Send a peer's forwarded input to its attachment, only when the
+    /// attachment is that `(org_id, device_id)`'s.
+    pub fn send_forwarded_input(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        id: &str,
+        bytes: &[u8],
+    ) -> bool {
+        let inputs =
+            self.forwarded_inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inputs.get(id) {
+            Some(((org, device), input)) if org == org_id && device == device_id => {
+                input.send(bytes)
+            }
+            _ => false,
+        }
+    }
+
+    /// Forward a daemon's streamed attach answer to the replica awaiting it.
+    pub async fn forward_attach_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        body: AttachBody,
+    ) -> Result<bool, ChannelError> {
+        match self.peers.get() {
+            Some(peers) => {
+                peers.forward_attach_answer(node, org_id, device_id, request_id, body).await
+            }
+            None => Ok(false),
+        }
     }
 
     async fn open_attach_unlogged(
@@ -1040,7 +1197,12 @@ impl DaemonChannels {
         device_id: &str,
         session_id: &str,
         attach: AttachSessionTerminal,
+        may_forward: bool,
     ) -> Result<DirectAttachment, AttachRefusal> {
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, attach.clone()));
         let origin = (org_id.to_string(), device_id.to_string());
         let id = self.new_request_id();
         let (reply, answer) = oneshot::channel();
@@ -1054,9 +1216,11 @@ impl DaemonChannels {
         // From here the input handle owns the request: dropping it (on any
         // failure below) removes the pending entry and tells the daemon.
         let input = AttachInput {
-            channels: std::sync::Arc::downgrade(self),
-            origin: origin.clone(),
-            id: id.clone(),
+            route: InputRoute::Local {
+                channels: std::sync::Arc::downgrade(self),
+                origin: origin.clone(),
+                id: id.clone(),
+            },
         };
         let sent = self.send_to(
             &origin,
@@ -1067,6 +1231,11 @@ impl DaemonChannels {
             },
         );
         if !sent {
+            // FHA-M9 (G2): the stream is on another replica; attach there.
+            if let Some((peers, attach)) = forwardable {
+                drop(input);
+                return peers.forward_attach(org_id, device_id, session_id, attach).await;
+            }
             return Err(AttachRefusal::Channel(ChannelError::OriginUnreachable));
         }
         let delivery = match tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, answer).await {
@@ -1139,7 +1308,9 @@ impl DaemonChannels {
 
 /// Read the length-prefixed JSON answer off the front of an attach body;
 /// returns it and whatever session bytes followed it in the same chunks.
-async fn read_attach_answer(body: &mut AttachBody) -> Result<(ControlMessage, Vec<u8>), String> {
+pub(crate) async fn read_attach_answer(
+    body: &mut AttachBody,
+) -> Result<(ControlMessage, Vec<u8>), String> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if buf.len() >= 4 {

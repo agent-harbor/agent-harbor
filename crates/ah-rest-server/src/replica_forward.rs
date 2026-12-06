@@ -45,13 +45,40 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::daemon_channel::{ChannelError, DaemonChannelRequest, DaemonChannels, PeerChannels};
+use ah_connectivity::control_messages::{AttachSessionTerminal, ControlMessage};
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::daemon_channel::{
+    AttachBody, AttachDelivery, AttachInput, AttachRefusal, ChannelError, DaemonChannelRequest,
+    DaemonChannels, DirectAttachment, PeerChannels,
+};
 use crate::state::AppState;
 
 /// The path a peer forwards a daemon request to.
 pub const FORWARD_REQUEST_PATH: &str = "/internal/v1/daemon-channel/request";
 /// The path a peer forwards a daemon's answer to.
 pub const FORWARD_ANSWER_PATH: &str = "/internal/v1/daemon-channel/answer";
+
+/// The path a peer forwards an attach to; the answer is the attachment's
+/// stream, as the daemon sent it.
+pub const FORWARD_ATTACH_PATH: &str = "/internal/v1/daemon-channel/attach";
+/// The path a peer forwards an attached client's input to.
+pub const FORWARD_ATTACH_INPUT_PATH: &str = "/internal/v1/daemon-channel/attach-input";
+/// The path a peer forwards a daemon's streamed attach answer to.
+pub const FORWARD_ATTACH_ANSWER_PATH: &str = "/internal/v1/daemon-channel/attach-answer";
+
+/// How a forwarded attach went, on the attach response.
+const ATTACH_OUTCOME_HEADER: &str = "x-ah-forward-outcome";
+/// The daemon's id of a forwarded attachment, on the attach response.
+const ATTACH_ID_HEADER: &str = "x-ah-attach-id";
+/// The organization, device and request id of a forwarded attach answer.
+const ORG_HEADER: &str = "x-ah-org-id";
+const DEVICE_HEADER: &str = "x-ah-device-id";
+const REQUEST_ID_HEADER: &str = "x-ah-request-id";
 
 /// How much longer than the daemon's own answer timeout a forwarded request
 /// may take: the hop and the serving replica's bookkeeping.
@@ -145,6 +172,28 @@ pub enum ForwardOutcome {
     Malformed { reason: String },
     /// The request is not about that device's session.
     Refused,
+}
+
+/// An attach one replica forwards to the replica holding the daemon's stream.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAttach {
+    pub org_id: String,
+    pub device_id: String,
+    pub session_id: String,
+    pub attach: AttachSessionTerminal,
+}
+
+/// An attached client's input, forwarded to the replica holding the
+/// attachment.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAttachInput {
+    pub org_id: String,
+    pub device_id: String,
+    pub id: String,
+    /// Follower-protocol bytes, base64.
+    pub data: String,
 }
 
 /// A daemon's answer one replica forwards to the replica awaiting it.
@@ -298,6 +347,103 @@ impl ReplicaPeers {
     }
 }
 
+impl ReplicaPeers {
+    async fn attach_once(
+        &self,
+        endpoint: &str,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: &AttachSessionTerminal,
+    ) -> Result<Option<DirectAttachment>, AttachRefusal> {
+        let endpoint = endpoint.trim_end_matches('/').to_string();
+        let response = self
+            .client
+            .post(format!("{endpoint}{FORWARD_ATTACH_PATH}"))
+            .json(&ForwardedAttach {
+                org_id: org_id.to_string(),
+                device_id: device_id.to_string(),
+                session_id: session_id.to_string(),
+                attach: attach.clone(),
+            })
+            .send()
+            .await
+            .map_err(|error| {
+                warn!(component = "daemon-channel", origin_device_id = %device_id, %error,
+                    "forwarding an attach to its replica failed");
+                AttachRefusal::Channel(ChannelError::OriginUnreachable)
+            })?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (outcome, attach_id) = (header(ATTACH_OUTCOME_HEADER), header(ATTACH_ID_HEADER));
+        match outcome.as_str() {
+            "attached" | "refused" => {}
+            "not-here" => return Ok(None),
+            "no-answer" => return Err(AttachRefusal::Channel(ChannelError::NoAnswer)),
+            other => {
+                return Err(AttachRefusal::Channel(ChannelError::Malformed(format!(
+                    "the holding replica's attach outcome {other:?}"
+                ))));
+            }
+        }
+        let mut body: AttachBody =
+            Box::pin(response.bytes_stream().map(|chunk| chunk.map_err(|error| error.to_string())));
+        let (message, leading) = crate::daemon_channel::read_attach_answer(&mut body)
+            .await
+            .map_err(|error| AttachRefusal::Channel(ChannelError::Malformed(error)))?;
+        let ok = match message {
+            ControlMessage::AttachOk(ok) if outcome == "attached" => ok,
+            ControlMessage::AttachErr(err) => return Err(AttachRefusal::Refused(err)),
+            _ => {
+                return Err(AttachRefusal::Channel(ChannelError::Malformed(
+                    "the holding replica's attach answer".to_string(),
+                )));
+            }
+        };
+        // The client's input goes to the holding replica in order, by one task;
+        // it ends when the attachment here is dropped.
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let client = self.client.clone();
+        let (org, device) = (org_id.to_string(), device_id.to_string());
+        tokio::spawn(async move {
+            use base64::Engine as _;
+            while let Some(bytes) = rx.recv().await {
+                let sent = client
+                    .post(format!("{endpoint}{FORWARD_ATTACH_INPUT_PATH}"))
+                    .timeout(Duration::from_secs(10))
+                    .json(&ForwardedAttachInput {
+                        org_id: org.clone(),
+                        device_id: device.clone(),
+                        id: attach_id.clone(),
+                        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    })
+                    .send()
+                    .await;
+                if sent.is_err() {
+                    warn!(component = "daemon-channel", origin_device_id = %device,
+                        "forwarding attached input to its replica failed; dropping the rest");
+                    break;
+                }
+            }
+        });
+        // Nothing on this replica holds a daemon's POST open for it.
+        let (done, _) = oneshot::channel();
+        Ok(Some(DirectAttachment {
+            ok,
+            leading,
+            body,
+            done,
+            input: AttachInput::forwarded(tx),
+        }))
+    }
+}
+
 /// The `generation` column holds a replica's in-process stream counter.
 fn generation_column(generation: u64) -> i64 {
     i64::try_from(generation).unwrap_or(i64::MAX)
@@ -384,6 +530,72 @@ impl PeerChannels for ReplicaPeers {
             .unwrap_or(false))
     }
 
+    async fn forward_attach(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal> {
+        let mut tried: Option<String> = None;
+        // As for a JSON request: a second try only when the stream moved.
+        for _ in 0..2 {
+            let holder = self.holder(org_id, device_id).await.map_err(|error| {
+                warn!(component = "daemon-channel", %error, "finding a daemon's replica failed");
+                AttachRefusal::Channel(ChannelError::OriginUnreachable)
+            })?;
+            let Some((node, endpoint)) = holder else {
+                break;
+            };
+            if tried.as_deref() == Some(node.as_str()) {
+                break;
+            }
+            match self.attach_once(&endpoint, org_id, device_id, session_id, &attach).await? {
+                Some(attachment) => return Ok(attachment),
+                None => tried = Some(node),
+            }
+        }
+        Err(AttachRefusal::Channel(ChannelError::OriginUnreachable))
+    }
+
+    async fn forward_attach_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        body: AttachBody,
+    ) -> Result<bool, ChannelError> {
+        // The target only ever comes from `server_nodes`, never from the id.
+        let Some(endpoint) = ServerNodeStore::new(&self.pool)
+            .live_endpoint(node, self.node_lease_ttl_secs)
+            .await
+            .map_err(|_| ChannelError::OriginUnreachable)?
+        else {
+            return Ok(false);
+        };
+        let body =
+            reqwest::Body::wrap_stream(body.map(|chunk| chunk.map_err(std::io::Error::other)));
+        let response = self
+            .client
+            .post(format!(
+                "{}{FORWARD_ATTACH_ANSWER_PATH}",
+                endpoint.trim_end_matches('/')
+            ))
+            .header(ORG_HEADER, org_id)
+            .header(DEVICE_HEADER, device_id)
+            .header(REQUEST_ID_HEADER, request_id)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| ChannelError::OriginUnreachable)?;
+        match response.status() {
+            status if status.is_success() => Ok(true),
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(ChannelError::OriginUnreachable),
+        }
+    }
+
     fn stream_opened(&self, org_id: &str, device_id: &str, generation: u64) {
         let store = DaemonChannelStore::new(&self.pool);
         let (org_id, device_id, node) = (
@@ -441,6 +653,15 @@ pub fn internal_router(state: AppState) -> Router {
     Router::new()
         .route(FORWARD_REQUEST_PATH, post(serve_forwarded_request))
         .route(FORWARD_ANSWER_PATH, post(serve_forwarded_answer))
+        .route(FORWARD_ATTACH_PATH, post(serve_forwarded_attach))
+        .route(
+            FORWARD_ATTACH_INPUT_PATH,
+            post(serve_forwarded_attach_input),
+        )
+        .route(
+            FORWARD_ATTACH_ANSWER_PATH,
+            post(serve_forwarded_attach_answer),
+        )
         .with_state(state)
 }
 
@@ -515,4 +736,159 @@ async fn serve_forwarded_answer(
         );
     }
     Json(AnswerDelivery { delivered })
+}
+
+/// Whether `session_id` is `device_id`'s direct session in `org_id`: a
+/// forwarded request is scoped exactly as a local one.
+async fn is_devices_session(
+    state: &AppState,
+    org_id: &str,
+    device_id: &str,
+    session_id: &str,
+) -> bool {
+    matches!(
+        crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id).await,
+        Ok(Some(row)) if row.origin_device_id == device_id
+    )
+}
+
+fn attach_outcome(outcome: &str) -> Response {
+    (
+        StatusCode::OK,
+        [(ATTACH_OUTCOME_HEADER, outcome.to_string())],
+    )
+        .into_response()
+}
+
+/// A peer's attach to a session whose daemon's stream this replica holds:
+/// opened on this replica's stream, and the daemon's attachment stream
+/// returned as the daemon sent it, for as long as it lasts.
+async fn serve_forwarded_attach(
+    State(state): State<AppState>,
+    Json(forwarded): Json<ForwardedAttach>,
+) -> Response {
+    let ForwardedAttach {
+        org_id,
+        device_id,
+        session_id,
+        attach,
+    } = forwarded;
+    if !is_devices_session(&state, &org_id, &device_id, &session_id).await {
+        warn!(component = "daemon-channel", origin_device_id = %device_id, session_id,
+            "a forwarded attach names a session that is not this device's; refused");
+        return attach_outcome("not-this-device");
+    }
+    match state
+        .daemon_channels
+        .open_attach_here(&org_id, &device_id, &session_id, attach)
+        .await
+    {
+        Ok(DirectAttachment {
+            ok,
+            leading,
+            body,
+            done,
+            input,
+        }) => {
+            let id = input.attach_id().unwrap_or_default().to_string();
+            let guard =
+                state
+                    .daemon_channels
+                    .hold_forwarded_input(&org_id, &device_id, id.clone(), input);
+            let mut head =
+                crate::daemon_channel::frame_attach_answer(&ControlMessage::AttachOk(ok));
+            head.extend_from_slice(&leading);
+            // The guard and the daemon's POST signal live as long as the
+            // stream: the peer dropping it ends the attachment here too.
+            let keep = (guard, done);
+            let stream =
+                futures::stream::once(
+                    async move { Ok::<_, String>(axum::body::Bytes::from(head)) },
+                )
+                .chain(body)
+                .map(move |chunk| {
+                    let _ = &keep;
+                    chunk.map_err(std::io::Error::other)
+                });
+            (
+                StatusCode::OK,
+                [
+                    (ATTACH_OUTCOME_HEADER, "attached".to_string()),
+                    (ATTACH_ID_HEADER, id),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }
+        Err(AttachRefusal::Refused(err)) => (
+            StatusCode::OK,
+            [(ATTACH_OUTCOME_HEADER, "refused".to_string())],
+            crate::daemon_channel::frame_attach_answer(&ControlMessage::AttachErr(err)),
+        )
+            .into_response(),
+        Err(AttachRefusal::Channel(ChannelError::OriginUnreachable)) => attach_outcome("not-here"),
+        Err(AttachRefusal::Channel(ChannelError::NoAnswer)) => attach_outcome("no-answer"),
+        Err(AttachRefusal::Channel(ChannelError::Malformed(_))) => attach_outcome("malformed"),
+    }
+}
+
+/// A peer's attached client's input, for an attachment it opened here.
+async fn serve_forwarded_attach_input(
+    State(state): State<AppState>,
+    Json(forwarded): Json<ForwardedAttachInput>,
+) -> Json<AnswerDelivery> {
+    use base64::Engine as _;
+    let delivered = match base64::engine::general_purpose::STANDARD.decode(&forwarded.data) {
+        Ok(bytes) => state.daemon_channels.send_forwarded_input(
+            &forwarded.org_id,
+            &forwarded.device_id,
+            &forwarded.id,
+            &bytes,
+        ),
+        Err(_) => false,
+    };
+    Json(AnswerDelivery { delivered })
+}
+
+/// A daemon's streamed attach answer a peer received for an attachment this
+/// replica awaits: delivered as the daemon's own POST would be, and held open
+/// until the attachment is done with it.
+async fn serve_forwarded_attach_answer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (org_id, device_id, request_id) = (
+        header(ORG_HEADER),
+        header(DEVICE_HEADER),
+        header(REQUEST_ID_HEADER),
+    );
+    let (done, finished) = oneshot::channel();
+    let body: AttachBody =
+        Box::pin(body.into_data_stream().map(|chunk| chunk.map_err(|err| err.to_string())));
+    // Accepted only when this request id was issued to this
+    // `(org_id, device_id)` and still awaits its answer.
+    if state
+        .daemon_channels
+        .answer_attach(
+            &org_id,
+            &device_id,
+            &request_id,
+            AttachDelivery { body, done },
+        )
+        .is_err()
+    {
+        warn!(component = "daemon-channel", origin_device_id = %device_id,
+            "a forwarded attach answer matches no attachment awaited from that device; refused");
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let _ = finished.await;
+    StatusCode::OK.into_response()
 }
