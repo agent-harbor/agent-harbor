@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **recorder control endpoint**: how `ah agent pty-snapshot|send-keys|
-//! kill|list-background`, running in an `ah` process of their own, reach the
+//! kill|list-background|ask-user` (and the REST service's hand-back), running in an `ah` process of their own, reach the
 //! [`BackgroundProcessManager`](crate::BackgroundProcessManager) that owns a
 //! session's taken-over commands.
 //!
@@ -77,6 +77,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::handover::{HandoverItem, HandoverRefusal};
 use crate::keys::KeySequence;
 
 /// The wire version. A client and a recorder of different versions refuse
@@ -136,6 +137,25 @@ pub enum ControlOp {
         /// The command id, or a unique prefix of it.
         id: String,
     },
+    /// Hand one of them to a person (`ah agent ask-user`): it becomes an
+    /// `interactive_command` inbox item and its auto-termination deadline is
+    /// suspended. Answered at once with the item
+    /// ([`ControlAnswer::HandedToPerson`]); nothing waits for the person.
+    AskUser {
+        /// The command id, or a unique prefix of it.
+        id: String,
+        /// Why a person is needed (`--reason`); absent for the default, the
+        /// command's last output line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Hand one of them back from the person to the agent ("Hand back to
+    /// the agent" on the inbox card): its deadline runs again, from the full
+    /// timeout.
+    HandBack {
+        /// The command id, or a unique prefix of it.
+        id: String,
+    },
 }
 
 /// A request: the version and one operation, and nothing else.
@@ -177,7 +197,12 @@ impl ControlOp {
     #[must_use]
     pub fn steers(&self) -> bool {
         match self {
-            ControlOp::SendKeys { .. } | ControlOp::Kill { .. } => true,
+            // Handing a command over or back changes who may drive it and
+            // whether it is ever auto-terminated: steering, not reading.
+            ControlOp::SendKeys { .. }
+            | ControlOp::Kill { .. }
+            | ControlOp::AskUser { .. }
+            | ControlOp::HandBack { .. } => true,
             ControlOp::ListBackground {} | ControlOp::PtySnapshot { .. } => false,
         }
     }
@@ -190,6 +215,8 @@ impl ControlOp {
             ControlOp::PtySnapshot { .. } => "pty-snapshot",
             ControlOp::SendKeys { .. } => "send-keys",
             ControlOp::Kill { .. } => "kill",
+            ControlOp::AskUser { .. } => "ask-user",
+            ControlOp::HandBack { .. } => "hand-back",
         }
     }
 }
@@ -215,6 +242,11 @@ pub struct BackgroundEntry {
     pub auto_terminate_in_secs: u64,
     /// Its status, as the manager tracks it.
     pub status: String,
+    /// The open inbox item's id while it is with a person (`ask-user`); its
+    /// deadline is then suspended and `auto_terminate_in_secs` is the full
+    /// timeout it gets back when handed back. Absent while it is the agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_person: Option<String>,
 }
 
 /// What an operation produced.
@@ -251,6 +283,31 @@ pub enum ControlAnswer {
         /// Pids still alive after the termination sequence (empty on
         /// success); reported rather than hidden.
         survivors: Vec<u32>,
+    },
+    /// A process was handed to a person (`ask-user`).
+    HandedToPerson {
+        /// The id resolved from the request's.
+        id: String,
+        /// The inbox item: its id and everything it shows.
+        item: HandoverItem,
+    },
+    /// A process was handed back to the agent (`hand-back`).
+    HandedBack {
+        /// The id resolved from the request's.
+        id: String,
+        /// The item that closed.
+        item_id: String,
+        /// The restarted deadline: seconds until it is auto-terminated
+        /// without interaction.
+        auto_terminate_in_secs: u64,
+    },
+    /// `ask-user` or `hand-back` was refused, with a code for each reason so
+    /// the CLI can give each its own exit status.
+    HandoverRefused {
+        /// Why, as a code.
+        refusal: HandoverRefusal,
+        /// Why, for a human.
+        message: String,
     },
     /// The operation was refused. The message is for a human (and for the
     /// agent reading the command's output), never a reason to retry.
@@ -908,6 +965,15 @@ mod tests {
                     id,
                     survivors: Vec::new(),
                 },
+                ControlOp::AskUser { id, .. } => ControlAnswer::HandoverRefused {
+                    refusal: HandoverRefusal::NoTerminal,
+                    message: format!("{id} has no terminal"),
+                },
+                ControlOp::HandBack { id } => ControlAnswer::HandedBack {
+                    id,
+                    item_id: "ses@cmd@1".to_string(),
+                    auto_terminate_in_secs: 300,
+                },
             }
         }
     }
@@ -973,11 +1039,15 @@ mod tests {
             ControlOp::Kill {
                 id: "cmd-abc".to_string(),
             },
+            ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: None,
+            },
+            ControlOp::HandBack {
+                id: "cmd-abc".to_string(),
+            },
         ] {
-            let name = match steering {
-                ControlOp::SendKeys { .. } => "send-keys",
-                _ => "kill",
-            };
+            let name = steering.name();
             match from_a_sandbox(steering) {
                 ControlAnswer::Refused { message } => {
                     assert!(
@@ -1107,6 +1177,13 @@ mod tests {
             ControlOp::Kill {
                 id: "cmd-abc".to_string(),
             },
+            ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: Some("npm asks for the package name".to_string()),
+            },
+            ControlOp::HandBack {
+                id: "cmd-abc".to_string(),
+            },
         ]
         .into_iter()
         .map(|op| request(&socket, op).expect("the recorder answers"))
@@ -1125,9 +1202,31 @@ mod tests {
             Some(ControlAnswer::KeysSent { bytes, .. }) if *bytes == keys.to_bytes().len()
         ));
         assert!(matches!(answers.get(3), Some(ControlAnswer::Killed { .. })));
+        assert!(matches!(
+            answers.get(4),
+            Some(ControlAnswer::HandoverRefused {
+                refusal: HandoverRefusal::NoTerminal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            answers.get(5),
+            Some(ControlAnswer::HandedBack {
+                auto_terminate_in_secs: 300,
+                ..
+            })
+        ));
 
         let seen = handler.seen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-        assert_eq!(seen.len(), 4, "every request reached the handler");
+        assert_eq!(seen.len(), 6, "every request reached the handler");
+        assert_eq!(
+            seen.get(4),
+            Some(&ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: Some("npm asks for the package name".to_string()),
+            }),
+            "the reason crosses the wire unchanged"
+        );
         assert_eq!(
             seen.get(2),
             Some(&ControlOp::SendKeys {
@@ -1148,6 +1247,8 @@ mod tests {
             // A key inside it.
             r#"{"version":1,"op":{"kind":"kill","id":"cmd-a","pid":4242}}"#,
             r#"{"version":1,"op":{"kind":"list_background","database":"/tmp/x.sqlite"}}"#,
+            r#"{"version":1,"op":{"kind":"ask_user","id":"cmd-a","session_id":"ses_other"}}"#,
+            r#"{"version":1,"op":{"kind":"hand_back","id":"cmd-a","timeout":0}}"#,
         ] {
             let parsed: Result<ControlRequest, _> = serde_json::from_str(line);
             assert!(
@@ -1162,6 +1263,22 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlRequest>(&wire).expect("round trip"),
             request
+        );
+
+        // `ask_user` without a reason leaves the key out, and a recorder
+        // reads its absence as the default reason.
+        let ask = ControlRequest::new(ControlOp::AskUser {
+            id: "cmd-a".to_string(),
+            reason: None,
+        });
+        let wire = serde_json::to_string(&ask).expect("serialize");
+        assert_eq!(
+            wire,
+            r#"{"version":1,"op":{"kind":"ask_user","id":"cmd-a"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&wire).expect("round trip"),
+            ask
         );
     }
 

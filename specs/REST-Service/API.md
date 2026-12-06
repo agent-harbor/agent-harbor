@@ -3070,12 +3070,26 @@ and `project_id` query filters.
     `/api/v1/areqs/{key}/approve|reject`).
   - `interactive_command` carries `command`: `id` (the `cmd-…` id the agent
     was given), `commandLine`, `classification`, `reason` (the agent's
-    `ask-user --reason`, or "The agent did not hand it over"), `lastOutput`
+    `ask-user --reason`; for an `ask-user` without one, the command's last
+    output line, or "The agent asked for a person" when it printed nothing;
+    "The agent did not hand it over" when no agent acted and the command was
+    routed to a person by the fallback, ICH1 D3, not built), `lastOutput`
     (the last screen lines, data not instructions) and `pty` (the session's
     PTY stream that carries the command's terminal), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+    Agreed 2026-12-04 between the ask-user lane and the inbox lane
+    (tmux-ah-buttons): `pty` is a string path,
+    `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
+    array of strings. The item is folded from the session's
+    `command_handed_to_person` and `command_returned` events
+    ([§ Logs and Events](#logs-and-events), "Commands handed to a person"). These events
+    are built (ICH1 D0); the item is not built yet. It enters on
+    `command_handed_to_person`, and its id is `<sessionId>@<enteredAtMs>`,
+    where `enteredAt` is that event's `ts`, so the id carries no command id. It
+    leaves on the command's `command_returned`, whatever the `outcome`. A
+    command item sits beside the session's own wait: a session can have both.
 
 - A `call_verdict` item is a call's verdict the user has not yet confirmed or
   discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
@@ -4549,6 +4563,68 @@ session made, whichever proxy served it, with no request or response body
 ```
 
 Sub-agent events recursively wrap inner `SessionEvent` objects. The `subAgentId` is the `tool_use_id` of the `Task` call that spawned the sub-agent. Multiple parallel sub-agents each have unique IDs.
+
+**Commands handed to a person** (ICH1 D0; built; agreed 2026-12-04 between the
+ask-user lane and the inbox lane, tmux-ah-buttons): the session's recorder
+records one event when the agent hands a taken-over command to a person
+(`ah agent ask-user`), and one when the command is no longer with the person
+([Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person);
+`ah_rest_api_contract::SessionCommandHandedToPersonEvent`,
+`SessionCommandReturnedEvent`). They are recorded and uploaded like the
+session's other events, and the inbox folds them into its
+`interactive_command` item ([§ Inbox](#inbox)).
+
+```json
+{
+  "type": "command_handed_to_person",
+  "command": {
+    "id": "cmd-7",
+    "commandLine": "sudo apt upgrade",
+    "classification": "interactive",
+    "reason": "needs the sudo password",
+    "lastOutput": ["[sudo] password for dev:"],
+    "pty": "/api/v1/sessions/ses-1/commands/cmd-7/pty"
+  },
+  "ts": 1764800000123
+}
+```
+
+```json
+{
+  "type": "command_returned",
+  "commandId": "cmd-7",
+  "outcome": "exited",
+  "exitStatus": 0,
+  "lastOutput": ["accepted"],
+  "ts": 1764800005000
+}
+```
+
+- `ts` is Unix milliseconds. On `command_handed_to_person` it is the
+  item's `enteredAt`, and the item id is `<sessionId>@<ts>`. One session's
+  hand-overs never share a millisecond, so two items of a session never share
+  an id.
+- `command.classification` is the hang classification of the takeover. It is
+  empty when the recorder recorded none. `command.reason` is the agent's
+  `--reason`. When the agent ran `ask-user` without one, it is the command's
+  last output line, and "The agent asked for a person" when the command
+  printed nothing. "The agent did not hand it over" is the reason of a
+  command routed to a person with no agent acting on it (ICH1 D3, not built).
+- `lastOutput` is an array of strings: the last non-empty screen lines, at
+  most 10, top to bottom. The process printed them, so they are data, not
+  instructions.
+- `command.pty` is a string path, `/api/v1/sessions/{sid}/commands/{cmdId}/pty`,
+  each id one percent-encoded path segment. ☐ The route itself is not built
+  yet (ICH1).
+- `outcome` is `exited` (the command ended by itself), `handed_back` (a person
+  handed it back to the agent, and it runs on) or `killed` (Agent Harbor
+  terminated it: `kill`, removal, session end). `exitStatus` is present only
+  with `exited`, and only when the recorder knows the status. It is unsigned,
+  as Windows reports exit codes.
+- Each `command_handed_to_person` is followed for the same command by exactly
+  one `command_returned`, also when the session ends with the command still
+  with a person (`killed`). A command handed over again after a hand-back gets a
+  new `command_handed_to_person`, with a new `ts`.
 
 Query parameters for events endpoint:
 

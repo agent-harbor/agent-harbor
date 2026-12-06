@@ -1285,6 +1285,8 @@ async fn run() -> Result<()> {
             #[cfg(unix)]
             AgentCommands::Kill(ref args) => args.run(cli.json),
             #[cfg(unix)]
+            AgentCommands::AskUser(ref args) => args.run(cli.json),
+            #[cfg(unix)]
             AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
