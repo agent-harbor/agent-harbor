@@ -208,10 +208,10 @@ behind it. Every registered kind names its follow-up command in `follow_up`:
   ([Liveness and Failure Modes](Liveness-And-Failure-Modes.md)).
 - **`issue.confirmed`** — a session below you filed and confirmed a defect; you may
   be duplicating the work or building on the broken thing. Read it with
-  `ah agent issue show <name>` (external input). One issue is one line however often
-  it is re-confirmed; a withdrawal arrives as a later event carrying
-  `supersedes: <that id>` and `supersession: "retraction"`
-  ([Confirmed Issues](Confirmed-Issues.md)).
+  `ah agent issue show <name>` (external input). A standing issue is one line however
+  often it is re-confirmed; a withdrawal arrives as a later event carrying
+  `supersedes: <that id>` and `supersession: "retraction"`, and a confirmation after
+  a withdrawal is a new line ([Confirmed Issues](Confirmed-Issues.md)).
 - **`workflow.milestone_landed`** — a milestone of a workflow you launched passed
   the integrity gate. `ah milestone status <plan>` (its `follow_up`) shows what
   landed and what is current; decide whether to review it, start dependent work,
