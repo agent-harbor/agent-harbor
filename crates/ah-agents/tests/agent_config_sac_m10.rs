@@ -603,8 +603,12 @@ fn sac_m10_unknown_version_reads_unverified() {
         assert!(launch.report.lines.len() >= 15, "{:#?}", launch.report);
         for line in &launch.report.lines {
             assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+            // A `deny` or `ask` rule that cannot be delivered is marked a
+            // weakening first (SAC-M6, Permissions.md § Translation).
             assert!(
-                line.detail.starts_with(&format!("unverified: {NO_RECORD}")),
+                line.detail
+                    .trim_start_matches(ah_agents::agent_config::permissions::WEAKENING)
+                    .starts_with(&format!("unverified: {NO_RECORD}")),
                 "every key is reported unverified: {line:?}"
             );
         }

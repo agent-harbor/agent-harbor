@@ -1,0 +1,789 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SAC-M6 Verification tests: permission rules and the approval mode
+//! (`milestones/2026-12-04-Shared-Agent-Configuration.milestones.org`,
+//! `specs/Shared-Agent-Configuration/Permissions.md`).
+//!
+//! Mocks, and why: each agent's executable is a fake (a shell script that
+//! prints a fixed version), named through the launchers' own override
+//! variables (`AH_<AGENT>_BINARY`). The launch argv test compares what each
+//! launcher's real `prepare_launch` builds, and nothing is spawned except a
+//! version probe; with the installed agents the argv would follow whichever
+//! release the host has (a launcher chooses flags by version) and a probe
+//! of ZCode may open its desktop application. Everything else is real: the
+//! configuration is resolved by the real resolver, support and forms come
+//! from the real configuration facet, and the translator renders the real
+//! native rules. That the installed agents honour them is the SAC-M6
+//! measurement (the plan's Implementation Details).
+//!
+//! Golden files live in `tests/golden/agent_config/permissions/`; run with
+//! `AH_UPDATE_GOLDEN=1` to rewrite them after an intended change, and review
+//! the diff. The launch argv goldens (`launch-argv/<agent>.golden`) were
+//! captured from the launchers as they were before SAC-M6 changed any launch
+//! code (`AH_SAC_M6_RECAPTURE_LAUNCH_ARGV=1`, not `AH_UPDATE_GOLDEN`), and
+//! must not be recaptured to make a launch change pass: they are the
+//! regression guard of "an absent `approval-mode` keeps today's launch flags
+//! exactly".
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use ah_agents::agent_config::delivery::{AgentHome, DeliveryContext};
+use ah_agents::agent_config::permissions::{KIND, WEAKENING};
+use ah_agents::agent_config::report::ReportResult;
+use ah_agents::agent_config::permissions::launcher_approval;
+use ah_agents::agent_config::{
+    AgentConfigInputs, AgentConfigPlan, LaunchFacts, TargetAgent, plan_for_launch,
+};
+use ah_agents::{AgentExecutor, AgentLaunchConfig};
+use ah_config_types::agent_config::{AgentConfigResolution, resolve_agent_config};
+use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
+use ah_config_types::sandbox_profiles::ConfigLayerView;
+use ah_domain_types::AgentSoftware;
+
+/// A per-test log under `.result/sac-m6-tests/`, named on failure only.
+struct TestLog {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/sac-m6-tests");
+        fs::create_dir_all(&root).expect("create the log directory");
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .suffix(".log")
+            .tempfile_in(root)
+            .expect("create the log")
+            .keep()
+            .expect("keep the log");
+        Self { file, path }
+    }
+
+    fn record(&mut self, label: &str, value: impl std::fmt::Debug) {
+        let _ = writeln!(self.file, "== {label}\n{value:#?}");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "SAC-M6 test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/agent_config/permissions")
+}
+
+fn check_golden(name: &str, actual: &str, log: &mut TestLog) {
+    let path = golden_dir().join(name);
+    if std::env::var_os("AH_UPDATE_GOLDEN").is_some() {
+        fs::create_dir_all(path.parent().expect("a golden file has a directory"))
+            .expect("create the golden directory");
+        fs::write(&path, actual).expect("write the golden file");
+        return;
+    }
+    let expected = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("golden file {}: {error}", path.display()));
+    log.record(name, actual);
+    assert_eq!(
+        actual,
+        expected,
+        "the output differs from {}",
+        path.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sac_m6_unattended_launch_unchanged_without_config
+// ---------------------------------------------------------------------------
+
+/// The variable that rewrites the launch argv goldens. `AH_UPDATE_GOLDEN`
+/// does not: they are the regression guard of today's launches.
+const RECAPTURE_LAUNCH_ARGV: &str = "AH_SAC_M6_RECAPTURE_LAUNCH_ARGV";
+
+/// Every agent launched from a local executable: its `--agent` spelling, the
+/// launcher's override variable, the fake's file name and the version it
+/// prints (the installed version on the measuring host, so a launcher that
+/// chooses flags by version takes today's branch).
+const LAUNCHED: &[(AgentSoftware, &str, &str, &str)] = &[
+    (
+        AgentSoftware::Claude,
+        "AH_CLAUDE_BINARY",
+        "claude",
+        "2.1.322 (Claude Code)",
+    ),
+    (
+        AgentSoftware::Codex,
+        "AH_CODEX_BINARY",
+        "codex",
+        "codex-cli 0.167.1",
+    ),
+    (
+        AgentSoftware::Gemini,
+        "AH_GEMINI_BINARY",
+        "gemini",
+        "0.68.0",
+    ),
+    (AgentSoftware::Qwen, "AH_QWEN_BINARY", "qwen", "0.21.4"),
+    (
+        AgentSoftware::Copilot,
+        "AH_COPILOT_BINARY",
+        "copilot",
+        "1.0.105",
+    ),
+    (
+        AgentSoftware::CursorCli,
+        "AH_CURSOR_BINARY",
+        "cursor-agent",
+        "2026.11.10-731fb78",
+    ),
+    (
+        AgentSoftware::Opencode,
+        "AH_OPENCODE_BINARY",
+        "opencode",
+        "1.19.5",
+    ),
+    (
+        AgentSoftware::Goose,
+        "AH_GOOSE_BINARY",
+        "goose",
+        "goose 1.61.1",
+    ),
+    (
+        AgentSoftware::Grok,
+        "AH_GROK_BINARY",
+        "grok",
+        "grok 1.0.77 (50ca579fa996)",
+    ),
+    (AgentSoftware::Amp, "AH_AMP_BINARY", "amp", "0.0.1794369644"),
+    (AgentSoftware::Muse, "AH_MUSE_BINARY", "muse", "muse 1.4.15"),
+    (AgentSoftware::Zcode, "AH_ZCODE_BINARY", "zcode", "0.18.0"),
+    (
+        AgentSoftware::MinimaxCode,
+        "AH_MCODE_BINARY",
+        "mcode",
+        "0.7.6",
+    ),
+    (
+        AgentSoftware::AntiGravity,
+        "AH_ANTIGRAVITY_BINARY",
+        "agy",
+        "1.5.5",
+    ),
+];
+
+/// Variables of the test process that would change what a launcher builds
+/// (credentials, endpoints and config-directory overrides read from the
+/// environment). The test removes them so the argv is the launcher's alone.
+const AMBIENT: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY_FILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_HOME",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GEMINI_CLI_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "GROK_HOME",
+    "XAI_API_KEY",
+    "CURSOR_API_KEY",
+    "AMP_API_KEY",
+    "META_API_KEY",
+    "MINIMAX_API_KEY",
+    "GOOSE_MODE",
+    "COPILOT_ALLOW_ALL",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "AH_CURSOR_TYPED_PROMPT",
+];
+
+/// The launch-environment variables that carry an approval posture
+/// (`GOOSE_MODE`, Copilot's allow-all) or the rules (OpenCode's inline
+/// configuration): recorded beside the argv.
+const POSTURE_ENV: &[&str] = &["GOOSE_MODE", "COPILOT_ALLOW_ALL", "OPENCODE_CONFIG_CONTENT"];
+
+/// Write a fake executable that prints `version` and exits 0.
+fn fake_agent(dir: &Path, name: &str, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\necho '{version}'\nexit 0\n")).expect("write the fake");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    path
+}
+
+/// The two launches `ah <agent>` makes with no `[agent-config]`: the
+/// interactive TUI and a non-interactive prompt, both with the launcher's
+/// default `unrestricted` posture (`ah agent start` sets it for every
+/// launch).
+fn launch_configs(home: &Path, workspace: &Path) -> Vec<(&'static str, AgentLaunchConfig)> {
+    let base = || {
+        AgentLaunchConfig::new(home)
+            .working_dir(workspace)
+            .copy_credentials(false)
+            .unrestricted(true)
+            .api_server("http://127.0.0.1:9/v1")
+            .api_key("sk-sac-m6-test")
+    };
+    vec![
+        ("interactive", base().interactive(true)),
+        ("prompt", base().interactive(false).prompt("say ok")),
+    ]
+}
+
+/// The command as text: the program and each argument on its own line, the
+/// test's own directories replaced by `<home>`, `<workspace>` and `<bin>`,
+/// then the posture variables the command sets.
+fn render_command(command: &tokio::process::Command, roots: &[(&Path, &str)]) -> String {
+    let scrub = |text: &str| {
+        let text = roots.iter().fold(text.to_string(), |text, (root, label)| {
+            text.replace(&root.display().to_string(), label)
+        });
+        scrub_uuids(&text)
+    };
+    let std = command.as_std();
+    let mut out = format!("program {}\n", scrub(&std.get_program().to_string_lossy()));
+    for arg in std.get_args() {
+        out.push_str(&format!("arg {}\n", scrub(&arg.to_string_lossy())));
+    }
+    let mut envs: Vec<(String, Option<String>)> = std
+        .get_envs()
+        .filter_map(|(key, value)| {
+            let key = key.to_string_lossy().into_owned();
+            POSTURE_ENV
+                .contains(&key.as_str())
+                .then(|| (key, value.map(|value| scrub(&value.to_string_lossy()))))
+        })
+        .collect();
+    envs.sort();
+    for (key, value) in envs {
+        match value {
+            Some(value) => out.push_str(&format!("env {key}={value}\n")),
+            None => out.push_str(&format!("env-removed {key}\n")),
+        }
+    }
+    out
+}
+
+/// `text` with every UUID (a launch's prompt file name, a session id)
+/// replaced by `<uuid>`.
+fn scrub_uuids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let shape = [8, 4, 4, 4, 12];
+    let is_uuid_at = |start: usize| {
+        let mut at = start;
+        for (index, len) in shape.iter().enumerate() {
+            if index > 0 {
+                if bytes.get(at) != Some(&b'-') {
+                    return false;
+                }
+                at += 1;
+            }
+            for _ in 0..*len {
+                match bytes.get(at) {
+                    Some(byte) if byte.is_ascii_hexdigit() => at += 1,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    };
+    let mut out = String::new();
+    let mut index = 0;
+    while index < text.len() {
+        if text.is_char_boundary(index) && is_uuid_at(index) {
+            out.push_str("<uuid>");
+            index += 36;
+        } else {
+            let c = text[index..].chars().next().expect("a character");
+            out.push(c);
+            index += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// Each agent's launch with no `agent-config.permissions` (and no
+/// `[agent-config]` at all) is byte-for-byte the launch Agent Harbor made
+/// before SAC-M6: the argv of the interactive and the prompt launch, and the
+/// variables that carry an approval posture.
+#[tokio::test(flavor = "multi_thread")]
+async fn sac_m6_unattended_launch_unchanged_without_config() {
+    let mut log = TestLog::new("sac_m6_unattended_launch_unchanged_without_config");
+    let root = tempfile::tempdir().expect("tempdir");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    // SAFETY (process environment): this test binary runs this test alone in
+    // its process under nextest, and sets the variables before any launcher
+    // reads them.
+    for name in AMBIENT {
+        unsafe { std::env::remove_var(name) };
+    }
+    let fake_home = root.path().join("caller-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    unsafe { std::env::set_var("HOME", &fake_home) };
+    for (_, variable, file, version) in LAUNCHED {
+        let path = fake_agent(&bin, file, version);
+        unsafe { std::env::set_var(variable, &path) };
+    }
+
+    let mut failures = Vec::new();
+    for (agent, _, _, _) in LAUNCHED {
+        let name = agent.cli_arg();
+        let mut rendered = String::new();
+        for (label, _) in launch_configs(Path::new("/"), Path::new("/")) {
+            let home = root.path().join(format!("{name}-{label}-home"));
+            let workspace = root.path().join(format!("{name}-{label}-workspace"));
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&workspace).unwrap();
+            let mut config = launch_configs(&home, &workspace)
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .map(|(_, config)| config)
+                .expect("the launch exists");
+            // The translator with no `[agent-config]` at all plans nothing
+            // for the adapter: no arguments and no permission values.
+            let empty = resolve_user("");
+            let facts = LaunchFacts {
+                launcher_approval: Some(launcher_approval(*agent, &config)),
+                ..LaunchFacts::default()
+            };
+            let planned = Launch::new().plan_with(&empty, &TargetAgent::new(*agent, None), &facts);
+            assert!(
+                !planned.delivery.affects_launch(),
+                "{name}: {:?}",
+                planned.delivery
+            );
+            config.agent_config_args.extend(planned.launch_args().iter().cloned());
+            config.agent_config_permissions = planned.permissions().cloned();
+            let executor: Box<dyn AgentExecutor> =
+                ah_agents::agent_by_name(name).expect("the launcher exists");
+            let roots: [(&Path, &str); 4] = [
+                (&home, "<home>"),
+                (&workspace, "<workspace>"),
+                (&bin, "<bin>"),
+                (root.path(), "<root>"),
+            ];
+            rendered.push_str(&format!("== {label}\n"));
+            match executor.prepare_launch(config).await {
+                Ok(command) => rendered.push_str(&render_command(&command, &roots)),
+                Err(error) => rendered.push_str(&format!("error {error}\n")),
+            }
+        }
+        log.record(name, &rendered);
+        let golden = format!("launch-argv/{name}.golden");
+        // Rewritten only on purpose, never with the other goldens: these are
+        // today's launches, captured before SAC-M6 changed any launch code.
+        if std::env::var_os(RECAPTURE_LAUNCH_ARGV).is_some() {
+            let path = golden_dir().join(&golden);
+            fs::create_dir_all(path.parent().expect("a directory")).expect("create it");
+            fs::write(&path, &rendered).expect("write the golden file");
+            continue;
+        }
+        let expected = fs::read_to_string(golden_dir().join(&golden))
+            .unwrap_or_else(|error| panic!("golden file {golden}: {error}"));
+        if expected != rendered {
+            failures.push(format!(
+                "{name}:\n--- golden\n{expected}\n--- now\n{rendered}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "launches without agent-config.permissions changed:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sac_m6_deny_rule_translated_per_agent
+// ---------------------------------------------------------------------------
+
+/// Resolve `[agent-config]` from one user-layer document.
+fn resolve_user(toml_text: &str) -> AgentConfigResolution {
+    let document: serde_json::Value =
+        serde_json::to_value(toml::from_str::<toml::Value>(toml_text).expect("valid TOML"))
+            .expect("TOML as JSON");
+    let layer = ConfigLayerView {
+        scope: ScopeRef::new("user", ConfigScopeTier::Configured),
+        origin: None,
+        document,
+    };
+    let resolution = resolve_agent_config(
+        std::slice::from_ref(&layer),
+        SessionPolicy::UNRESTRICTED,
+        &ah_config_types::agent_config::NoConsent,
+    );
+    assert!(resolution.faults.is_empty(), "{:?}", resolution.faults);
+    resolution
+}
+
+/// A git workspace (Codex's rules file is a rule-3 delivery), a managed home
+/// and a session directory, all temporary.
+struct Launch {
+    root: tempfile::TempDir,
+}
+
+impl Launch {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(root.path().join("home")).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&workspace)
+            .status()
+            .expect("run git init");
+        assert!(status.success(), "git init");
+        Self { root }
+    }
+
+    fn context(&self) -> DeliveryContext {
+        DeliveryContext {
+            session_dir: self.root.path().join("session"),
+            home: AgentHome::Managed(self.root.path().join("home")),
+            workspace: self.root.path().join("workspace"),
+            first_turn: true,
+        }
+    }
+
+    fn plan(&self, resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentConfigPlan {
+        self.plan_with(resolution, target, &LaunchFacts::default())
+    }
+
+    /// [`Self::plan`] with what the launch knows (its approval posture, an
+    /// ACP stdio launch).
+    fn plan_with(
+        &self,
+        resolution: &AgentConfigResolution,
+        target: &TargetAgent,
+        facts: &LaunchFacts,
+    ) -> AgentConfigPlan {
+        let inputs = AgentConfigInputs {
+            resolution,
+            extensions: Vec::new(),
+            consent: &ah_config_types::agent_config::NoConsent,
+        };
+        plan_for_launch(&inputs, target, &self.context(), facts)
+    }
+
+    /// The plan as text: the permission lines, the launch arguments, the
+    /// files (relative to the launch's root) and what the adapter merges.
+    fn render(&self, plan: &AgentConfigPlan) -> String {
+        let root = self.root.path().display().to_string();
+        let mut out = String::new();
+        for line in plan.report.lines.iter().filter(|line| line.kind == KIND) {
+            out.push_str(&format!(
+                "line {} | {} | {} | required={}\n",
+                line.name,
+                line.result.id(),
+                line.detail,
+                line.required
+            ));
+        }
+        for arg in plan.launch_args() {
+            out.push_str(&format!("arg {}\n", arg.replace(&root, "<root>")));
+        }
+        for file in &plan.delivery.files {
+            out.push_str(&format!(
+                "file {}\n{}",
+                file.path.display().to_string().replace(&root, "<root>"),
+                String::from_utf8_lossy(&file.contents)
+            ));
+        }
+        if let Some(permissions) = plan.permissions() {
+            for (member, text) in &permissions.settings {
+                out.push_str(&format!("setting {member} {text}\n"));
+            }
+            out.push_str(&format!(
+                "replaces-unattended-flag {}\n",
+                permissions.replaces_unattended_flag
+            ));
+        }
+        out
+    }
+}
+
+/// Every launcher agent and the version its records were measured or seeded
+/// at.
+fn launcher_agents() -> Vec<(AgentSoftware, Option<&'static str>)> {
+    ah_scenario_format::agent_question::config_facet_records::SEEDED_VERSIONS.to_vec()
+}
+
+/// `deny = ["shell(git push*)"]` appears in each agent's native rule form, or
+/// as a weakening in the report: Claude Code's `--settings` `deny` list,
+/// Gemini CLI's policy file (named with `--policy`), OpenCode's `permission`
+/// object, Grok Build's `--deny`, a Codex prefix rule that misses `git pushx`
+/// (a weakening), and a weakening for every agent whose rules are not
+/// established. Under `strict` a weakening fails the launch and is not
+/// delivered.
+#[test]
+fn sac_m6_deny_rule_translated_per_agent() {
+    let mut log = TestLog::new("sac_m6_deny_rule_translated_per_agent");
+    const DENY: &str = "shell(git push*)";
+    let resolution = resolve_user("[agent-config.permissions]\ndeny = [\"shell(git push*)\"]\n");
+    let strict =
+        resolve_user("[agent-config.permissions]\ndeny = [\"shell(git push*)\"]\nstrict = true\n");
+
+    let mut golden = String::new();
+    for (agent, version) in launcher_agents() {
+        let launch = Launch::new();
+        let target = TargetAgent::new(agent, version.map(str::to_string));
+        let planned = launch.plan(&resolution, &target);
+        log.record(agent.cli_arg(), &planned.report);
+        let line = planned
+            .report
+            .lines
+            .iter()
+            .find(|line| line.name == format!("deny {DENY}"))
+            .unwrap_or_else(|| panic!("{}: the deny rule has no line", agent.cli_arg()));
+        assert_eq!(line.key, "agent-config.permissions.deny");
+        let rendered = launch.render(&planned);
+        golden.push_str(&format!(
+            "== {} {}\n{rendered}",
+            agent.cli_arg(),
+            version.unwrap_or("-")
+        ));
+
+        // Where the rule reaches the agent, its native form is in the plan;
+        // where it does not, the line says it is a weakening.
+        let native = match agent {
+            AgentSoftware::Claude => Some(r#"setting permissions {"deny":["Bash(git push*)"]}"#),
+            AgentSoftware::Gemini => Some("commandRegex = \"git push\""),
+            AgentSoftware::Opencode => Some(r#"setting permission {"bash":{"git push*":"deny"}}"#),
+            AgentSoftware::Grok => Some("arg --deny\narg Bash(git push*)"),
+            AgentSoftware::Codex => {
+                Some("prefix_rule(pattern=[\"git\", \"push\"], decision=\"forbidden\")")
+            }
+            _ => None,
+        };
+        match native {
+            Some(form) => {
+                assert!(line.result.reached_agent(), "{}: {line:?}", agent.cli_arg());
+                // The launch applies a plan only when it affects the launch
+                // (`DeliveryPlan::affects_launch`): Claude Code's `deny`
+                // alone is neither a file nor an argument.
+                assert!(
+                    planned.delivery.affects_launch(),
+                    "{}: a delivered rule changes the launch: {:?}",
+                    agent.cli_arg(),
+                    planned.delivery
+                );
+                assert!(
+                    rendered.contains(form),
+                    "{}: `{form}` is not in the plan:\n{rendered}",
+                    agent.cli_arg()
+                );
+            }
+            None => {
+                assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+                assert!(line.detail.starts_with(WEAKENING), "{line:?}");
+                assert!(
+                    !planned.delivery.affects_launch(),
+                    "{}: nothing is delivered",
+                    agent.cli_arg()
+                );
+            }
+        }
+        // Codex's prefix rule misses `git pushx`: delivered as a weakening.
+        if agent == AgentSoftware::Codex {
+            assert_eq!(line.result, ReportResult::Partial, "{line:?}");
+            assert!(line.detail.starts_with(WEAKENING), "{line:?}");
+            assert!(line.detail.contains("git pushx"), "{line:?}");
+        }
+        assert!(
+            planned.report.launch_failures().is_empty(),
+            "not strict: {line:?}"
+        );
+
+        // Strict: a weakening fails the launch and is not delivered; an exact
+        // rule is still delivered, marked required.
+        let strict_plan = launch.plan(&strict, &target);
+        let strict_line = strict_plan
+            .report
+            .lines
+            .iter()
+            .find(|line| line.name == format!("deny {DENY}"))
+            .expect("the deny rule has a line");
+        assert!(strict_line.required, "{strict_line:?}");
+        if line.detail.starts_with(WEAKENING) {
+            assert!(strict_line.fails_launch(), "{strict_line:?}");
+            assert!(
+                strict_plan.delivery.files.is_empty()
+                    && strict_plan.permissions().is_none_or(|p| p.settings.is_empty()),
+                "{}: a refused weakening is not delivered: {:?}",
+                agent.cli_arg(),
+                strict_plan.delivery
+            );
+        } else {
+            assert!(!strict_line.fails_launch(), "{strict_line:?}");
+        }
+        golden.push_str(&format!(
+            "strict: {} {}\n",
+            strict_line.result.id(),
+            if strict_line.fails_launch() {
+                "fails the launch"
+            } else {
+                "launches"
+            }
+        ));
+    }
+    check_golden("deny-git-push.golden", &golden, &mut log);
+}
+
+/// The approval mode replaces the launcher's unattended flag only when it is
+/// configured, and composes with the rules: Claude Code's `ask` becomes
+/// `--permission-mode manual` in place of `--dangerously-skip-permissions`;
+/// Gemini CLI's `auto` (no such mode) is unsupported and the launcher's
+/// `yolo` stays; OpenCode's `ask` is the catch-all permission placed before
+/// the rules; a Claude Code launch with a tool allow-list ignores the mode
+/// and every `allow` rule.
+#[test]
+fn sac_m6_approval_mode_composes_with_the_unattended_flag() {
+    let mut log = TestLog::new("sac_m6_approval_mode_composes_with_the_unattended_flag");
+    let ask = resolve_user(
+        "[agent-config.permissions]\napproval-mode = \"ask\"\nallow = [\"shell(git status)\"]\n\
+         deny = [\"shell(git push*)\"]\n",
+    );
+    let auto = resolve_user("[agent-config.permissions]\napproval-mode = \"auto\"\n");
+    let launch = Launch::new();
+
+    let claude = launch.plan(
+        &ask,
+        &TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into())),
+    );
+    log.record("claude ask", &claude.report);
+    assert_eq!(claude.launch_args(), ["--permission-mode", "manual"]);
+    let permissions = claude.permissions().expect("permissions for the adapter");
+    assert!(permissions.replaces_unattended_flag);
+    assert_eq!(
+        permissions.setting("permissions"),
+        Some(r#"{"allow":["Bash(git status)"],"deny":["Bash(git push*)"]}"#)
+    );
+    let mode = claude
+        .report
+        .lines
+        .iter()
+        .find(|line| line.name == "approval-mode ask")
+        .expect("the mode is reported");
+    assert_eq!(mode.result, ReportResult::Delivered, "{mode:?}");
+    assert!(
+        mode.detail.contains("--dangerously-skip-permissions"),
+        "{mode:?}"
+    );
+
+    let gemini = launch.plan(
+        &auto,
+        &TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into())),
+    );
+    log.record("gemini auto", &gemini.report);
+    let mode = &gemini.report.lines[0];
+    assert_eq!(mode.result, ReportResult::Unsupported, "{mode:?}");
+    assert!(
+        mode.detail.contains("`--approval-mode yolo` stays in effect"),
+        "{mode:?}"
+    );
+    assert!(
+        !gemini.delivery.affects_launch(),
+        "nothing replaces yolo: {:?}",
+        gemini.delivery
+    );
+
+    let opencode = launch.plan(
+        &ask,
+        &TargetAgent::new(AgentSoftware::Opencode, Some("1.19.5".into())),
+    );
+    log.record("opencode ask", &opencode.report);
+    let permissions = opencode.permissions().expect("permissions for the adapter");
+    assert!(
+        !permissions.replaces_unattended_flag,
+        "OpenCode's launcher passes no flag"
+    );
+    assert_eq!(
+        permissions.setting("permission"),
+        Some(r#"{"*":"ask","bash":{"git status":"allow","git push*":"deny"}}"#)
+    );
+
+    // A tool allow-list launch: the list decides; deny still applies.
+    let allow_list = LaunchFacts {
+        launcher_approval: Some(launcher_approval(
+            AgentSoftware::Claude,
+            &AgentLaunchConfig::new("/tmp").allowed_tools(Some(vec!["Read".to_string()])),
+        )),
+        ..LaunchFacts::default()
+    };
+    let listed = launch.plan_with(
+        &ask,
+        &TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into())),
+        &allow_list,
+    );
+    log.record("claude allow-list", &listed.report);
+    for name in ["approval-mode ask", "allow shell(git status)"] {
+        let line = listed.report.lines.iter().find(|line| line.name == name).expect(name);
+        assert_eq!(line.result, ReportResult::Ignored, "{line:?}");
+    }
+    assert!(
+        listed.launch_args().is_empty(),
+        "no mode argument: {:?}",
+        listed.launch_args()
+    );
+    assert_eq!(
+        listed.permissions().and_then(|p| p.setting("permissions")),
+        Some(r#"{"deny":["Bash(git push*)"]}"#)
+    );
+    assert!(!listed.permissions().expect("deny delivered").replaces_unattended_flag);
+}
+
+/// An `allow` rule is never delivered wider than requested: Codex's prefix
+/// rule for `shell(git status)` would also allow `git status --short`, and
+/// Claude Code's `Edit(<glob>)` path rule would also allow `Write`.
+#[test]
+fn sac_m6_allow_rule_never_wider() {
+    let mut log = TestLog::new("sac_m6_allow_rule_never_wider");
+    let resolution = resolve_user(
+        "[agent-config.permissions]\nallow = [\"edit(src/**)\", \"read(src/**)\"]\n\
+         deny = [\"write(**/.env)\"]\n",
+    );
+    let launch = Launch::new();
+    let claude = launch.plan(
+        &resolution,
+        &TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into())),
+    );
+    log.record("claude", &claude.report);
+    let find =
+        |name: &str| claude.report.lines.iter().find(|line| line.name == name).expect(name).clone();
+    let edit = find("allow edit(src/**)");
+    assert_eq!(edit.result, ReportResult::Unsupported, "{edit:?}");
+    assert!(edit.detail.contains("never wider"), "{edit:?}");
+    assert_eq!(find("allow read(src/**)").result, ReportResult::Delivered);
+    let write = find("deny write(**/.env)");
+    assert_eq!(write.result, ReportResult::Partial, "{write:?}");
+    assert!(
+        !write.detail.starts_with(WEAKENING),
+        "broader, not weaker: {write:?}"
+    );
+    assert_eq!(
+        claude.permissions().and_then(|p| p.setting("permissions")),
+        Some(r#"{"allow":["Read(src/**)"],"deny":["Edit(**/.env)"]}"#)
+    );
+}

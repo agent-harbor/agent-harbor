@@ -1,12 +1,12 @@
 ---
 title: Shared Agent Configuration — Permissions
 status: proposed
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
 
-<!-- cspell:words Zcode zcode Minimax minimax mcode agy Qwen qwen Antigravity opencode -->
+<!-- cspell:words Zcode zcode Minimax minimax mcode agy Qwen qwen Antigravity opencode pushx -->
 
 # Permission rules and approval mode
 
@@ -28,13 +28,13 @@ allows what the sandbox forbids still fails in the sandbox.
 
 `agent-config.permissions`:
 
-| Key             | Type                                                       | Meaning                                                                                                                    |
-| --------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `allow`         | array of rules                                             | Run without asking.                                                                                                        |
-| `ask`           | array of rules                                             | Always ask, even in a mode that would not.                                                                                 |
-| `deny`          | array of rules                                             | Refuse.                                                                                                                    |
-| `approval-mode` | `ask` \| `accept-edits` \| `plan` \| `auto` \| `never-ask` | The agent's mode for calls no rule matches. Absent: the launcher's choice (today, the unattended flag `ah` launches pass). |
-| `strict`        | bool, default `false`                                      | Fail the launch when a `deny` or `ask` rule cannot be expressed in the launched agent.                                     |
+| Key             | Type                                                       | Meaning                                                                                                                                                                          |
+| --------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allow`         | array of rules                                             | Run without asking.                                                                                                                                                              |
+| `ask`           | array of rules                                             | Always ask, even in a mode that would not.                                                                                                                                       |
+| `deny`          | array of rules                                             | Refuse.                                                                                                                                                                          |
+| `approval-mode` | `ask` \| `accept-edits` \| `plan` \| `auto` \| `never-ask` | The agent's mode for calls no rule matches. Absent: the launcher's choice (today, the unattended flag `ah` launches pass), unchanged ([below](#the-launchers-unattended-flags)). |
+| `strict`        | bool, default `false`                                      | Fail the launch when a `deny` or `ask` rule cannot be expressed in the launched agent.                                                                                           |
 
 Evaluation, in every agent: **deny, then ask, then allow**, then the mode.
 
@@ -66,28 +66,101 @@ when the configuration resolves, and today it is the loosest. `strict` follows
 precedence among trusted layers; a repository or workspace layer may turn it on
 but not off (its `false` over an inherited `true` is ignored and reported).
 
+## Translation
+
+Implemented by `crates/ah-agents/src/agent_config/permissions.rs` (SAC-M6),
+which reads support, the rules form and the rule kinds it expresses from the
+[configuration facet](README.md#capability-facets-and-the-launch-report)
+and the native tool names from the one neutral tool mapping
+([Subagents.md § Neutral tool names](Subagents.md#neutral-tool-names)).
+
+**Never wider.** A native rule matches the same calls as the neutral rule,
+more, or fewer:
+
+- the same: delivered;
+- more (Codex's prefix rule for `shell(git status)` also matches
+  `git status --short`; Claude Code's `Edit(<glob>)` also governs the `Write`
+  tool): an `allow` is `unsupported` ("never wider"); a `deny` or `ask` is
+  delivered, `partial`, naming what else it refuses or asks about;
+- fewer (Codex's prefix rule for `shell(git push*)` misses `git pushx`): an
+  `allow` is delivered, `partial`; a `deny` or `ask` is delivered, `partial`,
+  and marked a **weakening**.
+
+A rule kind the facet does not record as working in the agent (a rule
+feature `bare-tool`, `shell-pattern`, `path-pattern`, `web-fetch-domain`,
+`mcp` that is `unsupported` or `unverified`) is `unsupported`, and for a
+`deny` or `ask` rule a weakening. A rule on a tool the agent does not have
+(Claude Code's `todo`) is delivered with nothing to govern. A weakening's
+line begins `weakening:`. With `strict = true` every `deny` and `ask` line
+is `required`, and a weakening one is `unsupported` and not delivered, so
+the launch fails before the agent starts with the report, as an undelivered
+`required` item does ([README § Capability facets and the launch
+report](README.md#capability-facets-and-the-launch-report)).
+
+Rules travel with the launch alone: in a launch argument, in the settings
+document the launcher already passes for the process, in a file of the
+session's own directory that a launch argument names (rule 1), or in an
+excluded workspace file (rule 3). They are never written to an Agent
+Harbor-managed home (rule 2): it is shared by the agent's concurrent
+sessions, so an `allow` written there would widen sessions that never
+configured it.
+
+### The launcher's unattended flags
+
+Each launcher already chooses how the agent approves calls: most pass the
+agent's approve-everything flag (Claude Code and Antigravity CLI
+`--dangerously-skip-permissions`, Codex
+`--dangerously-bypass-approvals-and-sandbox`, Gemini CLI and Qwen Code
+`--approval-mode yolo`, Copilot CLI `--allow-all-tools`, Amp
+`--dangerously-allow-all`, Grok Build `--always-approve`, Muse
+`--approval-mode never`, ZCode `--mode yolo`, MiniMax Code
+`bypassPermissions`, Goose `GOOSE_MODE=auto`, Cursor CLI `approvalMode:
+unrestricted`), OpenCode passes none, and a Claude Code launch with a tool
+allow-list (`--allowed-tools`) passes its own refusing mode. An operator's
+own bypass flag after `--` counts as the launcher's choice.
+
+- **An absent `approval-mode` keeps today's launch exactly**: the launcher
+  passes the flags it passed before SAC-M6, and only the rules are added.
+- **A present `approval-mode`** that the facet records for the agent is
+  passed as the agent's own mode and **replaces** the unattended flag (Claude
+  Code `--permission-mode`, Gemini CLI `--approval-mode`); for OpenCode it is
+  the catch-all permission `"*"` placed before the rules. A mode the agent
+  cannot take is `unsupported`, and the launcher's choice stays in effect.
+- **A tool allow-list launch** ignores `approval-mode` and `allow` rules
+  (reported `ignored`): the list decides which calls run, and either would
+  widen it. `deny` and `ask` rules still apply.
+- **Rules under the unattended flag.** The facet records, per agent and
+  list, whether a rule holds while the agent runs under its unattended flag
+  (the rule feature `unattended`). Where the flag is in effect (no mode
+  configured, or `never-ask`) and a `deny` or `ask` rule does not hold under
+  it, the rule is a weakening.
+
 ## Native forms
 
-This table is the design and a dated snapshot of the
+A dated snapshot of the
 [configuration facet](README.md#capability-facets-and-the-launch-report) of
-the Agent Capability Model, which holds the per-version record.
+the Agent Capability Model, which holds the per-version record: measured on
+nixos-ci-bare-003 on 2026-12-06 (each agent with a session-private home and
+its model endpoint pointed at a local capture server scripted to request the
+tool call; the plan's SAC-M6 Implementation Details), unless the Facet column
+says `unverified`.
 
-| Agent           | Rules                                                                                                                      | Modes (`ask`/`accept-edits`/`plan`/`auto`/`never-ask`)                                           |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Claude Code     | `permissions.{allow,ask,deny}` in `--settings` (`Bash(...)`, `Read(...)`, `mcp__s__t`)                                     | `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`                                        |
-| Codex CLI       | `rules/agent-harbor.rules` (Starlark `prefix_rule`) in `$CODEX_HOME` for `shell`; other tools `partial`                    | `on-request`/—/—/`approvals_reviewer=auto_review`/`never`; `accept-edits` and `plan` unsupported |
-| Gemini CLI      | a policy file in the session's `~/.gemini/policies/` (`[[rule]] toolName, commandPrefix, decision`)                        | `default`/`auto_edit`/`plan`/—/`yolo`                                                            |
-| Qwen Code       | `permissions.{allow,ask,deny}` (Claude syntax) in the session's settings                                                   | `default`/`auto-edit`/`plan`/`auto`/`yolo`                                                       |
-| Copilot CLI     | `--allow-tool` / `--deny-tool` (`shell(git:*)`, `read(...)`, `write(...)`, `url(...)`); `ask` unsupported                  | `defaultPermissionMode` manual/assisted/allow-all; `plan` via `defaultMode`                      |
-| Cursor CLI      | `permissions.{allow,deny}` in the session's `cli-config.json` (`Shell(...)`, `Read(...)`, `Write(...)`)                    | `allowlist`/—/`--mode plan`/`--auto-review`/`--yolo`                                             |
-| OpenCode        | `permissions: [{action, resource, effect}]` in the session's config                                                        | `ask`/—/`plan` agent/—/`--auto`                                                                  |
-| Amp             | `amp.permissions` in the session's settings (`tool`, `matches`, `action`)                                                  | —/—/—/—/`amp.dangerouslyAllowAll`                                                                |
-| Goose           | `permission.yaml` in the session's config dir (`always_allow`/`ask_before`/`never_allow`, per tool, no patterns)           | `approve`/—/—/`smart_approve`/`auto`                                                             |
-| Grok Build      | `--allow` / `--deny` and rules (`Read(glob)`, `Bash(...)`)                                                                 | `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`                                        |
-| Antigravity CLI | `permissions.{allow,ask,deny}` in `--settings` JSON (`command(...)`, `read_file(...)`, `write_file(...)`, `read_url(...)`) | `request-review`/`accept-edits`/`plan`/`auto`/`always-proceed`                                   |
-| ZCode           | `permission.disallowedTools` and allow rules; patterns `unverified`                                                        | `guarded`/`edit`/`plan`/`build`/`yolo`                                                           |
-| Muse            | `unverified` rules                                                                                                         | `--approval-mode untrusted`/—/—/`--permission-profile :auto-review`/`never`                      |
-| MiniMax Code    | none documented                                                                                                            | `default`/—/—/`auto`/`bypassPermissions`                                                         |
+| Agent           | Rules                                                                                                                                                                                               | Modes (`ask`/`accept-edits`/`plan`/`auto`/`never-ask`)                                                           | Facet                                                                                                                                                                                     |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code     | `permissions.{allow,ask,deny}` in the process's `--settings` (`Bash(<glob>)`, `Read(<glob>)`, `Edit(<glob>)` for `edit` and `write` paths, bare tool names, `mcp__s`, `mcp__s__t`)                  | `--permission-mode` `manual`/`acceptEdits`/`plan`/`auto`/`bypassPermissions` (2.1.322 no longer lists `default`) | 2.1.322: rules `supported`, `deny` and `ask` hold under `--dangerously-skip-permissions`; `web-fetch` domains unverified; modes `ask` and `never-ask` supported, the others unverified    |
+| Codex CLI       | `prefix_rule(pattern=[…], decision="allow"/"prompt"/"forbidden")` in the workspace's `.codex/rules/agent-harbor.rules` (rule 3); shell rules only                                                   | `on-request`/—/—/`approvals_reviewer=auto_review`/`never`                                                        | 0.167.1: `deny` supported (holds under the bypass flag); `ask` supported, refused instead of asked under approval `never`; `allow` unverified (`codex exec` never asks); modes unverified |
+| Gemini CLI      | a policy file (`[[rule]] toolName`, `commandRegex`, `decision`, `priority`) in the session's directory, named with `--policy` beside the user's own `~/.gemini/policies`                            | `--approval-mode` `default`/`auto_edit`/`plan`/—/`yolo`                                                          | 0.68.0: bare-tool and shell rules supported, `deny` and `ask` hold under `yolo`; path, MCP and domain rules unverified; modes `ask` and `never-ask` supported                             |
+| Qwen Code       | `permissions.{allow,ask,deny}` (Claude syntax) in the session's settings                                                                                                                            | `default`/`auto-edit`/`plan`/`auto`/`yolo`                                                                       | unverified: not installed on the measuring host                                                                                                                                           |
+| Copilot CLI     | `--allow-tool` / `--deny-tool` (`shell(git:*)`, `read(...)`, `write(...)`, `url(...)`); `ask` unsupported                                                                                           | `defaultPermissionMode` manual/assisted/allow-all; `plan` via `defaultMode`                                      | unverified: not installed on the measuring host                                                                                                                                           |
+| Cursor CLI      | `permissions.{allow,deny}` in the session's `cli-config.json` (`Shell(...)`, `Read(...)`, `Write(...)`)                                                                                             | `allowlist`/—/`--mode plan`/`--auto-review`/`--yolo`                                                             | unverified: its agent stream is protobuf and no capture server for it was available                                                                                                       |
+| OpenCode        | the `permission` object of `OPENCODE_CONFIG_CONTENT` (`"bash": {"<glob>": "deny"}`, `"edit": "ask"`), the last matching rule deciding, so `allow`, `ask` and `deny` rules are written in that order | the catch-all `"*"`: `ask`/—/—/—/`allow`; `--auto` is not used                                                   | 1.19.5: bare-tool and shell rules supported; path, MCP and domain rules unverified; modes `ask` and `never-ask` supported                                                                 |
+| Amp             | `amp.permissions` in the session's settings (`tool`, `matches`, `action`)                                                                                                                           | —/—/—/—/`amp.dangerouslyAllowAll`                                                                                | unverified: a run needs a logged-in Amp                                                                                                                                                   |
+| Goose           | `permission.yaml` in the session's config dir (`always_allow`/`ask_before`/`never_allow`, per tool, no patterns)                                                                                    | `approve`/—/—/`smart_approve`/`auto`                                                                             | unverified: not installed on the measuring host                                                                                                                                           |
+| Grok Build      | `--deny <rule>` (`Bash(<glob>)`); `--allow`; no ask rule                                                                                                                                            | `--permission-mode` `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`                                    | 1.0.77: `deny` shell rules supported (hold under `--always-approve`); `allow` unverified (a headless run asks nothing); `ask` unsupported; modes unverified                               |
+| Antigravity CLI | `permissions.{allow,ask,deny}` in `--settings` JSON (`command(...)`, `read_file(...)`, `write_file(...)`, `read_url(...)`)                                                                          | `request-review`/`accept-edits`/`plan`/`auto`/`always-proceed`                                                   | unverified: a run needs an HTTPS model endpoint, and every launch passes `--dangerously-skip-permissions`                                                                                 |
+| ZCode           | `permission.disallowedTools` and allow rules; patterns `unverified`                                                                                                                                 | `guarded`/`edit`/`plan`/`build`/`yolo`                                                                           | unverified: not probed (running ZCode may open its desktop application)                                                                                                                   |
+| Muse            | `unverified` rules                                                                                                                                                                                  | `--approval-mode untrusted`/—/—/`--permission-profile :auto-review`/`never`                                      | unverified: Muse documents named permission profiles, not rules                                                                                                                           |
+| MiniMax Code    | none documented                                                                                                                                                                                     | `default`/—/—/`auto`/`bypassPermissions`                                                                         | unverified: MiniMax Code 0.7.6 keeps tool-name approval rules internally but documents no settings form for them                                                                          |
 
 A rule an agent cannot express is reported `unsupported` for that agent. If it
 is a `deny` or `ask` rule, the launch report marks the gap as a weakening,

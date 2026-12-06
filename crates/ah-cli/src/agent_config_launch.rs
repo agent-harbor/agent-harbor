@@ -352,6 +352,12 @@ pub async fn apply_to_launch(
     let launch = ah_agents::agent_config::LaunchFacts {
         model: config.model.clone().filter(|model| !model.trim().is_empty()),
         acp_stdio: config.acp_stdio_command.is_some() || config.acp_binary.is_some(),
+        // The launch's own approval posture (its unattended flag or tool
+        // allow-list), which permission rules compose with (SAC-M6).
+        launcher_approval: Some(ah_agents::agent_config::permissions::launcher_approval(
+            facts.target.agent,
+            config,
+        )),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -418,6 +424,10 @@ pub async fn apply_to_launch(
         }
     }
     hand_text_to_launch(&plan.delivery, config);
+    // SAC-M6: the permission values the adapter merges into its own
+    // arguments and settings. Set only when a permission value reaches the
+    // agent; a launch without one keeps `None` and today's flags.
+    config.agent_config_permissions = plan.permissions().cloned();
     Ok(Some(AgentConfigSessionGuard { delivered }))
 }
 

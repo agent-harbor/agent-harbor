@@ -217,6 +217,18 @@ pub struct AgentLaunchConfig {
     /// own options; every other adapter has none to receive.
     pub agent_config_args: Vec<String>,
 
+    /// Shared Agent Configuration's permission rules and approval mode in
+    /// the agent's own terms (SAC-M6,
+    /// `specs/Shared-Agent-Configuration/Permissions.md`): members the
+    /// adapter merges into the settings it already passes for the process
+    /// (Claude Code's `--settings`, OpenCode's `OPENCODE_CONFIG_CONTENT`),
+    /// and whether a configured approval mode replaces the adapter's
+    /// unattended flag ([`crate::agent_config::permissions`]). `None`, the
+    /// case of every launch with no `agent-config.permissions`, leaves the
+    /// launch exactly as it was; launch arguments travel in
+    /// [`Self::agent_config_args`].
+    pub agent_config_permissions: Option<crate::agent_config::permissions::NativePermissions>,
+
     /// The seeded session a resumed launch continues
     /// (`ah <agent> --resume-session-file`): the native session file the
     /// session forker wrote into the fork's workspace. The adapter carries it
@@ -658,6 +670,7 @@ impl AgentLaunchConfig {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
         }
