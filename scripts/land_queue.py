@@ -1410,6 +1410,10 @@ class Queue:
         self.c.log_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.c.state_dir / "state.json"
         self.state = self._load_state()
+        #: Set by ``request_stop`` (SIGTERM): the queue finishes its step and exits.
+        self.stopping = False
+        #: The running gate's push, while a gate runs (tests stop it as systemd does).
+        self.gate_process: subprocess.Popen[str] | None = None
         self.metrics: dict[str, float] = {
             "landing_gate_runs_total": 0,
             "landing_landed_total": 0,
@@ -1913,6 +1917,13 @@ class Queue:
                 return GateResult("lost", output, log)
             if timed_out:
                 return GateResult("timeout", output, log)
+            if self._stopped_during_gate():
+                # systemd stops the unit, gate included (KillMode=control-group):
+                # an operator's stop or restart, the watchdog, or the kernel
+                # killing a process at MemoryMax (OOMPolicy=stop). The gate
+                # did not finish; its hooks gave no verdict on the candidates.
+                self.log(f"the gate of {tip[:12]} was ended by the queue's own stop; it is not a verdict")
+                return GateResult("stopped", output, log)
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
@@ -1926,6 +1937,22 @@ class Queue:
             else:
                 self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); no retries left")
         return GateResult("error", output, log)
+
+    #: How long a failed gate waits for the stop that may have ended it. systemd
+    #: signals the unit's processes one after another, so the gate's hooks can
+    #: die a moment before the queue's own SIGTERM arrives.
+    STOP_GRACE_SECONDS = 2.0
+
+    def _stopped_during_gate(self) -> bool:
+        deadline = time.monotonic() + self.STOP_GRACE_SECONDS
+        while not self.stopping and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return self.stopping
+
+    def request_stop(self) -> None:
+        """Ends the queue after its current step (SIGTERM); a gate it ends is no verdict."""
+
+        self.stopping = True
 
     def _pause(self, seconds: float, started: float) -> None:
         """Waits between two pushes of one tip, keeping the lease and the watchdog alive.
@@ -1979,6 +2006,7 @@ class Queue:
                 env=env,
                 start_new_session=True,
             )
+            self.gate_process = process
             timed_out = False
             granted: float | None = None
             next_renew = time.monotonic() + self.c.lease_renew_seconds
@@ -2013,6 +2041,7 @@ class Queue:
                     self.renew_hold()
                 _watchdog_ping()
                 time.sleep(0.2)
+        self.gate_process = None
         if not lease:
             return process, timed_out, 0.0
         # The shim cannot exit without the go file except through its own
@@ -2641,6 +2670,16 @@ class Queue:
     def land(self, candidates: Sequence[Candidate], retries: int = 3) -> None:
         """Merges, gates and lands ``candidates``; bounces or splits on red (§3.2–§3.5)."""
 
+        if len(candidates) > 1 and any(c.sha in self.state["timeouts"] for c in candidates):
+            # A snapshot whose gate did not finish is gated alone, where a
+            # second unfinished gate bounces it (``_on_stopped``, ``_on_red``)
+            # instead of holding every batch it joins.
+            self.log("a snapshot's gate did not finish before: landing the batch one candidate at a time")
+            for c in candidates:
+                if self.stopping:
+                    return
+                self.land([c], retries)
+            return
         gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
         for _ in range(retries):
             if self.c.clock() < self.suspect_until:
@@ -2694,6 +2733,9 @@ class Queue:
             if result.status == "error":
                 codes, detail = result.own or own_refusal(result.output) or (["repro_check_refused"], "")
                 self._own_error(merged, base, codes, detail, result.log)
+                return
+            if result.status == "stopped":
+                self._on_stopped(base, merged, result)
                 return
             self._on_red(base, merged, result)
             return
@@ -2882,6 +2924,28 @@ class Queue:
             self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
         return retry
 
+    def _on_stopped(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
+        """A gate the queue's own stop ended: bounce no one, count it as unfinished (§3.5).
+
+        The restarted queue collects the candidates again and gates them. A
+        gate that itself fills the unit's memory is killed with the unit on
+        every restart, so each candidate's stopped gates count with its
+        timeouts: a snapshot whose gate did not finish twice is bounced as
+        ``gate-timeout`` by the timeout path, never re-gated forever. A batch
+        holding a counted snapshot is gated one candidate at a time
+        (``land``), which brings that path to it.
+        """
+
+        for m in merged:
+            self.state["timeouts"][m.candidate.sha] = self.state["timeouts"].get(m.candidate.sha, 0) + 1
+        self._save_state()
+        if len(merged) == 1 and self.state["timeouts"][merged[0].candidate.sha] >= 2:
+            cand = merged[0].candidate
+            self.publish_bounces([self._bounce(cand, GATE_TIMEOUT, "The gate did not finish twice.", base, result.log)])
+            return
+        self.log("the gate was ended by the queue's stop; " + ", ".join(m.candidate.short() for m in merged)
+                 + " wait for the next run")
+
     def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
         if len(merged) == 1:
             cand = merged[0].candidate
@@ -2963,12 +3027,13 @@ class Queue:
 
         def _stop(*_: object) -> None:
             stop["now"] = True
+            self.request_stop()
 
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, _stop)
         _sd_notify("READY=1")
         try:
-            while not stop["now"]:
+            while not stop["now"] and not self.stopping:
                 try:
                     busy = self.step()
                 except LandQueueError as error:
