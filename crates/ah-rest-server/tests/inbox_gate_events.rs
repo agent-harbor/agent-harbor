@@ -45,6 +45,7 @@ use serde_json::Value;
 
 struct Server {
     harness: RestHarness,
+    controller: TestTaskController,
     _recordings: tempfile::TempDir,
     key: String,
     client: reqwest::Client,
@@ -74,10 +75,11 @@ impl Server {
             },
             ..ServerConfig::default()
         };
-        let harness =
-            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        let controller = TestTaskController::new();
+        let harness = RestHarness::start_with_config(Arc::new(controller.clone()), config).await;
         Self {
             harness,
+            controller,
             _recordings: recordings,
             key,
             client: reqwest::Client::new(),
@@ -414,5 +416,149 @@ async fn a_park_and_a_decision_wake_the_inbox_stream() {
         left["left"][0],
         item.as_str(),
         "the decided gate's item leaves"
+    );
+}
+
+impl Server {
+    async fn post_decision(&self, session_id: &str, path: &str, body: Value) -> reqwest::Response {
+        self.client
+            .post(format!(
+                "{}/api/v1/sessions/{session_id}/{path}/decision",
+                self.harness.rest_url
+            ))
+            .header("authorization", format!("ApiKey {}", self.key))
+            .json(&body)
+            .send()
+            .await
+            .expect("decision")
+    }
+}
+
+/// A person decides a request a launcher's broker parked through the
+/// session's own decision route: the server that runs the session sends the
+/// decision, credential included, down to the session's recorder, which
+/// hands it to the broker (`specs/Sandboxing/Sudo-Broker.md` § Approval
+/// transport). A decision for a request that is not parked, or no longer is,
+/// answers 404 and sends nothing.
+#[tokio::test]
+async fn a_decision_on_a_parked_request_goes_down_to_the_recorder() {
+    use ah_rest_server::test_harness::test_controller::InjectedFrame;
+    let server = Server::start().await;
+    let session = server.running_session().await;
+    server
+        .append(
+            &session,
+            SessionEvent::approval_required(
+                "sudo:7",
+                "sudo",
+                "as root: apt-get install jq",
+                now_ms(),
+            ),
+        )
+        .await;
+    server
+        .append(
+            &session,
+            SessionEvent::approval_required("egress:3", "egress", "deb.debian.org", now_ms()),
+        )
+        .await;
+
+    let unknown = server
+        .post_decision(
+            &session,
+            "sudo-approvals/8",
+            serde_json::json!({"decision": {"action": "allow"}}),
+        )
+        .await;
+    assert_eq!(
+        unknown.status(),
+        StatusCode::NOT_FOUND,
+        "request 8 is not parked"
+    );
+
+    let wrong_gate = server
+        .post_decision(
+            &session,
+            "domain-approvals/7",
+            serde_json::json!({"decision": {"action": "allow"}}),
+        )
+        .await;
+    assert_eq!(
+        wrong_gate.status(),
+        StatusCode::NOT_FOUND,
+        "7 is a sudo request, not egress"
+    );
+    let sudo = server
+        .post_decision(
+            &session,
+            "sudo-approvals/7",
+            serde_json::json!({
+                "decision": {"action": "allow-persist", "scope": "project"},
+                "credential": "hunter2"
+            }),
+        )
+        .await;
+    assert_eq!(sudo.status(), StatusCode::OK);
+    let answer: Value = sudo.json().await.expect("JSON");
+    assert_eq!(answer, serde_json::json!({"id": 7, "resolved": true}));
+
+    let egress = server
+        .post_decision(
+            &session,
+            "domain-approvals/3",
+            serde_json::json!({"decision": {"action": "deny"}}),
+        )
+        .await;
+    assert_eq!(egress.status(), StatusCode::OK);
+
+    let frames = server.controller.injected_frames(&session).await;
+    let decisions: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            InjectedFrame::GateDecision(payload) => Some(payload.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions.len(), 2, "two decisions went down");
+    assert_eq!(decisions[0].gate, b"sudo".to_vec());
+    assert_eq!(decisions[0].request_id, 7);
+    assert_eq!(
+        (decisions[0].verdict, decisions[0].scope),
+        (2, 2),
+        "allow-persist, project"
+    );
+    assert!(decisions[0].has_credential && decisions[0].credential == b"hunter2".to_vec());
+    assert_eq!(decisions[1].gate, b"egress".to_vec());
+    assert_eq!(
+        (decisions[1].request_id, decisions[1].verdict),
+        (3, 1),
+        "deny"
+    );
+    assert!(!decisions[1].has_credential);
+
+    // Decided: the broker's observation takes it out, and a second decision
+    // finds nothing parked.
+    server
+        .append(
+            &session,
+            SessionEvent::session_activity_observation(
+                "ah.gate.decided",
+                r#"{"request":"sudo:7","outcome":"approved"}"#,
+                now_ms(),
+            ),
+        )
+        .await;
+    let again = server
+        .post_decision(
+            &session,
+            "sudo-approvals/7",
+            serde_json::json!({"decision": {"action": "deny"}}),
+        )
+        .await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        server.controller.injected_frames(&session).await.len(),
+        frames.len(),
+        "nothing more went down"
     );
 }
