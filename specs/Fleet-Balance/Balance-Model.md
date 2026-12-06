@@ -161,6 +161,20 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
 - A window that resets before the horizon ends limits only the time until its
   reset, which is why `resets_in_w` enters the formula. After the reset the
   account's capacity is unbounded until the next window binds.
+  _Implementation choices of FBAL-M2 (2026-12-06), pending agent-upgrades'
+  confirmation:_
+  - A window presumed reset (`rolled_over`: its reset has passed and no
+    newer reading arrived) counts as 0% used, as the Account-Limits decision
+    of 2026-11-04 reads it ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)).
+    It does not limit the account, and it never makes the account `surplus`,
+    because its next reset is not known.
+  - A window that is stale and not presumed reset, or a fresh one with no
+    utilization, cannot be read, and the account counts as `unknown`.
+  - A fresh window with a utilization but no reset time makes the account
+    `unknown` too. The alternative is to let it limit the whole horizon.
+  - Only account-wide limit windows decide the account. `credits` and
+    `overage` windows never limit it (Account-Limits AL-INVALID-FIX), and
+    scoped windows (one model family) do not decide `ok` against `surplus`.
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes
