@@ -2441,6 +2441,7 @@ impl RecordingAggregator {
             | TaskManagerMessage::NativeFilesChanged(_)
             | TaskManagerMessage::InterruptTurn(_)
             | TaskManagerMessage::RegisterTurnControl(_)
+            | TaskManagerMessage::GateDecision(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -3211,6 +3212,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
     }
 }
 

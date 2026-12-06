@@ -206,7 +206,11 @@ fn every_process_states_the_sandbox() {
         let ours = launcher_part(args);
         let at = ours.iter().position(|a| a == "--allow-network").expect("network allowed");
         assert_eq!(ours[at + 1], "true");
-        assert!(ours.windows(2).any(|w| w == ["--sandbox-type", "local"]));
+        assert!(ours.windows(2).any(|w| w == ["--sandbox-profile", "local"]));
+        assert!(
+            !ours.contains(&"--sandbox-type".to_string()),
+            "the deprecated spelling"
+        );
         assert!(!ours.contains(&"--no-sandbox".to_string()));
     }
     assert_eq!(
