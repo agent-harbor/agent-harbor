@@ -1,6 +1,6 @@
 # Agent Harbor Electron
 
-<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist -->
+<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist libelectron -->
 
 ## Overview
 
@@ -9,12 +9,13 @@ plus a small patch set. Every package that ships the Electron app (the macOS DMG
 fleet bundle, the Linux packages and AppImage, the Windows MSI) uses that build instead
 of upstream's prebuilt archive. The build serves three goals:
 
-1. **A gated Node.js entry point** (macOS). Only one separately signed executable,
+1. **A gated Node.js entry point** (every platform). Only one separate executable,
    `ah-node`, can start the framework's own Node.js. The app's `RunAsNode` fuse stays
    off, as [Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)
    requires, so the app and its helpers still never run as a general interpreter.
-   `ah-node` is the macOS app's only Node.js runtime. There is no interim
-   separate runtime: macOS releases wait for AHE-M3 (operator, 2026-12-06).
+   `ah-node` is the app's only Node.js runtime: on macOS from AHE-M3, on Linux and
+   Windows from AHE-M4. There is no interim separate runtime: macOS releases wait for
+   AHE-M3 (operator, 2026-12-06). Linux and Windows use `node` on `PATH` until AHE-M4.
 2. **Looking like a normal browser** to sites that detect automation, where the cause
    is in the Electron or Chromium binaries rather than in application code.
 3. **Real browser chrome** (address bar, back, forward, reload, the page's origin) in
@@ -47,24 +48,37 @@ _Observed by:_ the packaged framework's version string and its
 `AgentHarborElectronBuild` marker (the patch set's hash, written by the build), read by
 the release checks; the release job failing when the dist it is given lacks the marker.
 
-### AHE-AREQ2: Only `ah-node` can start the framework's Node.js on macOS `[status:approved]`
+### AHE-AREQ2: Only `ah-node` can start the framework's Node.js `[status:approved]`
 
-_Approved 2026-12-06 by ZK (BPP AHE)._ The gate's design awaits the
-Sensitive-Data-Sources owner's review (AHE-S1). ☐ Not implemented (AHE-M3).
+_Approved 2026-12-06 by ZK (BPP AHE)_ for macOS. The gate's design was reviewed by the
+Sensitive-Data-Sources owner (subs-mgr, 2026-12-06: agreed, with the custody-refusal
+test and the `NODE_OPTIONS` fuse folded in below). **Amendment proposed 2026-12-07,
+pending operator approval:** the requirement covers Linux and Windows too (operator,
+relayed by voice-mgr, 2026-12-07); their mechanism is designed in AHE-M4 and reviewed
+by the Sensitive-Data-Sources owner before it ships. ☐ Not implemented (AHE-M3 for
+macOS, AHE-M4 for Linux and Windows).
 
-See [The ah-node gate](#the-ah-node-gate). The `RunAsNode` fuse stays off in the
-shipped app on every platform. On macOS the framework starts Node.js only for a
-process whose own valid code signature has the identifier
-`com.agentharbor.AgentHarbor.ah-node` and Agent Harbor's team identifier. `ah-node`
-carries only V8's entitlements, no `keychain-access-groups` and no
-`application-groups`, and the key-custody service does not accept it.
-_Why:_ Sensitive-Store-Key-Custody.md's Client hardening, and the Sensitive-Data-Sources
-owner's conditions of 2026-11-25: the code that runs arbitrary JavaScript must not be a
-binary the service trusts. Only Agent Harbor's Developer ID can produce a signature that
-passes the gate.
-_Observed by:_ the gate's tests ([Testing](#testing)); `ELECTRON_RUN_AS_NODE=1` with the
-app's executable or any Helper starting the GUI, not Node.js; `codesign -d
---entitlements :-` on `ah-node`.
+See [The ah-node gate](#the-ah-node-gate). The `RunAsNode` and
+`EnableNodeOptionsEnvironmentVariable` fuses stay off in the shipped app on every
+platform, so neither `ELECTRON_RUN_AS_NODE` nor `NODE_OPTIONS` reaches the app or its
+Helpers. On every platform the framework's Node.js runs only in `ah-node`, a separate
+executable whose identity the key-custody service does not accept:
+
+- **macOS:** the framework starts Node.js only for a process whose own valid code
+  signature has the identifier `com.agentharbor.AgentHarbor.ah-node` and Agent
+  Harbor's team identifier. `ah-node` carries only V8's entitlements, no
+  `keychain-access-groups` and no `application-groups`.
+- **Linux and Windows:** `ah-node` is a separate executable of the same build, and the
+  app's executable never starts Node.js. Until AHE-M4 ships it, Node.js programs there
+  run on `node` on `PATH`.
+  _Why:_ Sensitive-Store-Key-Custody.md's Client hardening, and the Sensitive-Data-Sources
+  owner's conditions of 2026-11-25: the code that runs arbitrary JavaScript must not be a
+  binary the service trusts. Only Agent Harbor's Developer ID can produce a signature that
+  passes the gate.
+  _Observed by:_ the gate's tests ([Testing](#testing)), including the key-custody service
+  refusing a connection from `ah-node`; `ELECTRON_RUN_AS_NODE=1` and `NODE_OPTIONS` with
+  the app's executable or any Helper never evaluating a script; the fuse wire read from
+  the packaged app; `codesign -d --entitlements :-` on `ah-node`.
 
 ### AHE-AREQ3: Browsing changes are measured against a stock Chrome control `[status:approved]`
 
@@ -177,8 +191,30 @@ _Reviewed by the Sensitive-Data-Sources owner (subs-mgr) before it ships (AHE-S1
 - **What the gate does not stop.** Any process can still run its own Node.js; the gate
   only ensures that the app's signed identities, which the key-custody service and the
   Keychain trust, never run JavaScript they did not ship.
-- **Other platforms.** The gate is macOS only. Linux and Windows run Node.js programs on
-  `node` on `PATH` and keep the fuse off.
+- **Custody refuses `ah-node` (macOS).** `ah-node` shares the app's team but not its
+  designated requirement, which pins the identifier, so the key-custody service's
+  peer verification ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code))
+  refuses it, and it carries no Keychain access group. This holds only while peer
+  verification stays keyed on the designated requirement and not on the team alone,
+  so a test asserts the refusal (Sensitive-Data-Sources owner, 2026-12-06).
+- **Linux and Windows (AHE-M4).** `ah-node` ships there too (operator, 2026-12-07);
+  until then Node.js programs run on `node` on `PATH`, and the fuses stay off. The two
+  platforms differ from macOS in ways AHE-M4 settles first, with the
+  Sensitive-Data-Sources owner's review:
+  - **No framework library.** Upstream's Linux `electron` and Windows `electron.exe`
+    are single executables, not a stub over a framework, so a small `ah-node` cannot
+    call an exported entry point as on macOS. Either the build splits Electron's code
+    into a shared library (`libelectron.so`, `electron.dll`) under small executables,
+    as Chrome does on Windows with `chrome.exe` and `chrome.dll`, and the library's
+    entry point checks the calling executable; or `ah-node` is a second executable of
+    the same build, carrying Node.js and V8 without Chromium. AHE-M4 measures both
+    (patch size, rebase cost, bytes shipped) and records the choice.
+  - **What custody keys on.** The key-custody service accepts a Windows peer by its
+    image's Authenticode signature and a Linux peer by an executable of a known Agent
+    Harbor build under `/nix/store`. `ah-node` would pass both, since it is signed by
+    the same publisher and ships in the same build. Custody must accept only the app's
+    named executables, not every executable of the build or signer; that is a change to
+    Sensitive-Store-Key-Custody.md for its owner to make before `ah-node` ships there.
 
 ## Browsing
 
@@ -225,9 +261,17 @@ Harbor's own Electron:
     no JavaScript;
   - `ELECTRON_RUN_AS_NODE=1` with the app's executable and with each Helper opens the
     GUI or exits, and never evaluates a script;
+  - `NODE_OPTIONS=--require=<script>` with the app's executable and with each Helper
+    never evaluates the script, and the packaged fuse wire has `RunAsNode` and
+    `EnableNodeOptionsEnvironmentVariable` off;
+  - the key-custody service refuses a connection from `ah-node`;
   - `codesign -d --entitlements :-` on `ah-node` lists exactly the two V8 entitlements;
   - claude-code-acp, an ah-lib workflow and Appium run on `ah-node` on a Mac with no
     other Node.js.
+- **`ah-node` on Linux and Windows (AHE-M4).** The same cases with each platform's
+  identity: the app's executable never evaluates a script under `ELECTRON_RUN_AS_NODE`
+  or `NODE_OPTIONS`, the key-custody service refuses `ah-node`, and the Node.js programs
+  run on `ah-node` with no other Node.js installed.
 - **Browsing (AHE-M5, AHE-M6).** The measurement report, and for each fix a test that
   shows the measured difference gone, run against our build and the stock Chrome
   control.

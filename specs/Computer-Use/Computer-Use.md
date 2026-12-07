@@ -1114,10 +1114,10 @@ These fields are written by the host when the desktop session is provisioned and
 
 #### Electron Node.js Runtime
 
-Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-macos-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)).
+Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)).
 
 - **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)).
-- **Linux and Windows:** they run on `node` on `PATH`. The Linux packages depend on `nodejs`; on Windows, Node.js is a system dependency of computer use. `ah-node` is macOS only.
+- **Linux and Windows:** they run on `node` on `PATH` until `ah-node` ships there (AHE-M4), then on `ah-node` as on macOS. Until then the Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency of computer use.
 
 The MCP server manages the Appium lifecycle:
 

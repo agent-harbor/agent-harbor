@@ -37,9 +37,10 @@ Electron 44 version, and the decision of 2026-11-24 that a `fleet-sign/<sha>`
 tag also starts the signing workflow; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
 operator's decisions of 2026-11-20 and 2026-11-21 that Agent Harbor is one
 package, carrying the CLI core and the Electron app, on every platform.
-PKG-AREQ11 records that the macOS app runs its Node.js programs on `ah-node`, the
-gated entry point of Agent Harbor's own Electron (operator, 2026-12-06), and never
-runs Electron as Node.js; it amends PKG-AREQ5 and PKG-AREQ7.
+PKG-AREQ11 records that the app runs its Node.js programs on `ah-node`, the gated
+entry point of Agent Harbor's own Electron (operator, 2026-12-06 for macOS, 2026-12-07
+for Linux and Windows), and never runs Electron as Node.js; it amends PKG-AREQ5 and
+PKG-AREQ7.
 
 ### Source
 
@@ -101,7 +102,7 @@ present.
 a Mac with only this app is not yet observed, and the full Nix app build is not
 verified). It reaches users with the next release.
 
-**Amended by [PKG-AREQ11](#pkg-areq11-the-macos-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed) (proposed 2026-12-06):**
+**Amended by [PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed) (proposed 2026-12-06):**
 the shipped app's Electron cannot run as Node.js. Its `RunAsNode` fuse is off
 ([Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)), so Electron ignores `ELECTRON_RUN_AS_NODE`. The evidence below came from
 a bundle assembled without the fuses (`scripts/assemble-macos-app.py` does not
@@ -941,28 +942,35 @@ CLI-only artifacts that are not packages, and the sentence "Server-role images
 are not end-user channels and are not counted by PKG-AREQ1." was added, on the
 operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
 
-### PKG-AREQ11: The macOS app runs its Node.js programs on `ah-node` and never runs Electron as Node.js `[status:proposed]`
+### PKG-AREQ11: The app runs its Node.js programs on `ah-node` and never runs Electron as Node.js `[status:proposed]`
 
-☐ Proposed 2026-12-06, pending operator approval (BPP-M5, AHE-M3).
+☐ Proposed 2026-12-06, widened to Linux and Windows 2026-12-07, pending operator
+approval (BPP-M5, AHE-M3, AHE-M4).
 
-The macOS app (the DMG and the fleet bundle) runs its Node.js programs on
-`ah-node`, the gated entry point of Agent Harbor's own Electron ([Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)): the
+The Electron app runs its Node.js programs on `ah-node`, the gated entry point of
+Agent Harbor's own Electron ([Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)): the
 bundled `claude-code-acp` adapter, the ah-lib workflows that the automatic
 Node.js choice runs for `ah review`, `ah exec` and `ah ask`, and Appium
 ([Computer-Use.md § Electron Node.js Runtime](Computer-Use/Computer-Use.md#electron-nodejs-runtime)).
 It never runs its Electron executable or a Helper as Node.js, and its `RunAsNode`
-fuse stays off on every platform. The app ships no other Node.js runtime: until
-`ah-node` ships (AHE-M3), macOS releases wait for it (operator, 2026-12-06, no
-interim runtime).
-_Why:_ the Client hardening of Sensitive-Store-Key-Custody.md requires `RunAsNode`
-off, and the Sensitive-Data-Sources owner kept it off on 2026-11-25: with it on, any
-same-user process could run arbitrary code as the Developer-ID-signed app and read
-the store's keys. `ah-node` runs the framework's own Node.js under its own identity,
-which the key-custody service does not accept, so nothing is bundled twice
-(Agent-Harbor-Electron.md, AHE-AREQ2).
-_Observed by:_ `scripts/check-macos-claude-code-acp.sh` on the signed app (the fuse
-off, `ah-node`'s identifier and entitlements, and the adapter running on it); the
-automatic Node.js choice selecting `ah-node` on a Mac with no `node` on `PATH`.
+and `EnableNodeOptionsEnvironmentVariable` fuses stay off on every platform.
+
+- **macOS** (the DMG and the fleet bundle), from AHE-M3. The app ships no other
+  Node.js runtime: until `ah-node` ships, macOS releases wait for it (operator,
+  2026-12-06, no interim runtime).
+- **Linux and Windows** (the Linux packages, the AppImage and the MSI), from AHE-M4
+  (operator, 2026-12-07). Until then these programs run on `node` on `PATH`: the
+  Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency.
+  _Why:_ the Client hardening of Sensitive-Store-Key-Custody.md requires `RunAsNode`
+  off, and the Sensitive-Data-Sources owner kept it off on 2026-11-25: with it on, any
+  same-user process could run arbitrary code as the Developer-ID-signed app and read
+  the store's keys. `ah-node` runs the framework's own Node.js under its own identity,
+  which the key-custody service does not accept, so nothing is bundled twice
+  (Agent-Harbor-Electron.md, AHE-AREQ2).
+  _Observed by:_ `scripts/check-macos-claude-code-acp.sh` on the signed app (the fuses
+  off, `ah-node`'s identifier and entitlements, and the adapter running on it); the
+  automatic Node.js choice selecting `ah-node` on a Mac with no `node` on `PATH`; from
+  AHE-M4, the same on the installed Linux package and Windows MSI.
 
 ## Public Release Channels
 
@@ -2520,7 +2528,7 @@ repository as a development playground but is **not** shipped to end users.
 
 Code that needs a Node.js runtime from the installed app (for example `ah ask`,
 and the ah-lib loop driver behind `ah review` and `ah exec`) uses the app's
-`ah-node` ([PKG-AREQ11](#pkg-areq11-the-macos-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)).
+`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)).
 It finds the app by electron-builder's `productName`, never under the SwiftUI
 app's name. It never runs the app's Electron executable as Node.js: the shipped
 app's `RunAsNode` fuse is off, so Electron ignores `ELECTRON_RUN_AS_NODE` and would
@@ -2540,9 +2548,9 @@ installed runs the workflows on it
 An app without `ah-node` is skipped, and `node` on `PATH` is used. The lookup
 takes the first install location that holds the app, so an old app in
 `/Applications` is skipped even when a newer one is in `~/Applications`. On
-Linux and Windows the app has no `ah-node` and its Electron's `RunAsNode` fuse is
-off too, so the choice there is `node` on `PATH` (the Linux packages' `nodejs`
-dependency).
+Linux and Windows the app has no `ah-node` until AHE-M4 and its Electron's `RunAsNode`
+fuse is off too, so the choice there is `node` on `PATH` (the Linux packages' `nodejs`
+dependency); once `ah-node` ships there, it is found first as on macOS.
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -2603,7 +2611,7 @@ rewrites or refuses.
 `claude-code-acp` (the `claude-agent-acp` adapter) is a Node.js program, and
 in the Nix output it is two shell wrappers around the store's Node.js, the
 store's JS tree and the store's `claude`. The bundle runs it on the app's
-`ah-node` ([PKG-AREQ11](#pkg-areq11-the-macos-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)). This is K1 (b) as the operator decided it on
+`ah-node` ([PKG-AREQ11](#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusproposed)). This is K1 (b) as the operator decided it on
 2026-12-06: it replaces K1 (a) of 2026-11-23, which ran the adapter on the app's own
 executable as Node.js and cannot work while the app's `RunAsNode` fuse is off. The
 staging script writes:
