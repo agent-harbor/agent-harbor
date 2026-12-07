@@ -17,6 +17,7 @@ use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Backend role in a voice pipeline.
@@ -164,6 +165,37 @@ pub struct VoiceBackendDefinition {
     /// The voice names a server TTS backend offers; overrides discovery.
     #[serde(default)]
     pub voice_names: Vec<String>,
+    /// The wire protocol a server backend speaks, as an inference-node
+    /// manifest names it (for example `openai-audio-transcriptions`);
+    /// overrides discovery (Inference-Node.md IN-AREQ4, IN-AREQ5).
+    pub protocol: Option<String>,
+    /// A server backend's limits (slots, context, sample rate, …), keyed as
+    /// in the manifest's `limits`; each key set here overrides discovery.
+    #[serde(default)]
+    pub limits: BTreeMap<String, LimitValue>,
+}
+
+/// One configured limit of a server backend: the value types an
+/// inference-node manifest's `limits` carries.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum LimitValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    List(Vec<String>),
+}
+
+impl LimitValue {
+    /// The value as JSON, to compare with a manifest's.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Int(i) => serde_json::Value::from(*i),
+            Self::Text(t) => serde_json::Value::String(t.clone()),
+            Self::List(l) => serde_json::Value::from(l.clone()),
+        }
+    }
 }
 
 impl VoiceConfig {
