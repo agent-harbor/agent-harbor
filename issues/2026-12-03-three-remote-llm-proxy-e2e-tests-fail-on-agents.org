@@ -121,3 +121,9 @@
     =⟳= segment. The test now names the runway in the device user's
     =[tui.status-bar] template=, as the spec allows; its assertions are
     unchanged.
+
+  Landed on =agents= as =9c4b3626e3c0= (2026-12-07), the merge of branch
+  =remote-proxy-e2e-fixes= at =a91441541519=: =15b895f76d41= (the three
+  fixes) and =b115673325b7= (the runway named in the test's status-row
+  template). On that merge commit the whole =remote_llm_proxy_e2e= file
+  passed on nixos-ci-bare-001 (33 tests, 1 skipped).
