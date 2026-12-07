@@ -22,6 +22,8 @@
 //!   rest);
 //! - a field the schema requires but allows to be `null` (`deficit_sessions`,
 //!   `soonest_reset_at`, `machines.executors`, `auto_stop_at`,
+//!   `projected_idle_hours`, the pools' and the total's `backlog`,
+//!   `fleet.work.ready`,
 //!   `present_latency_p50_seconds`, `oldest_wait_seconds`) is an `Option` that
 //!   always serializes, as an explicit `null`, and must be present when read
 //!   ([`required_nullable`]): serde would otherwise read a missing field as
@@ -191,12 +193,16 @@ pub struct PoolBalance {
     pub compute: f64,
     /// Inference supply `I`.
     pub inference: f64,
-    /// Backlog supply `B`.
-    pub backlog: f64,
+    /// Backlog supply `B`; `null` when the server has no source of ready
+    /// work (Balance-Model.md, Backlog supply `B`, decided 2026-11-27), never
+    /// 0 for an unknown backlog. The state is then `unknown`.
+    #[serde(deserialize_with = "required_nullable::deserialize")]
+    pub backlog: Option<f64>,
     /// Operator supply `O`, this pool's share (proposed 2026-11-24).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<f64>,
-    /// `min` of the supplies present.
+    /// `min` of the supplies present (an unknown operator or backlog takes
+    /// no part).
     pub throughput: f64,
     /// Work waiting on the operator, by kind.
     pub waiting_on_operator: WaitingOnOperator,
@@ -219,8 +225,10 @@ pub struct TotalBalance {
     pub compute: f64,
     /// Sum of the pools' inference supplies.
     pub inference: f64,
-    /// Sum of the pools' backlog supplies.
-    pub backlog: f64,
+    /// Sum of the pools' backlog supplies; `null` while the backlog is
+    /// unknown.
+    #[serde(deserialize_with = "required_nullable::deserialize")]
+    pub backlog: Option<f64>,
     /// The fleet-wide operator supply `O` (proposed 2026-11-24).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<f64>,
@@ -260,6 +268,11 @@ pub struct UnknownInputs {
     /// 1 when the operator verdict is unknown, else 0 (proposed 2026-11-24).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<u32>,
+    /// 1 when the server has no source of ready work, else 0; fleet-wide,
+    /// the same in every pool and the total (decided 2026-11-27). Optional
+    /// like `operator`, so older snapshots stay valid; absent reads as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<u32>,
 }
 
 /// A pool's state (Balance-Model.md, Binding resource and state).
@@ -379,9 +392,16 @@ pub enum PerishableSurplus {
         executor: String,
         /// Who rents it.
         ownership: RentedOwnership,
-        /// Idle hours in the last `fleet.balance.window`, projected to the
-        /// auto-stop.
+        /// Hours run with no session so far: the elapsed idle time only
+        /// (Balance-Model.md, Perishable surplus, decided by the operator
+        /// 2026-11-27). The popup's "idle for more than an hour" reads it,
+        /// and compute entries are ordered by it.
         idle_hours: f64,
+        /// `idle_hours` plus the hours left until the auto-stop; `null` when
+        /// the executor has none (decided 2026-11-27, as `idle_hours`).
+        /// Required and nullable, like `auto_stop_at`.
+        #[serde(deserialize_with = "required_nullable::deserialize")]
+        projected_idle_hours: Option<f64>,
         /// The executor's auto-stop; `null` when it has none.
         #[serde(deserialize_with = "required_nullable::deserialize")]
         auto_stop_at: Option<DateTime<Utc>>,
@@ -492,8 +512,11 @@ pub struct FleetAccounts {
 pub struct FleetWork {
     /// Live implementation, fix and hunting sessions not blocked in the inbox.
     pub running: u32,
-    /// Ready milestones and ready issues.
-    pub ready: u32,
+    /// Ready milestones and ready issues; `null` when the server has no
+    /// source of ready work (decided 2026-11-27), never 0 for an unknown
+    /// count.
+    #[serde(deserialize_with = "required_nullable::deserialize")]
+    pub ready: Option<u32>,
     /// The sum of `total.waiting_on_operator`'s kinds.
     pub waiting_on_operator: u32,
 }
@@ -730,6 +753,48 @@ mod tests {
         assert!(out.get("operator").is_none(), "{out}");
     }
 
+    /// The backlog without a source of ready work (Balance-Model.md, Backlog
+    /// supply `B`, decided 2026-11-27): a pool's and the total's `backlog`
+    /// and `fleet.work.ready` are required and nullable, so a missing one is
+    /// refused and a `null` one round-trips; `unknown.backlog` is optional
+    /// like `unknown.operator`.
+    #[test]
+    fn an_unknown_backlog_is_null_never_missing() {
+        let mut value = pool();
+        value["backlog"] = serde_json::Value::Null;
+        value["state"] = json!("unknown");
+        value["deficit_sessions"] = serde_json::Value::Null;
+        value["unknown"] = json!({"executors": 0, "accounts": 0, "operator": 0, "backlog": 1});
+        let parsed: PoolBalance = serde_json::from_value(value.clone()).expect("null backlog");
+        assert_eq!(parsed.backlog, None);
+        assert_eq!(parsed.unknown.backlog, Some(1));
+        let back = serde_json::to_value(&parsed).expect("serialize");
+        assert!(
+            back["backlog"].is_null() && back.get("backlog").is_some(),
+            "{back}"
+        );
+        assert_eq!(back["unknown"]["backlog"], json!(1));
+
+        let mut missing = value.clone();
+        missing.as_object_mut().expect("object").remove("backlog");
+        assert!(serde_json::from_value::<PoolBalance>(missing).is_err());
+
+        // An older snapshot without unknown.backlog still reads, and writes
+        // it back without one.
+        let older = pool();
+        let parsed: PoolBalance = serde_json::from_value(older.clone()).expect("older pool");
+        assert_eq!((parsed.backlog, parsed.unknown.backlog), (Some(12.0), None));
+        let back = serde_json::to_value(&parsed).expect("serialize");
+        assert!(back["unknown"].get("backlog").is_none(), "{back}");
+
+        let work = json!({"running": 2, "ready": null, "waiting_on_operator": 3});
+        let parsed: FleetWork = serde_json::from_value(work.clone()).expect("null ready");
+        assert_eq!(parsed.ready, None);
+        assert_eq!(serde_json::to_value(parsed).expect("serialize"), work);
+        let missing = json!({"running": 2, "waiting_on_operator": 3});
+        assert!(serde_json::from_value::<FleetWork>(missing).is_err());
+    }
+
     #[test]
     fn an_unknown_field_or_state_is_refused() {
         let mut value = pool();
@@ -744,9 +809,47 @@ mod tests {
     fn a_perishable_entry_with_an_unknown_field_is_refused() {
         let entry = json!({
             "kind": "rented_compute_idling", "executor": "x", "ownership": "cloud",
-            "idle_hours": 1, "auto_stop_at": null, "extra": true
+            "idle_hours": 1, "projected_idle_hours": null, "auto_stop_at": null, "extra": true
         });
         assert!(serde_json::from_value::<PerishableSurplus>(entry).is_err());
+    }
+
+    /// `projected_idle_hours` is required and nullable like `auto_stop_at`
+    /// (the schema's `rented_compute_idling`, operator decision 2026-11-27):
+    /// it round-trips as a number or `null`, and an entry without it is
+    /// refused rather than read as "no auto-stop".
+    #[test]
+    fn a_rented_compute_entry_requires_projected_idle_hours() {
+        let projected = json!({
+            "kind": "rented_compute_idling", "executor": "x", "ownership": "cloud",
+            "idle_hours": 0.52, "projected_idle_hours": 1.18,
+            "auto_stop_at": "2026-11-09T11:00:00Z"
+        });
+        let entry: PerishableSurplus =
+            serde_json::from_value(projected.clone()).expect("a projected entry");
+        assert!(matches!(
+            entry,
+            PerishableSurplus::RentedComputeIdling {
+                idle_hours,
+                projected_idle_hours: Some(p),
+                ..
+            } if idle_hours == 0.52 && p == 1.18
+        ));
+        assert_eq!(serde_json::to_value(&entry).expect("serialize"), projected);
+
+        let open_ended = json!({
+            "kind": "rented_compute_idling", "executor": "x", "ownership": "cloud",
+            "idle_hours": 0.52, "projected_idle_hours": null, "auto_stop_at": null
+        });
+        let entry: PerishableSurplus =
+            serde_json::from_value(open_ended.clone()).expect("an entry with no auto-stop");
+        assert_eq!(serde_json::to_value(&entry).expect("serialize"), open_ended);
+
+        let missing = json!({
+            "kind": "rented_compute_idling", "executor": "x", "ownership": "cloud",
+            "idle_hours": 0.52, "auto_stop_at": null
+        });
+        assert!(serde_json::from_value::<PerishableSurplus>(missing).is_err());
     }
 
     #[test]

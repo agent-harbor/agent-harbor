@@ -1,0 +1,37 @@
+#+TITLE: Three cases of the status-row cost and context parity e2e fail on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor status-bar-m9e-item1-tests @ 2840164f63 (agents @ 9f27aa1b7851 merged, no WebUI source change on the branch), arch, =just webui-test tests/status-row-parity-cost-context.spec.ts=, 2026-12-04 04:21Z
+  :area: webui/e2e-tests/tests/status-row-parity-cost-context.spec.ts; the task page's status-row chips (WPAR-AREQ1, WPAR-AREQ2)
+  :END:
+
+* Observed
+
+  The spec ran 26 cases (with retries counted): 11 passed, 15 failed. The
+  failures are three cases, each failing on all three attempts:
+
+  - "a click on the cost chip opens the popup with both figures, the rate, the
+    sparkline and the breakdowns": the popup opens (its Show real cost checkbox
+    is in the page), then =expect(getByTestId('show-real-cost-checkbox')).toBeFocused()=
+    fails with "unexpected value inactive" after 5 s.
+  - "the centre group and its chips give way as the card narrows, at the
+    documented widths": fails with =centre group at 520px (card 520px)=.
+  - "toggling Show real cost changes both chips, writes the preference and
+    survives a reload": a =toHaveText= expectation on a chip fails.
+
+  The branch adds only new cases to this spec and changes no WebUI source, so
+  these failures do not come from it. The suite was not rerun on a clean
+  =agents= checkout.
+
+* Expected
+
+  The spec's cases pass on =agents= (M12a's verification).
+
+* Next
+
+  Owner: the M12a status-row parity work. Rerun the spec on =agents= to confirm,
+  then look at focus handling in the cost popup, the centre group's width rule,
+  and the chip text after the preference toggle.

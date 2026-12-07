@@ -39,7 +39,21 @@ recover the HMS store, if not, we'll have to do the re-import again."
 - An on-demand operation brings ChatGPT-style chats into the hub index and is
   safe to re-run. The old HMS store is recovered if possible; otherwise the
   chats are re-imported.
-- _Observed by:_ the HSS6 idempotence test.
+- The old HMS store is both counted and re-imported:
+  - **Counted.** The copy of the production hub's state on high-mem-server
+    (`~/ah-hub-staging-25.3`) is read only, and only through a copy of it. Its
+    chat rows are counted and compared with the live hub and with the export
+    bundles. What neither the hub nor the bundles hold is reported.
+  - **Re-imported.** The export bundles are imported into the hub: the newest
+    (hbr6), plus hbr5 for any chat hbr6 lacks. The import is safe to re-run,
+    so chats the hub already holds are left unchanged.
+  - **Only into the hub on macbook-2012**, whose key store already works. No
+    headless host gets `key-storage = "file"` or a keyring change for this.
+  - **After the hub can take it.** The real import into the hub waits until
+    the hub's memory fix (hff17) is verified, and is coordinated with the
+    owner of hub deploys. Preparing it and a dry run do not wait.
+  - _Approved 2026-12-07 by ZK (how to recover the old HMS chat store)._
+- _Observed by:_ the HSS6 idempotence test; the HMS count report.
 
 ## HSS-AREQ4: Chats made by Agent Harbor's browser automation are indexed on creation
 

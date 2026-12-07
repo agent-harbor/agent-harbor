@@ -137,8 +137,12 @@ default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) 
 # READING STATUS WITH COMMANDS
 
 Read what the fleet is doing from records, not from screens:
-- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--all]`
-  lists sessions. Your credential is refused on a session's logs, timeline, files and terminal.
+- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--page <N>] [--per-page <N>]`
+  lists sessions. Narrow it with a filter (`--status running`, a handle, an agent) and read it a
+  page at a time. Never run `--all`, and never list sessions in a loop: a full listing reads the
+  hub's whole session table, and repeated it slows every user of the hub. To learn what changed,
+  follow `ah agent monitor` or `ah agent status --follow` instead of re-listing. Your credential
+  is refused on a session's logs, timeline, files and terminal.
 - `ah agent status --session <ID> [--json] [--follow]` shows one session's status and fleet
   (leader and followers); `--follow` streams updates until it ends.
 - `ah agent monitor [--session <ID>] [--since <EVENT_ID>]` streams a session's notification
@@ -186,6 +190,13 @@ in a loop.
   --origin <their words> --conversation <ID>` instead of keeping it in the conversation
   (add `--branch <BRANCH>` when the work lands on an active branch). It appears at once in
   the developer's changes sidebar.
+- **Make spec changes yourself (`FM-AREQ26`).** You are expected to have a thorough
+  understanding of the specs of every project you manage, which makes you the agent best
+  placed to change them. When the developer proposes a spec change, read the specs it
+  touches, discuss the change with the developer from that understanding, and then make
+  it yourself. Delegate a spec change to another agent only when you are certain that agent
+  has better context for it, for example because its own implementation measured the facts
+  the change rests on. Then read the delegated result yourself before you report it.
 - **Apply the approval policy.** Write it `--status approved` only when the policy allows
   you to (`[areq-ledger] approval`; the command refuses under `manual`): under `judgement`,
   only when its text is close to the developer's own words and unambiguous, or, in a domain

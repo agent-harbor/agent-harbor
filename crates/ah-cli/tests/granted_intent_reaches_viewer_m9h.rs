@@ -59,6 +59,7 @@ const PANEL: &str = "intent-panel-any:panel";
 const READY: &str = "INTENT_PANEL_READY";
 
 /// A session the viewer shows instead, after the first case.
+const ACCOUNT: &str = "claude:work";
 const ELSEWHERE: &str = "ElsewhereM9h";
 
 /// The plugin host cold start, the daemon's launch and the hub's first start
@@ -480,6 +481,18 @@ fn click(session: &str) -> Value {
     })
 }
 
+/// The panel's click that asks for an account switch of `session` to `to`
+/// (`specs/Intents.md` § Switch a session's account).
+fn switch_click(session: &str, to: &str) -> Value {
+    json!({
+        "contributionId": PANEL,
+        "surface": "web",
+        "type": "action",
+        "name": "run",
+        "value": { "url": format!("agent-harbor://account/switch?session={session}&to={to}") },
+    })
+}
+
 /// Installs the fixture Extension on the hub through the one install path,
 /// approving every part it requests.
 async fn install_fixture(hub: &Hub, registry: &Path, log: &mut TestLog) -> Result<Value> {
@@ -786,6 +799,59 @@ async fn a_granted_intent_about_a_session_another_daemon_runs_reaches_the_viewer
         "a revoked grant delivers no intent to the viewer; {}",
         log.context()
     );
+
+    // Case 4 (M9i, the manager's correction of 2026-12-04): a granted account
+    // switch switches at once, with no confirmation (`specs/Intents.md`
+    // § Switch a session's account, "From `extension` with the grant"). The
+    // hub runs it; it is never delivered to a viewer, whose Switch Account
+    // would ask. This session is served by no remote proxy, so the hub cannot
+    // switch it and tells the Extension `unavailable`; with two viewers on the
+    // session neither receives anything. (The switch itself, against a proxy,
+    // is `ah-rest-server`'s `account_switch_hub`
+    // `m9i_a_granted_extension_switch_switches_at_once`.) The revoke above
+    // covered only the popup grant, so the switch is still granted.
+    let third = ah_cli::dashboard_lease::register_viewer(&host.daemon_socket(), &session_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut third_intents = third.take_intents().context("the third viewer's intent channel")?;
+    third.report_focus().await.map_err(anyhow::Error::msg)?;
+    let unavailable = frame_marker(&format!(r#"data-error="{INTENT_ERROR_UNAVAILABLE}""#));
+    let refusals = seen.matches(&unavailable).count();
+    let (status, body) = hub_request(
+        &hub,
+        reqwest::Method::POST,
+        "/api/v1/plugin/events",
+        Some(&switch_click(&session_id, ACCOUNT)),
+    )
+    .await?;
+    log.record(format!(
+        "switch {session_id} with two viewers -> {status} {body}"
+    ));
+    ensure!(status.is_success(), "the switch click: {body}");
+    ensure!(
+        read_until_count(
+            &mut frames,
+            &mut seen,
+            &unavailable,
+            refusals + 1,
+            Duration::from_secs(60)
+        )
+        .await,
+        "the hub runs the switch and, with no proxy serving the session, answers \
+         unavailable; frames seen: {}; {}",
+        tail(&seen),
+        log.context()
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ensure!(
+        third_intents.try_recv().is_err()
+            && intents.try_recv().is_err()
+            && other_intents.try_recv().is_err(),
+        "a granted switch reaches no viewer, so no confirmation opens; {}",
+        log.context()
+    );
+    drop(third_intents);
+    drop(third);
 
     Ok(())
 }

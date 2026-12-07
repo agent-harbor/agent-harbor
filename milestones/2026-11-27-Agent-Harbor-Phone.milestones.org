@@ -4,8 +4,8 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-12-03
-  :current_milestone: PHN-M4
+  :last_updated: 2026-12-04
+  :current_milestone: PHN-M5
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
 
@@ -25,6 +25,9 @@
   transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by ZK.
   The origin: option B (a public name with a publicly trusted certificate, pointing at the hub's
   private addresses), with option A (the private-root =home.arpa= name) as the stopgap.
+  The terminal app's plan, PHN-T1 and PHN-T2 as f9deb288eb added them: approved 2026-12-04 by
+  ZK (relayed by voice-mgr). The distil step's text in Manager-Agent.md (e15d3d332f): approved
+  2026-12-04 by ZK.
 
   Parallel lines owned elsewhere, consumed here and not built here:
   - the Push sink (Web Push/VAPID first) and the PresenceAware routing: Notification-Routing's
@@ -163,7 +166,7 @@
 
 ** PHN-M4: Rough-note capture
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-S1 PHN-M1
    :complexity: large
    :END:
@@ -191,11 +194,15 @@
    :END:
 
 *** Deliverables
-    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item
+    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item (the Notes page: 8e79b5c76a, WNOTES-AREQ1 approved 2026-12-04 by ZK; the inbox item is not started)
     - [ ] "Distil my notes": it calls the Manager's distil step once its owner has agreed and it exists
     - [ ] The proposal review: accept, edit or drop each proposal, with what accepting commits per Voice-Dictation-Intents
 
 *** Verification
+    - test_name: phn_m5_notes_page
+      file: webui/app/src/pages/notes/__tests__/notes-page.test.tsx
+      description: WebUI-PRD WNOTES-AREQ1. The page ViewModel (notes-page-vm.test.ts: the status choice kept in the URL, each note's lines, a failed transcription, the secrets removed, the empty and unreadable states, delete with one confirmation and its failure), the notes routes' client (lib/notes/__tests__/notes-api.test.ts) and the View over the stand-in API; and phn_m4_note_capture_e2e on the phone-android profile against a real hub, which opens /notes after the capture, finds the note with its redacted transcript and deletes it from the page, its files leaving the hub
+      status: passing (2026-12-04, 63 vitest tests on notes-page; phn_m4_note_capture_e2e on phone-android, 5.4 min, after a first attempt timed out at the daemon's 240 s start under a load of 210)
     - test_name: phn_m5_notes_review_e2e
       description: Playwright: 5 fixture notes are distilled through the Manager's step; each proposal cites its notes; accepting a task proposal saves a task draft and launches nothing
       status: pending
@@ -231,7 +238,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
+    - [X] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved (the points approved 2026-12-04 by ZK)
     - [x] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
     - [ ] The microphone foreground service started from the visible Home activity (built: it starts while Home is visible, then the screen goes off); the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
     - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable

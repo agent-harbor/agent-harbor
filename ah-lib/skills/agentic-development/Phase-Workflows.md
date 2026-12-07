@@ -34,7 +34,13 @@ conversations.
 The phase commands share one lifecycle shape: **`new`** creates the artifact,
 **`refine`** drives it to an objective convergence gate, **`status`** inspects
 progress. They are long-running: observe them as described in
-[Observing Runs](Observing-Runs.md) and [Notifications](Notifications.md).
+[Observing Runs](Observing-Runs.md) and [Notifications](Notifications.md). A
+`new` or `implement` run, detached or not, publishes one `session.finished` for the
+whole campaign once its report is stored; the reviews inside it publish theirs too,
+so act on the one whose id is the run's. `refine` and `consolidate` do not detach
+and publish no `session.finished` for the campaign yet (Agent Harbor issue
+`2026-12-06-phase-workflow-refine-and-consolidate-runs-take-no-detach-and-publish-no-session-finished-for-the-campaign`):
+their foreground exit is the end of the campaign.
 
 ## `ah research` — feature discovery to completeness
 
@@ -87,8 +93,9 @@ Execution cycle:
 2. _Multi-lens reviewers_ evaluate the changes concurrently (`Security-Reviewer`,
    `Test-Integrity-Reviewer`, `Architecture-Layering-Reviewer`, …).
 3. _Supervisor_ triages findings and requests rework or advances to the gate.
-4. _Milestone gate_ runs `ah review milestone <ID> <FILE>`: the real verification
-   commands and integrity checks, before the milestone closes.
+4. _Milestone gate_ runs `ah review milestone <ID> <FILE> --run-tests`: the
+   milestone's verification tests and integrity checks, before the milestone closes
+   ([ai-workflow.md](../../../specs/CLI/ai-workflow.md)).
 
 ## The outer-loop spectrum (`--loop`)
 

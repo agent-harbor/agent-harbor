@@ -111,6 +111,7 @@ raised only when a field is removed or changes meaning.
 | `request`        | What was sent: `q`, `agent` (or `null`), `limit`, and `server` (the `--server` value, `local` for this machine's daemon)       |
 | `total_hits`     | The number of hits                                                                                                             |
 | `truncated`      | More sessions were candidates than one search verifies                                                                         |
+| `index_pending`  | Sessions of the tenant not yet indexed when the hub answered; above 0, the search may miss them                                |
 | `elapsed_ms`     | The hub's time                                                                                                                 |
 | `index_features` | The index features of the store that answered                                                                                  |
 | `unserved`       | Parts of the query the store could not serve fully (`part`, `needs`, `reason`)                                                 |

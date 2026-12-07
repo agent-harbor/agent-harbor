@@ -85,10 +85,20 @@ impl QwenAgent {
             }
         }
 
-        self.write_automation_settings(&qwen_dir).await
+        // Shared Agent Configuration's values for `settings.json`, merged over
+        // this rewrite's automation keys; only a managed home's rewrite takes
+        // them (`crate::agent_config::keyed_files`).
+        let (session_settings, _) =
+            crate::agent_config::keyed_files::split_launcher_settings(&config.agent_config_args);
+        let session_settings = session_settings.filter(|_| config.uses_isolated_home());
+        self.write_automation_settings(&qwen_dir, session_settings).await
     }
 
-    async fn write_automation_settings(&self, qwen_dir: &Path) -> AgentResult<()> {
+    async fn write_automation_settings(
+        &self,
+        qwen_dir: &Path,
+        session_settings: Option<serde_json::Value>,
+    ) -> AgentResult<()> {
         let settings_path = qwen_dir.join("settings.json");
         let mut settings = if settings_path.exists() {
             let content = tokio::fs::read_to_string(&settings_path).await.map_err(|e| {
@@ -125,6 +135,9 @@ impl QwenAgent {
         });
 
         merge_json_objects(&mut settings, automation);
+        if let Some(session_settings) = session_settings {
+            crate::agent_config::keyed_files::merge_over(&mut settings, session_settings);
+        }
 
         let content = serde_json::to_string_pretty(&settings).map_err(|e| {
             AgentError::ConfigCreationFailed(format!("Failed to serialize Qwen settings: {e}"))
@@ -476,6 +489,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

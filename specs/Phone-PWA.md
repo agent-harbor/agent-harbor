@@ -178,6 +178,9 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
   until the page is closed.
 - The microphone opens only while recording, on the user's tap.
 
+_The note queue's durability ("Noted" once the queue write commits, persistent storage, a failed
+queue write): approved 2026-12-04 by ZK (PHN-M4, relayed by voice-mgr)._
+
 ## Sign-In
 
 An installed app on iOS has its own storage, separate from Safari, so the user signs in once
@@ -231,8 +234,7 @@ the screen turns off or the app leaves the foreground. iPhones are not supported
 _Approved 2026-11-27 by ZK (mobile-pwa question 2, Decision 1 and Decision 2; the
 text of question 2 § 7.2; relayed by voice-mgr)._
 
-☐ Proposed, approval pending (2026-11-27), from the operator's answers to question 2 (relayed by
-voice-mgr), which decided the points but not this wording:
+_Approved 2026-12-04 by ZK (mobile-pwa q2 points)._
 
 - The app is written in Kotlin, with no WebView in the audio path. A WebView may show the hub's
   endpoint page on a phone with a screen; it never owns the microphone.

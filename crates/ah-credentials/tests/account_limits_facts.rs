@@ -563,12 +563,15 @@ async fn test_account_plan_tier_takes_the_telemetry_then_the_stored_credential()
         fixtures[4].account.encrypted,
     )
     .expect("credential path");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
     }
-    // Vacuity guard: the file really is unreadable here (not when run as root).
+    // Vacuity guard: the file really is unreadable here (not when run as
+    // root, and not on a platform with no POSIX permission bits to deny
+    // reads with — there is nothing unix-specific to assert instead).
     let denied = std::fs::read(&unreadable_path).is_err();
     let mut tiers = Vec::new();
     for fixture in &fixtures[..4] {

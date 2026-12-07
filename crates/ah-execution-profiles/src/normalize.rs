@@ -145,6 +145,15 @@ pub struct TaskLaunchInput {
     /// rebuilt from its contract keeps it; dropping it would hand the agent
     /// every tool of its CLI while the caller believed it had bounded them.
     pub allowed_tools: Option<Vec<String>>,
+    /// What completes the task's sessions
+    /// (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md`).
+    ///
+    /// Launch input rather than a profile field: the task creator's statement
+    /// of what "done" means for this one task, decided when it starts the task
+    /// (TCC-AREQ1). Carried so a request rebuilt from its contract keeps it;
+    /// dropping it would settle the task's sessions as if none were declared.
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The inline sandbox's read-only carve-outs (`sandbox.ro-paths`).
     ///
     /// Launch input rather than a profile field: below a hidden path a
@@ -255,6 +264,7 @@ pub fn normalize_create_task_request(
         priority,
         origin_front_end,
         allowed_tools,
+        completion_criteria,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -448,6 +458,7 @@ pub fn normalize_create_task_request(
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
             allowed_tools: allowed_tools.clone(),
+            completion_criteria: completion_criteria.clone(),
             sandbox_ro_paths,
         },
     })
@@ -683,6 +694,7 @@ pub fn launch_request(
         priority: input.priority,
         origin_front_end: input.origin_front_end.clone(),
         allowed_tools: input.allowed_tools.clone(),
+        completion_criteria: input.completion_criteria.clone(),
     };
     if diagnostics.is_empty() {
         Ok(request)

@@ -1,0 +1,50 @@
+#+TITLE: A copied or hand-written .ah-workspace marker picks the catalog workspace whose policy a connector launch reads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor saas-connectors slice 8 (uncommitted review of the launch's workspace match)
+  :area: =crates/ah-cli/src/run_sessions.rs= (=enrolling_catalog_workspaces=), =crates/ah-local-db/src/workspace_catalog.rs= (=AcceptedSource=), =crates/ah-cli/src/daemon/session_writer.rs= (=RecordCatalogWorkspace=)
+  :END:
+
+* Expected
+
+  =specs/Department-SaaS-Connectors.md=, § "The workspace whose policy the
+  registered session reads" (approved 2026-12-04 by ZK): the daemon matches
+  the launch's directory to the catalog workspace *that has enrolled the
+  repository the directory is a checkout of*, and the session reads that
+  workspace's policy (APR-AREQ11).
+
+* Observed
+
+  The daemon takes the workspace from the =.ah-workspace= marker at or above
+  the launch's directory, and accepts any marker whose id has an enrollment
+  in force. Nothing ties the marker to the checkout the enrollment covered.
+  A copy of an enrolled checkout carries the marker, and so does a directory
+  where someone, an agent included, wrote one by hand. Either way, a launch
+  in that directory reads the named workspace's policy, though that
+  workspace never enrolled the directory's repository. An agent can move its
+  own launches to a workspace with a looser policy.
+
+  The catalog cannot detect this today. A =root= enrollment records its
+  source as repository =.= and path =.agents/workspace.toml=, both relative
+  (=crates/ah-cli/src/workspace_cmd.rs= ~457-478). The enrollment records no
+  directory and no repository identity to compare the launch's checkout
+  with.
+
+  A related gap: the daemon's =RecordCatalogWorkspace= refuses a session
+  that already has a workspace, but it does not check that the request comes
+  from the launcher that registered the session. The session writer receives
+  only the request payload, not the peer.
+
+* Options for the owner to decide
+
+  - At enrollment, record something about the enrolled checkout that a copy
+    or a hand-written marker cannot reproduce: its canonical directory on
+    that machine, or the repository's remote identity. Matching then
+    compares it with the launch's checkout. This needs a catalog column and
+    a migration.
+  - Accept the marker as written, and state in the spec that a directory's
+    marker decides its workspace. That makes this the documented trust
+    boundary rather than a defect.

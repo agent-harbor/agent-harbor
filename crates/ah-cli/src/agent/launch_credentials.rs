@@ -316,7 +316,7 @@ fn adapter_launch_args(
     let mut args = Launch::parse_from(["ah"]).args;
     args.agent = agent;
     args.home_isolation = HomeIsolationMode::Host;
-    args.sandbox = false;
+    args.sandbox_selection = crate::sandbox_selection::SandboxSelectionArgs::disabled();
     args.non_interactive = true;
     args.cwd = cwd.map(Path::to_path_buf);
     args.launch_affinity.agent_pinned = true;
@@ -562,7 +562,10 @@ mod tests {
         let args = adapter_launch_args(AgentSoftware::Claude, Some(Path::new("/work")), None);
         assert_eq!(args.agent, AgentSoftware::Claude);
         assert_eq!(args.home_isolation, HomeIsolationMode::Host);
-        assert!(!args.sandbox);
+        assert!(
+            args.sandbox_selection.no_sandbox,
+            "the adapter runs unsandboxed"
+        );
         assert!(args.non_interactive);
         assert_eq!(args.cwd.as_deref(), Some(Path::new("/work")));
         assert_eq!(

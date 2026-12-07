@@ -222,6 +222,11 @@ pub struct AgentSessionViewModel {
     /// counts no events, so the rule lives only in
     /// `ah_analytics::PreventedHaltsDerivation`.
     halts_prevented: usize,
+    /// The leaves of [`Self::halts_prevented`], as the session's host
+    /// published them with it (`specs/Prevented-Halts-Metric.md` §
+    /// "Publication of the leaves"); adopted in the same place and nowhere
+    /// else.
+    halts_leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
     /// Aggregated snapshot disk footprint (Session-Analytics M2), surfaced by
     /// the footer "N changes recorded · S MB" indicator.
     snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint,
@@ -324,6 +329,9 @@ pub enum AgentSessionMouseAction {
     /// Click on the runway segment: open the account popup (SVSB-AREQ7),
     /// which the switchable session draws over either view.
     OpenAccountPopup,
+    /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
+    /// which the switchable session draws over either view.
+    OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
@@ -426,6 +434,7 @@ impl AgentSessionViewModel {
             context_files: Vec::new(),
             usage: Default::default(),
             halts_prevented: 0,
+            halts_leaves: Vec::new(),
             snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
             clock: Arc::new(SystemClock),
@@ -581,6 +590,12 @@ impl AgentSessionViewModel {
         self.halts_prevented = count;
     }
 
+    /// Adopt the leaves of the published prevented-halts level, as
+    /// [`Self::set_halts_prevented`] adopts its count.
+    pub fn set_halts_leaves(&mut self, leaves: Vec<ah_domain_types::PreventedHaltLeafCount>) {
+        self.halts_leaves = leaves;
+    }
+
     /// Adopt the aggregated snapshot disk footprint (Session-Analytics M2) that
     /// drives the "N changes recorded · S MB" footer indicator.
     pub fn set_snapshot_footprint(
@@ -603,6 +618,7 @@ impl AgentSessionViewModel {
             self.snapshot_footprint.total_nominal_bytes,
             self.fs_snapshot_mode,
         )
+        .with_halts_leaves(self.halts_leaves.clone())
     }
 
     /// Override the "now" instant used for elapsed-time display during rendering.
@@ -696,9 +712,10 @@ impl AgentSessionViewModel {
         // events — the publication IS the count — so the display layer cannot
         // drift from `ah_analytics::PreventedHaltsDerivation`. Not a timeline
         // item, so the fold below never sees it.
-        if let SessionEvent::PreventedHalts { count, .. } = event {
-            let changed = self.halts_prevented != *count as usize;
+        if let SessionEvent::PreventedHalts { count, leaves, .. } = event {
+            let changed = self.halts_prevented != *count as usize || self.halts_leaves != *leaves;
             self.set_halts_prevented(*count as usize);
+            self.set_halts_leaves(leaves.clone());
             return changed;
         }
         // A usage record feeds the usage ledger, whichever source the events
@@ -1737,12 +1754,12 @@ impl AgentSessionViewModel {
                 self.show_shortcut_help = true;
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            // The cost and account popups, the contributed widgets' actions, the inbox,
-            // New conversation, the leader and the workspace tools belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext | OpenInbox
-            | NewConversation | EnterLeader | OpenWorkspaceTool(_) => None,
+            // The cost, account and halts popups, the contributed widgets'
+            // actions, the inbox, New conversation, the leader and the
+            // workspace tools belong to the switchable session, which takes
+            // the click before the model sees it.
+            OpenCostPopup | OpenAccountPopup | OpenHaltsPopup | ContributedWidget(_)
+            | InboxNext | OpenInbox | NewConversation | EnterLeader | OpenWorkspaceTool(_) => None,
         }
     }
 

@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -131,7 +131,14 @@ struct PendingSlot<R> {
     request: R,
     /// Set once the surface resolves the request; the blocked `decide` reads it.
     outcome: Option<ApprovalOutcome>,
+    /// When the request was parked: when a person was first asked.
+    parked_at: SystemTime,
 }
+
+/// Called whenever the set of pending requests changes: a request parks, is
+/// resolved, times out or is dropped. It must not block; it is called with
+/// no lock of the registry held.
+pub type PendingChangeHook = Arc<dyn Fn() + Send + Sync>;
 
 /// A real in-broker pending-request registry. The blocking [`ApprovalDecider`]
 /// implementation parks on a condition variable until an out-of-process surface
@@ -158,6 +165,8 @@ struct RegistryInner<R> {
     cv: Condvar,
     /// Optional bound on how long `decide` parks before failing closed.
     timeout: Option<Duration>,
+    /// Called when the pending requests change ([`PendingChangeHook`]).
+    on_change: Mutex<Vec<PendingChangeHook>>,
 }
 
 impl<R: ApprovalRequest> PendingRegistry<R> {
@@ -168,6 +177,7 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
                 pending: Mutex::new(HashMap::new()),
                 cv: Condvar::new(),
                 timeout: None,
+                on_change: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -180,6 +190,7 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
                 pending: Mutex::new(HashMap::new()),
                 cv: Condvar::new(),
                 timeout: Some(timeout),
+                on_change: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -201,14 +212,47 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
     /// `id` was waiting (and is now resolved), `false` if it was unknown/already
     /// resolved. Wakes the blocked `decide` call.
     pub fn resolve(&self, id: u64, outcome: ApprovalOutcome) -> bool {
-        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get_mut(&id) {
-            Some(slot) if slot.outcome.is_none() => {
-                slot.outcome = Some(outcome);
-                self.inner.cv.notify_all();
-                true
+        let resolved = {
+            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get_mut(&id) {
+                Some(slot) if slot.outcome.is_none() => {
+                    slot.outcome = Some(outcome);
+                    self.inner.cv.notify_all();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
+        };
+        if resolved {
+            self.changed();
+        }
+        resolved
+    }
+
+    /// The pending requests, as [`Self::list_pending`], each with when it was
+    /// parked.
+    pub fn list_pending_since(&self) -> Vec<(R, SystemTime)> {
+        let guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reqs: Vec<(R, SystemTime)> = guard
+            .values()
+            .filter(|slot| slot.outcome.is_none())
+            .map(|slot| (slot.request.clone(), slot.parked_at))
+            .collect();
+        reqs.sort_by_key(|(r, _)| r.id());
+        reqs
+    }
+
+    /// Calls `hook` whenever the pending requests change (see
+    /// [`PendingChangeHook`]). A surface that lists them elsewhere, such as
+    /// a server's inbox, refreshes on it.
+    pub fn on_change(&self, hook: PendingChangeHook) {
+        self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+    }
+
+    fn changed(&self) {
+        let hooks = self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks {
+            hook();
         }
     }
 }
@@ -221,7 +265,14 @@ impl<R: ApprovalRequest> Default for PendingRegistry<R> {
 
 impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
     fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
-        // Register the request as pending.
+        self.park(request);
+        self.settle(request)
+    }
+}
+
+impl<R: ApprovalRequest> PendingRegistry<R> {
+    /// Register `request` as pending, resolvable from now on.
+    fn park(&self, request: &R) {
         {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
@@ -229,11 +280,31 @@ impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
                 PendingSlot {
                     request: request.clone(),
                     outcome: None,
+                    parked_at: SystemTime::now(),
                 },
             );
             self.inner.cv.notify_all();
         }
+        self.changed();
+    }
 
+    /// Block until the parked `request` has an outcome, times out or is
+    /// dropped.
+    fn settle(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
+        let outcome = self.wait_for(request);
+        // A resolved request was announced by `resolve`; a timed-out or
+        // dropped one leaves the pending set only here.
+        if outcome.is_err() {
+            self.changed();
+        }
+        outcome
+    }
+}
+
+impl<R: ApprovalRequest> PendingRegistry<R> {
+    /// Blocks until `request`, parked by [`ApprovalDecider::decide`], has an
+    /// outcome, times out or is dropped.
+    fn wait_for(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
         // Park until resolved (or timed out → fail closed).
         let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -300,6 +371,79 @@ struct MockInner<R> {
     call_count: AtomicU64,
     /// Optional gate: when present, `decide` blocks until it is opened.
     gate: Option<Arc<Gate>>,
+}
+
+/// How an escalated request ended, as its surfaces are told
+/// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport: the
+/// `ah.gate.decided` observation's `outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// A person allowed it (once or persisted).
+    Approved,
+    /// A person refused it (once or persisted).
+    Denied,
+    /// No decision came: the request timed out or its surface went away,
+    /// and the broker failed it closed.
+    Expired,
+}
+
+impl GateOutcome {
+    /// The outcome's name on the wire: `approved`, `denied` or `expired`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// The outcome of a `decide` call: its decision, or `Expired` for an
+    /// error (the broker fails an error closed, as no decision).
+    pub fn of(result: &std::io::Result<ApprovalOutcome>) -> Self {
+        match result {
+            Ok(outcome) if outcome.decision.is_allow() => Self::Approved,
+            Ok(_) => Self::Denied,
+            Err(_) => Self::Expired,
+        }
+    }
+}
+
+/// Told about each escalation a [`ReportingDecider`] passes on: the
+/// launcher's link to the session's recorder, which records a park as an
+/// `approval_required` event and an end as an `ah.gate.decided`
+/// observation. Neither call carries a credential. Calls must not block for
+/// long: `parked` runs before the request waits, `decided` after.
+pub trait GateReporter<R: ApprovalRequest>: Send + Sync {
+    /// `request` is parked, waiting for a person.
+    fn parked(&self, request: &R);
+    /// `request` ended with `outcome`.
+    fn decided(&self, request: &R, outcome: GateOutcome);
+}
+
+/// A [`PendingRegistry`] that reports each request to a [`GateReporter`]:
+/// parked once it is pending (so a decision that answers the report finds
+/// it), then how it ended. The outcome passes through unchanged, credential
+/// included.
+pub struct ReportingDecider<R: ApprovalRequest> {
+    registry: PendingRegistry<R>,
+    reporter: Arc<dyn GateReporter<R>>,
+}
+
+impl<R: ApprovalRequest> ReportingDecider<R> {
+    /// Decide on `registry`, reporting to `reporter`.
+    pub fn new(registry: PendingRegistry<R>, reporter: Arc<dyn GateReporter<R>>) -> Self {
+        Self { registry, reporter }
+    }
+}
+
+impl<R: ApprovalRequest> ApprovalDecider<R> for ReportingDecider<R> {
+    fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
+        self.registry.park(request);
+        self.reporter.parked(request);
+        let result = self.registry.settle(request);
+        self.reporter.decided(request, GateOutcome::of(&result));
+        result
+    }
 }
 
 /// A simple openable latch used by [`MockDecider::with_gate`] to hold a `decide`

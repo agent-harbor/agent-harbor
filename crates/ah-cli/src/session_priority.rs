@@ -229,6 +229,17 @@ pub fn session_record_holder(task_manager_socket: Option<&Path>) -> Option<Sessi
     })
 }
 
+/// Whether session `id` is the one this process's launcher registered a row
+/// for: a detached child's (`crate::detach::detached_child_session_id`) or a
+/// recorded launch's `--no-record` child's ([`LAUNCH_SESSION_REGISTERED_ENV`],
+/// which the recorder sets to the session it registered). Read before the
+/// launch scrubs its environment.
+#[must_use]
+pub fn registered_by_launcher(id: &str) -> bool {
+    crate::detach::detached_child_session_id().as_deref() == Some(id)
+        || non_empty_env(LAUNCH_SESSION_REGISTERED_ENV).as_deref() == Some(id)
+}
+
 /// Refuse a launch whose `--name` (`requested`) a live session holds, without
 /// `--replace` (`specs/Session-Handles.md` SH-AREQ5), before the launch does
 /// anything: the refusal names the holder
@@ -299,6 +310,7 @@ impl AdoptedSessionRow {
             session_id: self.session_id.clone(),
             database_path: self.sessions.database_path().to_path_buf(),
             stop_signals: self.stop_signals.clone(),
+            daemon: None,
         }
     }
 
@@ -338,9 +350,29 @@ pub struct AdoptedRowLocation {
     /// spawns its agent ([`AdoptedRowLocation::stop_signals`]). Read on Unix only.
     #[cfg_attr(not(unix), allow(dead_code))]
     stop_signals: Option<crate::agent::launch_wait::AdoptedStopSignals>,
+    /// The daemon the row must be settled through, for a row only the daemon
+    /// writes (a connector launch's registered session); `None` settles it
+    /// through whichever daemon runs, or in the file.
+    daemon: Option<crate::session_write::SessionWriteRoute>,
 }
 
 impl AdoptedRowLocation {
+    /// The row a recorded foreground launch registered, for the stop-signal
+    /// handling it installed before the registration to settle
+    /// (`crate::agent::launch_wait::PendingStopSignals::watch`) until its
+    /// recorder handles stop signals itself (G5).
+    pub(crate) fn of_registered_row(
+        sessions: &crate::run_sessions::RunSessions,
+        session_id: &str,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            database_path: sessions.database_path().to_path_buf(),
+            stop_signals: None,
+            daemon: None,
+        }
+    }
+
     /// The row of `session_id` in the daemon database at `database_path`, with
     /// no stop-signal handling: what a test that settles a real row needs.
     #[cfg(all(test, unix))]
@@ -349,7 +381,39 @@ impl AdoptedRowLocation {
             session_id: session_id.to_string(),
             database_path: database_path.to_path_buf(),
             stop_signals: None,
+            daemon: None,
         }
+    }
+
+    /// The row of `session_id` that the daemon `daemon` names registered for
+    /// this launch's connectors
+    /// (`crate::agent::connector_session::RegisteredConnectorSession`), with
+    /// no stop-signal handling installed before it: the launch waits for its
+    /// agent and settles the row with the agent's end through that daemon
+    /// only, as `specs/Department-SaaS-Connectors.md` § "How the launch asks,
+    /// and how long the session lives" says; with no daemon answering then,
+    /// the row is left to its startup sweep.
+    pub(crate) fn registered(
+        session_id: &str,
+        daemon: crate::session_write::SessionWriteRoute,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            database_path: daemon.database().to_path_buf(),
+            stop_signals: None,
+            daemon: Some(daemon),
+        }
+    }
+
+    /// This location with `stop_signals` as its stop-signal handling, which
+    /// the launch takes over when it spawns its agent.
+    #[must_use]
+    pub(crate) fn with_stop_signals(
+        mut self,
+        stop_signals: Option<crate::agent::launch_wait::AdoptedStopSignals>,
+    ) -> Self {
+        self.stop_signals = stop_signals;
+        self
     }
 
     /// The stop-signal handling installed before the row was registered, if
@@ -395,6 +459,7 @@ impl LaunchAdoption {
                     session_id: session_id.clone(),
                     database_path: sessions.database_path().to_path_buf(),
                     stop_signals: None,
+                    daemon: None,
                 };
                 let stop_signals = pending.map(|pending| pending.watch(Some(location)));
                 Self {
@@ -501,11 +566,20 @@ impl AdoptedRunEnd {
 /// (`crate::daemon::runtime`'s `mark_running_sessions_interrupted`) reads it as
 /// `interrupted`, which remains the backstop for that case.
 pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: AdoptedRunEnd) {
-    let sessions = crate::run_sessions::RunSessions::with_database_path(
-        &location.database_path,
-        &location.session_id,
-    )
-    .await;
+    let sessions = match &location.daemon {
+        // A row only the daemon writes: through that daemon, or not at all.
+        Some(daemon) => Some(crate::run_sessions::RunSessions::through_daemon_only(
+            daemon.clone(),
+            &location.session_id,
+        )),
+        None => {
+            crate::run_sessions::RunSessions::with_database_path(
+                &location.database_path,
+                &location.session_id,
+            )
+            .await
+        }
+    };
     match end {
         AdoptedRunEnd::Succeeded => {
             crate::detach::settle_launch_session(

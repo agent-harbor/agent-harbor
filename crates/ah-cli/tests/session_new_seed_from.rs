@@ -402,6 +402,65 @@ fn import_parent(env: &Env, log: &mut FailureLog) -> (PathBuf, PathBuf, Value) {
     (native, ahr, result)
 }
 
+/// `ahr` (the imported parent) with the account handoff of a session that
+/// has no account (no associated account, unrestricted, no exposure)
+/// inserted after its first agent event (the session information), where
+/// the server writes one at a session's start. The later agent events move
+/// up by one `event_idx`.
+///
+/// Why: a seed refuses a recording that carries no account handoff (FM2
+/// Spec Changes record 22), and `ah session import` writes none, so without
+/// this the imported parent could not be seeded from at all. Whether an
+/// imported session's recording should carry a handoff is an open question
+/// for the operator; until it is settled this suite, which judges what a
+/// seed carries, gives its parent the empty one. The refusal of an imported
+/// recording that carries none is pinned in `crate::session_seed`'s unit
+/// tests (`test_a_seed_from_an_imported_recording_without_a_handoff_is_refused`).
+fn with_account_handoff(ahr: &Path) -> PathBuf {
+    use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
+    use ah_recorder::{AhrReader, AhrWriter, Record, WriterConfig};
+
+    let records = AhrReader::new(ahr)
+        .expect("open the imported AHR")
+        .read_all_records()
+        .expect("read the imported AHR");
+    let output = ahr.with_file_name("imported-with-handoff.ahr");
+    let mut writer = AhrWriter::create(&output, WriterConfig::default()).expect("create AHR");
+    let handoff = ah_rest_api_contract::SessionEvent::session_account_handoff(
+        &ah_rest_api_contract::SwitchOsAccountHandoff::default(),
+        1,
+    );
+    let mut shift = None;
+    for record in records {
+        let record = match (record, shift) {
+            (Record::AgentEvent(mut event), Some(by)) => {
+                event.event_idx += by;
+                Record::AgentEvent(event)
+            }
+            (record, _) => record,
+        };
+        let first_event = match (&record, shift) {
+            (Record::AgentEvent(event), None) => Some((event.header.ts_ns, event.event_idx)),
+            _ => None,
+        };
+        writer.append_record_sync(record).expect("append record");
+        if let Some((ts_ns, event_idx)) = first_event {
+            writer
+                .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+                    ts_ns,
+                    event_idx + 1,
+                    session_event_kind_tag(&handoff),
+                    serde_json::to_vec(&handoff).expect("handoff JSON"),
+                )))
+                .expect("append the handoff");
+            shift = Some(1);
+        }
+    }
+    assert!(shift.is_some(), "the imported AHR has an agent event");
+    writer.finalize().expect("finalize AHR");
+    output
+}
+
 struct TestServer {
     url: String,
     handle: tokio::task::JoinHandle<()>,
@@ -639,7 +698,8 @@ struct Parent {
 }
 
 async fn parent(env: &Env, log: &mut FailureLog) -> Parent {
-    let (native, ahr, import) = import_parent(env, log);
+    let (native, imported, import) = import_parent(env, log);
+    let ahr = with_account_handoff(&imported);
     let server = start_server().await;
     let id = archived_session_fixture::upload_imported(
         &server.url,

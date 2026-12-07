@@ -344,10 +344,10 @@ fn live_left(caption: &str) -> String {
 /// no runway (SVSB-AREQ17). 200 columns show both groups whole. At 120 the
 /// labels shorten (the caption, the halts and the changes) and, with
 /// snapshots on, nothing else needs to go. At 80 New conversation (20) drops,
-/// then, with snapshots on, All shortcuts (40) and the caption with it, the
-/// last leader command gone: the indicators are kept before any shortcut.
-/// Without snapshots there is no changes segment (SVSB-AREQ1). No row has a
-/// scroll position (SVSB-AREQ2).
+/// then All shortcuts (40) and the caption with it, the last leader command
+/// gone: the indicators are kept before any shortcut. Without snapshots there
+/// is no changes segment (SVSB-AREQ1) and no New conversation (SVSB-AREQ18).
+/// No row has a scroll position (SVSB-AREQ2).
 #[test]
 fn m16_default_rows_at_80_120_and_200_columns() {
     let mut log = TestLog::new("m16_default_rows_at_80_120_and_200_columns");
@@ -389,11 +389,16 @@ fn m16_default_rows_at_80_120_and_200_columns() {
                         "",
                         &indicators(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
                     ),
-                    (false, 200 | 120) => {
-                        expected_row(width, inset, &live_left(CAPTION), "", &indicators(HALTS))
-                    }
-                    // New conversation (20) drops; All shortcuts and the
-                    // short caption stay.
+                    // Without snapshots New conversation is not offered
+                    // (SVSB-AREQ18): the caption and All shortcuts.
+                    (false, 200 | 120) => expected_row(
+                        width,
+                        inset,
+                        &format!("{CAPTION}  {HELP}"),
+                        "",
+                        &indicators(HALTS),
+                    ),
+                    // The caption and the halts take their short forms.
                     (false, _) => expected_row(
                         width,
                         inset,
@@ -425,6 +430,126 @@ fn m16_default_rows_at_80_120_and_200_columns() {
             }
         }
     }
+}
+
+/// M16 (SVSB-AREQ18, the operator's decision of 2026-12-02): New
+/// conversation is offered only where it can act, inside Agent Harbor's own
+/// multiplexer while the session records snapshots. A session outside that
+/// multiplexer (an `ai --ah-lite` session in the operator's own tmux, or one
+/// under no multiplexer) and one without snapshots show no
+/// `n New conversation` widget, list no New conversation in the palette, and
+/// take leader `n` as no follower; the same session inside Agent Harbor's
+/// multiplexer with snapshots has all three.
+#[test]
+fn m16_new_conversation_is_offered_only_where_it_can_act() {
+    use ah_tui::settings::KeyboardOperation;
+    use ah_tui::switchable::LiveKeyOutcome;
+    let mut log = TestLog::new("m16_new_conversation_is_offered_only_where_it_can_act");
+    let key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let leader = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::CONTROL);
+    for (own, snapshots, offered) in [
+        (true, FsSnapshotMode::Enabled, true),
+        (false, FsSnapshotMode::Enabled, false),
+        (true, FsSnapshotMode::Disabled, false),
+        (false, FsSnapshotMode::Disabled, false),
+    ] {
+        let case = format!("own multiplexer {own}, {snapshots:?}");
+        let mut session = live_session(200, AgentSoftware::Claude, snapshots);
+        session.set_multiplexer_is_agent_harbors(own);
+        assert_eq!(session.new_conversation_offered(), offered, "{case}");
+
+        // The widget.
+        let row = status_row(&mut session, 200);
+        log.line(format!("{case}: {row:?}"));
+        assert_eq!(row.contains("New conversation"), offered, "{case}: {row:?}");
+        // Vacuity guard: the rest of the left group is there either way.
+        assert!(
+            row.contains(&format!("{CAPTION}  ")) && row.contains(HELP),
+            "{case}: {row:?}"
+        );
+
+        // The palette row.
+        session.handle_live_key(leader, false, &mut NoSwitch).expect("leader");
+        session.handle_live_key(key('h'), false, &mut NoSwitch).expect("palette");
+        let listed = session
+            .palette()
+            .expect("leader h opens the palette")
+            .entries()
+            .iter()
+            .any(|entry| entry.operation == KeyboardOperation::NewConversation);
+        assert_eq!(listed, offered, "{case}: the palette row");
+        session
+            .handle_live_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                false,
+                &mut NoSwitch,
+            )
+            .expect("close the palette");
+
+        // The follower.
+        session.handle_live_key(leader, false, &mut NoSwitch).expect("leader");
+        let outcome = session.handle_live_key(key('n'), false, &mut NoSwitch).expect("n");
+        log.line(format!("{case}: leader n -> {outcome:?}"));
+        assert_eq!(
+            outcome == LiveKeyOutcome::Operation(KeyboardOperation::NewConversation),
+            offered,
+            "{case}: leader n -> {outcome:?}"
+        );
+    }
+}
+
+/// M16 (SVSB-AREQ16, ACM-AREQ2): a built-in indicator whose fact the
+/// session's agent already shows on its own screen is hidden from the native
+/// row, by the capability model's record. agy 1.3.5 shows its model, so its
+/// native live row has no model widget; the same session as Claude Code (the
+/// control) shows it; the agy session's Agent Activity view, which does not
+/// draw agy's screen, shows it; and an agy version no record covers shows it.
+#[test]
+fn m16_agy_hides_the_model_widget_claude_code_shows_it() {
+    use ah_tui::view::status_bar::agent_screen_facts;
+    let mut log = TestLog::new("m16_agy_hides_the_model_widget_claude_code_shows_it");
+    let mut row_of = |agent: AgentSoftware, version: Option<&str>, active: ActiveUi| {
+        let mut session = live_session(200, agent, FsSnapshotMode::Enabled);
+        session.set_agent_screen_facts(agent_screen_facts(Some(agent), version));
+        if active == ActiveUi::Activity {
+            session.set_active(ActiveUi::Activity, &mut NoSwitch).expect("activity");
+        }
+        let row = status_row(&mut session, 200);
+        log.line(format!("{agent:?} {version:?} {active:?}: {row:?}"));
+        row
+    };
+    let agy = row_of(AgentSoftware::AntiGravity, Some("1.3.5"), ActiveUi::Native);
+    assert!(
+        !agy.contains(MODEL),
+        "agy shows its model, so the row does not: {agy:?}"
+    );
+    // Vacuity guard: the other indicators are there, so the model is not
+    // missing for want of a usage source.
+    assert!(agy.contains(COST) && agy.contains(CONTEXT), "{agy:?}");
+    let claude = row_of(AgentSoftware::Claude, Some("2.1.312"), ActiveUi::Native);
+    assert!(
+        claude.contains(MODEL),
+        "Claude Code does not show its model: {claude:?}"
+    );
+    let activity = row_of(
+        AgentSoftware::AntiGravity,
+        Some("1.3.5"),
+        ActiveUi::Activity,
+    );
+    assert!(
+        activity.contains(MODEL),
+        "the Activity view keeps every widget: {activity:?}"
+    );
+    let unrecorded = row_of(AgentSoftware::AntiGravity, Some("1.2.0"), ActiveUi::Native);
+    assert!(
+        unrecorded.contains(MODEL),
+        "no record, nothing hidden: {unrecorded:?}"
+    );
+    // The agy row is the Claude Code row without the model and its separator.
+    assert_eq!(
+        words(&agy).replace(&format!("{MODEL} \u{2022} "), ""),
+        words(&claude).replace(&format!("{MODEL} \u{2022} "), "")
+    );
 }
 
 /// SVSB-AREQ5: in a Claude Code session the row's first glyph is in the third
@@ -498,7 +623,12 @@ fn native_live_row_narrows_in_the_specified_order() {
         if snapshots == FsSnapshotMode::Enabled {
             needles.extend(["\u{00B7} 412 MB"]);
         }
-        needles.extend(["New conversation", "All shortcuts", RATE]);
+        // Without snapshots New conversation is not offered at all
+        // (SVSB-AREQ18).
+        if snapshots == FsSnapshotMode::Enabled {
+            needles.push("New conversation");
+        }
+        needles.extend(["All shortcuts", RATE]);
         if snapshots == FsSnapshotMode::Enabled {
             needles.push(CHANGES_NO_DISK);
         }

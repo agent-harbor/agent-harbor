@@ -1,0 +1,4 @@
+---
+applyTo: '**'
+---
+RULE-ALWAYS: prefer small functions.

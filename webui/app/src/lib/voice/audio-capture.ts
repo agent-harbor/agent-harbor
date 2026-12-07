@@ -33,6 +33,11 @@ export interface VoiceCaptureStartOptions {
   audio?: true | MediaTrackConstraints;
   /** The ScriptProcessor block size: smaller is lower latency (a live call uses 1024). */
   bufferSize?: 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384;
+  /**
+   * A microphone stream already opened (a call's, opened on Answer): captured
+   * from instead of asking `getUserMedia` again, and stopped with the capture.
+   */
+  stream?: MediaStream;
 }
 
 export interface VoiceCaptureController {
@@ -115,7 +120,7 @@ export async function startBrowserVoiceCapture(
   options: VoiceCaptureStartOptions,
 ): Promise<VoiceCaptureController> {
   const mediaDevices = globalThis.navigator?.mediaDevices;
-  if (!mediaDevices?.getUserMedia) {
+  if (!options.stream && !mediaDevices?.getUserMedia) {
     throw new VoiceCaptureUnavailableError('Browser microphone capture API is unavailable');
   }
 
@@ -131,7 +136,7 @@ export async function startBrowserVoiceCapture(
   let stopped = false;
 
   try {
-    stream = await mediaDevices.getUserMedia({ audio: options.audio ?? true });
+    stream = options.stream ?? (await mediaDevices!.getUserMedia({ audio: options.audio ?? true }));
     audioContext = new audioContextConstructor();
     const sampleRateHz = audioContext.sampleRate;
     const chunker = new PcmChunker(

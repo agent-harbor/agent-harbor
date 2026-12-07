@@ -112,6 +112,7 @@ pub async fn register_baseline(
             adopted.state_dir.display()
         )));
     }
+    refuse_a_failed_seed(&adopted)?;
     let conversation = adopted.conversation.clone();
     let replaced = state
         .config
@@ -123,6 +124,22 @@ pub async fn register_baseline(
         adopted: conversation,
         replaced,
     }))
+}
+
+/// Refuse a baseline whose seed failed, as the proxy kept it in S's state
+/// directory (`ah_domain_types::manager_seed::read_state`): S was never handed
+/// off, and a fork of it would start from a session that believes something
+/// false (FM20 follow-up 3B, approved 2026-12-06).
+fn refuse_a_failed_seed(adopted: &AdoptedBaseline) -> Result<(), ServerError> {
+    if ah_domain_types::manager_seed::read_state(&adopted.state_dir, &adopted.conversation).failed {
+        return Err(ServerError::Conflict(format!(
+            "the seed of the baseline {} failed (or its kept state in {} cannot be read): it was \
+             never handed off, and no fork of it is made",
+            adopted.conversation,
+            adopted.state_dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The request as an adopted baseline, validated as a `managerFeed` setting
@@ -173,6 +190,33 @@ mod tests {
             workspace_root: PathBuf::from("/home/op/m/manager"),
             launch_config: config,
         }
+    }
+
+    /// A baseline whose kept seed state says it failed is refused (`409`);
+    /// one handed off, or with no kept state (an unseeded baseline), is not.
+    #[test]
+    fn a_failed_seed_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let adopted = AdoptedBaseline {
+            conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".into(),
+            state_dir: dir.path().to_path_buf(),
+            launch_config: ManagerLaunchConfig::default(),
+        };
+        let keep = |state: serde_json::Value| {
+            std::fs::write(
+                ah_domain_types::manager_seed::state_path(dir.path(), &adopted.conversation),
+                state.to_string(),
+            )
+            .unwrap();
+        };
+        assert!(refuse_a_failed_seed(&adopted).is_ok(), "no kept state");
+        keep(serde_json::json!({"handed_off": true, "failed": false}));
+        assert!(refuse_a_failed_seed(&adopted).is_ok(), "handed off");
+        keep(serde_json::json!({"handed_off": false, "failed": true}));
+        assert!(matches!(
+            refuse_a_failed_seed(&adopted),
+            Err(ServerError::Conflict(_))
+        ));
     }
 
     /// A usable request becomes the adopted baseline, S in its canonical

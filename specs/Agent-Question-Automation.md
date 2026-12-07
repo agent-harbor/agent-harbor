@@ -256,6 +256,13 @@ The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFram
 takes no act on a `none` session, not even `continue`. `--auto-answer continue` sets only
 `allow_continue`: the Manager may urge the session on, and it answers no question, approves no
 gate, resolves no feedback and makes no product decision.
+The evaluation scheduler follows the same rule: a session whose set names no
+category of the Manager's boundary (no set, `none`, or `safety-prompts` alone)
+is not configured with auto-answering, and the scheduler gives it no
+automated Manager action at all, its items left to the operator
+(_Approved 2026-11-26 by ZK (B34)._
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"Which boundary").
 
 `questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
 synchronous, blocking waits released the same way (`Session::deliver`), and both are the
@@ -323,7 +330,8 @@ The answer reaches the held question by the route that parked it:
 A person's answer to a held question takes the same route as the Manager's, with the person as
 the deliverer: a feedback request through the feedback table, a native TUI question through the
 session's recorder as `DeliverQuestionAnswer`
-([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ4](#aqa-areq4), ☐ proposed).
+([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed; [AQA-AREQ4](#aqa-areq4),
+approved).
 
 <a id="answering-a-permission-gate"></a>
 
@@ -505,7 +513,11 @@ timeline, measured from the moment it entered the inbox:
   write every answer: `auto-draft = ["all"]`, `auto-answer = ["none"]`.
 - **The operator's answer ends the timeline.** Sending the draft, editing it, or
   answering directly cancels every later step. A draft that arrives after the
-  operator answered is discarded.
+  operator answered is discarded. A Manager composing an answer when the
+  operator sends theirs never delays or refuses it: the operator's send wins,
+  ends the Manager's claim and cancels its evaluation, and the inbox shows
+  the Manager composing with a button to stop it (_Approved 2026-11-26 by ZK (B35)._
+  [Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
 - **An item on the operator's screen is not answered for them.** While the operator
   has the item open (its task-details page shows it), the `time-to-answer` timer is
   held; it resumes, with the time already elapsed, when they navigate away. Drafting
@@ -522,6 +534,13 @@ timeline, measured from the moment it entered the inbox:
   with the draft injected as its recommendation; `--auto-answer` remains the hard
   gate, and a category outside it is never answered, whatever the timer says. The
   `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+- **`auto` answers what the specs settle at once.** With `time-to-answer = auto`, a
+  draft whose confidence is `settled-by-spec`
+  ([Draft answer](Manager-Agent-Invocations.md#-draft-answer)), in a category `auto-answer` permits, is
+  sent as soon as it is prepared; every other draft waits as for `10m`.
+  `ConsentBoundary` stays the hard floor: `auto` shortens the wait, never what may be
+  answered. ☐ Not implemented: FM6 of
+  [the Fleet and Campaign Manager plan](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
 - **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
   `--auto-answer-timing`. Under `cache-deadline` the answer fires at the cache
   deadline minus the fire margin instead, when that deadline applies; under
@@ -538,7 +557,7 @@ timeline, measured from the moment it entered the inbox:
 | ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
 | `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
 | `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`          |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`     | `10m`          |
 
 All three are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
@@ -758,7 +777,9 @@ keeps the question).
 
 ### AQA-AREQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
 
-☐ Proposed (2026-12-03). Operator requirement (2026-12-03), verbatim: "The browser should be
+_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._
+
+Operator requirement (2026-12-03), verbatim: "The browser should be
 able to recreate any prompt or dialog displayed by the terminal agent and we should be able to
 reliably submit the choice made in the browser. THis needs to be true for all third-party agent
 harnesses"
@@ -812,11 +833,6 @@ and **⟨label⟩, run it**. Focus moves to **Keep it stopped**, and focus never
 button by itself, so Enter cannot approve. The refusing option answers in one action. The
 confirmation uses the danger colours without a side stripe (no left-border highlight), the
 `focus-ring` utility, and transitions at `duration-base`, which follow `ui.motion`.
-
-Built in the WebUI (2026-12-03, branch `ux-prompt-parity`): the shape in js-libs/rest-client,
-the card, the stand-in of captured prompts and its stories. ☐ Not built: the recorder filling the
-shape, a parked safety prompt taking a person's answer, and the confirmation; each is a line of
-the handover list (Agent-Prompt-Parity.md and ~/ah/ux-prompt-parity-handover.md).
 
 Observed by: per supported agent, a native-TUI E2E in
 `tests/e2e-tests/acp-client-runs-scenario` (milestone [M14](../milestones/Agent-Question-Automation.milestones.org))

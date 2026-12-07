@@ -72,6 +72,7 @@ describe('the Shell/Top bar stories are the pages’ bars', () => {
         'StripPopupCommit',
         'StripPopupMoment',
         'StatusBarInboxOpen',
+        'StatusBarInboxShowAll',
         'StatusBarAllShortcutsOpen',
       ]),
     );

@@ -1,0 +1,37 @@
+#+TITLE: The initiator's typed authorization decision is never stored as its own record, and a rejected request leaves none
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agents e4262e12fd (M3 deliverable 1 review)
+  :area: crates/ah-domain-types/src/session_supervision/authorization.rs; crates/ah-local-db/src/session_obligations.rs (SessionContinuationOperation)
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Agent-Session-Supervision.md §7.8 ("Durable operation, races, and
+  observability"): the continuation operation record "stores the
+  initiator/authorization decision". M3 deliverable 1 lists the
+  "authorization/approval decision" among the typed durable records.
+
+* Observed
+
+  =authorize_continuation= returns an =AuthorizationDecision= (decision id,
+  initiator, grant or capability reference, policy digest; SS-13), but no
+  store persists that value. An admitted operation stores its initiator and
+  its state, and =ContinuationApproval= stores an approval; the decision id,
+  the grant or capability reference and the policy digest it was admitted
+  under are not kept. A rejected request creates no operation, so nothing
+  durable records that it was rejected or why.
+
+  The M3 deliverable 1 review (2026-12-07) noted this and checked the box,
+  as P3 had left it; it does not block M3.
+
+* What would close it
+
+  A durable record of each =AuthorizationDecision= (admitted, parked or
+  rejected), written in the same transaction as the operation it admits, and
+  a store test that reads it back after a restart. Whether a rejection must
+  be stored is not settled by §7.8; that needs the operator's decision.

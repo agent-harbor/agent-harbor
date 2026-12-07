@@ -150,6 +150,10 @@ pub struct RunSessions {
     /// it. Set only by a launch that also ends its session through this
     /// handle ([`Self::wait_for_launch_baselines_at_most`]).
     launch_baseline_wait: Option<Duration>,
+    /// Write only through the daemon (`route`): a write no daemon performs is
+    /// reported and left undone, never written to the file here
+    /// ([`Self::through_daemon_only`]).
+    daemon_only: bool,
 }
 
 /// What a run's session row records about the work the run is.
@@ -566,6 +570,138 @@ impl RunSessions {
             Some(reply) => Self::settle_result(reply),
             None => self.try_register_launch_direct(descriptor).await,
         }
+    }
+
+    /// [`Self::try_register_launch`] in the catalog workspace that enrolled
+    /// the checkout `descriptor.workspace_path` is in: the session a connector
+    /// launch with no session id asks the daemon to register
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", "The workspace whose policy the registered session reads").
+    ///
+    /// The session's capability policy is its catalog workspace's, or the
+    /// tenant default when it has none (APR-AREQ11), so the registration
+    /// records the workspace ([`Self::enrolling_workspace`]) on the session
+    /// row and on its task row (`workspace_uid`), which is where the server
+    /// reads a session's workspace from. A directory no workspace enrolled
+    /// registers a session with none. A directory more than one workspace
+    /// enrolled registers nothing and fails, naming them (agent-proposed
+    /// 2026-12-04, `approval: pending`).
+    ///
+    /// Performed by the daemon on its own pool: the match reads this host's
+    /// catalog, which is the daemon's database.
+    pub async fn try_register_launch_in_catalog_workspace(
+        &self,
+        descriptor: &LaunchRunDescriptor<'_>,
+    ) -> anyhow::Result<()> {
+        // The tenant the row is registered in ([`Self::write_launch_rows`]),
+        // whose catalog the checkout is matched against.
+        let tenant = TenantContext::default();
+        let workspace = self
+            .enrolling_workspace(descriptor.workspace_path, tenant.org_id().as_str())
+            .await?;
+        self.try_register_launch(descriptor).await?;
+        if let Some(uid) = workspace {
+            self.record_workspace_uid(&uid).await?;
+        }
+        Ok(())
+    }
+
+    /// Record on this run's existing session row the catalog workspace that
+    /// enrolled the checkout `dir` is in, as
+    /// [`Self::try_register_launch_in_catalog_workspace`] records it on a row
+    /// it registers: for a connector launch whose session its launcher
+    /// registered (a recorded `ah <agent>` launch hands its `--no-record`
+    /// child its session), so that session reads the same workspace's policy
+    /// (`specs/Department-SaaS-Connectors.md` § "The workspace whose policy
+    /// the registered session reads"). No match leaves the row as it is (the
+    /// tenant default); more than one fails, naming them, and changes
+    /// nothing. Performed by the daemon on its own pool.
+    ///
+    /// Only a row that runs for no catalog workspace yet takes one: a
+    /// session's workspace decides the policy its connector calls read, so a
+    /// request naming a session that already has one (its own, or its
+    /// task's), or no session, is refused and changes nothing; a session is
+    /// never re-pointed ([`Self::record_workspace_uid`]).
+    pub async fn record_catalog_workspace(&self, dir: &Path) -> anyhow::Result<()> {
+        let tenant = self.session_tenant(&self.run_id).await?;
+        if let Some(uid) = self.enrolling_workspace(dir, tenant.org_id().as_str()).await? {
+            self.record_workspace_uid(&uid).await?;
+        }
+        Ok(())
+    }
+
+    /// The daemon's database, which only the daemon's copy of a run has (it
+    /// is built over the daemon's pool); refused, naming what was asked
+    /// (`what`), on any other copy.
+    fn daemon_database(&self, what: &str) -> anyhow::Result<&ah_local_db::Database> {
+        match self.db.get() {
+            Some(manager) => Ok(manager.database()),
+            None => anyhow::bail!("only the daemon {what}, on the database it owns"),
+        }
+    }
+
+    /// The one catalog workspace of organization `org` that enrolled the
+    /// checkout `dir` is in, if any ([`enrolling_catalog_workspaces`]); an
+    /// error naming them when more than one did. Only the daemon's copy of a
+    /// run answers it.
+    async fn enrolling_workspace(&self, dir: &Path, org: &str) -> anyhow::Result<Option<String>> {
+        let database = self.daemon_database("matches a session to a catalog workspace")?;
+        let mut enrolled = enrolling_catalog_workspaces(database, org, dir).await?;
+        if enrolled.len() > 1 {
+            anyhow::bail!(
+                "{} is in a checkout that more than one catalog workspace enrolled ({}), and \
+                 neither workspace's capability policy is more plainly this launch's; launch \
+                 from a checkout only one of them enrolled, or with --session-id naming a \
+                 session of the workspace you mean",
+                dir.display(),
+                enrolled.join(", ")
+            );
+        }
+        Ok(enrolled.pop())
+    }
+
+    /// Record catalog workspace `uid` on this run's session row and its task
+    /// row, in the session's tenant, where the server reads a session's
+    /// workspace from — only while neither runs for a catalog workspace yet.
+    ///
+    /// One conditional `UPDATE` decides it, so two requests at once cannot
+    /// both pass a check and then both write: the row takes the workspace
+    /// only while its `workspace_uid` and its task's are empty, and a request
+    /// that updates no row is refused, naming the session; it never moves the
+    /// session to another workspace. The task row is filled in the same
+    /// transaction, and only while it has none.
+    async fn record_workspace_uid(&self, uid: &str) -> anyhow::Result<()> {
+        let database = self.daemon_database("records a session's catalog workspace")?;
+        let tenant = self.session_tenant(&self.run_id).await?;
+        let mut tx = database.begin_tenant_tx(tenant.org_id().as_str()).await?;
+        // The daemon's database is SQLite (`?` placeholders).
+        let session = sqlx::query(
+            "UPDATE sessions SET workspace_uid = ? WHERE id = ? AND workspace_uid IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = sessions.task_id \
+             AND t.workspace_uid IS NOT NULL)",
+        )
+        .bind(uid)
+        .bind(&self.run_id)
+        .execute(tx.as_mut())
+        .await?
+        .rows_affected();
+        if session != 1 {
+            anyhow::bail!(
+                "session {} already runs for a catalog workspace, or there is no such session; a \
+                 session's workspace is recorded once and never re-pointed",
+                self.run_id
+            );
+        }
+        sqlx::query(
+            "UPDATE tasks SET workspace_uid = ? WHERE workspace_uid IS NULL \
+             AND id = (SELECT task_id FROM sessions WHERE id = ?)",
+        )
+        .bind(uid)
+        .bind(&self.run_id)
+        .execute(tx.as_mut())
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// [`Self::register_launch`] for a launch that must not start when its
@@ -1417,6 +1553,68 @@ impl RunSessions {
                 "record the detached run's owner pid",
                 &format_args!("{error:#}"),
             );
+        }
+    }
+
+    /// The runtime-configuration keys a session's sandbox spec is recorded
+    /// under: the spec's canonical JSON object and its digest.
+    pub const SANDBOX_SPEC_KEY: &'static str = "sandboxSpec";
+    /// See [`Self::SANDBOX_SPEC_KEY`].
+    pub const SANDBOX_SPEC_DIGEST_KEY: &'static str = "sandboxSpecDigest";
+
+    /// Record the sandbox spec this run executes under, and its digest, on its
+    /// session row (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+    /// boundaries: "the session record stores the spec and its digest"),
+    /// through the daemon while one runs. Best-effort like the other records.
+    pub async fn record_sandbox_spec(&self, spec: &ah_domain_types::sandbox::SandboxSpec) {
+        let text = spec.canonical_json();
+        let digest = spec.digest().as_str().to_string();
+        let op = SessionOp::RecordSandboxSpec {
+            spec: text.clone(),
+            digest: digest.clone(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the sandbox spec", reply),
+            None => self.record_sandbox_spec_text(&text, &digest).await,
+        }
+    }
+
+    /// [`Self::record_sandbox_spec`] on this process's own database.
+    pub(crate) async fn record_sandbox_spec_text(&self, spec: &str, digest: &str) {
+        if self.writes_suspended("recording the sandbox spec") {
+            return;
+        }
+        let Ok(spec) = serde_json::from_str::<serde_json::Value>(spec) else {
+            Self::complain(format_args!("the sandbox spec to record is not JSON"));
+            return;
+        };
+        let tenant = match self.session_tenant(&self.run_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not resolve the session tenant to record its sandbox spec: {error:#}"
+                ));
+                return;
+            }
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        // Merged into the existing runtime_config, preserving its other keys.
+        let mut map: serde_json::Map<String, serde_json::Value> = record
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        map.insert(Self::SANDBOX_SPEC_KEY.to_string(), spec);
+        map.insert(
+            Self::SANDBOX_SPEC_DIGEST_KEY.to_string(),
+            serde_json::Value::String(digest.to_string()),
+        );
+        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&record).await {
+            self.write_failed("record the sandbox spec", &format_args!("{error:#}"));
         }
     }
 
@@ -2438,6 +2636,52 @@ async fn open_direct_pool(path: &Path) -> Result<DatabaseManager, String> {
     .map_err(|error| format!("{error:#}"))
 }
 
+/// The catalog workspaces (`ws_<ULID>`) that enrolled the checkout `dir` is
+/// in, as this host's catalog (`database`, organization `org`) records them:
+/// the identity of
+/// every `.ah-workspace` marker at `dir` or above it
+/// (`specs/Workspace-Repositories.md` § "Identity") whose enrollment is in
+/// force here (enrolled or provisional), nearest first, each once.
+///
+/// The marker is how a checkout names the workspace that enrolled it; it is
+/// what `ah task` and `ah exec` already send the local daemon as a launch's
+/// workspace (`crate::workspace_enrollment::enrolled_workspace_id`). That
+/// reads only the nearest marker. This reads every one above it too, because
+/// a checkout that is a member of an enrolled multi-repository workspace and
+/// is itself enrolled is a checkout two workspaces enrolled, and the caller
+/// must see both. A marker that names no identity, or one this host has no
+/// record of in force, enrolled nothing here.
+pub async fn enrolling_catalog_workspaces(
+    database: &ah_local_db::Database,
+    org: &str,
+    dir: &Path,
+) -> anyhow::Result<Vec<String>> {
+    use ah_core::workspace::{DetectionMethod, WorkspaceIdKind, detect_workspace};
+    let mut enrolled: Vec<String> = Vec::new();
+    let mut cursor = Some(dir.to_path_buf());
+    while let Some(at) = cursor.take() {
+        let Some(workspace) = detect_workspace(&at) else {
+            break;
+        };
+        if workspace.detection_method != DetectionMethod::ExplicitMarker {
+            break;
+        }
+        if workspace.id_kind == WorkspaceIdKind::Enrolled && !enrolled.contains(&workspace.id) {
+            let mut tx = database.begin_tenant_tx(org).await?;
+            let record =
+                ah_local_db::WorkspaceCatalog::get(tx.as_mut(), org, &workspace.id).await?;
+            tx.commit().await?;
+            if record.is_some_and(|record| record.enrollment.state.is_active()) {
+                enrolled.push(workspace.id.clone());
+            }
+        }
+        // The next marker is above this workspace's root; `detect_workspace`
+        // stops at the filesystem root, the home and the temporary directory.
+        cursor = workspace.root.parent().map(Path::to_path_buf);
+    }
+    Ok(enrolled)
+}
+
 impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
     fn from(descriptor: &LaunchRunDescriptor<'_>) -> Self {
         Self {
@@ -2476,7 +2720,23 @@ impl RunSessions {
             lock_timed_out_at: std::sync::Mutex::new(None),
             pending_baselines: std::sync::Mutex::default(),
             launch_baseline_wait: None,
+            daemon_only: false,
         }
+    }
+
+    /// A handle on run `run_id` that writes only through the daemon `route`
+    /// names, for a session that must be one the daemon's server holds: the
+    /// session a connector launch registered with the daemon
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", "How the launch asks, and how long the session lives"). A
+    /// write no daemon performs is reported and left to the daemon, whose
+    /// startup sweep settles a `running` row whose launcher is gone; this
+    /// handle never opens the file.
+    pub(crate) fn through_daemon_only(route: SessionWriteRoute, run_id: &str) -> Self {
+        let path = route.database().to_path_buf();
+        let mut sessions = Self::with_parts(None, &path, run_id, Some(route));
+        sessions.daemon_only = true;
+        sessions
     }
 
     /// The daemon's own copy of a run: `db` is the daemon's pool and nothing
@@ -2519,6 +2779,15 @@ impl RunSessions {
                     "the daemon declined the registry write ({message}); writing it directly"
                 ),
                 Ok(reply) => return Some(reply),
+                Err(Unavailable(reason)) if self.daemon_only => {
+                    return Some(SessionWriteReply::Failed {
+                        message: format!(
+                            "no daemon answered ({reason}); the row of session {} is left to \
+                             the daemon's startup sweep",
+                            self.run_id
+                        ),
+                    });
+                }
                 Err(Unavailable(reason)) => debug!(
                     component = "ah-cli",
                     operation = "run_sessions",
@@ -2526,6 +2795,15 @@ impl RunSessions {
                      directly"
                 ),
             }
+        }
+        if self.daemon_only {
+            return Some(SessionWriteReply::Failed {
+                message: format!(
+                    "the daemon declined the write; the row of session {} is left to the \
+                     daemon's startup sweep",
+                    self.run_id
+                ),
+            });
         }
         match self.db.get_or_try_init(|| open_direct_pool(&self.database_path)).await {
             Ok(_) => None,

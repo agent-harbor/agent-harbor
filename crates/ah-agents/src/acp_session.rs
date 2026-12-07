@@ -543,6 +543,12 @@ async fn run_remote_exec(
     .context("join remote command-exec thread")?
 }
 
+/// Set on a resumed launch of a generic ACP agent: the agent's own session
+/// id, which the session opens with `session/load` instead of `session/new`
+/// (`specs/REST-Service/API.md` § Send Prompt to Existing Session, the
+/// proposed amendment of 2026-12-02).
+pub const ACP_LOAD_SESSION_ENV: &str = "AH_ACP_LOAD_SESSION";
+
 /// Configuration for an ACP agent session.
 #[derive(Debug, Clone)]
 pub struct AcpSessionConfig {
@@ -1445,6 +1451,21 @@ impl AcpAgentSession {
             );
         }
 
+        // A resume of a generic ACP agent opens the agent's own earlier
+        // session with `session/load` instead of starting one
+        // (`specs/REST-Service/API.md` § Send Prompt to Existing Session, the
+        // proposed amendment of 2026-12-02). The agent must advertise it.
+        let load_session_id =
+            std::env::var(ACP_LOAD_SESSION_ENV).ok().filter(|id| !id.trim().is_empty());
+        let agent_loads_sessions = init_result.agent_capabilities.load_session;
+        if let Some(id) = &load_session_id {
+            if !agent_loads_sessions {
+                return Err(anyhow::anyhow!(
+                    "the agent does not advertise loadSession, so its session {id} cannot be resumed"
+                ));
+            }
+        }
+
         // Send session/new request
         let mut session_new_request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1463,6 +1484,10 @@ impl AcpAgentSession {
                 }
             }
         });
+        if let Some(id) = &load_session_id {
+            session_new_request["method"] = serde_json::json!("session/load");
+            session_new_request["params"]["sessionId"] = serde_json::json!(id);
+        }
         if let Some(hook_path) = claude_remote_bash_hook.as_ref() {
             session_new_request["params"]["_meta"]["claudeCode"]["options"]["settings"]["hooks"]
                 ["PreToolUse"] = serde_json::json!([{
@@ -1594,7 +1619,10 @@ impl AcpAgentSession {
                     })
                     .and_then(|option| option["id"].as_str())
                     .map(str::to_owned);
-                if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
+                let loaded_sid = load_session_id.as_deref();
+                if let Some(agent_sid) =
+                    loaded_sid.or_else(|| result.get("sessionId").and_then(|s| s.as_str()))
+                {
                     if agent_sid != self.entry.session_id() {
                         // Agent is using a different session ID
                         self.entry.set_agent_session_id(Some(agent_sid.to_string())).await;
@@ -1626,6 +1654,39 @@ impl AcpAgentSession {
 
         // Update state to Active
         self.entry.set_state(SessionState::Active).await;
+
+        // Report the agent's own session id, so a later resume can open it
+        // again with `session/load` (source `acp-load-session`) or knows it
+        // cannot (`acp`).
+        let native_session_id = self
+            .entry
+            .get_agent_session_id()
+            .await
+            .unwrap_or_else(|| self.entry.session_id().to_string());
+        let report = SessionEvent::AgentSessionReport {
+            report: ah_domain_types::AgentSessionReport {
+                agent: "acp".to_string(),
+                native_session_id,
+                total_cost_usd: None,
+                resumed: load_session_id.is_some(),
+                reported_at_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default(),
+                source: if agent_loads_sessions {
+                    "acp-load-session"
+                } else {
+                    "acp"
+                }
+                .to_string(),
+            },
+            ts: Utc::now(),
+        };
+        Self::emit_event_static(
+            report,
+            &self.event_buffer,
+            &self.sinks,
+            &self.event_notify,
+            self.entry.session_id(),
+        )
+        .await;
 
         // Spawn background task to process agent output
         self.spawn_output_processor(init_result.stdout_reader).await;
@@ -1791,6 +1852,44 @@ impl AcpAgentSession {
     /// Model reported by the bridge or acknowledged by a selection request.
     pub fn selected_model(&self) -> Option<&str> {
         self.selected_model.as_deref()
+    }
+
+    /// Hold the agent's `session/request_permission` requests for a person's
+    /// answer from now on, instead of approving them
+    /// ([`crate::session_entry::HeldPermissions`]).
+    pub fn set_hold_permission_requests(&self, holding: bool) {
+        self.entry.held_permissions().set_holding(holding);
+    }
+
+    /// Answer the oldest held permission request with `answer`: the label
+    /// (or id) of one of the options the agent offered. `Ok(false)` when no
+    /// request is held, or `answer` names none of its options (the request
+    /// stays held).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the answer cannot be written to the agent.
+    pub async fn answer_held_permission(&mut self, answer: &str) -> Result<bool> {
+        let Some(held) = self.entry.held_permissions().take_oldest() else {
+            return Ok(false);
+        };
+        let answer = answer.trim();
+        let chosen = held.options.iter().find_map(|option| {
+            let id = option.get("optionId").and_then(Value::as_str)?;
+            let name = option.get("name").and_then(Value::as_str).unwrap_or(id);
+            (name == answer || id == answer).then(|| id.to_string())
+        });
+        let Some(option_id) = chosen else {
+            self.entry.held_permissions().hold(held);
+            return Ok(false);
+        };
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": held.request_id,
+            "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+        });
+        self.send_to_agent(&response.to_string()).await?;
+        Ok(true)
     }
 
     /// Interrupt the agent's current turn and keep the session: the ACP
@@ -3363,6 +3462,63 @@ impl AcpAgentSession {
             if method == "session/request_permission" {
                 *state.lock().await = SessionState::WaitingForInput;
 
+                // A session that holds permission requests parks the gate as a
+                // question a person answers (`agent_question`, its options the
+                // gate's, each with its permission kind) and answers the agent
+                // only when that answer comes (`AcpAgentSession::answer_held_permission`).
+                let mut held = false;
+                if entry.held_permissions().holding() {
+                    if let Some(request_id) = &original_request_id {
+                        let key = format!(
+                            "{session_id}:permission:{}",
+                            jsonrpc_id_key(request_id).unwrap_or_default()
+                        );
+                        let options = val
+                            .pointer("/params/options")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let question_options: Vec<ah_domain_types::SessionAgentQuestionOption> =
+                            options
+                                .iter()
+                                .filter_map(|option| {
+                                    serde_json::from_value(serde_json::json!({
+                                        "id": option.get("optionId"),
+                                        "label": option.get("name").or_else(|| option.get("optionId")),
+                                        "permission": option.get("kind"),
+                                    }))
+                                    .ok()
+                                })
+                                .collect();
+                        let prompt = val
+                            .pointer("/params/toolCall/title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Allow this tool call?")
+                            .to_string();
+                        entry.held_permissions().hold(crate::session_entry::HeldPermission {
+                            key: key.clone(),
+                            request_id: request_id.clone(),
+                            options,
+                        });
+                        let event = SessionEvent::AgentQuestion {
+                            request: key,
+                            kind: ah_domain_types::SessionAgentQuestionKind::Confirmation,
+                            prompt,
+                            options: question_options,
+                            ts: chrono::Utc::now(),
+                        };
+                        Self::emit_event_static(
+                            event,
+                            event_buffer,
+                            sinks,
+                            event_notify,
+                            session_id,
+                        )
+                        .await;
+                        held = true;
+                    }
+                }
+
                 // Auto-respond to permission requests to unblock the agent.
                 // In a real TUI, this would prompt the user. For tests/headless mode,
                 // we auto-approve.
@@ -3382,7 +3538,8 @@ impl AcpAgentSession {
                 //      `allow_always`), reading it from the request's `options`.
                 // Schema: vendor/agent-client-protocol-schema RequestPermissionOutcome.
                 // Use the ORIGINAL request ID (before rewriting) for the response.
-                if let (Some(request_id), Some((result_body, is_question))) = (
+                if let (false, Some(request_id), Some((result_body, is_question))) = (
+                    held,
                     &original_request_id,
                     Self::build_auto_permission_response(&val),
                 ) {
@@ -6014,6 +6171,118 @@ for line in sys.stdin:
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+
+    /// A session that holds permission requests parks the agent's
+    /// `session/request_permission` as an `agent_question` a person answers
+    /// (its request `<session>:permission:<id>`, its options the gate's with
+    /// their permission kinds) and keeps the request for the answer
+    /// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+    /// amendment of 2026-12-01). Control: a session that does not hold them
+    /// emits no question, as before.
+    ///
+    /// @tag ah-agents acp
+    /// @spec specs/REST-Service/API.md#answer-a-held-question
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_held_permission_request_becomes_a_question() {
+        async fn feed(entry: &UnifiedSessionEntry, session_id: &str) -> Vec<SessionEvent> {
+            let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"title": "Edit scratch.txt"},
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            })
+            .to_string();
+            AcpAgentSession::process_agent_line_static(
+                session_id,
+                &request,
+                &entry.state_handle(),
+                &entry.rewriter(),
+                &entry.executor(),
+                &None,
+                &event_buffer,
+                &Arc::new(Mutex::new(Vec::new())),
+                &Arc::new(Notify::new()),
+                &Arc::new(Mutex::new(HashSet::new())),
+                &Arc::new(Mutex::new(HashMap::new())),
+                &Arc::new(Mutex::new(None)),
+                entry,
+                &Arc::new(Mutex::new(None)),
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(None),
+            )
+            .await;
+            let events: Vec<SessionEvent> = event_buffer.lock().await.iter().cloned().collect();
+            events
+        }
+        let entry_for = |session_id: &str| {
+            UnifiedSessionEntry::builder(session_id)
+                .workspace_dir(None)
+                .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+                .sandbox_config(None)
+                .max_backlog(0)
+                .max_events(0)
+                .pty_cols(120)
+                .pty_rows(40)
+                .initial_state(SessionState::Active)
+                .build()
+        };
+
+        let holding = entry_for("session-held");
+        holding.held_permissions().set_holding(true);
+        let events = feed(&holding, "session-held").await;
+        let question = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::AgentQuestion {
+                    request,
+                    prompt,
+                    options,
+                    ..
+                } => Some((request.clone(), prompt.clone(), options.clone())),
+                _ => None,
+            })
+            .expect("the held gate is a question");
+        assert_eq!(question.0, "session-held:permission:7");
+        assert_eq!(question.1, "Edit scratch.txt");
+        let labels: Vec<(String, Option<ah_domain_types::PermissionOptionKind>)> = question
+            .2
+            .iter()
+            .map(|option| (option.label.clone(), option.permission))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (
+                    "Allow once".to_string(),
+                    Some(ah_domain_types::PermissionOptionKind::AllowOnce)
+                ),
+                (
+                    "Reject".to_string(),
+                    Some(ah_domain_types::PermissionOptionKind::RejectOnce)
+                ),
+            ]
+        );
+        let held = holding.held_permissions().take_oldest().expect("the request is held");
+        assert_eq!(held.key, "session-held:permission:7");
+
+        let approving = entry_for("session-approves");
+        let events = feed(&approving, "session-approves").await;
+        assert!(
+            !events.iter().any(|event| matches!(event, SessionEvent::AgentQuestion { .. })),
+            "control: a session that does not hold permission requests asks no question"
+        );
+        assert!(approving.held_permissions().take_oldest().is_none());
     }
 
     #[tokio::test]

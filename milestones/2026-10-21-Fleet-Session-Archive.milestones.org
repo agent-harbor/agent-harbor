@@ -5905,6 +5905,24 @@ the archived resume).
   routed to agent-upgrades; the Macs stay on the hub's LAN name (operator,
   2026-12-01). The hub's bulk failures under the fleet's backfill:
   =issues/2026-12-01-fleet-session-imports-fail-by-the-thousand-with-transport-errors-and-pool-timeouts-on-the-hub.org=.
+  — 2026-12-05 (status): the deferred finalize landed on =agents=
+  (01f6336c4c7e; Fleet-Session-Archive.md §3 step 5 and §4): a session
+  whose native file changed in the last 6 h is uploaded unfinalized, and
+  =ah session import --count= reports it as =growing= (finalize deferred),
+  its own class in the totals, per agent and in the table (schema still
+  =ah.session-import-count.v1=; =local= is now the sum of five classes).
+  The reconciliation counts =growing= as its own class and subtracts it
+  from the host's missing sessions; a session is =growing= only when its
+  deferred record matches the server's =acknowledged_seq=, converter,
+  =native_len= and =sha256=. The fleet's hourly import is paused by
+  operator decision (dotfiles 2c148ba) until hub hff17 is verified, so the
+  backfill resumes only after that.
+  — 2026-12-06 (status): the dry run reports a deferred-finalize session as
+  action =growing= with =finalize_deferred: true=, never =would-upload=
+  (f3265662c9e2; §3 "Bulk import"); its detail is absent (nothing to do),
+  =changed= (new frames would upload) or =finalize= (quiet, a run would
+  finalize). The reconciliation counts it as held, not missing. m4's dry
+  run of 2026-12-05 (=ah= 0.6.21) predates the class.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -5935,6 +5953,70 @@ reconciliation. The server side is =ah server import-census= (built
 2026-12-01, operator decision: a read-only command, no route), which
 agent-upgrades runs on the hub once a hub pin carries it; then the rows of
 this host's =origin_node= reconcile against the table above.
+
+*2026-12-05, m4: the backfill's census on m4.* A full dry run over ssh as
+=m4.home.arpa= (plain =ssh m4= resolves to an address that times out;
+operator, relayed by fsa-mgr): =nice -n 19 taskpolicy -b ah session import
+--upload --all --dry-run --server macbook-2012 --json=, the installed =ah=
+0.6.21. It contacts no server and writes nothing; the JSON is kept on
+gpu-server-002 as =~/.local/state/fsa/fsa8/m4-dry-run.json=.
+
+| outcome                                   | sessions |
+|-------------------------------------------+----------|
+| discovered (in scope)                     |   15,033 |
+| =unchanged= (uploaded and acknowledged)   |    5,027 |
+| =would-upload= (all =claude-code=)        |       25 |
+| =unconvertible=                           |        5 |
+| =excluded= =test-pollution:temporary-cwd= |    8,417 |
+| =excluded= =test-pollution:mock-agent-originator= | 1,434 |
+| =excluded= =empty=                        |       68 |
+| =excluded= =recorded-by-agent-harbor=     |       43 |
+| =excluded= =test-pollution:test-dataset-cwd= |    14 |
+| left out at discovery (=empty= 32,682, =duplicate-copy= 8,769, not a session 1,130, =active= 4, =empty-store= 2) | 42,587 |
+
+=unchanged= by agent: claude-code 3,507, codex 930, goose 377, anti-gravity
+56, copilot-chat 54, opencode 43, cursor 24, grok 18, gemini 13, windsurf 3,
+copilot 1, qwen 1. The 25 =would-upload= are sessions written since m4's
+last successful upload: m4's hourly import reaches no hub (the macOS Local
+Network issue above), so they wait for that fix or for the operator's
+resumption of the paused import.
+
+The five =unconvertible= are three defects, each read from record
+structure only (record types and field paths, an =ah session-file audit=
+of claude-code, codex and zcode on m4):
+- *ZCode, 1:* the one =.zcode/cli/db/db.sqlite= store was sniffed as
+  JSONL and refused as =sqlite-not-jsonl=: =reads_jsonl= exempted
+  OpenCode's SQLite stores but not ZCode's, so every ZCode store on any
+  host was refused. Fixed (ZCode exempt; Native-Session-Migration.md R2
+  amended to name it); tests
+  =a_zcode_store_is_read_through_its_watcher_not_sniffed_as_jsonl= and
+  =sqlite_native_stores_are_exempt_from_jsonl_sniffing=.
+- *Codex, 3:* early scenario-mock rollouts from 2025-10-27 (=originator=
+  =mock-agent= 0.1.0 under =payload.meta=, a test-dataset working
+  directory, flat =reasoning= and =agent_message= records), which convert
+  to no conversation event. They are test pollution, but the import read
+  pollution facts only from a successful conversion. Fixed: a session
+  whose conversion fails is classified from its native records (§3
+  "Exclusions" amended); test
+  =a_mock_agent_rollout_that_does_not_convert_is_excluded_as_test_pollution=.
+- *Claude Code, 1:* a metadata-only transcript (=mode=, =permission-mode=,
+  =session-owner=, two =system= =local_command=, =cost-state=) that would
+  be =empty= but for =session-owner=, a record type of Claude Code
+  2.1.300+ not in the reader's vocabulary. Fixed without a converter-version
+  bump (operator decision 2026-12-06: the reason stored with a raw record is
+  diagnostic, §3 "=converter_version="); the transcript is now =empty=.
+  Tests =session_owner_records_are_session_metadata= and
+  =a_session_with_nothing_to_import_is_excluded_as_empty=;
+  =issues/2026-12-06-claude-code-2-1-300-session-owner-records-are-not-understood-so-a-metadata-only-transcript-is-unconvertible.org=
+  is resolved.
+
+  So none of m4's five =unconvertible= is left once a host runs an =ah=
+  carrying these fixes.
+
+eli-gpu-laptop is the operator's laptop and may stay offline (operator,
+2026-12-05): its census is recorded as not taken, and its sessions stay
+out of the reconciliation until it is online, rather than holding FSA8
+open for it.
 
 *2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
 (=ah session import --upload --dry-run --all --server hms --json=) of the
@@ -7641,3 +7723,18 @@ Gaps: eli-gpu-laptop was unreachable throughout, and m4 for 32 of the 50
 (=m4-rerun.list=; m4 itself stopped answering ssh during the run).
 =rerun-m4.sh= fills m4's rows in once it answers. The comparison with
 =ah search --sessions= waits for FSA8's backfill.
+
+*2026-12-05, gpu-server-002: m4's rows.* Plain =ssh m4= resolves through
+=~/.ssh/config='s =Match= blocks to an address that times out; m4 answers
+as =m4.home.arpa= (operator, relayed by fsa-mgr). =rerun-m4.sh= now
+queries =m4.home.arpa= and records the rows under the host name =m4=; it
+merged m4's rows for all 32 PRs. =baseline-summary.tsv= is regenerated by
+=summarize.sh= (the earlier one is kept as =baseline-summary.pre-m4.tsv=):
+339 rows, 244 not triage; 42 of the 50 PRs have a creator candidate (was
+41). blocktracer#104 gains its only one on m4, and infra#2477 gains m4
+beside arch. Eight have none: agent-harbor#640, #643 and #646,
+devops-modules#847, infra#2032, infra#2435, isonim-tui#12 and dotfiles#5.
+eli-gpu-laptop is the operator's laptop and may stay offline (operator,
+2026-12-05): the baseline records it as unreachable for all 50 PRs rather
+than waiting for it, and the comparison treats a session only it holds as
+out of reach on both sides.

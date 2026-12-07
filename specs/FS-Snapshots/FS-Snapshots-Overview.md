@@ -571,6 +571,11 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
     The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
     connecting grants root-level snapshot, clone and mount operations on the daemon's
     allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  - Every member may use every allowlisted dataset. Scoping each allowlisted dataset
+    to the users and groups that may use it, identified by the socket's peer
+    credentials, is planned in
+    [Privileged-Daemon.md § Per-principal ZFS dataset scoping](../Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)
+    `[status:approved]`; the group stays the gate for connecting.
   - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
 - Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`

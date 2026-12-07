@@ -40,225 +40,33 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/history_db.rs"]
+mod history_db;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 #[path = "common/scratch_home.rs"]
 mod scratch_home;
+#[path = "common/supervised_daemon_world.rs"]
+mod supervised_daemon_world;
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
 use ah_process_output::ReliableOutput as _;
 use failure_log::FailureLog;
-use scratch_home::ScratchWorld;
+use supervised_daemon_world::{
+    PATIENCE, PROBE, World, cgroup_of, require_user_manager, start_ticks, systemctl, unit_active,
+    unit_main_pid, unit_property, wait_for,
+};
 
 const SUITE: &str = "session-supervision-daemon-runner-unit";
 const NAME: &str = "test_session_supervision_daemon_started_runner_is_its_own_unit";
 
-/// How long a step may take on a loaded host (a cold debug daemon takes tens
-/// of seconds to start).
-const PATIENCE: Duration = Duration::from_secs(240);
-
-/// The daemon's environment variable whose value the runner must receive
-/// unchanged. Not an `AH_` name, so nothing the launch scrubs by prefix
-/// takes it.
-const PROBE: &str = "SUPERVISION_RUNNER_ENV_PROBE";
-
-/// The units this test started, stopped by exact name when it ends.
-struct Units(Vec<String>);
-
-impl Drop for Units {
-    fn drop(&mut self) {
-        for unit in &self.0 {
-            let _ = Command::new("systemctl")
-                .args(["--user", "stop", "--quiet"])
-                .arg(format!("{unit}.service"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
-
-struct World {
-    // Units first: they are stopped before the world's directories go.
-    units: Units,
-    world: ScratchWorld,
-    repo: PathBuf,
-    agent: PathBuf,
-    started: PathBuf,
-    stop: PathBuf,
-    daemon_unit: String,
-    probe_value: String,
-}
-
-impl World {
-    fn new() -> Self {
-        let world = ScratchWorld::new("ahsu").expect("scratch world");
-        let root = world.path().to_path_buf();
-        std::fs::write(world.ah_home().join("config.toml"), "").expect("empty config");
-        let repo = root.join("repo");
-        init_repo(&repo);
-        let started = root.join("started");
-        let stop = root.join("stop");
-        let agent = root.join("bin").join("claude");
-        std::fs::create_dir_all(agent.parent().expect("bin")).expect("bin dir");
-        ah_test_process_tree::write_executable(
-            &agent,
-            format!(
-                "#!/bin/sh\n\
-                 case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
-                 printf '%s %s\\n' \"$AH_SESSION_ID\" \"$$\" >> '{started}'\n\
-                 i=0\n\
-                 while [ ! -e '{stop}' ] && [ $i -lt 1500 ]; do sleep 0.2; i=$((i+1)); done\n\
-                 exit 0\n",
-                started = started.display(),
-                stop = stop.display(),
-            ),
-        )
-        .expect("write the stand-in agent");
-        let token = format!(
-            "probe-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        );
-        Self {
-            units: Units(Vec::new()),
-            daemon_unit: format!("ah-test-daemon-{}", std::process::id()),
-            probe_value: format!("first line\nsecond line {token}"),
-            world,
-            repo,
-            agent,
-            started,
-            stop,
-        }
-    }
-
-    /// `ah` of this world: its daemon namespace and its stand-in agent, with
-    /// no `AH_*` of an enclosing session.
-    fn ah(&self) -> Command {
-        let mut command = self.world.command(env!("CARGO_BIN_EXE_ah"));
-        command
-            .env("AH_CLAUDE_BINARY", &self.agent)
-            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
-            .env("AH_LOG_LEVEL", "info")
-            .env(PROBE, &self.probe_value)
-            .current_dir(&self.repo)
-            .stdin(Stdio::null());
-        let set_here: Vec<OsString> =
-            command.get_envs().map(|(name, _)| name.to_os_string()).collect();
-        for (name, _) in std::env::vars_os() {
-            let name_text = name.to_string_lossy();
-            let inherited_session = name_text.starts_with("AH_")
-                || ah_proc_contain::runner_env::is_service_manager_unit_variable(&name);
-            if inherited_session && !set_here.contains(&name) {
-                command.env_remove(&name);
-            }
-        }
-        command
-    }
-
-    /// The complete environment [`Self::ah`] gives a process.
-    fn ah_environment(&self) -> Vec<(OsString, OsString)> {
-        let command = self.ah();
-        let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        for (name, value) in command.get_envs() {
-            environment.retain(|(existing, _)| existing != name);
-            if let Some(value) = value {
-                environment.push((name.to_os_string(), value.to_os_string()));
-            }
-        }
-        environment
-    }
-
-    /// Start the daemon as the transient user service `self.daemon_unit`,
-    /// and wait until it serves.
-    fn start_daemon(&mut self, log: &mut FailureLog) {
-        let env_file = self.world.path().join("daemon.env");
-        let _ = std::fs::remove_file(&env_file);
-        ah_proc_contain::runner_env::write_file(&env_file, &self.ah_environment())
-            .expect("write the daemon's environment file");
-        let out = self.world.path().join("daemon.out");
-        let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
-        let output = Command::new("systemd-run")
-            .args(["--user", "--quiet", "--collect", "--property=Type=exec"])
-            .arg(format!("--unit={}", self.daemon_unit))
-            .arg("--property=Delegate=yes")
-            .arg(format!(
-                "--working-directory={}",
-                self.world.path().display()
-            ))
-            .arg(format!(
-                "--property=StandardOutput=append:{}",
-                out.display()
-            ))
-            .arg(format!("--property=StandardError=append:{}", out.display()))
-            .arg("--")
-            .arg(ah)
-            .arg(ah_proc_contain::runner_env::ARGUMENT)
-            .arg(&env_file)
-            .arg(ah)
-            .args(["server", "start", "--no-access-point-loop", "--acp-uds"])
-            .arg(self.world.path().join("acp.sock"))
-            .stdin(Stdio::null())
-            .reliable_output()
-            .expect("run systemd-run for the daemon");
-        log.output("systemd-run (daemon)", &output);
-        assert!(
-            output.status.success(),
-            "the daemon unit did not start; log: {}",
-            log.path().display()
-        );
-        if !self.units.0.contains(&self.daemon_unit) {
-            self.units.0.push(self.daemon_unit.clone());
-        }
-        // Served by a daemon of this unit: the pid file of an earlier start
-        // names a daemon that is gone.
-        let pid_file = self.world.ah_home().join("server.pid");
-        let in_unit = format!("/{}.service", self.daemon_unit);
-        wait_for("the daemon to serve", PATIENCE, log, || {
-            ah_cli::daemon::read_pid_file_opt(&pid_file)
-                .ok()
-                .flatten()
-                .is_some_and(|record| {
-                    record.rest.is_some() && cgroup_of(record.pid).contains(&in_unit)
-                })
-        });
-    }
-
-    fn stop_daemon(&self, log: &mut FailureLog) {
-        let output = systemctl(&["stop"], &self.daemon_unit);
-        log.output("systemctl stop (daemon)", &output);
-        wait_for("the daemon unit to stop", PATIENCE, log, || {
-            !unit_active(&self.daemon_unit)
-        });
-    }
-
-    /// The session id and the agent's pid the stand-in recorded.
-    fn started_agent(&self) -> Option<(String, u32)> {
-        let text = std::fs::read_to_string(&self.started).ok()?;
-        let line = text.lines().next()?;
-        let (session, pid) = line.split_once(' ')?;
-        Some((session.to_string(), pid.trim().parse().ok()?))
-    }
-}
-
 #[test]
 fn test_session_supervision_daemon_started_runner_is_its_own_unit() {
     let mut log = FailureLog::new(SUITE, NAME);
-    assert!(
-        ah_proc_contain::runner_env::user_manager_reachable(),
-        "no systemd user manager answers (`systemctl --user show-environment`); run this test \
-         in a login session with `systemd --user` (or enable lingering: `loginctl \
-         enable-linger`)"
-    );
-    let mut world = World::new();
+    require_user_manager();
+    let mut world = World::new("ahsu");
     world.start_daemon(&mut log);
 
     // The real supervised launch, through the daemon this world runs.
@@ -394,94 +202,4 @@ fn test_session_supervision_daemon_started_runner_is_its_own_unit() {
     wait_for("the runner unit to end", PATIENCE, &mut log, || {
         !unit_active(&unit)
     });
-}
-
-fn init_repo(repo: &Path) {
-    std::fs::create_dir_all(repo).expect("repo dir");
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &[
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "init",
-        ][..],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("run git");
-        assert!(status.success(), "git {args:?}");
-    }
-}
-
-fn wait_for(what: &str, timeout: Duration, log: &mut FailureLog, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !ready() {
-        if Instant::now() >= deadline {
-            log.note(&format!("timed out waiting for {what}"));
-            panic!(
-                "timed out waiting for {what}; log: {}",
-                log.path().display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn systemctl(args: &[&str], unit: &str) -> Output {
-    Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .arg(format!("{unit}.service"))
-        .stdin(Stdio::null())
-        .reliable_output()
-        .expect("run systemctl")
-}
-
-fn unit_property(unit: &str, property: &str) -> String {
-    let output = systemctl(
-        &["show", &format!("--property={property}"), "--value"],
-        unit,
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn unit_main_pid(unit: &str) -> Option<u32> {
-    unit_property(unit, "MainPID").parse().ok().filter(|pid| *pid != 0)
-}
-
-fn unit_active(unit: &str) -> bool {
-    systemctl(&["is-active", "--quiet"], unit).status.success()
-}
-
-/// The cgroup v2 path of `pid` (`/proc/<pid>/cgroup`, its `0::` line).
-fn cgroup_of(pid: u32) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// The start time of `pid` (`/proc/<pid>/stat` field 22), `None` once it is
-/// gone or a zombie.
-fn start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    let mut fields = after_name.split_whitespace();
-    if fields.next()? == "Z" {
-        return None;
-    }
-    fields.nth(18)?.parse().ok()
 }

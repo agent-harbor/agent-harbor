@@ -125,6 +125,8 @@ test.describe('installDaemonAuthorization', () => {
       'http://127.0.0.1:3001/api/v1/auth/step-up*',
       'http://127.0.0.1:3001/api/v1/audit/data-sources*',
       'http://127.0.0.1:3001/api/v1/credentials*',
+      'http://127.0.0.1:3001/api/v1/fleet/balance*',
+      'http://127.0.0.1:3001/api/v1/fleet/events*',
       'http://127.0.0.1:3001/api/v1/notifications*',
       'http://127.0.0.1:3001/api/v1/proposals*',
     ]);
@@ -172,6 +174,8 @@ test.describe('installDaemonAuthorization', () => {
         'http://127.0.0.1:3001/api/v1/auth/step-up*',
         'http://127.0.0.1:3001/api/v1/audit/data-sources*',
         'http://127.0.0.1:3001/api/v1/credentials*',
+        'http://127.0.0.1:3001/api/v1/fleet/balance*',
+        'http://127.0.0.1:3001/api/v1/fleet/events*',
         'http://127.0.0.1:3001/api/v1/notifications*',
         'http://127.0.0.1:3001/api/v1/proposals*',
       ],
@@ -354,6 +358,40 @@ test.describe('installDaemonAuthorization', () => {
     expect(isDataEndpointRequest(CREDENTIAL, list)).toBe(false);
     expect(fake.send('http://127.0.0.1:3001/api/v1/credentialsx')).toEqual({});
     expect(fake.send(list, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
+  });
+
+  // FBAL-M2: the fleet balance and its event stream name the fleet's
+  // accounts and their verdicts, so the daemon gates their reads as data
+  // endpoints of the `account-limits` source
+  // (`ah_rest_server::data_auth::data_endpoint_sources`); without the token
+  // the desktop app's fleet pulse reads `401` and shows the balance as
+  // unavailable. Only the two trees, and only their reads, take it; the rest
+  // of `/api/v1/fleet` does not. Falsified by leaving the two prefixes out of
+  // READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES.
+  test('daemon-ui-token injects the GUI token for fleet balance reads only', () => {
+    const fake = fakeHook();
+    installDaemonAuthorization(fake.hook, CREDENTIAL, GUI_WEB_CONTENTS_ID);
+    const signed = { Authorization: 'AhUiToken invented-gui-token' };
+    const gui = { webContentsId: GUI_WEB_CONTENTS_ID };
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/fleet/balance',
+      'http://127.0.0.1:3001/api/v1/fleet/balance?detail=accounts',
+      'http://127.0.0.1:3001/api/v1/fleet/balance/history',
+      'http://127.0.0.1:3001/api/v1/fleet/events',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'GET'), url).toBe(true);
+      expect(fake.send(url), url).toEqual(signed);
+      expect(fake.send(url, {}, { ...gui, method: 'HEAD' }), url).toEqual(signed);
+      expect(fake.send(url, {}, { ...gui, method: 'POST' }), url).toEqual({});
+    }
+    for (const url of [
+      'http://127.0.0.1:3001/api/v1/fleet',
+      'http://127.0.0.1:3001/api/v1/fleet/servers',
+      'http://127.0.0.1:3001/api/v1/fleet/balancex',
+      'http://127.0.0.1:3001/api/v1/fleet/eventsx',
+    ]) {
+      expect(isDataEndpointRequest(CREDENTIAL, url, 'GET'), url).toBe(false);
+    }
   });
 });
 
