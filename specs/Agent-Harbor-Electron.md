@@ -172,9 +172,9 @@ and which test covers it.
 
 ## The ah-node gate
 
-_Reviewed by the Sensitive-Data-Sources owner (subs-mgr): the macOS gate on 2026-12-06;
-the Linux and Windows identity checks and the key-custody change are reviewed before
-they ship (AHE-M4)._
+_Reviewed by the Sensitive-Data-Sources owner (subs-mgr): the macOS gate on 2026-12-06,
+and the Linux and Windows identity checks and the key-custody refusal on 2026-12-07
+(agreed, with the Linux deployment condition below)._
 
 This section specifies `ah-node` on every platform. The milestones cite it; they do not
 add to it.
@@ -281,6 +281,14 @@ Point Labs Inc`, and its enhanced key usages include the durable identity EKU of
   The key-custody service's own peer check (below), which trusts only root-owned,
   immutable executables that it names, is what does.
 
+  **Custody-bearing Linux deployments are the root-owned package form only.** A Linux
+  installation whose app is a key-custody client is the root-owned package that the
+  service's peer check trusts. An AppImage, which runs from a mount of a file the user
+  owns and gets only checks 1 and 2, is outside the custody trust boundary by
+  construction: the service never accepts an executable from one. A packaging change
+  must not put a custody client in a user-writable layout (Sensitive-Data-Sources
+  owner, 2026-12-07).
+
 ### Entitlements and permissions
 
 - **macOS.** Signed with the team's Developer ID and the hardened runtime, with only
@@ -315,8 +323,10 @@ peer ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#
   and ships in the same build, so it would pass both. Before `ah-node` ships on these
   platforms, the service must accept only the app's named executables: on Windows, the
   `OriginalFilename` in the signed version resource; on Linux, the executable's name
-  within the known build. That is a change to Sensitive-Store-Key-Custody.md, for its
-  owner to make.
+  within the known build. That is a change to Sensitive-Store-Key-Custody.md, which
+  its owner has written and which goes to the operator for approval
+  (Sensitive-Data-Sources owner, 2026-12-07). On Linux it applies to the root-owned
+  package form only. An AppImage is outside the trust boundary (above).
 - **Every platform.** A test connects to the service from `ah-node` and expects the
   refusal ([Testing](#testing)).
 

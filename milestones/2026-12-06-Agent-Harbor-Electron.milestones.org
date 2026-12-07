@@ -129,7 +129,7 @@
 ** AHE-M4: Linux and Windows releases ship our Electron and ah-node
    :PROPERTIES:
    :status: planned
-   :depends_on: AHE-M2; for ah-node, AHE-M3, the Sensitive-Data-Sources owner's review of the Linux and Windows gate and the key-custody change, and (Windows) Agent Harbor's signing certificate
+   :depends_on: AHE-M2; for ah-node, AHE-M3, the operator's approval of the Sensitive-Data-Sources owner's key-custody change (the owner agreed with the Linux and Windows gate on 2026-12-07), and (Windows) Agent Harbor's signing certificate
    :complexity: large
    :END:
 
@@ -138,7 +138,7 @@
     - [ ] The shared-library split implemented in electron/patches/ (specs/Agent-Harbor-Electron.md § The ah-node gate, "The shared-library split (Linux and Windows)"), with its patch size, rebase time, build time and bytes shipped measured and recorded in this plan
     - [ ] The Linux packages, the AppImage and the MSI built from our archives through electronDist
     - [ ] The gate on Linux and Windows and ah-node there (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is", "How the gate checks the caller", "Entitlements and permissions", "Command line")
-    - [ ] Sensitive-Store-Key-Custody.md's Linux and Windows peer verification accepting only the app's named executables, made by its owner (specs/Agent-Harbor-Electron.md § The ah-node gate, "Key custody refuses ah-node")
+    - [ ] Sensitive-Store-Key-Custody.md's Linux and Windows peer verification accepting only the app's named executables (written by its owner on 2026-12-07, pending the operator's approval) (specs/Agent-Harbor-Electron.md § The ah-node gate, "Key custody refuses ah-node")
     - [ ] claude-code-acp, the automatic Node.js choice and Appium use ah-node on Linux and Windows (Packaging.md PKG-AREQ11; Computer-Use.md § Electron Node.js Runtime)
 
 *** Verification
