@@ -948,18 +948,31 @@ impl ReplayViewer {
 
     /// Open `tool` from its chip as its key would in the live recorder
     /// ([`crate::workspace_tools::open_workspace_tool`], `OpenOrFocus`); a
-    /// tool that is not configured or did not open is said in the status
-    /// row's notice place for the template notice's time.
+    /// tool that is not configured, did not open, or opened with a pane that
+    /// could not be marked is said in the status row's notice place for the
+    /// template notice's time.
+    ///
+    /// The replay viewer composes no views of its own, so a tool the port
+    /// asks it to host (no external multiplexer) is reported as not opened.
     fn open_workspace_tool(&mut self, tool: crate::workspace_tools::WorkspaceTool) {
-        if let Err(error) = crate::workspace_tools::open_workspace_tool(
+        use crate::workspace_tools::{ToolOpened, WorkspaceToolError};
+        let notice = match crate::workspace_tools::open_workspace_tool(
             self.workspace_tools.as_mut(),
             tool,
             crate::workspace_tools::ToolOpening::OpenOrFocus,
         ) {
-            self.view_model
-                .status_template()
-                .announce_widget(error.to_string(), std::time::Instant::now());
-        }
+            Ok(ToolOpened::Placed) => return,
+            Ok(ToolOpened::PlacedUnmarked) => crate::workspace_tools::unmarked_tool_notice(tool),
+            Ok(ToolOpened::InViewer(_)) => WorkspaceToolError::Failed {
+                tool,
+                message: "the replay viewer opens tools only in a terminal multiplexer".to_string(),
+            }
+            .to_string(),
+            Err(error) => error.to_string(),
+        };
+        self.view_model
+            .status_template()
+            .announce_widget(notice, std::time::Instant::now());
     }
 
     fn disarm_exit_confirmation(&mut self) {

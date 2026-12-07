@@ -107,6 +107,8 @@ pub struct VoicePipelineConfig {
     pub default_asr: String,
     pub default_tts: Option<String>,
     pub default_vad: Option<String>,
+    /// The dialogue backend used by default (`voice.pipeline.default_dialogue`).
+    pub default_dialogue: Option<String>,
 }
 
 /// Parsed backend definitions.
@@ -115,6 +117,8 @@ pub struct VoiceBackendsConfig {
     pub asr: Vec<VoiceBackendDefinition>,
     pub tts: Vec<VoiceBackendDefinition>,
     pub vad: Vec<VoiceBackendDefinition>,
+    /// Full voice-dialogue backends (`[[voice.backends.dialogue]]`).
+    pub dialogue: Vec<VoiceBackendDefinition>,
 }
 
 /// One configured backend entry.
@@ -169,6 +173,9 @@ pub struct VoiceBackendDefinition {
     /// manifest names it (for example `openai-audio-transcriptions`);
     /// overrides discovery (Inference-Node.md IN-AREQ4, IN-AREQ5).
     pub protocol: Option<String>,
+    /// A dialogue backend's conversation context, in tokens; overrides
+    /// discovery.
+    pub context_tokens: Option<u64>,
     /// A server backend's limits (slots, context, sample rate, …), keyed as
     /// in the manifest's `limits`; each key set here overrides discovery.
     #[serde(default)]
@@ -241,6 +248,7 @@ impl VoiceConfig {
                 default_asr,
                 default_tts: pipeline.default_tts,
                 default_vad: pipeline.default_vad,
+                default_dialogue: pipeline.default_dialogue,
             },
             backends,
             privacy: voice.privacy.unwrap_or_default(),
@@ -256,6 +264,7 @@ impl VoiceConfig {
                 default_asr: FIXTURE_ASR_ID.to_string(),
                 default_tts: Some(FIXTURE_TTS_ID.to_string()),
                 default_vad: Some(FIXTURE_VAD_ID.to_string()),
+                default_dialogue: None,
             },
             backends: VoiceBackendsConfig {
                 asr: vec![VoiceBackendDefinition {
@@ -273,6 +282,7 @@ impl VoiceConfig {
                     kind: Some("fixture".to_string()),
                     ..VoiceBackendDefinition::default()
                 }],
+                dialogue: Vec::new(),
             },
             privacy: VoicePrivacyConfig::default(),
             notes: VoiceNotesConfig::default(),
@@ -359,6 +369,7 @@ struct RawVoicePipelineConfig {
     default_asr: Option<String>,
     default_tts: Option<String>,
     default_vad: Option<String>,
+    default_dialogue: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -369,6 +380,8 @@ struct RawVoiceBackendsConfig {
     tts: Vec<VoiceBackendDefinition>,
     #[serde(default)]
     vad: Vec<VoiceBackendDefinition>,
+    #[serde(default)]
+    dialogue: Vec<VoiceBackendDefinition>,
 }
 
 impl From<RawVoiceBackendsConfig> for VoiceBackendsConfig {
@@ -377,6 +390,7 @@ impl From<RawVoiceBackendsConfig> for VoiceBackendsConfig {
             asr: raw.asr,
             tts: raw.tts,
             vad: raw.vad,
+            dialogue: raw.dialogue,
         }
     }
 }

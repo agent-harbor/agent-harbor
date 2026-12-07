@@ -722,12 +722,49 @@ fn the_inbox_page_kinds_are_spelled_and_age_as_the_table_says() {
     assert!(SecurityApproval.agent_stopped());
     assert!(InteractiveCommand.agent_stopped());
     assert!(!AreqApproval.agent_stopped());
-    assert_eq!(InboxItemKind::ALL.len(), 10);
+    assert_eq!(InboxItemKind::ALL.len(), 11);
     let spelled: std::collections::HashSet<&str> =
         InboxItemKind::ALL.iter().map(|kind| kind.as_str()).collect();
     assert_eq!(
         spelled.len(),
         InboxItemKind::ALL.len(),
         "every kind has its own spelling"
+    );
+}
+
+/// A call's verdict to confirm (`specs/Inbox-Prioritization.md` § Inbox
+/// Items, `call_verdict`): spelled as the wire names it, and it does not
+/// await input, so it lets no cache age and is never boosted.
+#[test]
+fn a_call_verdict_is_spelled_as_the_wire_names_it_and_lets_no_cache_age() {
+    assert_eq!(InboxItemKind::CallVerdict.as_str(), "call_verdict");
+    assert!(!InboxItemKind::CallVerdict.agent_stopped());
+    assert!(InboxItemKind::ALL.contains(&InboxItemKind::CallVerdict));
+}
+
+/// A call verdict sorts with the async feedback requests, after the items
+/// whose agent is stopped at its level (rule 4), and gets no cache boost.
+#[test]
+fn a_call_verdict_ranks_after_a_stopped_agent_at_its_level_and_is_not_boosted() {
+    let config = SelectorConfig::default();
+    let ranked = rank(
+        vec![
+            // A warm cache with a large stake would boost a stopped agent's item.
+            item(
+                "verdict",
+                InboxItemKind::CallVerdict,
+                Normal,
+                HOUR,
+                Some(exact_warm(600, 3600, 50_000_000)),
+            ),
+            item("stopped", EndedTurn, Normal, MIN, None),
+        ],
+        &config,
+        now(),
+    );
+    assert_eq!(ids(&ranked), ["stopped", "verdict"]);
+    assert!(
+        !find(&ranked, "verdict").boosted(),
+        "a call verdict saves no cache"
     );
 }

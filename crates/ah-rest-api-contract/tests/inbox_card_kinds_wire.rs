@@ -25,8 +25,8 @@
 //! None: serde over the contract types.
 
 use ah_rest_api_contract::{
-    InboxAreqApproval, InboxInteractiveCommand, InboxItem, InboxItemKind, InboxManagerDisposition,
-    InboxSecurityApproval, InboxSecurityGate, ManagerDispositionKind,
+    InboxAreqApproval, InboxCallVerdict, InboxInteractiveCommand, InboxItem, InboxItemKind,
+    InboxManagerDisposition, InboxSecurityApproval, InboxSecurityGate, ManagerDispositionKind,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +101,26 @@ fn an_areq_awaiting_approval_is_an_areq_approval_item() {
         Some(InboxAreqApproval {
             key: "agent-harbor:FM-AREQ40".to_string(),
             title: "AREQs need a person's approval".to_string(),
+        })
+    );
+}
+
+#[test]
+fn a_calls_verdict_to_confirm_is_a_call_verdict_item() {
+    let mut wire = item(
+        "call_verdict",
+        json!({ "call": { "callId": "call-1", "n": 1, "title": "A force-push to dev" } }),
+    );
+    wire["id"] = json!("verdict:call-1");
+    let read = round_trip(&wire);
+    assert_eq!(read.kind, InboxItemKind::CallVerdict);
+    assert_eq!(read.id, "verdict:call-1");
+    assert_eq!(
+        read.call,
+        Some(InboxCallVerdict {
+            call_id: "call-1".to_string(),
+            n: 1,
+            title: "A force-push to dev".to_string(),
         })
     );
 }
@@ -193,5 +213,6 @@ fn an_item_without_the_new_blocks_is_written_without_them() {
     let wire = item("ended_turn", json!({}));
     let read = round_trip(&wire);
     assert!(read.security.is_none() && read.areq.is_none() && read.command.is_none());
+    assert!(read.call.is_none());
     assert!(read.last_message.is_none() && read.manager_disposition.is_none());
 }

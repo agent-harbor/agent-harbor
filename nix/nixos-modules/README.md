@@ -703,6 +703,36 @@ services.agent-harbor.access-point = {
 | `backends`          | list   | []      | Backend servers (required) |
 | `clientMaxBodySize` | string | "10m"   | Maximum request body size  |
 
+#### Backend Transport Options
+
+🚧 ([gap](../../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+The transports a backend may use are owned by
+[Durable-Execution-State-and-HA.md §4](../../specs/Durable-Execution-State-and-HA.md)
+("Load-balancer-to-replica transport"): loopback, mutual TLS, or a named
+WireGuard network. The module enforces them with an assertion per backend.
+A backend whose `address` is not loopback (`localhost`, `127.0.0.0/8`, `::1`)
+is refused unless it sets `wireguardInterface` or `backendTls` is configured.
+With `backendTls` the upstream is `https://`, and nginx sets
+`proxy_ssl_verify on`, `proxy_ssl_trusted_certificate`,
+`proxy_ssl_certificate`, `proxy_ssl_certificate_key`, `proxy_ssl_name`,
+`proxy_ssl_server_name on` and `proxy_ssl_protocols TLSv1.3`
+(<https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_verify>).
+The key reaches nginx as a systemd credential, as the custom certificate's
+key does.
+
+| Option                          | Type        | Default | Description                                                                                                                         |
+| ------------------------------- | ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `backends.*.serverName`         | string      | address | Name the backend's certificate must carry (mutual TLS)                                                                              |
+| `backends.*.wireguardInterface` | null/string | null    | A `networking.wireguard.interfaces` name on this host; the address must lie within a peer's `allowedIPs`, and the hop is plain HTTP |
+| `backendTls.caFile`             | null/path   | null    | The deployment's backend CA (PEM); the replica certificates are verified against it only                                            |
+| `backendTls.clientCertFile`     | null/path   | null    | The load balancer's client certificate, issued by that CA                                                                           |
+| `backendTls.clientKeyFile`      | null/path   | null    | Its key                                                                                                                             |
+
+`backendTls` is configured when all three files are set; setting only some
+of them is refused. nginx proxies the one upstream with one scheme, so the
+backends are either all on mutual TLS or all plain (loopback or WireGuard):
+a list that mixes the two is refused.
+
 #### Health Check Options
 
 | Option                           | Type   | Default   | Description                       |

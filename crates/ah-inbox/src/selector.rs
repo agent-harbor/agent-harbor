@@ -53,11 +53,14 @@ pub enum InboxItemKind {
     /// A command the agent started waits on a terminal prompt and was
     /// handed to a person.
     InteractiveCommand,
+    /// A call's verdict the user has not yet confirmed or discarded. No
+    /// agent waits on it, so no cache ages.
+    CallVerdict,
 }
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 10] = [
+    pub const ALL: [InboxItemKind; 11] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
@@ -68,6 +71,7 @@ impl InboxItemKind {
         InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict,
     ];
 
     /// Whether the agent is stopped while the item waits. Only a stopped
@@ -77,7 +81,7 @@ impl InboxItemKind {
     pub fn agent_stopped(self) -> bool {
         !matches!(
             self,
-            InboxItemKind::AsyncFeedback | InboxItemKind::AreqApproval
+            InboxItemKind::AsyncFeedback | InboxItemKind::AreqApproval | InboxItemKind::CallVerdict
         )
     }
 
@@ -94,6 +98,7 @@ impl InboxItemKind {
             InboxItemKind::SecurityApproval => "security_approval",
             InboxItemKind::AreqApproval => "areq_approval",
             InboxItemKind::InteractiveCommand => "interactive_command",
+            InboxItemKind::CallVerdict => "call_verdict",
         }
     }
 }
