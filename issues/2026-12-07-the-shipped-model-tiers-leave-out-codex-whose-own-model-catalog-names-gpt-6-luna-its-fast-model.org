@@ -1,0 +1,59 @@
+#+TITLE: The shipped model tiers leave out Codex, whose own model catalog names GPT-6 Luna its fast model
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =agents= (ah-lib/agent-config/model-tiers.toml); Codex source third-party/codex at =ba0d0e1f74=
+  :area: ah-lib/agent-config/model-tiers.toml; crates/ah-agents/src/agent_config/model_tiers.rs; specs/Shared-Agent-Configuration/Session-Settings.md § Model and reasoning effort
+  :END:
+
+* Observed
+
+  =ah-lib/agent-config/model-tiers.toml= gives the tiers =fast=, =balanced= and =strongest=
+  only for Claude Code and Gemini CLI. Two agents are left out:
+  - Codex CLI, because "the 0.167.1 model presets (gpt-5.6-luna/sol/terra, gpt-6-*) carry no
+    published tier order";
+  - OpenCode, because "the provider is the user's own choice, so no default names a provider that
+    works everywhere".
+
+  For these two agents every tier is a =partial= loss, and the item runs on the session's model.
+  This includes a command's or subagent's =fast=, and a cheap call that Agent Harbor makes itself.
+  Voice-Transcription.md's strategy 4 (the contextual correction pass) and External-Conversation-Routing.md's
+  conversation-kind router (CKR-AREQ1) both ask for the cheapest model of the user's agent.
+
+  Codex's own source does name a fast model, and orders the rest (third-party/codex at =ba0d0e1f74=):
+  - =codex-rs/models-manager/models.json=, the model catalog:
+    - =gpt-6-luna=: "Fast and affordable model for easier tasks";
+    - =gpt-6.1-sol=: "Latest workhorse model for coding and everyday work";
+    - =gpt-6-astra=: "Frontier intelligence for the most demanding work";
+    - =gpt-5.6-terra=: "Older balanced model for straightforward work";
+    - =gpt-6.1-terra=: no description beyond its name.
+  - =codex-rs/tui/src/chatwidget/tests/luna_reserve_usage_tests.rs:60=: "You're now using Luna, a
+    faster model for simpler tasks."
+  - =codex-rs/tui/src/app/startup_prompts.rs:134= and =codex-rs/tui/src/app/tests/model_catalog.rs:526=:
+    =gpt-5.4-mini= migrates to =gpt-6-luna= ("Codex now uses GPT-6 Luna in place of GPT-5.4 Mini").
+
+  The operator, 2026-12-07 (relayed by voice-mgr): "I think all LLM providers have a fast model. In
+  Codex, isn't it called Luna?"
+
+* Expected
+
+  Session-Settings.md § Model and reasoning effort ships tier defaults that "name only models
+  grounded in the agent's documentation or installed source, each cited in the file". Codex's
+  installed source grounds them:
+  - =fast=: =gpt-6-luna=. This is grounded by the catalog's "Fast and affordable model for easier tasks", by the Luna notice, and by Luna being the successor of GPT-5.4 Mini.
+  - =balanced= and =strongest=: these follow if the catalog's descriptions count as the published order. =gpt-6.1-sol= is "workhorse" and =gpt-6-astra= is "Frontier intelligence for the most demanding work". Terra's place (=gpt-5.6-terra= "balanced") needs the plan's judgement.
+
+  OpenCode's tier should follow the provider the user configured. Its =fast= model would be that provider's own fast model: =haiku= for Anthropic, =gpt-6-luna= for OpenAI, =gemini-3.1-flash-lite= for Google. The provider stays the user's own choice. This needs the tier resolver to read OpenCode's configured provider, which is a change to Session-Settings.md for its plan to make.
+
+* Suggested fix
+
+  - Add =codex= entries to =model-tiers.toml=, citing the catalog lines above and the Codex revision they were read at. At least =fast = "gpt-6-luna"=, and =balanced= and =strongest= if the plan accepts the catalog's descriptions as their order. Measure a Codex subagent or command with =model = "fast"= as Claude Code's =haiku= was measured.
+  - Specify, and then implement, OpenCode's tiers as a per-provider mapping: =<provider>/<that provider's tier model>=.
+  - Owner: the Shared-Agent-Configuration plan (Session-Settings.md). Routed by voice-mgr.
+
+* Related
+
+  - The Luna reserve issues of 2026-10-26 and 2026-11-14 are about Codex switching to Luna when an account's limits run out, which is a different matter.
+  - Voice-Transcription.md "Strategy 4 live" (approved 2026-12-07) runs strategy 4 on the user's agent's =fast= tier. Until Codex has an entry, a Codex user's strategy 4 has no fast model in the table.
