@@ -299,6 +299,8 @@ pub enum DialogueEvent {
 }
 ```
 
+_Approved 2026-12-07 by ZK (inference-node IN2 dialogue): the `AssistantAudioDelta` variant above, this paragraph, the next one and the `DialogueSession` block._
+
 `AssistantAudioDelta` carries one chunk of the assistant's speech as mono PCM16, for a backend that streams audio to the caller (`realtime-ws`). A backend that plays its audio itself, such as a browser voice dialogue, reports only `AssistantAudioStarted` and `AssistantAudioEnded`.
 
 A `DialogueSession` takes the user's turn and yields the events. The caller interleaves the two: it sends a turn, then reads events until the response is done.

@@ -9294,9 +9294,11 @@ pack-electron-linux-x64-app derivations output-dir:
 # Check the electron-linux-x64-app artifact in <artifact-dir> against this
 # checkout (archive digest, commit, version, a fresh evaluation of the
 # derivations: clean tree, before any WebUI embed), then unpack the app at
-# electron-app/release/<version>/linux-unpacked.
-unpack-electron-linux-x64-app artifact-dir:
-    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+# electron-app/release/<version>/linux-unpacked, and copy its resources/cli/
+# binaries, checked against the manifest, to <cli-dir> (which must not exist)
+# for the nFPM packages' AH_CLI_PAYLOAD_DIR.
+unpack-electron-linux-x64-app artifact-dir cli-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}" --cli-dir "{{cli-dir}}"
 
 # Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
 # Electron tree is not the app the manifest describes.

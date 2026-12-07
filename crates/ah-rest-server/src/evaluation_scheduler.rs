@@ -970,7 +970,9 @@ pub(crate) fn boundary_covers(
         // to a person are a person's decisions, as an approval is.
         | InboxItemKind::SecurityApproval
         | InboxItemKind::AreqApproval
-        | InboxItemKind::InteractiveCommand => false,
+        | InboxItemKind::InteractiveCommand
+        // A call's verdict is what the user said; only the user confirms it.
+        | InboxItemKind::CallVerdict => false,
     }
 }
 
@@ -1570,7 +1572,8 @@ impl ManagerItemEvaluator {
             // to a person are a person's decisions, as an approval is.
             | InboxItemKind::SecurityApproval
             | InboxItemKind::AreqApproval
-            | InboxItemKind::InteractiveCommand => {
+            | InboxItemKind::InteractiveCommand
+            | InboxItemKind::CallVerdict => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -2753,6 +2756,7 @@ async fn sync(
                 | InboxItemKind::SecurityApproval
                 | InboxItemKind::AreqApproval
                 | InboxItemKind::InteractiveCommand
+                | InboxItemKind::CallVerdict
         ) || managers_own_wait(&item)
         {
             let was_tracked = tracked.remove(&item.id).is_some();
