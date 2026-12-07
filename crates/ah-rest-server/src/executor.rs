@@ -10313,6 +10313,9 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
                             | Ok(ExpectedEventRequest::OverloadHold(_))
+                            // Never returned: `recv_request` hands a probe's
+                            // answer to the probe that asked.
+                            | Ok(ExpectedEventRequest::OverloadProbeResult(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

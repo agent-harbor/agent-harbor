@@ -1011,6 +1011,15 @@ impl MitmInterceptor {
         self
     }
 
+    /// Keep this interceptor's held overload sequences in `sequences`.
+    pub(crate) fn with_overload_sequences(
+        mut self,
+        sequences: crate::overload_sequence::OverloadHoldSequences,
+    ) -> Self {
+        self.context.overload_sequences = sequences;
+        self
+    }
+
     /// Answer the Manager baseline's journal-feed turns, or observe a fork's
     /// first turn, as `stage` says ([`crate::manager_feed`]).
     #[must_use]
@@ -1202,6 +1211,20 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Keep this listener's held overload sequences
+    /// (`crate::overload_sequence`) in `sequences`, which the notification
+    /// socket's provider prober reads too
+    /// ([`crate::overload_probe::OverloadProber`]): the socket is bound
+    /// before the listener, so the two share sequences made beforehand.
+    #[must_use]
+    pub fn with_overload_sequences(
+        mut self,
+        sequences: crate::overload_sequence::OverloadHoldSequences,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_overload_sequences(sequences);
         self
     }
 
@@ -2332,6 +2355,9 @@ struct MitmOverloadOutcome {
     /// retries itself. Shared with the response body stream, which counts
     /// them as it forwards, and read once the stream has ended.
     rewritten_after_output: Arc<std::sync::atomic::AtomicU32>,
+    /// With [`Self::handoff`], the request to probe the provider with
+    /// ([`mitm_probe_template`]), kept for the held sequence.
+    probe: Option<crate::overload_probe::ProbeTemplate>,
 }
 
 impl MitmOverloadOutcome {
@@ -2445,6 +2471,8 @@ async fn send_upstream_absorbing_overload(
                     &retry,
                     retry_after_secs,
                 ));
+                outcome.probe =
+                    mitm_probe_template(context, upstream_url, &forwarded_headers, request_body);
                 return Ok((
                     UpstreamSend::Response {
                         response,
@@ -2707,6 +2735,14 @@ fn emit_overload_hold(
         return;
     }
     use crate::overload_sequence::Delivered;
+    let session = context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default();
+    if let (Some(_), Some(template)) = (outcome.handoff, outcome.probe.clone()) {
+        context.overload_sequences.refresh_probe_template(
+            session,
+            &capture.usage_headers.request,
+            template,
+        );
+    }
     let delivered = if let Some(handoff) = outcome.handoff {
         Delivered::HandOff(handoff)
     } else if outcome.rewritten_after_output.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -2718,11 +2754,72 @@ fn emit_overload_hold(
     };
     context.overload_sequences.publish(
         context.event_tx.as_ref(),
-        context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default(),
+        session,
         &capture.usage_headers.request,
         crate::notification_socket::overload_hold_transports::MITM_HTTP,
         delivered,
     );
+}
+
+/// The largest request body (decoded) a probe template is made from: the
+/// whole conversation is read to keep its model and instructions.
+const MAX_PROBE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The probe template (`crate::overload_probe`) of a Responses request whose
+/// overload is handed back to the agent: `request_body` (decoded from the
+/// `Content-Encoding` it went with), reduced to a probe, to be sent to
+/// `upstream_url` with `forwarded_headers`, the headers it went upstream
+/// with (the session's own credential among them), through the credential
+/// broker when the session has one, as [`upstream_request_builder`] sends
+/// it. For a WebSocket turn, `request_body` is its `response.create` and
+/// `forwarded_headers` the upgrade's: the probe is an HTTPS request to the
+/// same URL, so the handshake's own headers are dropped. `None` when the
+/// body is not a JSON request naming a model, or the broker refuses the URL.
+fn mitm_probe_template(
+    context: &MitmProxyContext,
+    upstream_url: &reqwest::Url,
+    forwarded_headers: &[(String, String)],
+    request_body: &[u8],
+) -> Option<crate::overload_probe::ProbeTemplate> {
+    let coding = forwarded_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.as_str());
+    let decoded =
+        crate::content_coding::decode_content_coding(coding, request_body, MAX_PROBE_SOURCE_BYTES)?;
+    let request: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let (target, relay_headers) = match context.credential_broker.as_ref() {
+        None => (upstream_url.clone(), Vec::new()),
+        Some(relay) => relay.rewrite(upstream_url).ok()?,
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    let header = |name: &str, value: &str| {
+        Some((
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+            reqwest::header::HeaderValue::from_str(value).ok()?,
+        ))
+    };
+    for (name, value) in forwarded_headers {
+        if should_forward_request_header(name)
+            && !name.to_ascii_lowercase().starts_with("sec-websocket-")
+        {
+            if let Some((name, value)) = header(name, value) {
+                headers.append(name, value);
+            }
+        }
+    }
+    // Last, as `upstream_request_builder` adds them.
+    for (name, value) in relay_headers {
+        if let Some((name, value)) = header(name, &value) {
+            headers.insert(name, value);
+        }
+    }
+    crate::overload_probe::ProbeTemplate::new(
+        context.http_client.clone(),
+        target,
+        headers,
+        &request,
+    )
 }
 
 /// Publish one request's (or WebSocket turn's) absorbed-overload episode:
@@ -4915,6 +5012,25 @@ where
                     ws_delivered = Some(crate::overload_sequence::Delivered::RewrittenAfterOutput);
                 }
                 if let Some(delivered) = ws_delivered {
+                    if matches!(delivered, crate::overload_sequence::Delivered::HandOff(_)) {
+                        if let Some(template) = mitm_probe_template(
+                            &context,
+                            &upstream_url,
+                            &forwarded_headers,
+                            &latest_request_payload,
+                        ) {
+                            context.overload_sequences.refresh_probe_template(
+                                context
+                                    .cost_capture
+                                    .attribution
+                                    .ah_session_id
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                                &ws_usage_headers.request,
+                                template,
+                            );
+                        }
+                    }
                     context.overload_sequences.publish(
                         context.event_tx.as_ref(),
                         context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default(),

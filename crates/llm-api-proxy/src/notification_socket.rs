@@ -175,6 +175,59 @@ pub enum ExpectedEventRequest {
     /// notification after the first hand-off. Appended last so the SSZ union
     /// indices of the earlier variants are unchanged.
     OverloadHold(OverloadHoldData),
+    /// The answer to a recorder's [`ExpectedEventResponse::OverloadProbe`]
+    /// (HD-AREQ6, `specs/Halt-Discovery.md` → "Probe before prompting"):
+    /// what one minimal request to the provider of the held sequence found.
+    /// Written only on the connection whose recorder sent that probe, never
+    /// broadcast: a recorder that never probes (one of an older build, which
+    /// ends its connection on a frame it cannot decode) is never sent one.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged; the recorder's copy of this enum carries the same layout.
+    OverloadProbeResult(OverloadProbeResultData),
+}
+
+/// A recorder's request to probe the provider of a held sequence
+/// ([`ExpectedEventResponse::OverloadProbe`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadProbeData {
+    /// The held sequence (UTF-8), as its [`OverloadHoldData::sequence_id`].
+    pub sequence_id: Vec<u8>,
+    /// The recorder's id of this probe, echoed in the answer.
+    pub probe_id: u64,
+}
+
+/// What a probe found ([`ExpectedEventRequest::OverloadProbeResult`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OverloadProbeResultData {
+    /// The probe's [`OverloadProbeData::sequence_id`].
+    pub sequence_id: Vec<u8>,
+    /// The probe's [`OverloadProbeData::probe_id`].
+    pub probe_id: u64,
+    /// One of [`overload_probe_outcomes`].
+    pub outcome: u8,
+    /// The provider's HTTP status, when it answered with one; 0 otherwise.
+    pub status: u16,
+    /// For [`overload_probe_outcomes::FAILED`] and
+    /// [`overload_probe_outcomes::OVERLOADED`], a short description of what
+    /// the provider answered (UTF-8, at most
+    /// [`crate::overload_probe::MAX_DETAIL_CHARS`] characters, never a
+    /// credential); empty otherwise.
+    pub detail: Vec<u8>,
+}
+
+/// [`OverloadProbeResultData::outcome`] values. The recorder's
+/// `unanswered` is not among them: it is what the recorder concludes when no
+/// answer comes.
+pub mod overload_probe_outcomes {
+    /// The provider began answering the probe.
+    pub const RECOVERED: u8 = 0;
+    /// The provider answered with the overload (`server_is_overloaded`).
+    pub const OVERLOADED: u8 = 1;
+    /// The probe failed for another reason: another error answer, a
+    /// transport failure, no answer in time, or nothing to probe with.
+    pub const FAILED: u8 = 2;
+    /// No held sequence of that id is open.
+    pub const NO_SEQUENCE: u8 = 3;
 }
 
 /// One notice of a held provider-overload sequence
@@ -935,6 +988,15 @@ pub enum ExpectedEventResponse {
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged.
     TurnContext(Vec<u8>),
+    /// Probe the provider of a held overload sequence (HD-AREQ6,
+    /// `specs/Halt-Discovery.md` → "Probe before prompting"): the proxy sends
+    /// one minimal request with the session's own credentials and model and
+    /// answers on this connection alone with an
+    /// [`ExpectedEventRequest::OverloadProbeResult`]. A proxy of an older
+    /// build cannot decode it and stops reading the connection's client
+    /// frames, so its recorder concludes `unanswered`. Appended last so the
+    /// SSZ union indices of the earlier variants are unchanged.
+    OverloadProbe(OverloadProbeData),
 }
 
 /// Signature type constants for `ExpectedEventData::signature_type`.
@@ -1111,6 +1173,12 @@ pub struct NotificationSocketServer {
     /// Where a connected recorder's [`ExpectedEventResponse::TurnContext`]
     /// frames land ([`Self::set_recorder_turn`]).
     recorder_turn: crate::otel::RecorderTurn,
+    /// What answers a connected recorder's
+    /// [`ExpectedEventResponse::OverloadProbe`]
+    /// ([`Self::set_overload_prober`]); `None` answers every probe
+    /// [`overload_probe_outcomes::NO_SEQUENCE`]: this server holds no
+    /// sequences.
+    overload_prober: Option<crate::overload_probe::OverloadProber>,
     /// Path to the socket file (for Unix cleanup); `None` when nothing was
     /// bound.
     #[cfg(unix)]
@@ -1191,6 +1259,7 @@ impl NotificationSocketServer {
             client_tracker: TaskTracker::new(),
             greeting: None,
             recorder_turn: crate::otel::RecorderTurn::default(),
+            overload_prober: None,
             #[cfg(unix)]
             socket_path: socket_path.map(Path::to_path_buf),
             endpoint: socket_path.map(Path::to_path_buf),
@@ -1256,6 +1325,14 @@ impl NotificationSocketServer {
         self.recorder_turn.clone()
     }
 
+    /// Answer the [`ExpectedEventResponse::OverloadProbe`]s connected
+    /// recorders send with `prober`, which probes the provider of the held
+    /// sequences of the proxy it was made for (HD-AREQ6). Applies to
+    /// connections made from now on.
+    pub fn set_overload_prober(&mut self, prober: crate::overload_probe::OverloadProber) {
+        self.overload_prober = Some(prober);
+    }
+
     /// Deliver this server's notifications over a connection to `sink`, a
     /// listener the consumer bound, as well as to the clients that connect to
     /// this server's own socket.
@@ -1291,11 +1368,14 @@ impl NotificationSocketServer {
         let event_rx = self.event_tx.subscribe();
         let greeting = self.greeting.clone();
         let shutdown = self.shutdown.clone();
-        let turn = self.recorder_turn.clone();
+        let client = ClientFrames {
+            turn: self.recorder_turn.clone(),
+            prober: self.overload_prober.clone(),
+        };
         let reads = self.readers.of(sink);
         self.client_tracker.spawn(async move {
             if let Err(e) =
-                handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await
+                handle_client_connection(stream, greeting, event_rx, shutdown, client, reads).await
             {
                 if is_client_disconnect(&e) {
                     debug!("The notification sink disconnected: {}", e);
@@ -1352,13 +1432,16 @@ impl NotificationSocketServer {
                             let event_rx = self.event_tx.subscribe();
                             let greeting = self.greeting.clone();
                             let shutdown = self.shutdown.clone();
-                            let turn = self.recorder_turn.clone();
+                            let client = ClientFrames {
+                                turn: self.recorder_turn.clone(),
+                                prober: self.overload_prober.clone(),
+                            };
                             let reads = self
                                 .readers
                                 .of(self.endpoint.as_deref().unwrap_or(Path::new("")));
 
                             self.client_tracker.spawn(async move {
-                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await {
+                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, client, reads).await {
                                     if is_client_disconnect(&e) {
                                         debug!("Notification client disconnected: {}", e);
                                     } else {
@@ -1435,17 +1518,21 @@ pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
 ///
 /// The client's own frames are read concurrently by
 /// [`read_client_responses`], which stores the recorder's turn contexts in
-/// `turn`; the write loop never waits on them.
+/// `client.turn` and starts the probes it asks for; the write loop never
+/// waits on them. A probe's answer comes back to this connection's writer
+/// alone, on a channel of its own, and is written between broadcast
+/// notifications.
 async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     greeting: Option<ExpectedEventRequest>,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: CancellationToken,
-    turn: crate::otel::RecorderTurn,
+    client: ClientFrames,
     reads: ReaderReads,
 ) -> io::Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
-    let responses = tokio::spawn(read_client_responses(read_half, turn));
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
+    let responses = tokio::spawn(read_client_responses(read_half, client, reply_tx));
     // Abort the reader when this connection's writer ends, however it ends.
     let _responses = AbortOnDrop(responses);
     let mut writer = write_half;
@@ -1478,6 +1565,13 @@ async fn handle_client_connection(
         let request = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
+            // A probe's answer, for this connection only: written as it is,
+            // not through `frames_for`, since only a recorder that sent the
+            // probe gets it.
+            Some(reply) = reply_rx.recv() => {
+                write_frame(&mut writer, &reply).await?;
+                continue;
+            }
             recv = event_rx.recv() => match recv {
                 Ok(request) => request,
                 Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -1532,7 +1626,28 @@ async fn handle_client_connection(
     Ok(())
 }
 
-/// The largest client frame read: a `TurnContext` is ~60 bytes, and an
+/// Write one length-prefixed SSZ frame and flush it.
+async fn write_frame(
+    stream: &mut tokio::io::WriteHalf<ah_ipc::BoxedIpcStream>,
+    request: &ExpectedEventRequest,
+) -> io::Result<()> {
+    let bytes = request.as_ssz_bytes();
+    stream.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await
+}
+
+/// What a connection does with the frames its client sends.
+#[derive(Clone)]
+struct ClientFrames {
+    /// Where a [`ExpectedEventResponse::TurnContext`] is stored.
+    turn: crate::otel::RecorderTurn,
+    /// What answers an [`ExpectedEventResponse::OverloadProbe`].
+    prober: Option<crate::overload_probe::OverloadProber>,
+}
+
+/// The largest client frame read: a `TurnContext` is ~60 bytes, an
+/// `OverloadProbe` names a sequence id (a UUID) and a number, and an
 /// `Error` message has no business being larger.
 const MAX_CLIENT_FRAME: usize = 4096;
 
@@ -1549,12 +1664,17 @@ impl Drop for AbortOnDrop {
 /// sends, until it closes the connection. A [`ExpectedEventResponse::TurnContext`]
 /// carrying a valid W3C `traceparent` becomes the current recorder turn; an
 /// invalid one is logged and ignored (never adopted as a parent). An
-/// oversized or undecodable frame ends the reading (the stream can no longer
-/// be framed) but not the connection's notifications.
+/// [`ExpectedEventResponse::OverloadProbe`] starts a probe of its own, so
+/// the reading goes on while it runs, and its answer goes to `replies`, the
+/// connection's writer. An oversized or undecodable frame ends the reading
+/// (the stream can no longer be framed) but not the connection's
+/// notifications.
 async fn read_client_responses(
     mut read: tokio::io::ReadHalf<ah_ipc::BoxedIpcStream>,
-    turn: crate::otel::RecorderTurn,
+    client: ClientFrames,
+    replies: tokio::sync::mpsc::UnboundedSender<ExpectedEventRequest>,
 ) {
+    let ClientFrames { turn, prober } = client;
     use tokio::io::AsyncReadExt;
     loop {
         let mut len = [0u8; 4];
@@ -1581,6 +1701,19 @@ async fn read_client_responses(
                     Ok(context) => turn.set(context),
                     Err(error) => debug!(%error, "ignoring an invalid recorder turn context"),
                 }
+            }
+            Ok(ExpectedEventResponse::OverloadProbe(probe)) => {
+                let prober = prober.clone();
+                let replies = replies.clone();
+                tokio::spawn(async move {
+                    let result = match prober {
+                        Some(prober) => prober.probe(&probe).await,
+                        None => crate::overload_probe::no_sequence(&probe),
+                    };
+                    // The connection may have closed meanwhile: nothing to
+                    // answer then.
+                    let _ = replies.send(ExpectedEventRequest::OverloadProbeResult(result));
+                });
             }
             Ok(_) => {}
             Err(error) => {
@@ -2844,6 +2977,134 @@ mod tests {
         assert_eq!(encoded[0], 13, "union selector of OverloadHold");
         let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
         assert_eq!(decoded, ExpectedEventRequest::OverloadHold(data));
+    }
+
+    /// The probe frames encode to the bytes ah-core's
+    /// `test_overload_probe_frames_roundtrip` pins: the answer at union
+    /// selector 14 (after `OverloadHold`), the request at selector 3 (after
+    /// `TurnContext`), with the same field layout, so each decodes on the
+    /// other side as itself.
+    #[test]
+    fn test_overload_probe_frames_roundtrip() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let result = ExpectedEventRequest::OverloadProbeResult(OverloadProbeResultData {
+            sequence_id: b"seq-1".to_vec(),
+            probe_id: 7,
+            outcome: overload_probe_outcomes::OVERLOADED,
+            status: 503,
+            detail: b"busy".to_vec(),
+        });
+        let encoded = result.as_ssz_bytes();
+        assert_eq!(encoded[0], 14, "union selector of OverloadProbeResult");
+        assert_eq!(
+            hex(&encoded),
+            "0e13000000070000000000000001f701180000007365712d3162757379"
+        );
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode"),
+            result
+        );
+        let probe = ExpectedEventResponse::OverloadProbe(OverloadProbeData {
+            sequence_id: b"seq-1".to_vec(),
+            probe_id: 7,
+        });
+        let encoded = probe.as_ssz_bytes();
+        assert_eq!(encoded[0], 3, "union selector of OverloadProbe");
+        assert_eq!(hex(&encoded), "030c00000007000000000000007365712d31");
+        assert_eq!(
+            <ExpectedEventResponse as ssz::Decode>::from_ssz_bytes(&encoded).expect("decode"),
+            probe
+        );
+    }
+
+    /// Write one length-prefixed client frame.
+    async fn write_client_frame(stream: &mut ah_ipc::BoxedIpcStream, bytes: &[u8]) {
+        stream.write_all(&(bytes.len() as u32).to_le_bytes()).await.expect("write");
+        stream.write_all(bytes).await.expect("write");
+        stream.flush().await.expect("flush");
+    }
+
+    /// Read one length-prefixed notification, within 5 s.
+    async fn read_notification(stream: &mut ah_ipc::BoxedIpcStream) -> ExpectedEventRequest {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).await.expect("a frame length");
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut body).await.expect("a frame");
+            ExpectedEventRequest::from_ssz_bytes(&body).expect("decode")
+        })
+        .await
+        .expect("a notification within 5 s")
+    }
+
+    /// A client frame this build cannot decode (here an unknown union
+    /// selector, as a probe is to a proxy that predates it) stops the
+    /// reading of that client's frames and nothing else: the connection
+    /// stays open and its notifications go on. This is the reader older
+    /// proxies ship, so a recorder's probe reaches an older proxy without
+    /// harm, and goes unanswered.
+    #[tokio::test]
+    async fn an_undecodable_client_frame_keeps_the_connection() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("unknown.sock");
+        let server = NotificationSocketServer::bind(&socket_path).await.expect("bind");
+        let event_tx = server.event_sender();
+        let run = tokio::spawn(server.run());
+        let mut client = ah_ipc::connect(&socket_path).await.expect("connect");
+        write_client_frame(&mut client, &[0x2a, 1, 2, 3]).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while event_tx.receiver_count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let notice = ExpectedEventRequest::SessionEnd(b"still here".to_vec());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        event_tx.send(notice.clone()).expect("a subscriber");
+        assert_eq!(read_notification(&mut client).await, notice);
+        run.abort();
+    }
+
+    /// A probe is answered on the connection that sent it and on no other:
+    /// a second recorder connected to the same socket never sees the answer,
+    /// and a server that holds no sequences answers `no_sequence`.
+    #[tokio::test]
+    async fn a_probe_is_answered_to_the_asking_connection_only() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("probe.sock");
+        let mut server = NotificationSocketServer::bind(&socket_path).await.expect("bind");
+        server.set_overload_prober(crate::overload_probe::OverloadProber::new(
+            crate::overload_sequence::OverloadHoldSequences::default(),
+        ));
+        let event_tx = server.event_sender();
+        let run = tokio::spawn(server.run());
+        let mut asking = ah_ipc::connect(&socket_path).await.expect("connect");
+        let mut other = ah_ipc::connect(&socket_path).await.expect("connect");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while event_tx.receiver_count() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let probe = ExpectedEventResponse::OverloadProbe(OverloadProbeData {
+            sequence_id: b"seq-x".to_vec(),
+            probe_id: 5,
+        });
+        write_client_frame(&mut asking, &probe.as_ssz_bytes()).await;
+        assert_eq!(
+            read_notification(&mut asking).await,
+            ExpectedEventRequest::OverloadProbeResult(OverloadProbeResultData {
+                sequence_id: b"seq-x".to_vec(),
+                probe_id: 5,
+                outcome: overload_probe_outcomes::NO_SEQUENCE,
+                status: 0,
+                detail: Vec::new(),
+            })
+        );
+        // The other connection's next frame is the next broadcast, not the
+        // answer.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let notice = ExpectedEventRequest::SessionEnd(b"broadcast".to_vec());
+        event_tx.send(notice.clone()).expect("subscribers");
+        assert_eq!(read_notification(&mut other).await, notice);
+        assert_eq!(read_notification(&mut asking).await, notice);
+        run.abort();
     }
 
     /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to

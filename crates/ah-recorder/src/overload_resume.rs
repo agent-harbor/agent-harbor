@@ -104,12 +104,29 @@ impl Default for OverloadResumeConfig {
     }
 }
 
+/// The longest a wake waits for the proxy's answer to its provider probe
+/// before it concludes [`ProbeOutcome::Unanswered`]
+/// ([`OverloadResumeConfig::probe_timeout`]).
+pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl OverloadResumeConfig {
     /// Whether overload resume is on: `max_attempts = 0` disables it
     /// (HD-AREQ6), and then a stopped turn opens no episode.
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.max_attempts > 0
+    }
+
+    /// How long a wake waits for the proxy's answer to its probe before it
+    /// concludes [`ProbeOutcome::Unanswered`] (`specs/Halt-Discovery.md` →
+    /// "Probe before prompting"): `first_interval`, at most
+    /// [`MAX_PROBE_TIMEOUT`]. Never longer than the shortest wait between
+    /// two wakes, so a probe cannot overlap the next wake; and the proxy
+    /// gives up on the provider after the same 60 s, so a recorder that
+    /// waits its whole bound has given the proxy every chance to answer.
+    #[must_use]
+    pub fn probe_timeout(&self) -> Duration {
+        self.first_interval.min(MAX_PROBE_TIMEOUT)
     }
 }
 
@@ -226,6 +243,22 @@ pub enum ProbeOutcome {
     /// The proxy has no such held sequence (it ended, or the proxy
     /// restarted), so it has nothing to probe with.
     NoSequence,
+}
+
+impl From<ah_core::expected_events_client::OverloadProbeOutcome> for ProbeOutcome {
+    /// What the recorder's client reported for a probe
+    /// (`ah_core::expected_events_client::OverloadProber::probe`), as the
+    /// tracker takes it.
+    fn from(outcome: ah_core::expected_events_client::OverloadProbeOutcome) -> Self {
+        use ah_core::expected_events_client::OverloadProbeOutcome as Wire;
+        match outcome {
+            Wire::Recovered => Self::Recovered,
+            Wire::Overloaded => Self::Overloaded,
+            Wire::Failed => Self::Failed,
+            Wire::NoSequence => Self::NoSequence,
+            Wire::Unanswered => Self::Unanswered,
+        }
+    }
 }
 
 impl ProbeOutcome {
@@ -1221,6 +1254,45 @@ mod tests {
         assert_eq!(tracker.observe_at(&ended("seq", "answered"), 8), None);
         assert_eq!(tracker.wake_at(u64::MAX), None);
         assert_eq!(tracker.next_wake(), None);
+    }
+
+    /// A wake waits for its probe's answer for `first_interval`, never
+    /// longer than 60 s.
+    #[test]
+    fn a_probe_waits_first_interval_capped_at_a_minute() {
+        let config = |first_secs: u64| OverloadResumeConfig {
+            first_interval: Duration::from_secs(first_secs),
+            max_interval: Duration::from_secs(first_secs.max(900)),
+            ..OverloadResumeConfig::default()
+        };
+        assert_eq!(config(120).probe_timeout(), Duration::from_secs(60));
+        assert_eq!(config(60).probe_timeout(), Duration::from_secs(60));
+        assert_eq!(config(5).probe_timeout(), Duration::from_secs(5));
+        assert_eq!(
+            OverloadResumeConfig {
+                first_interval: Duration::from_millis(400),
+                ..OverloadResumeConfig::default()
+            }
+            .probe_timeout(),
+            Duration::from_millis(400),
+            "a scaled schedule scales the wait"
+        );
+    }
+
+    /// Each outcome the recorder's client reports is the tracker's outcome
+    /// of the same name; only `recovered` types the prompt.
+    #[test]
+    fn the_client_outcomes_map_one_to_one() {
+        use ah_core::expected_events_client::OverloadProbeOutcome as Wire;
+        for (wire, outcome) in [
+            (Wire::Recovered, ProbeOutcome::Recovered),
+            (Wire::Overloaded, ProbeOutcome::Overloaded),
+            (Wire::Failed, ProbeOutcome::Failed),
+            (Wire::NoSequence, ProbeOutcome::NoSequence),
+            (Wire::Unanswered, ProbeOutcome::Unanswered),
+        ] {
+            assert_eq!(ProbeOutcome::from(wire), outcome);
+        }
     }
 
     /// A human who types while a probe is in flight closes the episode as

@@ -4144,8 +4144,14 @@ async fn run_raw_tls_mitm_launch(
         }
         (None, None) => None,
     };
+    // HD-AREQ6: the listener's held overload sequences, made before either so
+    // the notification socket's provider prober reads the listener's.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(mut server) = notification_server {
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         // LLM-Traffic-Sources: this wrapper runs the agent and captures its
         // requests, so it declares the launch's sources, and only it knows
         // whether bodies are recorded. Every connection gets the declaration
@@ -4381,7 +4387,9 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
-    let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = proxy
+        .with_overload_policy(overload_policy)
+        .with_overload_sequences(overload_sequences);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
         None => proxy,
@@ -5368,10 +5376,15 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
 
     // See the raw-tls-mitm-launch entry point: the recorder's reported turn.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
+    // HD-AREQ6: shared by the listener and the socket's provider prober.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
         let mut server = NotificationSocketServer::bind(&socket_path).await?;
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         let event_tx = server.event_sender();
         tokio::spawn(async move {
             if let Err(e) = server.run().await {
@@ -5415,7 +5428,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         collection_mode: None,
     })
     .await?;
-    let proxy = proxy.with_overload_policy(overload);
+    let proxy = proxy.with_overload_policy(overload).with_overload_sequences(overload_sequences);
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     // The MITM forwards the agent's own credentials; it holds no provider key.
@@ -5857,6 +5870,10 @@ async fn run_proxy_server(
         match NotificationSocketServer::bind(&socket_path).await {
             Ok(mut server) => {
                 server.set_recorder_turn(recorder_turn.clone());
+                // HD-AREQ6: probes of this proxy's held overload sequences.
+                server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+                    proxy.read().await.overload_sequences().clone(),
+                ));
                 let event_tx = Arc::new(server.event_sender());
                 // Spawn server task in background
                 tokio::spawn(async move {

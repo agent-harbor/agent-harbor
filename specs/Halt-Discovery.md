@@ -487,6 +487,60 @@ configured budget stands:
   gets no answer from the proxy in time likewise counts as an attempt and
   sends no prompt: only a probe that finds the provider answering does (the
   manager's design (anti-halting-mgr, 2026-12-05)).
+  - **The probe request.** At each hand-off of the session's main
+    conversation the proxy keeps a reduced copy of the handed-back request,
+    in memory only, until the sequence ends: its `model`, `instructions`,
+    `store`, `stream` (set to `true` when it named none) and `reasoning`,
+    with the input replaced by one user message, `ping`. The conversation,
+    `tools`, `tool_choice`, `previous_response_id`, `prompt_cache_key`,
+    `include` and every other member are dropped. The probe is sent where
+    that request went, with the headers it went with (the session's
+    credential among them): on the request-rewriting path to the provider
+    the request was sent to, as the proxy mapped it; on the MITM to the
+    upstream URL with the forwarded headers, through the credential broker
+    when the session has one. A Responses WebSocket turn is probed with an
+    HTTPS `POST` to the socket's URL. A provider path the proxy does not
+    probe (a browser backend, OpenRouter, a subscription login that may
+    not be cloaked or is not the ChatGPT backend) keeps no copy, and its
+    probe fails.
+  - **No output limit; the probe stops reading instead.** The probe sends
+    no `max_output_tokens`: a reasoning model spends its reasoning against
+    that limit, and the ChatGPT Codex backend refuses an integer below 16
+    with `invalid_request_error` (CLIProxyAPI's Codex executor,
+    `codexMinOutputTokens`; read, not measured here). The proxy reads the
+    answer only until it decides the probe, then drops the connection.
+  - **What it found.** A non-`2xx` answer that is the overload signal (a
+    `503` naming `server_is_overloaded`) is `overloaded`; any other is
+    `failed`, with its status and a description from its body. In a `2xx`
+    stream the first output event, or the end of the turn without an error
+    (`response.completed`, `response.incomplete`), is `recovered`; an
+    overload `response.failed` (or wrapped overload `error`) is
+    `overloaded`; another `response.failed` or `error` is `failed`. A
+    lifecycle event such as `response.created` decides nothing: the
+    provider's in-stream overload is a `response.failed` that follows it,
+    before any output (the case the stream hold-back retries). A transport
+    failure, a stream that ends undecided and a probe the provider does not
+    decide within 60 s are `failed`; a sequence id with no open sequence is
+    `no_sequence`. The probe is never retried.
+  - **Not the session's traffic.** The probe goes straight to the provider
+    with the proxy's HTTP client: not through the overload absorption, the
+    credential switching or the limit recording. It is not captured or
+    published as an LLM request, not counted for usage or cost, not seen by
+    the silence detector, and it neither extends nor ends the held
+    sequence.
+  - **On the notification socket.** The recorder sends an
+    `OverloadProbe` (the sequence id and its own probe id) on its
+    notification connection, and the proxy answers with an
+    `OverloadProbeResult` (the two ids, the outcome, the provider's status
+    and the description) on that connection alone, never broadcast: a
+    recorder of an older build, which ends its connection on a frame it
+    cannot decode, never probes and so is never sent one. A proxy of an
+    older build cannot decode the probe and stops reading that
+    connection's client frames, its notifications going on, so the probe
+    goes unanswered.
+  - **Unanswered.** The recorder waits for the answer for
+    `first_interval`, at most 60 s, so a probe never overlaps the next
+    wake; with no answer by then the wake's probe is `unanswered`.
 - **Resume.** When the probe succeeds, the recorder types `prompt` into the
   session as input, the way Agent Harbor's own input replay does (it does not
   count as a human keystroke for the attendance rule).

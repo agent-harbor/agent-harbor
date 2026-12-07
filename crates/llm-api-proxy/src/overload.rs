@@ -526,7 +526,7 @@ pub fn retryable_overload_error_body(body: &[u8], retry_after_secs: u64) -> Opti
 /// The length of the first complete SSE event in `bytes` (through its blank
 /// line separator), or `None` when no event is complete yet. Both the `\n\n`
 /// and `\r\n\r\n` separators are recognised.
-fn complete_event_len(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn complete_event_len(bytes: &[u8]) -> Option<usize> {
     let lf = bytes.windows(2).position(|window| window == b"\n\n").map(|at| at + 2);
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4);
     match (lf, crlf) {

@@ -59,6 +59,7 @@ pub mod openai_responses_types;
 /// their shielded content (`specs/OpenTelemetry-Observability-Export.md`).
 pub mod otel;
 pub mod overload;
+pub mod overload_probe;
 pub mod overload_sequence;
 pub mod pattern_backstop;
 /// The Manager forks' prefix-normalization stage (`FM-AREQ37`): a production

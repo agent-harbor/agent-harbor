@@ -246,6 +246,60 @@ fn upstream_path_suffix(provider_format: ApiFormat, client_format: ApiFormat) ->
     }
 }
 
+/// The URL a request of the agent's `client_format` goes to at `provider`
+/// when the proxy sends it with the provider's own key (neither a
+/// subscription login, a browser backend nor OpenRouter).
+fn plain_provider_url(provider: &ProviderInfo, client_format: ApiFormat) -> String {
+    let path_suffix = upstream_path_suffix(provider.api_format, client_format);
+    if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
+        format!(
+            "{}{}",
+            provider.base_url.trim_end_matches('/').to_string() + "/",
+            path_suffix,
+        )
+    } else {
+        format!("{}/v1/{}", provider.base_url, path_suffix)
+    }
+}
+
+/// The credential header [`outbound_provider_headers`] sets for `provider`'s
+/// own key, in the provider's format; `None` without a key.
+fn plain_provider_credential(provider: &ProviderInfo) -> Option<(&'static str, String)> {
+    provider.api_key.as_ref().map(|api_key| match provider.api_format {
+        ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+            ("authorization", format!("Bearer {api_key}"))
+        }
+        ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
+    })
+}
+
+/// The headers of a request sent to the ChatGPT backend with `provider`'s
+/// subscription login `api_key`, in the order they are set: the forged
+/// client's own ([`subscription_mode::build_openai_chatgpt_headers`], under a
+/// fresh session id), then the provider's configured headers except those
+/// that would name another credential or client.
+fn chatgpt_subscription_headers(provider: &ProviderInfo, api_key: &str) -> Vec<(String, String)> {
+    let account_id = provider.headers.get("chatgpt-account-id").map(|s| s.as_str());
+    let session_id = format!("session-{}", uuid::Uuid::new_v4());
+    let mut headers: Vec<(String, String)> =
+        subscription_mode::build_openai_chatgpt_headers(api_key, account_id, &session_id)
+            .into_iter()
+            .collect();
+    headers.extend(
+        provider
+            .headers
+            .iter()
+            .filter(|(key, _)| {
+                let key_lower = key.to_lowercase();
+                key_lower != "authorization"
+                    && key_lower != "chatgpt-account-id"
+                    && key_lower != "user-agent"
+            })
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    headers
+}
+
 fn header_value_case_insensitive<'a>(
     headers: &'a HashMap<String, String>,
     wanted: &str,
@@ -3206,6 +3260,18 @@ impl LlmApiProxy {
         };
         record.wait_ms =
             wait_timing.credential_wait_ms.saturating_add(wait_timing.rate_limit_wait_ms);
+        // HD-AREQ6: a request whose overload was handed back leaves the
+        // session's held sequence the request to probe the provider with,
+        // whichever way the answer is relayed. This proxy's sequences carry
+        // no session id (`crate::overload_sequence`).
+        if let Some(template) = wait_timing.overload_probe.take() {
+            let role_headers: Vec<(String, String)> = request
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            self.overload_sequences.refresh_probe_template("", &role_headers, template);
+        }
 
         // Record response metrics
         let duration = start_time.elapsed();
@@ -3855,30 +3921,18 @@ impl LlmApiProxy {
         // (e.g., a test mock) would be POSTed at the wrong path and the
         // mock would auto-detect format from the URL as OpenAI — the
         // response shape comes back unparseable to the agent.
-        let path_suffix = upstream_path_suffix(provider.api_format, client_format);
-        let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
-            format!(
-                "{}{}",
-                provider.base_url.trim_end_matches('/').to_string() + "/",
-                path_suffix,
-            )
-        } else {
-            format!("{}/v1/{}", provider.base_url, path_suffix)
-        };
+        let url = plain_provider_url(provider, client_format);
 
         // The agent's headers, the configured ones and the credential, each
         // replacing a same-named header of the one before, so exactly one
         // credential is sent (decision Q6).
-        let credential = provider.api_key.as_ref().map(|api_key| match provider.api_format {
-            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
-                ("authorization", format!("Bearer {api_key}"))
-            }
-            ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
-        });
         let response = self
             .http_client
             .post(&url)
-            .headers(outbound_provider_headers(provider, credential))
+            .headers(outbound_provider_headers(
+                provider,
+                plain_provider_credential(provider),
+            ))
             .json(&request)
             .send()
             .await?;
@@ -4007,6 +4061,8 @@ impl LlmApiProxy {
                             );
                             timing.overload_delivery =
                                 Some(crate::overload_sequence::Delivered::HandOff(handoff));
+                            timing.overload_probe =
+                                self.overload_probe_template(provider, &request, client_format);
                             // As a retryable server error, so the agent's own
                             // retries apply ([`crate::overload::RETRYABLE_HANDOFF_CODE`]).
                             let message = crate::overload::retryable_overload_error_body(
@@ -4083,6 +4139,8 @@ impl LlmApiProxy {
                                             retry_after_secs,
                                         ),
                                     ));
+                                timing.overload_probe =
+                                    self.overload_probe_template(provider, &request, client_format);
                             } else {
                                 warn!(
                                     provider = %provider.name,
@@ -4111,6 +4169,61 @@ impl LlmApiProxy {
             timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// The probe template of a Responses request `request` that was sent
+    /// to `provider` and whose overload is handed back to the agent
+    /// (`crate::overload_probe`): the URL and headers
+    /// [`Self::send_provider_request`] sends it with, the credential
+    /// included, and the request reduced to a probe. `None` for a provider
+    /// path the probe does not send (a browser backend, OpenRouter, a
+    /// subscription login that may not be cloaked or is not the ChatGPT
+    /// backend): a probe of such a session reports `failed`, and the
+    /// recorder sends no prompt.
+    fn overload_probe_template(
+        &self,
+        provider: &ProviderInfo,
+        request: &serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Option<crate::overload_probe::ProbeTemplate> {
+        if provider.auth_mode == AuthMode::BrowserBackend || provider.name == "openrouter" {
+            return None;
+        }
+        let (url, headers) = if provider.auth_mode == AuthMode::OAuthSubscription {
+            if !provider.cloaking
+                || !matches!(
+                    provider.api_format,
+                    ApiFormat::OpenAI | ApiFormat::OpenAIResponses
+                )
+            {
+                return None;
+            }
+            let api_key = provider.api_key.as_deref().unwrap_or("");
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in chatgpt_subscription_headers(provider, api_key) {
+                if let (Ok(name), Ok(value)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    headers.append(name, value);
+                }
+            }
+            (
+                subscription_mode::CHATGPT_BACKEND_API_URL.to_string(),
+                headers,
+            )
+        } else {
+            (
+                plain_provider_url(provider, client_format),
+                outbound_provider_headers(provider, plain_provider_credential(provider)),
+            )
+        };
+        crate::overload_probe::ProbeTemplate::new(
+            self.http_client.clone(),
+            url.parse().ok()?,
+            headers,
+            request,
+        )
     }
 
     /// [`Self::send_provider_request`], recording the limit headers of the
@@ -5014,36 +5127,10 @@ impl LlmApiProxy {
                 // Route to ChatGPT backend API for subscription mode
                 let url = subscription_mode::CHATGPT_BACKEND_API_URL;
 
-                // Extract account_id from provider headers if present
-                let account_id = provider.headers.get("chatgpt-account-id").map(|s| s.as_str());
-
-                // Generate a session ID for this request
-                let session_id = format!("session-{}", uuid::Uuid::new_v4());
-
-                // Build ChatGPT subscription headers
-                let chatgpt_headers = subscription_mode::build_openai_chatgpt_headers(
-                    api_key,
-                    account_id,
-                    &session_id,
-                );
-
                 let mut request_builder =
                     self.http_client.post(url).header("Content-Type", "application/json");
-
-                // Add ChatGPT headers
-                for (key, value) in &chatgpt_headers {
+                for (key, value) in chatgpt_subscription_headers(provider, api_key) {
                     request_builder = request_builder.header(key, value);
-                }
-
-                // Add any additional provider headers (except auth-related ones)
-                for (key, value) in &provider.headers {
-                    let key_lower = key.to_lowercase();
-                    if key_lower != "authorization"
-                        && key_lower != "chatgpt-account-id"
-                        && key_lower != "user-agent"
-                    {
-                        request_builder = request_builder.header(key, value);
-                    }
                 }
 
                 let response = request_builder.json(&request).send().await?;
@@ -5633,6 +5720,11 @@ pub struct RequestWaitTiming {
     /// the transport handler reports it to the session's held sequence once
     /// the answer is relayed. `None` when neither happened.
     pub overload_delivery: Option<crate::overload_sequence::Delivered>,
+    /// The probe template of the request, when its overload was handed
+    /// back to the agent ([`LlmApiProxy::overload_probe_template`]): kept
+    /// for the session's held sequence, which a recorder's provider probe
+    /// reads (`crate::overload_probe`).
+    pub overload_probe: Option<crate::overload_probe::ProbeTemplate>,
     /// Each wait above as a wall-clock interval, in the order it happened:
     /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
     /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).

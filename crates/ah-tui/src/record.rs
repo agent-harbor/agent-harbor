@@ -6296,6 +6296,7 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+pub mod overload_probe;
 pub mod runner_supervision;
 mod session_containment;
 mod upgrade_stop;
@@ -12156,6 +12157,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // knows whether a wrapper can be built. See
     // `superseding_monitoring_capability`.
     let notification_capture_attached = Arc::new(AtomicBool::new(false));
+    // HD-AREQ6: the overload-resume driver's way to the capture's provider
+    // probe, over the notification connection the listener below makes.
+    let overload_probe_link = overload_probe::OverloadProbeLink::default();
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -12200,6 +12204,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .map(|repo| repo.join(ah_command_trace_server::anti_halting::DEFAULT_EVIDENCE_DIR));
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let notification_capture_attached = notification_capture_attached.clone();
+        let overload_probe_link = overload_probe_link.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         let defer_tool_results_to_gemini_tui_boundaries =
@@ -12219,8 +12224,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     client.responder(),
                 ));
             }
-            if client.is_some() {
+            if let Some(client) = client.as_ref() {
                 notification_capture_attached.store(true, Ordering::SeqCst);
+                overload_probe_link.attach(client.overload_prober());
             } else {
                 warn!("Failed to attach to the request capture's notification socket or sink");
             }

@@ -36,6 +36,13 @@
 //! so a sub-agent or side call that answers while the main turn is handed
 //! back does not end the main turn's sequence (and disarm the recorder's
 //! trigger), and its hand-off does not open one.
+//!
+//! Each session also keeps the **probe template** of its latest hand-off
+//! ([`OverloadHoldSequences::refresh_probe_template`]): a reduced copy of the
+//! handed-back request, with the credentials and the model it went upstream
+//! with, which the provider probe the recorder asks for before it resumes
+//! the session sends ([`crate::overload_probe`]). It is held in memory only,
+//! and dropped when the sequence ends.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -127,8 +134,25 @@ pub fn takes_part(request_headers: &[(String, String)]) -> bool {
 /// socket belongs to the one recorder that launched it.
 #[derive(Debug, Clone, Default)]
 pub struct OverloadHoldSequences {
-    open: Arc<Mutex<HashMap<String, Sequence>>>,
+    state: Arc<Mutex<SessionsState>>,
 }
+
+/// What [`OverloadHoldSequences`] holds, by session.
+#[derive(Debug, Default)]
+struct SessionsState {
+    /// The open sequences.
+    open: HashMap<String, Sequence>,
+    /// The probe template of each session's latest hand-off. Kept beside
+    /// the sequence rather than in it, because the request-rewriting proxy
+    /// learns the template while it serves the request and publishes the
+    /// hand-off (which opens the sequence) only after the answer is relayed.
+    probe_templates: HashMap<String, Arc<crate::overload_probe::ProbeTemplate>>,
+}
+
+/// [`OverloadHoldSequences::probe_template`] found no open sequence of that
+/// id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSequence;
 
 impl OverloadHoldSequences {
     /// Record what reached the agent for one Responses inference request of
@@ -150,9 +174,11 @@ impl OverloadHoldSequences {
             return None;
         }
         let now_ns = unix_ns(now);
-        // A poisoned lock still holds consistent data: every update below is
-        // a single insert or remove.
-        let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock();
+        let SessionsState {
+            open,
+            probe_templates,
+        } = &mut *state;
         let notice = |sequence: &Sequence, phase: u8, outcome: u8| OverloadHoldData {
             session_id: session.as_bytes().to_vec(),
             sequence_id: sequence.id.clone().into_bytes(),
@@ -189,6 +215,8 @@ impl OverloadHoldSequences {
             }
             Delivered::RewrittenAfterOutput => None,
             Delivered::Answered => open.remove(session).map(|sequence| {
+                // The session is answering again: nothing is left to probe.
+                probe_templates.remove(session);
                 notice(
                     &sequence,
                     overload_hold_phases::ENDED,
@@ -200,6 +228,50 @@ impl OverloadHoldSequences {
                 .get(session)
                 .map(|sequence| notice(sequence, overload_hold_phases::FAILED, 0)),
         }
+    }
+
+    /// Keep `template` as the probe template of `session`'s latest hand-off,
+    /// replacing the one before, when the request sent with
+    /// `request_headers` [takes part](takes_part). Each proxy path calls it
+    /// for a hand-off, before it reports the hand-off to [`Self::delivered`],
+    /// so a recorder's probe of the sequence uses the request the provider
+    /// last refused: its model, instructions and credentials. Held in memory
+    /// only; dropped when the sequence ends.
+    pub fn refresh_probe_template(
+        &self,
+        session: &str,
+        request_headers: &[(String, String)],
+        template: crate::overload_probe::ProbeTemplate,
+    ) {
+        if !takes_part(request_headers) {
+            return;
+        }
+        self.lock().probe_templates.insert(session.to_string(), Arc::new(template));
+    }
+
+    /// The probe template of the open sequence `sequence_id`, in whichever
+    /// session it is: `Ok(None)` when it is open but no template could be
+    /// kept for it (a hand-off whose request the proxy could not reduce, or
+    /// a provider path it cannot probe), and [`NoSequence`] when no sequence
+    /// of that id is open (it ended, or the proxy restarted).
+    pub fn probe_template(
+        &self,
+        sequence_id: &str,
+    ) -> Result<Option<Arc<crate::overload_probe::ProbeTemplate>>, NoSequence> {
+        let state = self.lock();
+        let session = state
+            .open
+            .iter()
+            .find(|(_, sequence)| sequence.id == sequence_id)
+            .map(|(session, _)| session)
+            .ok_or(NoSequence)?;
+        Ok(state.probe_templates.get(session).cloned())
+    }
+
+    /// The state, locked. A poisoned lock still holds consistent data: every
+    /// update is a single insert or remove.
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionsState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// [`Self::delivered`] at the current time, published on `tx` (when
