@@ -160,6 +160,12 @@ digits, separators removed, are within edit distance ⌈len/2⌉ of the original
 candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
 against strategies 1-3 are measured.
 
+**Which strategies are live.** In the product, only strategy 3 (compound term recognition) is live:
+its corrections are applied and shown in the read-back. Strategies 1, 2 and 4 run in shadow
+([Real-Use Data Collection](#real-use-data-collection)) until real use decides; a strategy goes live
+only when it meets the bar in [Measurements](#measurements) on real use. Why: on the prototypes'
+synthetic corpus only strategy 3 met that bar.
+
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
 during the utterance ranks above an otherwise equal one ([Eye Tracking](Eye-Tracking.md)),
 weighted by the gaze record's `quality`.
@@ -242,6 +248,12 @@ per strategy and per surface prompt. The baseline is the prototypes' finding: on
 identifiers as the prompt took the exact-identifier word error rate from 0.74 to 0.49, with recall
 of 0.27.
 
+**The bar for going live.** Measured against the uncorrected transcript, a strategy is kept, and may
+go live, when its identifier recall improves by at least +0.05, its false-correction rate is at most
+2 %, and its added p90 latency is at most 100 ms. Strategy 4 is allowed an added p90 latency of up to
+800 ms, and must make no addition of content the user did not say. The bar is a starting point that
+evidence may revise.
+
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
 _Strategy 4's output as the original with the records applied: Proposed._
@@ -321,9 +333,11 @@ language = "en"
 
 [voice.correction]
 enabled = true
+compound_terms = true          # strategy 3; the only strategy live (Which strategies are live)
+vocabulary_matching = false    # strategy 1; in shadow until real use decides
 max_edit_distance = 2
 phonetic_matching = true
-context_disambiguation = true
+context_disambiguation = false # strategy 2; in shadow until real use decides
 contextual_pass = false        # strategy 4; off until measured
 
 [voice.collection]             # Real-Use Data Collection

@@ -260,6 +260,16 @@ the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 
+The bars a build must meet before it ships, as starting points that evidence may revise:
+
+- **Read-back latency:** the read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s, and its first audible
+  sample p50 ≤ 2.5 s and p90 ≤ 4.0 s, after the end of input. The per-stage breakdown is reported,
+  with no bar per stage.
+- **The model fallback for answers** ([Answering a Read-Back](#answering-a-read-back)), on answers
+  no pattern matches: at least 80 % interpreted right (a correction, a confirmation or a cancel), at
+  most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
+  1.5 s.
+
 ## Configuration
 
 ```toml

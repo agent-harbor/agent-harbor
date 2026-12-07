@@ -39,6 +39,10 @@ by ZK. The sections moved here verbatim keep their anchors and their approvals._
   [Voice Dictation Intents](Voice-Dictation-Intents.md).
 - Calls: see [Voice Channel](Voice-Channel.md). This spec defines only the open-microphone mode a
   call uses.
+- Voice input in the TUI session viewer, and voice over ssh or tmux, for now: a TUI or `ah task`
+  reached on another host over ssh and tmux has no path to the microphone of the user's device.
+  Voice input runs on the device where the microphone is
+  ([the issue](../issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org)).
 
 ## Activation Modes
 
@@ -109,6 +113,12 @@ Both surfaces must reuse the `ah task --voice-input` /
 normalization, ASR, domain correction, intent parsing, and Manager Agent routing.
 Tier-1 may capture audio and show state, but it must not carry a divergent ASR
 implementation or a separate intent parser.
+
+Microphone capture is one interface, defined once in the `ah-voice` crate
+([Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)),
+and every surface that captures the microphone implements it: the desktop
+hold-to-talk, the Electron app and the WebUI. A surface supplies its platform's
+audio source; the capture path behind it is built once, not per surface.
 
 Linux implementation details and measurements are tracked in
 [Linux-Desktop-Audio-Entry.md](../docs/research/Linux-Desktop-Audio-Entry.md). In

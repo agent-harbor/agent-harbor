@@ -135,7 +135,7 @@ That a brief written for one situation covers most of that call's questions is s
 measured.
 
 **Which layers run.** The turn end (a VAD stop after `[voice.call] turn_end_silence_ms` of silence, 600 ms by default, with a semantic turn-end model as a
-veto); the speech-to-speech talker; ASR with the brief's identifiers as its prompt, and domain
+veto); the talker (the cascaded talker by default, [Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)); ASR with the brief's identifiers as its prompt, and domain
 correction ([Voice Transcription](Voice-Transcription.md)), whose corrected transcript the thinking
 assistant reads; the thinking assistant; and the conductor. The talker may answer from the brief,
 in about 1-3 s, but must not state anything the brief does not contain: without a brief it
@@ -299,6 +299,10 @@ calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by ZK (call-surfaces
 question 1, D2); its bearer token: approved 2026-11-30 by ZK (call-surfaces q4)._
 
+The engine carries **one call at a time**. It refuses a call while another is in progress, and it
+refuses a call when its talker is shared or in use (the talker already serves another client), so
+two conversations never share one talker's session.
+
 **The prepared opening.** The call's first words are made before it is answered.
 
 - **When it is made.** While the call rings, the engine writes the opening's text from the brief, by
@@ -359,6 +363,14 @@ talker, a brain and a conductor, and measured it:
   A talker that reports that text only after it has generated all of its audio cannot have its
   words checked before the user hears them; MiniCPM-o is one (VUC-C9's nudging study). A check
   before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
+- The live responder may instead be a **cascaded talker**: a speech-to-text service, a chat model
+  and a text-to-speech service in sequence (for example Whisper → Qwen → Kokoro), behind the same
+  talker interface ([Realtime-Subset Talker Protocol](#realtime-subset-talker-protocol)). Its reply
+  is text before it is speech. The cascaded talker is the **default talker of the product's calls**
+  (`[voice.call] talker`, [Configuration](#configuration)); a speech-to-speech talker stays
+  selectable per call, marked experimental. Which models fill each talker is configuration. Why: in
+  the staged calls of the voice prototypes, the cascade answered best, and the speech-to-speech
+  talker still left noticeable gaps.
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -419,6 +431,34 @@ backend work through tools or handoffs instead of making the spoken responder
 block on deep work
 ([OpenAI Agents SDK voice docs](https://openai.github.io/openai-agents-js/guides/voice-agents/build/),
 [OpenAI Python realtime guide](https://openai.github.io/openai-agents-python/realtime/guide/)).
+
+#### Realtime-Subset Talker Protocol
+
+The call engine drives every talker through one interface: a WebSocket session that speaks a subset
+of the OpenAI Realtime API's events ([OpenAI Realtime API reference](https://platform.openai.com/docs/api-reference/realtime)),
+the **Realtime subset**. A speech-to-speech talker, the cascaded talker and a hosted realtime
+service are interchangeable behind it, so the engine does not change with the talker.
+
+- **Client to talker:** `session.update`; `input_audio_buffer.append`, `input_audio_buffer.commit`
+  and `input_audio_buffer.clear`; `conversation.item.create` (a `user`, `system` or `assistant`
+  message with `input_text`); `conversation.item.truncate`; `response.create`; `response.cancel`.
+- **Talker to client:** `session.created` and `session.updated`; `response.created`;
+  `response.audio.delta` (PCM16); `response.audio_transcript.delta`; `response.done`; `error`.
+
+Every talker meets this contract, and the implementation tests each talker against it:
+
+1. **One event stream per reply:** started (`response.created`), then its audio and transcript
+   deltas, then done (`response.done`).
+2. **Cancel stops audio at once:** after `response.cancel` arrives, the talker sends no further
+   audio of that reply, and the reply ends as cancelled.
+3. **One response at a time:** a `response.create` while a response is running is refused with the
+   error `conversation_already_has_active_response`, and the running response goes on.
+4. **Items inserted mid-call reach the model:** a `system` item inserted during the call (a
+   thinking assistant's finding, a screen update) is part of the conversation the next reply is
+   generated from.
+5. **The first audio delta is not starved:** when a talker trims a reply's leading silence, the
+   reply's first audio delta still carries at least the talker's first-chunk length of sound
+   (`first_chunk_secs`) after the trim, so playback does not stall right after it starts.
 
 #### Live Responder Prompt Contract
 
@@ -512,6 +552,10 @@ The prompt must contain:
   - one where the brief gives partial evidence: a tentative answer, then a correction when
     the finding differs;
   - one the brief does not cover: an acknowledgement only, with no stated fact.
+
+  The call engine enforces this delegation contract; it does not rely on the talker following its
+  prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
+  constrained-answer form met the contract reliably, with either kind of talker.
 
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
@@ -1161,6 +1205,7 @@ first_reply_budget_s = 3              # the live responder's first audible reply
 opening_deadline_ms = 1000            # the prepared opening, after the user answers
 turn_end_silence_ms = 600             # a call's VAD turn end; dictation uses [voice.realtime]
 talker_context_tokens = 0             # 0: the talker backend's own budget (about 4000 for MiniCPM-o 4.5)
+talker = "cascade"                    # "cascade" (speech-to-text → chat model → TTS) | "speech_to_speech" (experimental); selectable per call
 max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides

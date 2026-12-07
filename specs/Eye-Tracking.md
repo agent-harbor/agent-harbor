@@ -227,6 +227,11 @@ with overlapping records from one source is refused; baseline signals
 (selection, cursor, viewport) may overlap each other and the gaze records.
 *(approved 2026-11-23 by ZK.)\_
 
+A request with a refused record is refused whole, naming the record's index and the reason
+([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)). The accepted records are
+sorted by `start_ms` and delivered with the transcript to the consumers below
+([Consumers](#consumers)).
+
 ### Pairing utterances with gaze
 
 Each utterance's gaze context covers its span plus a **lead** before it,

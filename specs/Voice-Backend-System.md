@@ -168,7 +168,7 @@ any other server that speaks the protocol.
 - `openai-audio-http`: an ASR backend (`POST /v1/audio/transcriptions`) or a TTS
   backend (`POST /v1/audio/speech`) on an OpenAI-compatible audio endpoint.
 - `realtime-ws`: a dialogue backend that speaks the talker's Realtime-subset
-  WebSocket protocol ([Voice-Channel.md](Voice-Channel.md)).
+  WebSocket protocol ([Voice-Channel.md → Realtime-Subset Talker Protocol](Voice-Channel.md#realtime-subset-talker-protocol)).
 
 Their capability data (languages, streaming, voices, sample rates, the
 talker's context) comes from configuration. When the server publishes the
@@ -337,15 +337,16 @@ Audio processing is isolated in a dedicated crate so the same pipeline can be em
 
 A Rust library crate that owns all audio concerns: recording, transcription, domain correction, TTS, and VAD. It exposes abstract traits for the ASR/TTS backends and a concrete pipeline that wires them together.
 
-| Responsibility                | Details                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                |
-| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                          |
-| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition |
-| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                             |
-| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                           |
-| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                        |
-| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                              |
+| Responsibility                | Details                                                                                                                            |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                                           |
+| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                                                     |
+| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition                            |
+| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                                                        |
+| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                                                      |
+| Capture interface             | The one microphone capture interface every surface implements ([Voice Activation](Voice-Activation.md#desktop-global-audio-entry)) |
+| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                                                   |
+| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                                                         |
 
 ```rust
 // crates/ah-audio/src/lib.rs
