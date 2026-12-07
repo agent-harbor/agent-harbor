@@ -1,6 +1,6 @@
 # Agent Harbor Electron
 
-<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist libelectron AgentHarborNodeMain SetDefaultDllDirectories QueryFullProcessImageNameW WinVerifyTrust WINTRUST OriginalFilename dladdr RUNPATH asInvoker uiAccess dumpbin readelf NoNewPrivs getAppMetrics dyn -->
+<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist libelectron AgentHarborNodeMain SetDefaultDllDirectories QueryFullProcessImageNameW WinVerifyTrust WINTRUST OriginalFilename dladdr RUNPATH asInvoker uiAccess dumpbin readelf NoNewPrivs getAppMetrics dyn KiB wmain -->
 
 ## Overview
 
@@ -89,7 +89,7 @@ another identity is refused with exit status 125; the app's executable and each 
 never evaluate a script under `ELECTRON_RUN_AS_NODE` or `NODE_OPTIONS`; the fuse wire
 read from the packaged runtime; `ah-node`'s permissions; the key-custody service
 refusing a connection from `ah-node`; and `ah-node` defining no V8 or Node.js code of
-its own.
+its own and staying under 100 KiB.
 
 ### AHE-AREQ3: Browsing changes are measured against a stock Chrome control `[status:approved]`
 
@@ -189,6 +189,29 @@ of Node.js (operator, 2026-12-07):
   Electron runtime and calls the runtime's exported entry point
   `AgentHarborNodeMain(argc, argv)`, passing its own command line unchanged, and exits
   with the status the entry point returns.
+- **It stays under 100 KiB** (102,400 bytes) as shipped, on every platform:
+  - macOS: each architecture slice of the Mach-O, with its code signature (Developer
+    ID, hardened runtime, entitlements);
+  - Windows: the whole file, with its version resource, its manifest and its
+    Authenticode signature with the timestamp;
+  - Linux: the file as packaged.
+
+  Measured on 2026-12-07, a minimal launcher of this kind is 14,440 bytes on Linux x64
+  (stripped, linking only the runtime library and libc) and 51,888 bytes on macOS
+  arm64 (signed ad hoc with the hardened runtime, the two entitlements and its
+  identifier; a Developer ID signature adds about 9 KB, as Electron's Helpers show).
+  Two choices keep it there:
+  - it is a minimal build target of its own, not Chromium's `executable` template:
+    Electron's Helper executables come from that template and are 121,888 bytes on
+    macOS arm64;
+  - on Windows it links no C runtime of its own. Chromium links the C runtime
+    statically, and that alone would exceed the bound. So `ah-node.exe`'s own entry
+    point (no `main`, no CRT start-up) calls `AgentHarborNodeMain(0, NULL)`, and on
+    Windows the runtime then reads the process's command line itself
+    (`GetCommandLineW`), as Node.js's own `wmain` does. Its expected size is about 20 KB: a few
+    KB of code, imports and resources, and 10 to 14 KB of Authenticode signature
+    with the certificate chain and the RFC 3161 timestamp.
+
 - **The shared runtime** holds Electron's, Chromium's, V8's and Node.js's code, once:
   - macOS: `Electron Framework.framework`, upstream's own layout;
   - Linux: `libelectron.so`, and Windows: `electron.dll`, from the shared-library split
@@ -418,7 +441,9 @@ Harbor's own Electron:
     the mode, the owner and no file capabilities on Linux.
   - `ah-node` defines no V8 or Node.js symbols of its own and resolves them from the
     shared runtime (`nm`/`otool -L` on macOS, `readelf --dyn-syms` and `DT_NEEDED` on
-    Linux, `dumpbin /imports` on Windows), and its size stays under 1 MiB.
+    Linux, `dumpbin /imports` on Windows), and it stays under 100 KiB as [What ah-node
+    is](#what-ah-node-is) measures it (each macOS architecture slice with its
+    signature, the Windows file with its version resource and signature).
   - The key-custody service refuses a connection from `ah-node` and accepts the app.
   - `claude-code-acp`, an ah-lib workflow and Appium run on `ah-node` on a machine with
     no other Node.js.
