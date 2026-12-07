@@ -1193,7 +1193,7 @@
 
 *** Deliverables
     - [ ] `ah task --voice-input` run locally, and the desktop hold-to-talk on the user's desktop (one path; an installed build), with the read-back per Voice-Read-Back.md: dictation ends on an explicit end or a closing phrase (200 / 1200 ms), OK commits, auto_submit = false, answers parsed by R3's rules (plus R4's fallback if R4 passes)
-    - [ ] Correction in ah-voice with the live and shadow strategies of [[file:../specs/Voice-Transcription.md][Voice-Transcription.md § Correction Strategies]] (Which strategies are live, proposed: approval pending), the shadow strategies as Real-Use Data Collection specifies
+    - [ ] Correction in ah-voice with all four strategies live and every correction logged, per [[file:../specs/Voice-Transcription.md][Voice-Transcription.md § Correction Strategies]] (Which strategies are live, Strategy 4 live, The correction log); the shadow runner as Real-Use Data Collection specifies, for future strategies
     - [ ] The Real-Use Data Collection mode as VUC-T7a specifies, redaction on by default
     - [ ] VUC-I3's deliverable: nothing committed without OK, OK commits exactly the read-back text; the REST confirm route
     - [ ] The capture interface of [[file:../specs/Voice-Activation.md][Voice-Activation.md § Desktop Global Audio Entry]], implemented by the desktop hold-to-talk now and by the call demo's Electron and WebUI capture later
@@ -1204,7 +1204,7 @@
 
 *** Verification
     - test_name: vuc_t7b_voice_input_product_tests
-      description: Unit and integration tests of the read-back flow, closing phrases, answer parsing, T4, the shadow runner and collection (redaction, exclusions, retention, pause, no write while paused or disabled), with fixture WAVs and no microphone
+      description: Unit and integration tests of the read-back flow, closing phrases, answer parsing, the four live strategies and the correction log, the shadow runner and collection (redaction, exclusions, retention, pause, no write while paused or disabled), with fixture WAVs and no microphone
       status: pending
 
 ** VUC-T7c: A week of the operator's own use

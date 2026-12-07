@@ -157,16 +157,44 @@ corrected text, never free text from the model: a record whose span is not in th
 overlaps another record is rejected, and nothing outside the records' spans changes, so a word the
 model drops, repeats or moves is not a change the pass can make. A correction's corrected text must be a spelling of its original span: its letters and
 digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
-candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
-against strategies 1-3 are measured.
+candidate term whose spoken form matches the span. It runs only when a model server is configured
+for it (`contextual_pass_url`); see "Strategy 4 live" below.
 
-**Which strategies are live.** In the product, only strategy 3 (compound term recognition) is live:
-its corrections are applied and shown in the read-back. Strategies 1, 2 and 4 run in shadow
-([Real-Use Data Collection](#real-use-data-collection)) until real use decides; a strategy goes live
-only when it meets the bar in [Measurements](#measurements) on real use. Why: on the prototypes'
-synthetic corpus only strategy 3 met that bar.
-_☐ Proposed, approval pending: no live strategy has been chosen; the `[voice.correction]` defaults
-are unchanged until one is._
+**Which strategies are live.** All four strategies are live for the real-use week: their
+corrections are applied, in the order above, and the read-back shows the corrected text. Every
+correction any of them makes is logged (the correction log, below), so the week's
+analysis can attribute each one to its strategy. After the week, the bar in
+[Measurements](#measurements), applied to the log, decides which strategies stay live; a strategy
+that does not meet it is switched off by its `[voice.correction]` key. Shadow mode
+([Real-Use Data Collection](#real-use-data-collection)) stays available for future strategies. Why:
+on the prototypes' synthetic corpus only strategy 3 met the bar, but synthetic speech cannot show
+how the strategies behave on the user's own voice, so the operator chose to run all of them on real
+use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, logged)._
+
+**Strategy 4 live.** The contextual pass needs three things to run in the read-back's path:
+
+- **A model server:** an OpenAI-compatible chat endpoint named by `contextual_pass_url`, on an
+  executor the configuration names. With none configured, strategy 4 does not run, and the log
+  records it as skipped for each utterance.
+- **Redaction:** it receives only text, never audio, and that text and its context pass first through
+  the redaction of [Real-Use Data Collection](#real-use-data-collection) (the secret scanner and the
+  context exclusion list), whether or not collection is enabled.
+- **A latency budget:** the read-back waits for it at most `contextual_pass_budget_ms` (800 ms, the
+  bar's p90 allowance). Past the budget, the read-back is shown with strategies 1-3's corrections
+  only, and strategy 4's late corrections are logged as rejected (`late`).
+
+_Approved 2026-12-07 by ZK (VUC correction: all live, logged)._
+
+**The correction log.** Every correction a strategy makes, applied or not, is logged with its
+strategy, its original span and text, its corrected text, whether it was applied or rejected and why
+(`overlap`, `not_a_spelling`, `adds_content`, `late`, `failed`), and its latency. The read-back shows
+the corrected text; the original stays recoverable from the log. The log is kept on the machine that
+transcribed the utterance, in a `voice-corrections/` directory beside the collection directory,
+under the same directory modes, redaction and `retention_days` as
+[Real-Use Data Collection](#real-use-data-collection), whether or not collection is enabled; it is
+sent nowhere. `[voice.correction] log = false` turns it off. When collection is enabled, the same
+records are also part of the utterance's record. _Approved 2026-12-07 by ZK (VUC correction: all
+live, logged)._
 
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
 during the utterance ranks above an otherwise equal one ([Eye Tracking](Eye-Tracking.md)),
@@ -262,7 +290,11 @@ measured in this bar (VUC-T5 counted 7 additions in 240 replies, before the defi
 holds by construction only if its output is the original with the records applied, which is
 still Proposed. If that rule is approved, the bar's count can only be 0, and a measured addition
 is a defect, not a miss; if it is not, the bar is what checks the definition. Which of the two
-holds awaits the operator._
+holds awaits the operator. With strategy 4 live, this is concrete: the live pass applies its output
+only as records, so a correction that would add content is rejected, logged as a defect
+(`adds_content`) and never shown in the read-back; the log's count of such rejections is the bar's
+measure. That behaviour assumes the records-only rule, so it stands or falls with the operator's
+decision on it._
 
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
@@ -341,19 +373,24 @@ provider = "whisper_local"     # "whisper_local" | "openai" | "deepgram" | "goog
 model = "large-v3"
 language = "en"
 
-[voice.correction]
+[voice.correction]               # all four strategies live for the real-use week (Which strategies are live)
 enabled = true
+vocabulary_matching = true       # strategy 1
 max_edit_distance = 2
 phonetic_matching = true
-context_disambiguation = true
-contextual_pass = false        # strategy 4; off until measured
+context_disambiguation = true    # strategy 2
+compound_terms = true            # strategy 3
+contextual_pass = true           # strategy 4; runs only with contextual_pass_url set
+contextual_pass_url = ""         # strategy 4's OpenAI-compatible chat endpoint; "" = strategy 4 skipped
+contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
+log = true                       # the correction log (The correction log)
 
 [voice.collection]             # Real-Use Data Collection
 enabled = false                # on only by configuration
 keep_audio = true
 retention_days = 30
 redact = true                  # secret scanner and context exclusions before any write
-shadow = ["vocabulary", "context", "contextual_pass"]   # strategies run in shadow, never shown
+shadow = []                    # strategies run in shadow, never shown; all four are live for now
 shadow_remote_host = ""        # where strategy 4's shadow may send redacted text; "" = replay offline
 ```
 
