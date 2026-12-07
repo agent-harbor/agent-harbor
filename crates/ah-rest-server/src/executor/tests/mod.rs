@@ -2252,6 +2252,11 @@ mod managed_launch;
 // The settlement of a supervised session's launcher exit (Agent Session
 // Supervision SS-15, `executor/tests/supervised_settlement.rs`).
 mod supervised_settlement;
+// Task completion criteria at an exit and at a turn end
+// (`specs/Task-Completion-Criteria.md`, `executor/tests/completion_criteria.rs`).
+// The validators are POSIX shell commands.
+#[cfg(unix)]
+mod completion_criteria;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -2359,6 +2364,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2490,6 +2496,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2683,6 +2690,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2885,6 +2893,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2999,6 +3008,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
     let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -5694,6 +5704,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -10358,6 +10369,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     // Create a session (mimicking what the REST handler does).
@@ -10573,6 +10585,7 @@ fn m64_request_with_runtime(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -15649,6 +15662,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();
     let child = store

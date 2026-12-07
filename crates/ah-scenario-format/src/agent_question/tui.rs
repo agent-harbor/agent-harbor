@@ -41,6 +41,15 @@ pub struct RecognizedOption {
     /// Whether this option is currently *chosen* (radio selected / checkbox
     /// checked). For a fresh single-select list this matches `focused`.
     pub selected: bool,
+    /// The text the agent shows with the option besides its label, when it
+    /// shows one (`specs/REST-Service/API.md` § "The held prompt":
+    /// `description`), one row per line.
+    pub description: Option<String>,
+    /// Whether choosing the option opens a field for a typed answer: the
+    /// agent's `Type something`, `Other` (`freeText`).
+    pub free_text: bool,
+    /// The key the agent draws beside the option to choose it (`key`).
+    pub key: Option<String>,
 }
 
 /// The shape of a recognized question on screen.
@@ -74,6 +83,19 @@ pub struct PromptContext {
     pub detail: Option<String>,
     /// The exact command the gate guards, as the agent shows it.
     pub command: Option<String>,
+    /// Which question of a questionnaire asked one at a time this is, as the
+    /// agent shows it (`step`).
+    pub step: Option<PromptStep>,
+}
+
+/// A question's place in a questionnaire the agent asks one question at a
+/// time: `index` of `count`, both 1-based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptStep {
+    /// The question's place, from 1.
+    pub index: usize,
+    /// How many questions the questionnaire has.
+    pub count: usize,
 }
 
 /// A question detected on the settled screen.
@@ -654,6 +676,9 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             label,
             focused,
             selected: focused,
+            description: None,
+            free_text: false,
+            key: None,
         });
     }
     if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
@@ -816,6 +841,7 @@ fn codex_approval_context(
         title: None,
         detail: (!paragraphs.is_empty()).then(|| paragraphs.join("\n")),
         command: None,
+        step: None,
     }
 }
 
@@ -865,20 +891,11 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                     (is_chrome(trimmed) || is_horizontal_rule(trimmed)).then_some(row)
                 })
                 .unwrap_or(lines.len());
-            let options = lines[start..end]
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, line)| {
-                    parse_numbered_option(line.trim_start(), '❯').map(|(focused, label)| {
-                        RecognizedOption {
-                            row: start + offset,
-                            label,
-                            focused,
-                            selected: focused,
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
+            // Claude 2.1.322 draws `[ ]` boxes on a multi-select picker, but its
+            // footer says Enter selects, and the keys that check a box and
+            // submit have not been captured, so the boxes do not change the
+            // plan the driver has for this screen.
+            let options = claude_numbered_options(lines, start, end);
             let first_option_row = options.first().map(|option| option.row);
             let prompt =
                 first_option_row.and_then(|row| nearest_question_prompt(&lines[start..row]));
@@ -888,6 +905,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             let Some(prompt) = prompt else {
                 continue;
             };
+            let title = first_option_row.and_then(|row| claude_question_chip(&lines[..row]));
             return Some(RecognizedQuestion {
                 agent: QuestionAgent::Claude,
                 prompt,
@@ -897,7 +915,10 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 },
                 gate: false,
                 review_step: false,
-                context: PromptContext::default(),
+                context: PromptContext {
+                    title,
+                    ..PromptContext::default()
+                },
             });
         }
 
@@ -942,6 +963,9 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         }
         // A genuine Claude `AskUserQuestion` always presents at least two
@@ -967,6 +991,143 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
     }
 
     None
+}
+
+/// The numbered options of Claude's `AskUserQuestion` picker in the rows
+/// `start..end`.
+///
+/// ```text
+/// ❯ 1. [ ] Alpha            1. JWT (Recommended)     Counts   ┌ preview ┐
+///          first               Stateless bearer tokens
+///   4. [ ] Type something   3. Type something.
+///      Submit
+/// ```
+///
+/// An option's description is the rows under it that start at its label's
+/// column; a row at any other column (the multi-select picker's `Submit`, a
+/// preview pane) is not. Claude wraps a label too long for its row to the
+/// same column, so the rest of such a label is read as its description. A
+/// preview pane drawn on an option's own row, two or more columns right of
+/// its label, is not the label. Claude adds the `Type something` row last,
+/// for a typed answer. On a multi-select picker every option starts with a
+/// box (`[ ]` empty, `[✔]` checked), which is its state and not its label; a
+/// picker whose options do not all have one keeps its labels whole.
+fn claude_numbered_options(lines: &[String], start: usize, end: usize) -> Vec<RecognizedOption> {
+    // Each option: its row, focus, text after the number, and the rows of its
+    // description.
+    let mut parsed: Vec<(usize, bool, String, Vec<String>)> = Vec::new();
+    // The column the last option's label starts at, while rows under it may
+    // still be its description.
+    let mut label_column: Option<usize> = None;
+    for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+        let Some((focused, text)) = parse_numbered_option(line.trim_start(), '❯') else {
+            let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+            let text = line.trim();
+            match (label_column, parsed.last_mut()) {
+                (Some(column), Some((.., description))) if !text.is_empty() && indent == column => {
+                    description.push(text.to_string());
+                }
+                _ => label_column = None,
+            }
+            continue;
+        };
+        // The text is what follows the number, so it ends the row; a box
+        // before the label moves the label four columns right.
+        let at = line.trim_end().len() - text.len();
+        let boxed = claude_option_box(claude_label_beside_preview(&text)).is_some();
+        label_column = Some(line[..at].chars().count() + if boxed { 4 } else { 0 });
+        parsed.push((row, focused, text, Vec::new()));
+    }
+    let texts: Vec<&str> =
+        parsed.iter().map(|(_, _, text, _)| claude_label_beside_preview(text)).collect();
+    let boxes: Option<Vec<(bool, &str)>> =
+        texts.iter().map(|text| claude_option_box(text)).collect();
+    let count = parsed.len();
+    parsed
+        .iter()
+        .zip(&texts)
+        .enumerate()
+        .map(|(index, ((row, focused, _, description), text))| {
+            let (checked, label) = match &boxes {
+                Some(boxes) => (Some(boxes[index].0), boxes[index].1),
+                None => (None, *text),
+            };
+            let label = label.trim().to_string();
+            RecognizedOption {
+                row: *row,
+                free_text: index + 1 == count
+                    && label.trim_end_matches('.') == CLAUDE_FREE_TEXT_LABEL,
+                label,
+                focused: *focused,
+                selected: checked.unwrap_or(*focused),
+                description: (!description.is_empty()).then(|| description.join("\n")),
+                key: None,
+            }
+        })
+        .collect()
+}
+
+/// The row Claude adds to its `AskUserQuestion` picker for a typed answer
+/// (`Type something.` on 2.1.220, `Type something` on 2.1.322).
+const CLAUDE_FREE_TEXT_LABEL: &str = "Type something";
+
+/// An option's text without the preview pane Claude 2.1.322 draws on the
+/// same row, two or more columns right of it (`Counts      ┌─────┐`).
+fn claude_label_beside_preview(text: &str) -> &str {
+    let mut from = 0;
+    while let Some(gap) = text[from..].find("  ") {
+        let at = from + gap;
+        if text[at..].trim_start().starts_with(['┌', '│', '└']) {
+            return text[..at].trim_end();
+        }
+        from = at + 1;
+    }
+    text
+}
+
+/// A multi-select option's box and the label after it: `[ ] Alpha` is
+/// `(false, "Alpha")`, and a box with a check mark is checked. Any other
+/// bracketed text is the label's own.
+fn claude_option_box(text: &str) -> Option<(bool, &str)> {
+    let rest = text.strip_prefix('[')?;
+    let mut chars = rest.chars();
+    let mark = chars.next()?;
+    let label = chars.as_str().strip_prefix("] ")?;
+    match mark {
+        ' ' => Some((false, label)),
+        '✔' | '✓' | '✗' | '×' | 'x' | 'X' | '■' | '☒' => Some((true, label)),
+        _ => None,
+    }
+}
+
+/// The marks Claude draws before a question's chip: unanswered, answered.
+const CLAUDE_CHIP_MARKS: &[char] = &['☐', '☒', '✔', '✓', '□', '■'];
+
+/// The title of Claude's `AskUserQuestion` picker above row `lines.len()`:
+/// its question's header chip (` ☐ Auth`), the first row under the last rule.
+/// A questionnaire draws one chip per question and a `Submit` chip
+/// (`←  ☐ Auth  ☐ Store  ✔ Submit  →`) and marks the one asked only by its
+/// colour, so it gives a title only with one question chip.
+fn claude_question_chip(lines: &[String]) -> Option<String> {
+    let rule = lines.iter().rposition(|line| is_horizontal_rule(line.trim()))?;
+    let row = lines[rule + 1..].iter().find(|line| !line.trim().is_empty())?;
+    let row = row.trim().trim_start_matches('←').trim_end_matches('→');
+    let mut chips = Vec::new();
+    for chip in row.split("  ").map(str::trim).filter(|chip| !chip.is_empty()) {
+        let mut chars = chip.chars();
+        let mark = chars.next()?;
+        if !CLAUDE_CHIP_MARKS.contains(&mark) {
+            return None;
+        }
+        let name = chars.as_str().strip_prefix(' ')?.trim();
+        if name != "Submit" {
+            chips.push(name);
+        }
+    }
+    match chips[..] {
+        [chip] if !chip.is_empty() => Some(chip.to_string()),
+        _ => None,
+    }
 }
 
 /// Whether the rows `start..=end` are Claude Code's composer (ruled above and
@@ -1005,6 +1166,9 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: checked,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if let Some((selected, label)) = parse_radio_option(trimmed) {
             options.push(RecognizedOption {
@@ -1012,6 +1176,9 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused: selected,
                 selected,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if trimmed.ends_with('?') && prompt.is_none() {
             prompt = Some(trimmed.to_string());
@@ -1058,6 +1225,9 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if line.ends_with('?') && !is_chrome(line) {
             prompt = Some(line.clone());
@@ -1120,13 +1290,16 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
     let mut options = Vec::new();
     let mut prompt = None;
     for (row, line) in unboxed.iter().enumerate() {
-        if let Some(label) = parse_grok_option(line) {
+        if let Some((key, label)) = parse_grok_option(line) {
             let focused = options.is_empty();
             options.push(RecognizedOption {
                 row,
+                free_text: false,
                 label,
                 focused,
                 selected: false,
+                description: None,
+                key: Some(key.to_string()),
             });
         } else if line.ends_with('?') && !is_chrome(line) {
             // The prompt renders both as an "Ask …" status line and inside the
@@ -1137,6 +1310,10 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
 
     if options.len() < 2 {
         return None;
+    }
+    // Grok adds its typed-answer row last.
+    if let Some(last) = options.last_mut().filter(|last| last.label == GROK_FREE_TEXT_LABEL) {
+        last.free_text = true;
     }
 
     Some(RecognizedQuestion {
@@ -1172,23 +1349,27 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
 /// `Review answers` panel that one more Enter submits ([`RecognizedQuestion::review_step`]);
 /// that panel, and the `Other:` text editor, are not questions.
 fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
-    let (title_row, current, total) = lines.iter().enumerate().rev().find_map(|(row, line)| {
-        let title = line.split_once("Question ")?.1;
-        let (position, _header) = title.split_once(':')?;
-        let (current, total) = position.split_once('/')?;
-        Some((
-            row,
-            current.trim().parse::<usize>().ok()?,
-            total.trim().parse::<usize>().ok()?,
-        ))
-    })?;
+    let (title_row, current, total, header) =
+        lines.iter().enumerate().rev().find_map(|(row, line)| {
+            let title = line.split_once("Question ")?.1;
+            let (position, header) = title.split_once(':')?;
+            let (current, total) = position.split_once('/')?;
+            // The header runs to the box's top border.
+            let header = header.trim().trim_end_matches(['─', '┐']).trim();
+            Some((
+                row,
+                current.trim().parse::<usize>().ok()?,
+                total.trim().parse::<usize>().ok()?,
+                (!header.is_empty()).then(|| header.to_string()),
+            ))
+        })?;
     if current == 0 || current > total {
         return None;
     }
     let mut prompt = None;
     let mut options = Vec::new();
     let mut multi_select = None;
-    let mut footer = false;
+    let mut footer = None;
     for (row, line) in lines.iter().enumerate().skip(title_row + 1) {
         if line.trim_start().starts_with('\u{2514}') {
             break;
@@ -1202,7 +1383,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
             continue;
         }
         if inner.ends_with("Esc declines") {
-            footer = true;
+            footer = Some(inner);
             break;
         }
         let (focused, rest) = match inner.strip_prefix('>') {
@@ -1218,7 +1399,10 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
                     return None;
                 }
                 let text = rest[marker.len()..].trim();
-                let label = text.split_once(" - ").map_or(text, |(label, _)| label).trim();
+                let (label, description) = match text.split_once(" - ") {
+                    Some((label, description)) => (label.trim(), Some(description.trim())),
+                    None => (text, None),
+                };
                 if label.is_empty() {
                     return None;
                 }
@@ -1227,14 +1411,27 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
                     label: label.to_string(),
                     focused,
                     selected: matches!(marker, "(*)" | "[x]"),
+                    description: description
+                        .filter(|description| !description.is_empty())
+                        .map(str::to_string),
+                    free_text: false,
+                    key: None,
                 });
             }
             None if options.is_empty() && prompt.is_none() => prompt = Some(inner.to_string()),
             None => return None,
         }
     }
-    if !footer || options.len() < 2 || options.iter().filter(|o| o.focused).count() != 1 {
+    let footer = footer?;
+    if options.len() < 2 || options.iter().filter(|o| o.focused).count() != 1 {
         return None;
+    }
+    // ZCode's own `Other` row, which its footer's `o edits Other` names, takes
+    // a typed answer; it is the last row, after the question's options.
+    if footer.contains(ZCODE_EDITS_OTHER) {
+        if let Some(last) = options.last_mut().filter(|last| last.label == "Other") {
+            last.free_text = true;
+        }
     }
     Some(RecognizedQuestion {
         agent: QuestionAgent::Zcode,
@@ -1245,9 +1442,19 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: current == total,
-        context: PromptContext::default(),
+        context: PromptContext {
+            title: header,
+            step: Some(PromptStep {
+                index: current,
+                count: total,
+            }),
+            ..PromptContext::default()
+        },
     })
 }
+
+/// ZCode's footer hint for the key that edits its `Other` row's typed answer.
+const ZCODE_EDITS_OTHER: &str = "o edits Other";
 
 /// MiniMax Code's `ask_user` card (0.7.6, captured first-hand under a PTY at
 /// 80x24 and 120x40; golden screens `minimax_code_{single,multi}_choice`):
@@ -1271,6 +1478,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
 /// last text line above the first option (the header precedes it).
 fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
     let top = lines.iter().rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
+    let step = minimax_code_step(&lines[top]);
     let mut options = Vec::new();
     let mut text_above = Vec::new();
     let mut multi_select = false;
@@ -1295,12 +1503,15 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select = content.contains("Space toggle");
             continue;
         }
-        if let Some((focused, checked, label)) = parse_minimax_code_option(content) {
+        if let Some((focused, checked, key, label)) = parse_minimax_code_option(content) {
             options.push(RecognizedOption {
                 row,
+                free_text: false,
                 label,
                 focused,
                 selected: checked,
+                description: None,
+                key: Some(key),
             });
         } else if options.is_empty() && !content.is_empty() {
             text_above.push(content.to_string());
@@ -1315,6 +1526,18 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
             option.selected = option.focused;
         }
     }
+    // MiniMax adds its `Other…` row last, for a typed answer.
+    if let Some(last) = options.last_mut().filter(|last| last.label == MINIMAX_CODE_FREE_TEXT_LABEL)
+    {
+        last.free_text = true;
+    }
+    // The card's first row is the question's header, when a question row
+    // follows it. A question wrapped over two rows without a header reads the
+    // same, and its first row is taken for a header.
+    let title = match &text_above[..] {
+        [header, _, ..] => Some(header.clone()),
+        _ => None,
+    };
     Some(RecognizedQuestion {
         agent: QuestionAgent::MinimaxCode,
         prompt: text_above.last().cloned().unwrap_or_default(),
@@ -1325,15 +1548,35 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
         gate: false,
         // Enter on MiniMax Code's card submits it: there is no review panel.
         review_step: false,
-        context: PromptContext::default(),
+        context: PromptContext {
+            title,
+            step,
+            ..PromptContext::default()
+        },
     })
 }
 
+/// The row MiniMax Code adds to its `Ask` card for a typed answer.
+const MINIMAX_CODE_FREE_TEXT_LABEL: &str = "Other…";
+
+/// The `i of n` at the right of MiniMax Code's `Ask` card's top border
+/// (`╭─ Ask ──── 1 of 1 ─╮`).
+fn minimax_code_step(border: &str) -> Option<PromptStep> {
+    let words: Vec<&str> = border
+        .split(|c: char| c.is_whitespace() || c == '─' || c == '╮')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let at = words.iter().rposition(|word| *word == "of")?;
+    let index = words.get(at.checked_sub(1)?)?.parse().ok()?;
+    let count = words.get(at + 1)?.parse().ok()?;
+    (index >= 1 && index <= count).then_some(PromptStep { index, count })
+}
+
 /// Parse one option row of MiniMax Code's `Ask` card into (focused, checked,
-/// label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
+/// key, label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
 /// `o  Other…`. The key is a number (or `o` for the multi-choice free-text
 /// row) followed by at least two spaces.
-fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
+fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String, String)> {
     let mut rest = content;
     let mut focused = false;
     for cursor in ['›', '→'] {
@@ -1359,15 +1602,18 @@ fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
     if label.is_empty() {
         return None;
     }
-    Some((focused, checked, label.to_string()))
+    Some((focused, checked, key.to_string(), label.to_string()))
 }
 
 /// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.
-/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the label
-/// (with the leading key + radio marker stripped). The radio glyph is `○`
+/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the key
+/// and the label (with the leading key + radio marker stripped). The radio glyph is `○`
 /// (unselected) or `●` (selected); the key is a single alphanumeric navigation
 /// character followed by a space and a parenthesised radio.
-fn parse_grok_option(line: &str) -> Option<String> {
+/// The row grok adds to its picker for a typed answer.
+const GROK_FREE_TEXT_LABEL: &str = "Type your answer here";
+
+fn parse_grok_option(line: &str) -> Option<(char, String)> {
     let mut chars = line.char_indices();
     let (_, key) = chars.next()?;
     if !key.is_alphanumeric() {
@@ -1387,7 +1633,7 @@ fn parse_grok_option(line: &str) -> Option<String> {
     if label.is_empty() {
         return None;
     }
-    Some(label)
+    Some((key, label))
 }
 
 /// Generic on-screen approval / free-form prompt heuristic for the
@@ -1488,6 +1734,9 @@ fn recognize_copilot_folder_trust(lines: &[String]) -> Option<RecognizedQuestion
             label,
             focused,
             selected: focused,
+            description: None,
+            free_text: false,
+            key: None,
         });
     }
     if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
@@ -1661,6 +1910,9 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<RecognizedQu
             label,
             focused: index == 0,
             selected: index == 0,
+            description: None,
+            free_text: false,
+            key: None,
         })
         .collect();
     Some(RecognizedQuestion {
@@ -1772,6 +2024,9 @@ fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<RecognizedQuest
                 label: label.to_string(),
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             })
         })
         .collect();
@@ -1866,6 +2121,9 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         }
     }
@@ -1970,6 +2228,7 @@ fn amp_context(rows: &[&str]) -> PromptContext {
         title: Some(tool.to_string()),
         command,
         detail: joined_rows(body[end..].iter().copied()),
+        step: None,
     }
 }
 
@@ -2031,6 +2290,9 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 label: text.to_string(),
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if continues && !text.is_empty() {
             // A continuation row of a wrapped label: rejoin it, and fold a focus
@@ -2070,6 +2332,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 .map(String::as_str),
         ),
         command: None,
+        step: None,
     };
 
     Some(RecognizedQuestion {
@@ -2478,6 +2741,9 @@ fn claude_options_below(
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
             continue;
         }
@@ -2629,6 +2895,7 @@ fn claude_permission_context(logical: &[(usize, String)], question_index: usize)
         title: Some(title.to_string()),
         detail,
         command,
+        step: None,
     }
 }
 

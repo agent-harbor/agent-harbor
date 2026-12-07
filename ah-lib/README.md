@@ -24,7 +24,7 @@ ah-lib/
     design/         — `ah design` step prompts + per-target guardrail fragments
   loops/            — TypeScript loop drivers (compiled to loops/../dist)
   specs/            — Format specifications (Feature-Catalog, Milestones-Files)
-  guides/           — Development guides (spec-driven development, AI development, authoring prose, testing, visual design)
+  guides/           — Development guides (spec-driven development, AI development, authoring prose, testing, visual design, AWS account adoption)
 ```
 
 Loop drivers under `loops/` contain no prompt text. Every prompt they send is loaded from

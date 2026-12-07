@@ -1551,7 +1551,7 @@
 
 ** M3: Completion Proof, Recovery Cause, and Continuation Policy
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1 M2
    :complexity: large
    :END:
@@ -2419,6 +2419,7 @@
       Status (2026-11-23, M3 P4): "Still open: no production path persists or consumes an instruction (M5)."
       Status (2026-12-03): moved here from M3 by the operator's decision of 2026-12-03 (relayed by the campaign manager; this edit approved by the operator on 2026-12-05) because the store operations are built and verified in M3 and only their production caller remains, which is M5's supervisor.
       Status (2026-12-05, approved by the operator on 2026-12-05): by the operator's decision of 2026-12-05 (§5 SS-10, "Delivery while awaiting input"), the production delivery sends a capture-forced instruction for a session resumed into =ResumeAwaitingInput= just before the next authorized input, never at once, so it never starts a turn by itself; =decide_recovery= names that delivery point (M3).
+      Status (2026-12-06, approved by the operator on 2026-12-06): by the operator's decision of 2026-12-05 (§5 SS-10, "No prompt transport"), when a required instruction is dropped because the capability declares no prompt transport, M3's =decide_recovery= returns the drop as a typed field of its decision (the instruction that would have been selected and the reason); the production supervisor stores that drop as evidence of the session, durably and before the resume it selects (§5, "Persistence"), and this deliverable is not checked until it does (campaign manager's confirmation of 2026-12-06).
     - [ ] Commit terminal state in production through =SessionObligationStore::commit_terminal= (Agent Session Supervision §8, SS-14): the supervisor commits an accepted completion proof or an authorized terminal action, so a completion or cancellation that wins the durable race cancels the session's unlaunched recovery and transition attempts in production, and the commit is refused until a launched replacement carries the fence the terminal record names.
       Status (2026-12-05): moved here from M3's deliverable "Ensure a completion/cancellation event that wins the durable race cancels a recovery/transition attempt before launch" (approved by the operator on 2026-12-05), because no production path commits terminal state yet and the supervisor that will is M5's; M3 verified the store contract with =test_session_supervision_terminal_race_cancels_recovery_before_launch=.
 

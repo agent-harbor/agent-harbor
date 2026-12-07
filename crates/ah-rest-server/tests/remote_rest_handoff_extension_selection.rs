@@ -329,6 +329,7 @@ fn handoff_task_request(workspace: &Path, extras: ExtensionsRequest) -> CreateTa
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

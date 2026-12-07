@@ -418,6 +418,7 @@ fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskReques
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

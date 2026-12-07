@@ -3761,6 +3761,15 @@ impl AgentLaunch {
         if crate::supervised_cli_launch::requested(&self)? {
             return crate::supervised_cli_launch::run(self).await;
         }
+        // Only the daemon evaluates completion criteria (TCC-AREQ1): an
+        // unsupervised launch has no process that outlives its agent to do
+        // it, so it refuses them rather than run as if none were declared.
+        if self.common.completion_criteria.is_some() {
+            anyhow::bail!(
+                "--completion-criteria needs a supervised launch (--supervised): only the daemon \
+                 evaluates completion criteria"
+            );
+        }
         let server_target = self.common.server_target();
         // Every launch resolves this machine's `local` profile by default.
         // That default protects a local agent run and is not a request about

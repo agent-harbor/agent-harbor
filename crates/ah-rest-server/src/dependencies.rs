@@ -5854,6 +5854,14 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Task completion criteria (TCC-AREQ7): a verdict of not met
+            // reaches the agent on its own notification queue, which lives in
+            // the notification store's database, the one its `ah agent
+            // monitor` reads.
+            let task_executor = match notification_routes.as_ref() {
+                Some(store) => task_executor.with_notification_store(store.as_ref().clone()),
+                None => task_executor,
+            };
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =

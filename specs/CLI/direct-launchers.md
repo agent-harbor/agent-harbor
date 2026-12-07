@@ -127,6 +127,12 @@ COMMON OPTIONS
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
+  --completion-criteria <FILE>
+                          The session's completion criteria: a JSON file, or TOML
+                          when FILE ends in `.toml`, holding the REST
+                          `completionCriteria` object. Needs --supervised (the
+                          daemon evaluates them); refused otherwise. See
+                          [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
   --server <NAME|URL>     Start the session on this server instead of on this
                            machine: a `[servers.<name>]` catalog name or a URL,
                            resolved and authenticated exactly as for
