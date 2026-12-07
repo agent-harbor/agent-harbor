@@ -3022,7 +3022,7 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
-  `interactive_command` or `call_verdict`. A blocked question carries its text as
+  `interactive_command`, `call_verdict` or (proposed) `unreviewed_notes`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
@@ -3108,6 +3108,15 @@ and `project_id` query filters.
   is answered through `POST /api/v1/voice/calls/{callId}/verdicts/{n}`
   ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
   confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
+
+- ☐ Proposed 2026-12-06 (mobile-pwa, PHN-M5; approval pending): an
+  `unreviewed_notes` item stands for the caller's rough notes not yet
+  reviewed ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
+  A server lists it while `GET /api/v1/voice/notes?status=unreviewed` would
+  return at least one note, with `id` `notes:unreviewed`, priority `low` and
+  `enteredAt` the oldest note's `captured_at`. It carries `notes`: `count` and
+  `oldestCapturedAt`, and no `session`. It has no answer route: the client
+  opens the Notes page, and the item leaves when no unreviewed note remains.
 
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as

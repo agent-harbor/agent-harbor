@@ -1,4 +1,5 @@
 <!-- cspell:ignore throught -->
+<!-- cspell:words WNOTES -->
 
 # Inbox Prioritization
 
@@ -93,6 +94,7 @@ manager's **draft answer** is shown on the item once it exists
 | AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 | Call verdict to confirm      | none (the call has ended)  | no            |
+| ☐ Unreviewed notes           | none (no agent waits)      | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -205,6 +207,31 @@ user has not yet confirmed or discarded
   (`callId`, `n`, `title`) and, when a session raised the call, `session`.
 
 _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
+
+☐ Proposed 2026-12-06 (mobile-pwa, PHN-M5; approval pending): **unreviewed
+notes** (`unreviewed_notes`) is one item that stands for every rough note the
+user has not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes),
+"Listing").
+
+- **One item, not one per note.** A server lists it while the user has at
+  least one unreviewed note on it, and drops it when the last one is reviewed
+  or deleted. A new note changes its count, not its identity.
+- **It does not await input.** No agent waits on it, so it raises neither the
+  desktop app's "needs input" notification nor a push, and no
+  `SessionCacheExpiring`.
+- **It is ranked by the existing rules** ([Order](#order)) at level `low`,
+  with no cache or recency boost, and sorts with the async feedback requests
+  in rule 4. Its age for rule 6 is that of the oldest unreviewed note.
+- **Its identity is fixed**: `notes:unreviewed` on each server. In a fleet's
+  inbox the pair (`server`, `id`) identifies it, so each hub that holds notes
+  lists its own.
+- **Only the user acts on it.** Opening it opens the Notes page
+  ([WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)).
+  The Manager's evaluation scheduler neither claims nor answers it; distilling
+  runs on the user's request or schedule.
+- **What it shows.** Its explanation is "N unreviewed notes" ("1 unreviewed
+  note") and how long the oldest has waited ("oldest 3 days"). The item
+  carries `notes` (`count`, `oldestCapturedAt`) and no `session`.
 
 ## Session Priority
 
