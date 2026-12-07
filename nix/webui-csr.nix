@@ -67,7 +67,14 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for PKG-AREQ5 (specs/Packaging.md), which pins `electron` 41.10.7 in
+  # Moved for the 0.6.19 version bump (the Linux-only v0.6.19 release,
+  # operator 2026-12-07), which rewrites the `version` field of every
+  # workspace member's package.json. No dependency changed and yarn.lock is
+  # untouched, so the fixed-output hash below did not move. The platform input
+  # moved with the same bump, to 863cec96, which changes only its Cargo.lock,
+  # so platform/package.json is unchanged too.
+  #
+  # Moved before that for PKG-AREQ5 (specs/Packaging.md), which pins `electron` 41.10.7 in
   # electron-app/package.json (from 33.4.11) and sets `engines.node` to
   # ">=20.19.0" in js-libs/sdk, packages/workflow-sdk and
   # js-libs/milestones-file. The Electron pin changes yarn.lock (the `electron`
@@ -117,7 +124,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "593455c1bf01e0d9d5361cb96ce875d6aef2714c5613b224ac150679a01a9cc5";
+  expectedDependencyManifestFingerprint = "840dbb8df459df4fb7762ffaf934af7b161bc00d1b2669ab66c417f5185ad51c";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
