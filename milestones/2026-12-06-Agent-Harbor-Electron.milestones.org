@@ -4,11 +4,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written, and chose no interim runtime: macOS releases wait for AHE-M3. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). A Linux proof build of the unpatched release runs on the Linux build executor meanwhile. Then AHE-M1 test-first: the unpatched build of the pinned Electron 44 release on the darwin-arm64 build executor, which needs the Xcode version that Electron branch requires (installed by the operator), started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk.
+  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written, and chose no interim runtime: macOS releases wait for AHE-M3. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). Remaining in AHE-S1: the operator's approval of the second 2026-12-07 amendment, which makes ah-node a small executable linking the one shared Electron runtime on every platform (the shared-library split on Linux and Windows) and specifies ah-node fully in specs/Agent-Harbor-Electron.md § The ah-node gate. A Linux proof build of the unpatched release runs on the Linux build executor meanwhile. Then AHE-M1 test-first: the unpatched build of the pinned Electron 44 release on the darwin-arm64 build executor, which needs the Xcode version that Electron branch requires (installed by the operator), started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk.
   :last_updated: 2026-12-07
   :current_milestone: AHE-S1
   :manager: @voice-mgr
-  :executive_summary: Agent Harbor builds its own Electron from source (operator, 2026-12-06; spec and plan approved the same day): upstream's pinned release plus a small patch set, built on persistent build executors and consumed by the release through electronDist. It serves three goals: an ah-node gate so only one separate executable, which key custody does not accept, can start the framework's Node.js while RunAsNode stays off; anti-detection fixes for measured binary-level tells; and real browser chrome in sessions handed to the user. Nothing is built yet; macOS releases wait for AHE-M3, with no interim runtime.
+  :executive_summary: Agent Harbor builds its own Electron from source (operator, 2026-12-06; spec and plan approved the same day): upstream's pinned release plus a small patch set, built on persistent build executors and consumed by the release through electronDist. It serves three goals: an ah-node gate so only one small executable, which links the one shared Electron runtime and which key custody does not accept, can start the framework's Node.js while RunAsNode stays off; anti-detection fixes for measured binary-level tells; and real browser chrome in sessions handed to the user. Nothing is built yet; macOS releases wait for AHE-M3, with no interim runtime.
   :status: active
   :END:
 
@@ -48,6 +48,7 @@
     - [X] The ah-node gate design reviewed by the Sensitive-Data-Sources owner (subs-mgr), with any change folded in (2026-12-06: agreed; the custody-refusal test and the NODE_OPTIONS fuse folded in)
     - [X] The build executors recorded in the operator's dotfiles (docs/home-fleet.md), through a dotfiles worktree (b38d980)
     - [X] The 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows) approved by the operator (2026-12-07, ZK, BPP AHE)
+    - [ ] The second 2026-12-07 amendment (AHE-AREQ2: one shared Electron runtime; § The ah-node gate specified for every platform) approved by the operator
 
 *** Verification
     - test_name: ahe_s1_spec_text_matches_approval
@@ -110,15 +111,15 @@
    :END:
 
 *** Deliverables
-    - [ ] The gate patch in electron/patches/: an exported entry point that checks the process's own valid signature (identifier com.agentharbor.AgentHarbor.ah-node, Agent Harbor's team) before starting Node.js
-    - [ ] ah-node, its entitlements file (the two V8 entitlements only), its place in the bundle, and its signing in release.yml and the fleet job
-    - [ ] claude-code-acp's launcher, the automatic Node.js choice and Appium use ah-node; Computer-Use.md and Packaging.md name it
+    - [ ] The gate patch in electron/patches/ for macOS (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is" and "How the gate checks the caller", macOS)
+    - [ ] ah-node on macOS, with its entitlements, its place in the bundle and its signing in release.yml and the fleet job (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is" and "Entitlements and permissions")
+    - [ ] claude-code-acp's launcher, the automatic Node.js choice and Appium use ah-node (specs/Agent-Harbor-Electron.md § The ah-node gate, "Command line"; Packaging.md PKG-AREQ11)
     - [ ] Packaging.md PKG-AREQ11 (the macOS app's Node.js programs on ah-node) implemented, completing BPP-M5
 
 *** Verification
-    - test_name: ah_node_gate
-      file: tests/macos_ah_node_gate_test.py
-      description: On the signed app, ah-node runs JavaScript; copies re-signed ad hoc, with another identifier or another team exit non-zero naming the failed check and run nothing; ELECTRON_RUN_AS_NODE=1 and NODE_OPTIONS=--require with the app and each Helper never evaluate a script, and the fuse wire has RunAsNode and EnableNodeOptionsEnvironmentVariable off; the key-custody service refuses a connection from ah-node (Sensitive-Data-Sources owner, 2026-12-06); ah-node's entitlements are exactly the two V8 ones
+    - test_name: ah_node_test (macOS)
+      file: tests/ah_node_test.py
+      description: The ah-node tests of specs/Agent-Harbor-Electron.md § Testing, on the signed macOS app
       status: pending
     - test_name: Check bundled claude-code-acp (app)
       file: .github/workflows/release.yml
@@ -128,24 +129,29 @@
 ** AHE-M4: Linux and Windows releases ship our Electron and ah-node
    :PROPERTIES:
    :status: planned
-   :depends_on: AHE-M2; for ah-node, AHE-M3 and the Sensitive-Data-Sources owner's review of the Linux and Windows design and of the key-custody change
+   :depends_on: AHE-M2; for ah-node, AHE-M3, the Sensitive-Data-Sources owner's review of the Linux and Windows gate and the key-custody change, and (Windows) Agent Harbor's signing certificate
    :complexity: large
    :END:
 
 *** Deliverables
     - [ ] electron-build.yml jobs for Linux x64 and arm64 and Windows x64 on persistent build executors
+    - [ ] The shared-library split implemented in electron/patches/ (specs/Agent-Harbor-Electron.md § The ah-node gate, "The shared-library split (Linux and Windows)"), with its patch size, rebase time, build time and bytes shipped measured and recorded in this plan
     - [ ] The Linux packages, the AppImage and the MSI built from our archives through electronDist
-    - [ ] The ah-node design for Linux and Windows (Agent-Harbor-Electron.md § The ah-node gate): the shared-library split and the separate executable measured (patch size, rebase cost, bytes shipped), the choice recorded, and reviewed by the Sensitive-Data-Sources owner
-    - [ ] Sensitive-Store-Key-Custody.md's Linux and Windows peer verification accepts only the app's named executables, not every executable of the build or signer (its owner's change), before ah-node ships there
-    - [ ] ah-node shipped on Linux and Windows; claude-code-acp, the automatic Node.js choice and Appium use it there; Packaging.md and Computer-Use.md stop naming node on PATH for the app's programs
+    - [ ] The gate on Linux and Windows and ah-node there (specs/Agent-Harbor-Electron.md § The ah-node gate, "What ah-node is", "How the gate checks the caller", "Entitlements and permissions", "Command line")
+    - [ ] Sensitive-Store-Key-Custody.md's Linux and Windows peer verification accepting only the app's named executables, made by its owner (specs/Agent-Harbor-Electron.md § The ah-node gate, "Key custody refuses ah-node")
+    - [ ] claude-code-acp, the automatic Node.js choice and Appium use ah-node on Linux and Windows (Packaging.md PKG-AREQ11; Computer-Use.md § Electron Node.js Runtime)
 
 *** Verification
     - test_name: release_uses_own_electron_contract
       file: tests/release_own_electron_contract.py
       description: Extended to the Linux and Windows jobs
       status: pending
-    - test_name: ah_node_linux_windows
-      description: On the installed Linux package and Windows MSI, the app's executable never evaluates a script under ELECTRON_RUN_AS_NODE or NODE_OPTIONS, the key-custody service refuses ah-node, and the Node.js programs run on ah-node with no other Node.js installed
+    - test_name: ah_node_test (Linux, Windows)
+      file: tests/ah_node_test.py
+      description: The ah-node tests of specs/Agent-Harbor-Electron.md § Testing, on the installed Linux package and the Windows MSI
+      status: pending
+    - test_name: shared_library_split
+      description: The shared-library split tests of specs/Agent-Harbor-Electron.md § Testing
       status: pending
 
 ** AHE-M5: Anti-detection, measured against stock Chrome (Browsing; reviewed by the operator)
