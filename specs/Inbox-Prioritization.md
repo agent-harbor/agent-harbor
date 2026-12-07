@@ -215,7 +215,10 @@ not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Chan
 "Listing").
 
 - **One item per note.** A note's item enters the inbox when the hub stores the note, and
-  leaves when the note is reviewed or deleted, on any surface.
+  leaves when the note is reviewed or deleted, on any surface. The hub stores a note once its
+  transcription has finished or failed, so an item never shows a transcript still pending, and
+  a note's transcript does not change while the note is unreviewed (review edits the proposals
+  distilled from it, not the note).
 - **Its priority is set at creation.** The item takes the level of
   `[voice.notes] inbox_priority` (`low`, `normal` or `high`; default `low`) when the note is
   stored, and keeps it: changing the setting affects the notes captured afterwards.
@@ -229,7 +232,10 @@ not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Chan
   captured, after the waits of the agents. The Notes page shows them all at once.
 - **Its identity** is `note:<note id>`, fixed by the hub that stores the note. A note id is
   the capturing client's UUID, so the item id contains no `@` and never reads as
-  `<session>@<enteredAt>`. In a fleet's inbox the pair (`server`, `id`) identifies it.
+  `<session>@<enteredAt>`. The hub keeps the capturing user with the note: an upload repeating
+  an id is the same note only from that user, and another user's upload with it is refused
+  ([API.md → Voice Input, TTS, and Calls](REST-Service/API.md#voice-input-tts-and-calls),
+  `POST /api/v1/voice/notes`). In a fleet's inbox the pair (`server`, `id`) identifies it.
 - **It belongs to no session.** Like a call verdict that no session raised, it has no
   `session`, and every client shows an item without one.
 - **Only the user acts on it.** Opening it opens the Notes page focused on that note
@@ -241,8 +247,9 @@ not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Chan
   captured the note, within the organization that holds it. A read filtered to a project or
   scoped to a team does not list it. A fleet's inbox
   ([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon))
-  lists it: the daemon reads with a credential that acts for the user, and the merge keeps
-  the item although it has no session to open.
+  lists it when the daemon's credential for that server (`[servers.<name>]`) is the
+  credential of the user who captured the note, and the merge keeps the item although it has
+  no session to open.
 - **What it shows.** Its explanation is "Note · <the start of its transcript>", or "Note ·
   couldn't transcribe", and how long it has waited ("waiting 2 hours"). The item carries
   `note` (`id`, `capturedAt`, `surface`, `excerpt`).
@@ -789,7 +796,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   until the index lists it. The response does not count such items yet
   (`degraded` names a server that could not be read, which this one was);
   `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
-  records the open question.
+  records the open question. An item with no `session` (an `unreviewed_note`, or a
+  `call_verdict` no session raised) is not checked against the index and is kept (☐ proposed
+  2026-12-07 with `unreviewed_note`, approval pending).
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -801,7 +810,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   of a fleet session) is the server's own, sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
-  or answers 503 when the server is not reachable.
+  or answers 503 when the server is not reachable. An item with no `session`
+  (☐ proposed 2026-12-07 with `unreviewed_note`, approval pending) is opened on
+  its `server`'s origin (an `unreviewed_note` at `/notes?note=<note id>` there),
+  and its priority cannot be changed: a priority is a session's, and the item
+  has none.
 
 (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
