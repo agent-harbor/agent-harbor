@@ -601,6 +601,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::CircuitBreakerStatus,
             org::CircuitBreakerStateNode,
             org::BreakerWindowStatus,
+            org::RoleSpendNode,
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,

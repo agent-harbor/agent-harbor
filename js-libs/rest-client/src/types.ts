@@ -10633,6 +10633,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */

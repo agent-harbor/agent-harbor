@@ -328,6 +328,7 @@ export type {
   OrgQuestionAutomationMode,
   SpendEnvelopeNode,
   OrgRoleNode,
+  RoleSpendNode,
   OrgPersonNode,
   EscalationChainProjection,
   OracleSessionStatus,

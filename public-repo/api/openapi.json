@@ -20377,7 +20377,7 @@
           },
           "spendLedger": {
             "type": "boolean",
-            "description": "The spend ledger (`circuitBreaker` spend fields)."
+            "description": "The spend ledger (`circuitBreaker` spend fields and\n`roles[].periodSpend`)."
           }
         }
       },
@@ -20458,6 +20458,17 @@
           "id": {
             "type": "string",
             "description": "The role id."
+          },
+          "periodSpend": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RoleSpendNode",
+                "description": "The role's accumulated spend in the current period and the share of\nits envelope it used, from the spend ledger. Absent when the ledger\nwas not read (`liveSources.spendLedger` is `false`), never zero-filled."
+              }
+            ]
           },
           "spendEnvelope": {
             "oneOf": [
@@ -23713,6 +23724,36 @@
               "type": "string"
             },
             "description": "Extras to remove from this role's union (by name; removals always win)."
+          }
+        }
+      },
+      "RoleSpendNode": {
+        "type": "object",
+        "description": "A role's accumulated spend in the current period: the calendar month in\nUTC, the period of its `[org.spend]` envelope. It is the `role` scope's\n`monthly` rollup of the spend ledger (`spend_window_rollups`), the\nledger's priced spend at API-equivalent rates\n(`specs/Spend-Circuit-Breakers.md` §\"Database Tables\").",
+        "required": [
+          "spentUsd"
+        ],
+        "properties": {
+          "envelopeRemainingPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`100 - envelopeUsedPercent`, floored at zero. Absent with\n`envelopeUsedPercent`."
+          },
+          "envelopeUsedPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`spent / envelope * 100` (unrounded; a zero envelope reports `100`).\nAbsent when the role has no envelope or an `unlimited` one."
+          },
+          "spentUsd": {
+            "type": "number",
+            "format": "double",
+            "description": "The role's spend this month, USD. `0` when the ledger was read and the\nrole has spent nothing."
           }
         }
       },

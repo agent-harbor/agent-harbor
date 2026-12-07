@@ -479,6 +479,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::org::CircuitBreakerStatus,
             ah_rest_api_contract::org::CircuitBreakerStateNode,
             ah_rest_api_contract::org::BreakerWindowStatus,
+            ah_rest_api_contract::org::RoleSpendNode,
             ah_rest_api_contract::org::OrgChartLiveSources,
             ah_rest_api_contract::org::OrgAutonomyMode,
             ah_rest_api_contract::SessionConfiguration,
