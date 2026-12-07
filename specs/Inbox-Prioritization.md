@@ -222,16 +222,26 @@ user has not yet reviewed ([Communication-Channels.md → Rough Notes](Communica
 - **It is ranked by the existing rules** ([Order](#order)) at level `low`,
   with no cache or recency boost, and sorts with the async feedback requests
   in rule 4. Its age for rule 6 is that of the oldest unreviewed note.
-- **Its identity is fixed**: `notes:unreviewed` on each server. In a fleet's
-  inbox the pair (`server`, `id`) identifies it, so each hub that holds notes
-  lists its own.
+- **Its identity is fixed**: `notes:unreviewed` on each server. It contains
+  no `@`, so it never reads as `<session>@<enteredAt>`. In a fleet's inbox the
+  pair (`server`, `id`) identifies it, so each hub that holds notes lists its
+  own.
+- **It belongs to no session.** Like a call verdict that no session raised, it
+  has no `session`, and every client shows an item without one.
 - **Only the user acts on it.** Opening it opens the Notes page
   ([WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)).
-  The Manager's evaluation scheduler neither claims nor answers it; distilling
-  runs on the user's request or schedule.
+  It cannot be claimed and has no Manager to stop: the Manager's evaluation
+  scheduler skips it, and distilling runs on the user's request or schedule.
+- **Its content changes under the same id.** A note captured, reviewed or
+  deleted changes its count, and reviewing or deleting the oldest moves its
+  age. Each such change wakes the inbox stream, which names the item as
+  updated, so an open inbox shows the new count.
+- **Whose inbox.** The notes are the user's own, so the item is in the inbox
+  of the user who captured them, within the organization that holds them. A
+  read filtered to a project or scoped to a team does not list it.
 - **What it shows.** Its explanation is "N unreviewed notes" ("1 unreviewed
   note") and how long the oldest has waited ("oldest 3 days"). The item
-  carries `notes` (`count`, `oldestCapturedAt`) and no `session`.
+  carries `notes` (`count`, `oldestCapturedAt`).
 
 ## Session Priority
 

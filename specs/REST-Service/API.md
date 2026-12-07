@@ -3113,10 +3113,24 @@ and `project_id` query filters.
   `unreviewed_notes` item stands for the caller's rough notes not yet
   reviewed ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
   A server lists it while `GET /api/v1/voice/notes?status=unreviewed` would
-  return at least one note, with `id` `notes:unreviewed`, priority `low` and
-  `enteredAt` the oldest note's `captured_at`. It carries `notes`: `count` and
-  `oldestCapturedAt`, and no `session`. It has no answer route: the client
-  opens the Notes page, and the item leaves when no unreviewed note remains.
+  return at least one note for the caller, with `id` `notes:unreviewed` and
+  priority `low`. It carries `notes`: `count` and `oldestCapturedAt` (the
+  oldest unreviewed note's capture time, which is also its `enteredAt`).
+  - It has no `session`: `InboxItem.session` is optional, absent on this kind
+    and on a `call_verdict` no session raised, and every client handles its
+    absence.
+  - Its id has no `@`, so no session is read from it: `claim`, its release and
+    `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
+    skips it.
+  - It has no answer route: the client opens the Notes page, and the item
+    leaves when no unreviewed note remains.
+  - It is listed to the user whose notes they are, on a read with no filter or
+    with that user's `org_id`. A read with a `project_id` filter, or scoped to
+    a team, does not list it, and neither does a daemon's fleet credential.
+  - A note captured, reviewed or deleted wakes `GET /api/v1/inbox/events`.
+    When the item stays listed with a new `count` or `oldestCapturedAt`, the
+    `changed` frame names it in `updated`, with the reason `updated`, and a
+    reader reads the inbox again as on any `changed` frame.
 
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
@@ -3600,6 +3614,9 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   claim wakes the stream as a claim through the route does. `reasons` names the kinds of change
   (`entered`, `left`, `claim`, and `rank` for a change of order or of
   `nextChangeAt`). Empty lists are omitted.
+  ☐ Proposed 2026-12-07 (the `unreviewed_notes` kind, approval pending):
+  `updated` lists the items still listed whose content changed under the
+  same id, with the reason `updated`.
 - The server reads the caller's inbox when something that can change it
   happens (an event that changes what a session waits on, a session's status,
   a claim, `nextChangeAt`, a claim's lapse, and at the latest every 30 s),
