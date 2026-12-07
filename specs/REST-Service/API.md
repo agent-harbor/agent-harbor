@@ -3144,15 +3144,21 @@ and `project_id` query filters.
   A wait's request is the latest one of a park at least as specific as the
   wait (a question while a login is pending leaves the login's). A wait the
   server stored before this shows its request from its session's next park.
-- ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
+- `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2)): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
   `sources` and, for `reframed`, `reframedRequestId`
   ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
-  `reframes` naming it. The field is in the contract
-  (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
-  server fills it yet.
+  `reframes` naming it. The field is the contract's `InboxManagerDisposition`.
+  The server's evaluation scheduler fills it from its record of the item
+  when an evaluation on this server answers the item (a delivered answer or
+  product decision: `answered`), reframes it (`reframed`, naming the
+  request whose `reframes` names the item, and the Manager session that
+  raised it) or passes it on (`passed_on`). A `continue`, and a decision
+  the consent boundary or the held rule did not carry out, records none.
+  The record goes with the item: a session's next wait is a new item, with
+  none.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000

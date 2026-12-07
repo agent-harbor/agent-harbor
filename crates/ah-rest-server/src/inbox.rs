@@ -1554,6 +1554,11 @@ pub async fn inbox_for(
     };
     let now_ms =
         u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
+    let mut dispositions = if ranked.items.is_empty() {
+        HashMap::new()
+    } else {
+        manager_dispositions(state).await
+    };
     Ok(InboxResponse {
         items: ranked
             .items
@@ -1561,6 +1566,7 @@ pub async fn inbox_for(
             .map(|(item, context)| {
                 let mut item = wire_item(item, context);
                 item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item.manager_disposition = dispositions.remove(&item.id);
                 item
             })
             .collect(),
@@ -2570,6 +2576,32 @@ fn manager_composing(
         expires_at: at(claim.expires_at_ms),
         claimant: claim.claimant,
     })
+}
+
+/// What the Manager did with each item it acted on, by item id: the
+/// evaluation scheduler's records (`crate::evaluation_scheduler`), served as
+/// the items' `managerDisposition` (`specs/REST-Service/API.md` § Inbox,
+/// FM-AREQ55). Only a server with a Manager installed keeps them; a record
+/// goes when its item leaves the inbox, and a session's next wait is another
+/// item. A read that fails serves none, as before any was recorded.
+async fn manager_dispositions(
+    state: &AppState,
+) -> HashMap<String, ah_rest_api_contract::InboxManagerDisposition> {
+    if state.config.manager_evaluation.get().is_none() {
+        return HashMap::new();
+    }
+    match ah_local_db::ManagerItemEvaluations::dispositions(state.db.pool()).await {
+        Ok(dispositions) => dispositions
+            .into_iter()
+            .filter_map(|(item_id, json)| {
+                serde_json::from_str(&json).ok().map(|disposition| (item_id, disposition))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "inbox: could not read the Manager's dispositions");
+            HashMap::new()
+        }
+    }
 }
 
 /// The wire shape of a ranked item. The stake stays behind: it is in the
