@@ -3,7 +3,7 @@
 
 //! Voice backend registry.
 
-use crate::backend::{AsrBackend, TtsBackend, VadBackend};
+use crate::backend::{AsrBackend, DialogueBackend, TtsBackend, VadBackend};
 use crate::config::{VoiceConfig, VoiceConfigError};
 use crate::fixtures::{
     FIXTURE_ASR_ID, FIXTURE_TTS_ID, FIXTURE_VAD_ID, FixtureAsrBackend, FixtureTtsBackend,
@@ -249,6 +249,56 @@ fn server_tts(
         format!(
             "this build has no {} support (feature openai-audio-http)",
             crate::OPENAI_AUDIO_HTTP_KIND
+        ),
+    ))
+}
+
+/// Builds the dialogue backend `backend_id` declared in
+/// `[[voice.backends.dialogue]]` (Voice-Backend-System.md). Only the
+/// `realtime-ws` kind is implemented; another kind is an error naming it.
+pub fn dialogue_from_config(
+    config: &VoiceConfig,
+    backend_id: &str,
+) -> std::result::Result<Arc<dyn DialogueBackend>, VoiceConfigError> {
+    let backend =
+        config.backends.dialogue.iter().find(|b| b.id == backend_id).ok_or_else(|| {
+            VoiceConfigError::BackendNotConfigured {
+                role: "dialogue",
+                backend_id: backend_id.to_string(),
+            }
+        })?;
+    match backend.kind.as_deref() {
+        Some(crate::REALTIME_WS_KIND) => realtime_dialogue(backend),
+        other => Err(server_init_error(
+            "dialogue",
+            backend_id,
+            format!(
+                "dialogue backends of kind {other:?} are not implemented; {} is",
+                crate::REALTIME_WS_KIND
+            ),
+        )),
+    }
+}
+
+#[cfg(feature = "realtime-ws")]
+fn realtime_dialogue(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<Arc<dyn DialogueBackend>, VoiceConfigError> {
+    crate::realtime_ws::RealtimeWsDialogueBackend::from_backend_definition(backend)
+        .map(|b| Arc::new(b) as Arc<dyn DialogueBackend>)
+        .map_err(|message| server_init_error("dialogue", &backend.id, message))
+}
+
+#[cfg(not(feature = "realtime-ws"))]
+fn realtime_dialogue(
+    backend: &crate::config::VoiceBackendDefinition,
+) -> std::result::Result<Arc<dyn DialogueBackend>, VoiceConfigError> {
+    Err(server_init_error(
+        "dialogue",
+        &backend.id,
+        format!(
+            "this build has no {} support (feature realtime-ws)",
+            crate::REALTIME_WS_KIND
         ),
     ))
 }

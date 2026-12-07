@@ -451,6 +451,9 @@ mod tests {
                         label: (*label).to_string(),
                         focused: row == 0,
                         selected: false,
+                        description: None,
+                        free_text: false,
+                        key: None,
                     })
                     .collect(),
                 multi_select: false,
@@ -624,6 +627,9 @@ mod tests {
                         label: (*label).to_string(),
                         focused: row == 0,
                         selected: row == 0,
+                        description: None,
+                        free_text: false,
+                        key: None,
                     })
                     .collect(),
                 multi_select: false,

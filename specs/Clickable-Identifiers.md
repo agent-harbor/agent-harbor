@@ -687,7 +687,10 @@ _Serves: CLK-AREQ8._
 One routine opens every view beside the session (CLK-AREQ8). It decides the backend: under an outer
 multiplexer that can split it uses that multiplexer's `split_pane` through the `Multiplexer` trait;
 otherwise it composes `ah-mux-ah`'s building blocks (its pane and terminal types, split tree and
-render helpers) inside the viewer's own surface. The `ah` backend of the `Multiplexer` trait does not
+render helpers) inside the viewer's own surface. A multiplexer that can split but cannot aim the
+split at a chosen pane, or cannot list the pane it made, counts as one that cannot split, because the
+layout below (the anchor never split twice) needs both: GNU screen, and zellij below 0.44, which has
+no `list-panes`, take the built-in path. The `ah` backend of the `Multiplexer` trait does not
 split (`split_pane` answers `NotAvailable`), so the built-in path works on `ah-mux-ah`'s layout tree
 directly rather than through the trait.
 
@@ -727,7 +730,10 @@ layout, not a view opened beside a session, and is outside the routine.
 
 **zellij.** The zellij backend's `split_pane` ignores the target pane and the share (it splits the
 focused pane in half), so the zellij applier focuses the planned pane before splitting it; halving is
-what the planner asks for.
+what the planner asks for. zellij 0.44.1 ignores that focus for a pane made from the command line and
+always splits the newest pane, so from the fourth view on it halves the newest side pane rather than
+the largest; the anchor is still split once, and the first three views follow the planner (operator,
+2026-12-03: keep real zellij panes; a known limit until zellij honours the focus).
 
 **Consumers, in the order they move onto the routine** (each step leaves no consumer splitting a
 multiplexer itself among those already moved; the later ones depend on the earlier):

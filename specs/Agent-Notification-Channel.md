@@ -969,12 +969,21 @@ edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
 words):
 
-| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
+| Kind                     | Published when                                                                                                                                                                                                                                             | `follow_up`                                 |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                    | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                          | `ah agent command reply <notification>`     |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below | none                                        |
+
+`completion.unmet` (2026-12-05) is the exception to the pointer rule
+below. Its summary quotes the report of the validator that the task's creator
+declared, bounded to one line of 2000 characters with every control character
+replaced, after a prefix AH composes, and the event is `trust: external`
+(TCC-AREQ7). The creator, who is waiting on the work, asked for its validator's
+words to reach the agent, and the report is what the agent must act on; it is
+marked untrusted because a validator commonly quotes the workspace.
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer

@@ -2862,6 +2862,20 @@ pub struct CreateTaskRequest {
     )]
     pub allowed_tools: Option<Vec<String>>,
 
+    /// What completes this task's sessions (`specs/Task-Completion-Criteria.md`):
+    /// files that must exist in the workspace and a validator command that
+    /// judges them. Evaluated each time the agent hands control back; a met
+    /// verdict publishes `completed`, a not-met one is sent to the agent as a
+    /// `completion.unmet` notification and the agent continues. `None`: the
+    /// sessions settle as they always did. Validated by
+    /// [`crate::CompletionCriteria::validate`].
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
+
     /// The priority of the sessions this task creates
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     ///
@@ -3659,6 +3673,11 @@ pub enum InboxItemKind {
     /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
     /// details are [`InboxItem::command`].
     InteractiveCommand,
+    /// A call's verdict the user has not yet confirmed or discarded
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items). Its details are
+    /// [`InboxItem::call`]; it is answered through
+    /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+    CallVerdict,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3694,6 +3713,20 @@ pub struct InboxSecurityApproval {
 pub struct InboxAreqApproval {
     /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
     pub key: String,
+    pub title: String,
+}
+
+/// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCallVerdict {
+    pub call_id: String,
+    /// The verdict's number: 1 for a call's one verdict, the item's for an
+    /// inbox voice mode call.
+    pub n: u64,
+    /// The call's title.
     pub title: String,
 }
 
@@ -3983,6 +4016,9 @@ pub struct InboxItem {
     /// The command of an [`InboxItemKind::InteractiveCommand`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<InboxInteractiveCommand>,
+    /// The call of a [`InboxItemKind::CallVerdict`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<InboxCallVerdict>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13408,6 +13444,16 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// What completes this session, as [`CreateTaskRequest::completion_criteria`]
+    /// (`specs/Task-Completion-Criteria.md`). An interactive session is
+    /// evaluated at each turn end and told through its notification channel
+    /// when the criteria are not met.
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
     /// The front-end that creates the session (`cli`, `webui`, `tui`,
     /// `manager`, an extension's front-end id), recorded as its origin
     /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the

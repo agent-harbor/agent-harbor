@@ -1,0 +1,13 @@
+== interactive
+program <bin>/mcode
+== prompt
+program <bin>/mcode
+arg exec
+arg --cwd
+arg <workspace>
+arg --permission
+arg full
+arg --output-format
+arg text
+arg --
+arg say ok

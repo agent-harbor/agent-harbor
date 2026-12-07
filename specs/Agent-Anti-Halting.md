@@ -1458,6 +1458,10 @@ SEND INPUT TO PROCESS:
   ah agent send-keys cmd-456 --ctrl-c             # Send Ctrl+C
   ah agent send-keys cmd-456 "y" --enter          # Send "y" then Enter
 
+ASK THE USER (secrets, trust confirmations, the user's own choices):
+  ah agent ask-user cmd-456 --reason "<why a person is needed>"
+  Never type a password, passphrase or one-time code yourself.
+
 TERMINATE PROCESS:
   ah agent kill cmd-456
 
@@ -1478,6 +1482,22 @@ RECOMMENDED ALTERNATIVES (to avoid non-terminating commands):
 
 Exit code: 119 (detached - still running, not a failure; do not re-run)
 ```
+
+**Asking the user is offered only where it can work.** The `ASK THE USER`
+section is AAH-AREQ5's input alternative, placed after `send-keys`
+([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+The block shows it only for a command taken over on a pseudo-terminal, the only
+kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
+person": a command on pipes, or taken over without a terminal, is refused with
+`no_terminal`). A pipe-backed command's block is the one above without that
+section. The takeover transport decides it, because only it knows whether the
+command's keeper handed over a pseudo-terminal or pipes
+(`AntiHaltBlock::on_pseudo_terminal`). The line names the block's own command
+id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
+for the agent to replace. It is not a fixed sentence, because the reason is the
+first line the person reads on the inbox card and the block is rendered for
+every command. AAH-AREQ5's `"npm asks for the package name"` is the reason an
+agent would write for this `npm init` example.
 
 **Text Agent Harbor did not write is framed.** The model reads the block as
 part of its own tool result. The process's last output is untrusted (a hung
@@ -1920,16 +1940,17 @@ holds that id — refused when more than one does.
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
 the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
-session events the recorder records for it (ICH1 D0) and `ah agent ask-user` itself (ICH1 D1,
-[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)). The inbox item, the
-monitor event and the REST routes are not.
+session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
+[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
+`ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
+Background)"). The inbox item, the monitor event and the REST routes are not.
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
 
 - **Hand-over** (`ask-user`) suspends the auto-termination deadline. The watchdog never
   terminates a command with a person. `list-background` says the command is with a person
-  and names the item instead of a time left; its `--json` form reports the full timeout as
+  and since when, instead of a time left; its `--json` form reports the full timeout as
   `auto_terminate_in_secs`, which is what the command gets back.
 - **Hand-back** makes the command the agent's again, with the **full** timeout counted from
   the hand-back. The time it spent with the person is not held against it.
@@ -1942,25 +1963,24 @@ A hand-over is refused, each reason with its own code, when the id names no back
 process (`unknown`) or more than one (`ambiguous`), when the command has ended (`ended`:
 no member of its tree is running, or its exit was recorded), when it has no terminal
 (`no_terminal`), and when it is already with a person (`already_with_person`, naming the
-open item). A command has no terminal when it was taken over without one, when it was
-registered rather than taken over, and when it runs on pipes. A pipe-backed command can be
-driven by `send-keys`, but a person cannot answer it: `sudo` and `ssh` prompt on
-`/dev/tty`, which it does not have, and the inbox card attaches to a PTY stream. A
-hand-back is refused for `unknown`, `ambiguous`, and a command that is not with a person
-(`not_with_person`).
+command, its session and the time it was handed over). A command has no terminal when it
+was taken over without one, when it was registered rather than taken over, and when it
+runs on pipes. A pipe-backed command can be driven by `send-keys`, but a person cannot
+answer it: `sudo` and `ssh` prompt on `/dev/tty`, which it does not have, and the inbox
+card attaches to a PTY stream. A hand-back is refused for `unknown`, `ambiguous`, and a
+command that is not with a person (`not_with_person`).
 
 The hand-over records what the `interactive_command` item carries
 ([REST-Service/API.md § Inbox](REST-Service/API.md)), so nothing has to be reconstructed
 later:
 
-- the item id `<session_id>@<handed_over_at_ms>`. This is the form of every inbox item id
-  (the session and the start of its wait), and the inbox reads the session back by
-  splitting at the last `@`, so the id carries no command id. A session can have several
-  commands with a person at once, so no two hand-overs of a session are recorded in the
-  same millisecond. A hand-over that falls in the millisecond of the previous one, or
-  before it, is recorded at the millisecond after it, and the item's time of hand-over is
-  that same value. A second hand-over after a hand-back is a new wait with a new id.
-- the command id, the command line, and the classification the takeover was made under.
+- the session id, the command id and the time of the hand-over (`handed_over_at_ms`, in
+  milliseconds since the Unix epoch). A session can have several commands with a person
+  at once, so no two hand-overs of a session are recorded in the same millisecond. A
+  hand-over that falls in the millisecond of the previous one, or before it, is recorded at
+  the millisecond after it. A second hand-over after a hand-back is a new one, at a new
+  time.
+- the command line, and the classification the takeover was made under.
 - the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
   with control characters removed. When the agent runs `ask-user` without `--reason`, it is
   the command's last output line, and "The agent asked for a person" when the command
@@ -1968,15 +1988,26 @@ later:
   fallback routing above, ICH1 D3, not built) has the reason "The agent did not hand it
   over" instead.
 - the last 10 non-empty screen lines.
-- the time of the hand-over.
+
+Nothing in the manager, the control endpoint, the recorder or `ah agent ask-user` quotes
+an inbox item id. The inbox gives the `interactive_command` item its id when it folds the
+`command_handed_to_person` event (below), and that id is not always
+`<session_id>@<handed_over_at_ms>`: when that millisecond already names another item of
+the session (its own wait, or another item beside it), the inbox takes the next free one
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)). A hand-over
+is therefore named everywhere on this side by its session id, its command id and
+`handed_over_at_ms`.
 
 The control endpoint takes the two operations as `ask_user {id, reason?}` and
 `hand_back {id}`. Both are steering operations, refused to a sandboxed peer like `send-keys`
 and `kill`. Each is one request answered at once, and nothing waits for the person. The
-answers are `handed_to_person {id, item}`, `handed_back {id, item_id,
-auto_terminate_in_secs}` and `handover_refused {refusal, message}`, where `refusal` is one
-of the codes above. `list_background` gives each entry `with_person`, the open item's id,
-while it has one.
+answers are `handed_to_person {id, item}`, where `item` is what the hand-over recorded
+(above, with `session_id`, `command_id` and `handed_over_at_ms`),
+`handed_back {id, session_id, handed_over_at_ms, auto_terminate_in_secs}`, naming the
+hand-over that ended, and `handover_refused {refusal, message}`, where `refusal` is one of
+the codes above.
+`list_background` gives each entry `with_person_since_ms`, its `handed_over_at_ms`, while
+it is with a person.
 
 The manager reports each transition to its owner through one observer
 (`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
@@ -1997,7 +2028,7 @@ built yet:
 
 - `HandedOver` is recorded as `command_handed_to_person`, with a `command` block (`id`,
   `commandLine`, `classification`, `reason`, `lastOutput`, `pty`) and `ts`. `ts` is `handed_over_at_ms`, the item's
-  `enteredAt`, so the item id `<session_id>@<ts>` is the one above. `classification` is
+  `enteredAt`, from which the inbox gives the item its id (above). `classification` is
   empty when none was recorded. `pty` is the string path
   `/api/v1/sessions/{sid}/commands/{cmdId}/pty`.
 - `HandedBack` is recorded as `command_returned` with `outcome` `handed_back`, with `ts` the hand-back's `at_ms` and `lastOutput` the screen at the

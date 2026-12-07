@@ -26,6 +26,9 @@ fn normalize(input: &str, term: &Term) -> Value {
         TermKind::Text(text) => json!({
             "type": "text", "start": start, "end": end, "kind": text.kind, "text": text.text,
         }),
+        TermKind::Exclusion(text) => json!({
+            "type": "exclusion", "start": start, "end": end, "kind": text.kind, "text": text.text,
+        }),
         TermKind::Scope {
             key,
             text,

@@ -946,6 +946,34 @@ impl AgentExecutor for OpenCode {
             cmd.stderr(Stdio::piped());
         }
 
+        // Shared Agent Configuration's permission rules and approval mode
+        // (SAC-M6): the `permission` member of the inline configuration, the
+        // highest-priority layer, added to the provider block above or to an
+        // inline configuration the launch inherits. A launch with no
+        // `agent-config.permissions` leaves the variable as it was.
+        if let Some(permissions) = &config.agent_config_permissions {
+            let base = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+                .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+                .or_else(|| {
+                    config
+                        .env_vars
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+                        .map(|(_, value)| value.clone())
+                })
+                .or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+            if let Some(content) = crate::agent_config::permissions::opencode_config_content(
+                base.as_deref(),
+                permissions,
+            ) {
+                cmd.env("OPENCODE_CONFIG_CONTENT", content);
+            }
+        }
+
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` of `opencode run` and the TUI's positional project
         // directory below.
@@ -1143,6 +1171,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

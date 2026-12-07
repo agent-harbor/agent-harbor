@@ -69,9 +69,9 @@ Example:
 ```text
 $ ah agent-config preview --agent gemini
 agent-config launch report for gemini (0.68.0):
-  command git:summary                        partial      /git:summary  shell: the agent asks before running it unless the session auto-approves, and appends a `[Shell command … terminated by signal 0]` note to the output  (user layer (/home/u/.config/agent-harbor/config.toml))
-  command review                             unsupported  missing feature `positional`: Gemini CLI has no positional placeholder  (user layer (/home/u/.config/agent-harbor/config.toml))
-  setting permissions.deny shell(git push*)  unsupported  unverified: no capability record covers this agent version; Agent Harbor does not deliver permission rules and approval modes to any agent yet (SAC-M6)  (user layer (/home/u/.config/agent-harbor/config.toml))
+  command git:summary               partial      /git:summary  shell: the agent asks before running it unless the session auto-approves, and appends a `[Shell command … terminated by signal 0]` note to the output  (user layer (/home/u/.config/agent-harbor/config.toml))
+  command review                    unsupported  missing feature `positional`: Gemini CLI has no positional placeholder  (user layer (/home/u/.config/agent-harbor/config.toml))
+  permission deny shell(git push*)  delivered    toolName=run_shell_command commandRegex=git push  (user layer (/home/u/.config/agent-harbor/config.toml))
 ```
 
 ### `ah <agent> --show-agent-config`

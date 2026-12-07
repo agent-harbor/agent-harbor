@@ -6,9 +6,10 @@
 //! (`specs/Hub-Synced-Session-Search.md`, "Text operators" and "Regular
 //! expressions are rejected").
 //!
-//! `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-` are not
-//! operators: the store reads them as words (SDS30), and so does this
-//! language.
+//! `OR`, `AND`, `NOT`, `NEAR` and parentheses are not operators: the store
+//! reads them as words (SDS30), and so does this language. A leading `-` is
+//! the exclusion, which the parser reads before it classifies the rest here
+//! (`crate::parse`, "Exclusion" in the spec).
 
 use serde::Serialize;
 
@@ -358,9 +359,7 @@ mod tests {
 
     #[test]
     fn boolean_words_are_literal() {
-        for term in [
-            "OR", "AND", "NOT", "NEAR", "-draft", "(a", "b)", "*", "C++", "what?",
-        ] {
+        for term in ["OR", "AND", "NOT", "NEAR", "(a", "b)", "*", "C++", "what?"] {
             assert_eq!(classify(term), Ok(word(term)), "{term}");
         }
     }

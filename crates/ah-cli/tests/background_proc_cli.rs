@@ -31,8 +31,10 @@
 //!   headless passthrough session ends is recorded as `command_returned`
 //!   `killed`, after its `command_handed_to_person`;
 //! * (ICH1 D1) `ah agent ask-user` hands a command on a terminal to a person
-//!   and returns at once with the inbox item, `list-background` then says it
-//!   is with a person, and every refusal — an id no session has, an id more
+//!   and returns at once naming the session, the command and the time of the
+//!   hand-over (never an inbox item id, which the inbox may assign another
+//!   millisecond), `list-background` then says it is with a person, and every
+//!   refusal — an id no session has, an id more
 //!   than one session holds, a command on pipes, a command that has ended, a
 //!   command already with a person — exits non-zero with its own message.
 //!
@@ -463,6 +465,8 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
         auto_terminate_in: Duration::from_secs(300),
         alternatives: Vec::new(),
         show_alternatives: false,
+        // On a terminal, so the block also names `ah agent ask-user`.
+        on_pseudo_terminal: true,
     }
     .render();
 
@@ -503,24 +507,30 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
 
     let mut named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for argv in &advertised {
-        // `ah agent <verb> …` — the verb and the flags are what must exist;
-        // the id and any text argument are values.
+        // `ah agent <verb> …` — the verb and the flags are what must exist.
+        // The whole line is parsed, with `--help` appended so nothing runs:
+        // the id and any text argument are values, and a flag that takes one
+        // (`ask-user --reason "<why a person is needed>"`) needs its value
+        // beside it to parse.
         let verb = argv.get(2).cloned().unwrap_or_default();
         named.insert(verb.clone());
-        let flags: Vec<&str> =
-            argv.iter().filter(|word| word.starts_with("--")).map(String::as_str).collect();
         let mut help = Command::new(env!("CARGO_BIN_EXE_ah"));
-        help.args(["agent", &verb]).args(&flags).arg("--help").stdin(Stdio::null());
+        help.args(&argv[1..]).arg("--help").stdin(Stdio::null());
         let output = help.reliable_output().expect("run ah --help");
         assert!(
             output.status.success(),
-            "`ah agent {verb} {flags:?} --help` must be accepted — the block or a follow-up \
-             names it: {}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-            argv.join(" ")
+            "`{} --help` must be accepted — the block or a follow-up names it: {}",
+            argv.join(" "),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    for verb in ["pty-snapshot", "send-keys", "kill", "list-background"] {
+    for verb in [
+        "pty-snapshot",
+        "send-keys",
+        "ask-user",
+        "kill",
+        "list-background",
+    ] {
         assert!(
             named.contains(verb),
             "the block and the follow-ups name `ah agent {verb}`: {named:?}"
@@ -602,12 +612,12 @@ sys.exit(0)
     path
 }
 
-/// The `handed_over_at_ms` of an inbox item id, once it is checked to be
-/// `<session_id>@<handed_over_at_ms>`.
-fn handed_over_at_ms(item_id: &str, session_id: &str) -> Option<u64> {
-    let (session, at_ms) = item_id.rsplit_once('@')?;
-    (session == session_id).then_some(())?;
-    at_ms.parse().ok()
+/// The time of a hand-over as `ah agent ask-user` and `list-background`
+/// print it (RFC 3339, UTC, milliseconds), in milliseconds since the Unix
+/// epoch.
+fn printed_ms(text: &str) -> Option<u64> {
+    let at = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    u64::try_from(at.timestamp_millis()).ok()
 }
 
 /// One `ah agent record --headless` started for a test, and where its
@@ -706,11 +716,11 @@ fn write_prompt_command(dir: &Path, name: &str, prompt: &str, pidfile: &Path) ->
     format!("/bin/sh {}", script.display())
 }
 
-/// The inbox item `ah agent ask-user`'s text output names
-/// (`… inbox item <id>`).
-fn item_in_text(run: &Run) -> Option<String> {
-    let (_, rest) = run.stdout.split_once("inbox item ")?;
-    rest.split_whitespace().next().map(str::to_string)
+/// The time of the hand-over `ah agent ask-user`'s text output names
+/// (`… to a person at <time>`), in milliseconds since the Unix epoch.
+fn handed_at_in_text(run: &Run) -> Option<u64> {
+    let (_, rest) = run.stdout.split_once(" to a person at ")?;
+    printed_ms(rest.split_whitespace().next()?.trim_end_matches(['.', ',', ';']))
 }
 
 /// The pid a command wrote to `pidfile`.
@@ -727,7 +737,7 @@ fn pid_in(pidfile: &Path) -> Option<u32> {
 /// * session Q runs its command on **pipes** (`write_harness`'s Claude Code
 ///   shape), which a person cannot answer a `/dev/tty` prompt on.
 ///
-/// The good case returns at once with the inbox item, while the command it
+/// The good case returns at once naming the hand-over, while the command it
 /// handed over is still running; each refusal exits non-zero with a message
 /// of its own, and touches nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -949,11 +959,20 @@ async fn ask_user_cli_exit_statuses() {
         serde_json::from_str(&handed.stdout).expect("ask-user --json prints JSON");
     assert_eq!(answer["session_id"], on_terminal, "{handed}");
     assert_eq!(answer["id"], id_p.as_str(), "{handed}");
-    let item_id = answer["item_id"].as_str().unwrap_or_default().to_string();
+    // The hand-over is named by its session, command and millisecond; no
+    // inbox item id is quoted, since the inbox may give the item another
+    // millisecond than this one.
+    let handed_at_ms = answer["handed_over_at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("ask-user --json names the time of the hand-over: {handed}"));
     assert!(
-        handed_over_at_ms(&item_id, on_terminal).is_some(),
-        "the item id is <session>@<ms>: {handed}"
+        answer.get("item_id").is_none() && !handed.stdout.contains(&format!("{on_terminal}@")),
+        "ask-user quotes no inbox item id: {handed}"
     );
+    let handed_at_text =
+        chrono::DateTime::from_timestamp_millis(i64::try_from(handed_at_ms).unwrap_or_default())
+            .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .unwrap_or_default();
 
     // `list-background` says the command is with a person, not when it
     // will be auto-terminated.
@@ -971,9 +990,10 @@ async fn ask_user_cli_exit_statuses() {
     assert!(
         listed.ok()
             && line_p.contains(&format!(
-                "with a person (item {item_id}), no auto-termination"
+                "with a person since {handed_at_text}, no auto-termination"
             ))
-            && !line_p.contains("auto-terminated in"),
+            && !line_p.contains("auto-terminated in")
+            && !line_p.contains(&format!("{on_terminal}@")),
         "list-background says the command is with a person: {listed}"
     );
     assert!(
@@ -987,9 +1007,13 @@ async fn ask_user_cli_exit_statuses() {
     assert!(
         !again.ok()
             && again.stderr.contains("already with a person")
-            && again.stderr.contains(&item_id)
+            && again.stderr.contains(&id_p)
+            && again.stderr.contains(&handed_at_ms.to_string())
+            && !again.stderr.contains("inbox item")
+            && !again.stderr.contains(&format!("{on_terminal}@"))
             && again.stderr.contains("ah agent monitor"),
-        "a second hand-over is refused, naming the open item: {again}"
+        "a second hand-over is refused, naming the command and since when it is with a person: \
+         {again}"
     );
     refusals.push(("already with a person", again));
 
@@ -1173,7 +1197,8 @@ async fn test_a_command_with_a_person_when_a_passthrough_session_ends_is_recorde
         .unwrap_or_else(|error| panic!("the command recorded its pid ({error})"));
 
     // The agent hands it to a person, as it would: inside the session. The
-    // text form names the item and tells the agent what happens next.
+    // text form names the time of the hand-over (not an inbox item id) and
+    // tells the agent what happens next.
     let handed = ah_agent(
         &mut fixture,
         Some(&session_id),
@@ -1188,9 +1213,16 @@ async fn test_a_command_with_a_person_when_a_passthrough_session_ends_is_recorde
         "the command is handed to a person: {handed}\n{}",
         diagnostics(&log)
     );
-    let handed_at_ms = item_in_text(&handed)
-        .and_then(|item| handed_over_at_ms(&item, &session_id))
-        .unwrap_or_else(|| panic!("ask-user names the item: {handed}\n{}", diagnostics(&log)));
+    let handed_at_ms = handed_at_in_text(&handed).unwrap_or_else(|| {
+        panic!(
+            "ask-user names the time of the hand-over: {handed}\n{}",
+            diagnostics(&log)
+        )
+    });
+    assert!(
+        !handed.stdout.contains("inbox item") && !handed.stdout.contains(&format!("{session_id}@")),
+        "ask-user quotes no inbox item id: {handed}"
+    );
 
     // The session ends with the command still with the person.
     std::fs::write(&fixture.unblock, b"").expect("unblock the agent");

@@ -868,6 +868,7 @@ fn workflow_task_request(
         priority: None,
         origin_front_end: Some(crate::origin_front_end::from_environment()),
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

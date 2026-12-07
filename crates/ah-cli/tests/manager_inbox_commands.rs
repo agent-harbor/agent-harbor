@@ -165,6 +165,7 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         security: None,
         areq: None,
         command: None,
+        call: None,
         last_message: None,
         manager_disposition: None,
     }
