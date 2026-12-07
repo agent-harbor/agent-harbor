@@ -153,7 +153,10 @@ lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
     inbox reads the session back by splitting at the last `@`. One session's
     hand-overs never share a millisecond. When the session's own wait, or
     another of its items, already holds that millisecond, the item takes the
-    next free one, so two items of a session never share an id.
+    next free one, so two items of a session never share an id. The
+    recorder, its control socket and `ah agent ask-user` quote no item id:
+    they name a hand-over by its session id, command id and `ts`, and a
+    client takes the item's id from the inbox.
   - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
     closes the item of that command, whatever the `outcome` (`exited`,
     `handed_back` or `killed`). The end of the execution whose terminal

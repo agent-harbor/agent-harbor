@@ -3094,7 +3094,9 @@ and `project_id` query filters.
     where `enteredAt` is that event's `ts`, so the id carries no command id
     (when the session's own wait, or another of its items, already holds
     that millisecond, the item takes the next free one, as every side item
-    does). It
+    does). The recorder, its control socket and `ah agent ask-user` quote no
+    item id: they name a hand-over by its session id, command id and `ts`,
+    and a client takes the item's id from the inbox. It
     leaves on the command's `command_returned`, whatever the `outcome`, or
     when the execution whose terminal holds the command ends (the session
     stops, is interrupted or ends, or a later execution starts; a pause and

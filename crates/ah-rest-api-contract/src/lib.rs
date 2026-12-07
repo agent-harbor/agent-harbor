@@ -336,6 +336,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSecurityGate,
             InboxSecurityApproval,
             InboxAreqApproval,
+            InboxCallVerdict,
             InboxInteractiveCommand,
             ManagerDispositionKind,
             InboxManagerDisposition,

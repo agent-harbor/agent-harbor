@@ -584,7 +584,7 @@ impl DocLocation {
 }
 
 /// Whether an ACP stdio launch of `agent` takes `flag`, or why not.
-fn acp_accepts(agent: AgentSoftware, flag: &str) -> Result<(), String> {
+pub(crate) fn acp_accepts(agent: AgentSoftware, flag: &str) -> Result<(), String> {
     match acp_launch_flags(agent) {
         Some(flags) if flags.contains(&flag) => Ok(()),
         Some(flags) => Err(format!(

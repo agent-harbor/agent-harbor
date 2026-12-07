@@ -575,6 +575,28 @@ SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
   records' `subagent` feature (a command run in its subagent), in
   `SUBAGENT_RECORDS` beside `COMMAND_RECORDS`.
 
+SAC-M6 (permission rules and the approval mode) is implemented, awaiting
+approval:
+
+- `crates/ah-agents/src/agent_config/permissions.rs`: the permissions
+  emitter. It translates each `allow`, `ask` and `deny` rule into the form the
+  facet records (Claude Code's process `--settings`, a Codex `.rules` file in
+  the workspace, a Gemini CLI policy file named by `--policy`, OpenCode's
+  `permission` object, Grok Build's `--deny`), never wider, marks a `deny` or
+  `ask` that is enforced less than asked as a weakening (refused under
+  `strict`), renders a supported `approval-mode` as the agent's own mode, and
+  states the launcher's existing posture (`launcher_approval`, carried by
+  `LaunchFacts::launcher_approval`, and `unattended_flag`). In an ACP stdio
+  launch a form carried by a flag the agent's ACP command does not take is
+  refused, as SAC-M7 refuses its session flags. The adapter receives what it merges into its own
+  arguments and settings as `AgentLaunchConfig::agent_config_permissions`
+  (`NativePermissions`); with no `approval-mode` it changes no launch flag;
+- `tools.rs` gains `path_rule_key` (the key a path rule uses: Claude Code's
+  `Edit(<glob>)` also governs `Write`);
+- the configuration facet's `permissions.*` records, their
+  `PermissionRules` native form (`PermissionRuleFile`) and rule features, in
+  `PERMISSION_RECORDS` beside `SUBAGENT_RECORDS`.
+
 SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
 approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
 `config_facet_records.rs` beside it hold an entry for every launcher agent and
@@ -616,7 +638,7 @@ system-prompt and first-turn text, which the launch hands to the agent
 
 ☐ The rest extends:
 
-- the translator, with one module per concept (SAC-M5 and SAC-M6);
+- the translator, with one module per concept (SAC-M5);
 - the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
@@ -655,6 +677,14 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 (`crates/ah-cli/tests/agent_config_sac_m4.rs`);
 `shipped_model_tiers_are_the_lowest_layer`
 (`crates/config-core/tests/builtin_model_tiers.rs`).
+
+SAC-M6: `sac_m6_unattended_launch_unchanged_without_config` and
+`sac_m6_deny_rule_translated_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m6.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/permissions/`);
+`sac_m6_strict_weakening_fails_launch` and
+`sac_m6_rules_and_mode_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m6.rs`).
 
 SAC-M7: `sac_m7_effort_mapping_per_agent`,
 `sac_m7_env_refuses_launcher_owned_names`,

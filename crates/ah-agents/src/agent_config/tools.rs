@@ -19,6 +19,8 @@
 //! - [`permission_keys`]: the names the agent's own permission rules and
 //!   subagent restrictions use, where they differ from the tool names
 //!   (OpenCode's `edit` key covers its `write` tool too).
+//! - [`path_rule_key`]: the key a path permission rule uses, and what it
+//!   governs (Claude Code's `Edit(<glob>)` also governs `Write`).
 //! - [`native_mcp_tool`]: an MCP tool's native name, where it is recorded.
 //! - [`neutral_tool_for`]: the reverse, a native name to the neutral tool.
 //! - [`read_only_switch`]: what an agent's single read-only switch removes.
@@ -123,7 +125,7 @@ pub fn native_tool(agent: AgentSoftware, tool: &str) -> ToolMapping {
             "todo" => Absent("Codex 0.167.1 sends no plan tool"),
             _ => NOT_RECORDED,
         },
-        // Measured on 0.68.0 (2026-12-05) and recorded on 0.54.0
+        // Measured on 0.68.0 (2026-12-05, 2026-12-06) and recorded on 0.54.0
         // (`agent-requests/gemini/0.54.0/tools.json`).
         AgentSoftware::Gemini => match tool {
             "read" => Native(&["read_file"]),
@@ -135,7 +137,9 @@ pub fn native_tool(agent: AgentSoftware, tool: &str) -> ToolMapping {
             "web-search" => Native(&["google_web_search"]),
             "subagent" => Native(&["invoke_agent"]),
             "skill" => Native(&["activate_skill"]),
-            "todo" => Absent("Gemini CLI 0.54.0 and 0.68.0 send no todo tool"),
+            // SAC-M6 (2026-12-06): a headless 0.68.0 run with
+            // `--approval-mode yolo` sent `write_todos`.
+            "todo" => Native(&["write_todos"]),
             _ => NOT_RECORDED,
         },
         // Recorded on 0.21.4 (`agent-requests/qwen/0.21.4/tools.json`).
@@ -281,6 +285,23 @@ pub fn permission_keys(agent: AgentSoftware, tool: &str) -> ToolMapping {
     match (agent, tool) {
         (AgentSoftware::Opencode, "write") => Native(&["edit"]),
         _ => native_tool(agent, tool),
+    }
+}
+
+/// The key a path permission rule (`read(<glob>)`, `edit(<glob>)`,
+/// `write(<glob>)`) of the neutral tool `tool` uses in `agent`, and every
+/// neutral tool a rule on that key governs; `None` where no spelling is
+/// recorded. Claude Code 2.1.322 (measured in SAC-M6): `Read(<glob>)`
+/// governs `Read`; `Edit(<glob>)` refused a `Write` of a matching file while
+/// `Write(<glob>)` did not, so `edit` and `write` paths are both `Edit`.
+pub fn path_rule_key(
+    agent: AgentSoftware,
+    tool: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    match (agent, tool) {
+        (AgentSoftware::Claude, "read") => Some(("Read", &["read"])),
+        (AgentSoftware::Claude, "edit" | "write") => Some(("Edit", &["edit", "write"])),
+        _ => None,
     }
 }
 

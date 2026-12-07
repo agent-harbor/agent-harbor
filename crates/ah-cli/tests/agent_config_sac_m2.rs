@@ -551,11 +551,10 @@ deny = ["shell(git push*)"]
     let review = item(&report, "agent-config.commands.review");
     assert_eq!(review["result"], "delivered", "{review}");
     assert_eq!(review["native_name"], "/review");
+    // SAC-M6 delivers Claude Code's deny rules; the line is the emitter's.
     let deny = item(&report, "agent-config.permissions.deny");
-    assert_eq!(
-        deny["result"], "unsupported",
-        "a pending concept is reported: {deny}"
-    );
+    assert_eq!(deny["result"], "delivered", "{deny}");
+    assert_eq!(deny["kind"], "permission", "{deny}");
 
     let out = preview("gemini", "0.68.0");
     log.output("preview gemini", &out);
