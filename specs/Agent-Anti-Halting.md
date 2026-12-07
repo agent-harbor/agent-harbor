@@ -1939,7 +1939,8 @@ holds that id — refused when more than one does.
 #### Handing a command to a person
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
-the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
+the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), with its fallback
+routing (ICH1 D3, "Routing without the agent" below), and so are the two
 session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
 [CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
 `ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
@@ -1984,10 +1985,61 @@ later:
 - the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
   with control characters removed. When the agent runs `ask-user` without `--reason`, it is
   the command's last output line, and "The agent asked for a person" when the command
-  printed nothing. A command that reaches a person without any agent acting on it (the
-  fallback routing above, ICH1 D3, not built) has the reason "The agent did not hand it
-  over" instead.
+  printed nothing. A command that reaches a person without the agent handing it over (the
+  fallback routing, "Routing without the agent" below, ICH1 D3) has the reason "The agent
+  did not hand it over" instead.
 - the last 10 non-empty screen lines.
+
+**Routing without the agent** (ICH1 D3, the fallback of AAH-AREQ5). The watchdog tick
+(`BackgroundProcessManager::cleanup_expired`, the monitor's sampling tick) hands a command
+to a person itself, instead of letting it be terminated: the same hand-over as `ask-user`
+— the same `HandedOver` transition and `command_handed_to_person` event, the same item
+fields, the deadline suspended — with the reason "The agent did not hand it over". Only a
+command on a **pseudo-terminal** is routed. One taken over without a terminal or on pipes
+cannot be answered by a person (the refusals above) and keeps its lifecycle: it is
+terminated at its deadline. A tick routes a command in two cases:
+
+- **A secret prompt.** The prompt is the line the command waits on: the **last non-empty
+  line** of its screen. It is a secret prompt when it contains, **ignoring case**,
+  `password:`, `passphrase`, `verification code`, `Are you sure you want to continue
+connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key` and
+  `Verification code:` match; a log line above the prompt that mentions a password does
+  not). The agent first gets **half its timeout, at most 60 s**, counted from the first tick
+  that saw the prompt, to hand the command over itself with its own `--reason`, as the
+  block tells it to; after that the tick routes it. A secret prompt still on the screen
+  when the deadline arrives is routed then, whatever the agent did before: a person could
+  answer it, so it is not terminated.
+- **The deadline, with no agent action.** At its deadline a command the agent never acted
+  on is routed instead of terminated. An **agent action** is keys sent to the command
+  (`send-keys`) while it is the agent's, or the agent handing it to a person (`ask-user`).
+  Reading its screen (`pty-snapshot`) or listing it (`list-background`) is not one, and
+  `kill` ends the command. Keys the person types while the command is with them are not
+  the agent's. A command the agent acted on is terminated at its deadline, as before.
+
+**After a hand-back** the deadline restarts with the full timeout, and the fallback does
+not bounce the command straight back to the person. A command that has been with a person
+once, whoever handed it over, is not routed at a later deadline: the person saw it and gave
+it back, and the agent was told (`command_returned`). It is terminated at the restarted
+deadline unless the agent acts on it or hands it over again. A secret prompt that was
+already on the screen at the hand-back is not routed again either. Only one the command
+prints **after** the hand-back is (its screen counts output past the hand-back), with the
+grace above. So a `sudo` that asks again after a wrong password reaches a person again,
+and a prompt the person chose to hand back does not.
+
+**Where it looks, and what it costs.** The check reads the command's own terminal screen,
+the `vt100` screen that `pty-snapshot` and the item's last output read; there is no second
+scraper. A tick renders a command's screen only when the command wrote bytes since the
+tick before (the terminal's byte counter). Otherwise the check costs one atomic load per
+command, so the tick stays within the watchdog's budget (§ "Membership refresh cost",
+`watchdog_scan_budget`). The item names the session the manager belongs to, which the
+owner gives it (`BackgroundProcessManager::with_session_id`); the live recorder does.
+
+**`list-background`** shows a routed command exactly like one the agent handed over: with
+a person, since `with_person_since_ms`. The fallback's reason is on the item, not in the
+list. Before its deadline, a command's `auto_terminate_in_secs` (`auto-terminated in Ns`)
+is the agent's time to act, whatever happens at its end. The listing does not say that a
+person will get the command then, because the agent is expected to act before (the block's
+guidance), not to wait for the fallback.
 
 Nothing in the manager, the control endpoint, the recorder or `ah agent ask-user` quotes
 an inbox item id. The inbox gives the `interactive_command` item its id when it folds the

@@ -9,7 +9,7 @@
 //! A taken-over (`auto_background`) command normally belongs to the agent,
 //! and the manager's watchdog terminates it after
 //! `[anti_halting.interactive_background] timeout` without interaction. When
-//! the agent (or, later, the fallback routing) hands it to a person, the
+//! the agent (or the watchdog's fallback routing) hands it to a person, the
 //! command becomes an `interactive_command` inbox item and its deadline is
 //! **suspended**: a person answering a password prompt is not an agent that
 //! forgot the command. Handing it back makes it the agent's again with the
@@ -50,6 +50,43 @@ pub const MAX_REASON_CHARS: usize = 300;
 /// The reason an item gets when the agent gave none and the command printed
 /// nothing to quote.
 pub const NO_OUTPUT_REASON: &str = "The agent asked for a person";
+
+/// The reason of an item the agent did not open: the watchdog handed the
+/// command to a person itself (the fallback routing of AAH-AREQ5, ICH1 D3).
+pub const FALLBACK_REASON: &str = "The agent did not hand it over";
+
+/// What a **secret prompt** contains, lower case; the prompt line is matched
+/// ignoring case (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+/// person", "Routing without the agent").
+pub const SECRET_PROMPT_PATTERNS: [&str; 5] = [
+    "password:",
+    "passphrase",
+    "verification code",
+    "are you sure you want to continue connecting",
+    "[sudo] password for",
+];
+
+/// The longest the agent is given to hand a command showing a secret prompt
+/// over itself, with its own `--reason`, before the watchdog does. It is half
+/// the command's timeout when that is shorter ([`secret_prompt_grace`]).
+pub const MAX_SECRET_PROMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `prompt` — the last non-empty line of a command's screen, the line
+/// it waits on — asks for a secret or a trust confirmation
+/// ([`SECRET_PROMPT_PATTERNS`], ignoring case).
+#[must_use]
+pub fn is_secret_prompt(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    SECRET_PROMPT_PATTERNS.iter().any(|pattern| prompt.contains(pattern))
+}
+
+/// How long a secret prompt waits for the agent before the watchdog hands
+/// the command to a person: half of `timeout`, at most
+/// [`MAX_SECRET_PROMPT_GRACE`].
+#[must_use]
+pub fn secret_prompt_grace(timeout: std::time::Duration) -> std::time::Duration {
+    (timeout / 2).min(MAX_SECRET_PROMPT_GRACE)
+}
 
 /// What the `interactive_command` inbox item carries, captured when the
 /// command was handed to a person
@@ -311,6 +348,31 @@ mod tests {
             item_reason(Some("a\u{1b}[31mb"), &[]),
             "a[31mb",
             "no terminal escape reaches the card"
+        );
+    }
+
+    #[test]
+    fn a_secret_prompt_is_matched_ignoring_case() {
+        for prompt in [
+            "[sudo] password for x:",
+            "Password:",
+            "Enter passphrase for key '/home/x/.ssh/id_ed25519':",
+            "Verification code:",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+            "PASSWORD: ",
+        ] {
+            assert!(is_secret_prompt(prompt), "{prompt:?}");
+        }
+        for prompt in ["Continue? [y/N]", "password changed", "Name:", ""] {
+            assert!(!is_secret_prompt(prompt), "{prompt:?}");
+        }
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(300)),
+            MAX_SECRET_PROMPT_GRACE
+        );
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(3)),
+            std::time::Duration::from_millis(1500)
         );
     }
 
