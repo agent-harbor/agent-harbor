@@ -117,7 +117,8 @@ pub async fn switch_os_session(
     // Tenant/team ownership: `session_team_scope_middleware` already gated the
     // selected team; this resolves the session inside the caller's tenant so a
     // foreign session is a 404 rather than a handoff.
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "switch_os_session").await?;
 
     // Migrating a session's leader is a steering action on someone else's
     // session, so hosted deployments require the same bound grant the other

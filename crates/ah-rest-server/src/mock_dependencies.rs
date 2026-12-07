@@ -951,6 +951,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    history_withheld: false,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1056,7 +1057,11 @@ impl SessionStore for ScenarioSessionStore {
         let mut previous = None;
         if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
             previous = Some(entry.session.internal.session.status.clone());
-            entry.session.internal = session.clone();
+            // A copy resolved without its history keeps the events held
+            // ([`InternalSession::history_withheld`]).
+            let mut updated = session.clone();
+            updated.take_held_history(Some(&mut entry.session.internal));
+            entry.session.internal = updated;
             entry.session.events = Vec::new();
             entry.session.logs = Vec::new();
             entry.session.tool_counter = 0;
@@ -1360,6 +1365,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        history_withheld: false,
                     },
                     events: vec![],
                     logs: vec![],

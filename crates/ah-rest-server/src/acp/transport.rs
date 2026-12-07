@@ -1366,8 +1366,13 @@ async fn bind_acp_session(
         );
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     }
-    crate::handlers::sessions::require_tenant_session(app_state, team_ctx.tenant(), session_id)
-        .await
+    crate::handlers::sessions::require_tenant_session(
+        app_state,
+        team_ctx.tenant(),
+        session_id,
+        "bind_acp_session",
+    )
+    .await
 }
 
 /// Create the session an ACP `session/new` asks for, in the caller's

@@ -328,7 +328,7 @@ pub async fn mint_share(
 ) -> ServerResult<(StatusCode, Json<serde_json::Value>)> {
     // The session must exist and belong to the caller's tenant. Resolved first so
     // its workspace root is available for the org-context authority resolution.
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id, "mint_share").await?;
 
     // Baseline: minting requires >= operator on the workspace. The caller's role
     // is resolved server-side from the authenticated principal + org context.
@@ -485,7 +485,7 @@ pub async fn list_shares(
     Path(session_id): Path<String>,
     Extension(principal): Extension<RequestPrincipal>,
 ) -> ServerResult<Json<ShareListResponse>> {
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id, "list_shares").await?;
     let (role, _authority) = resolve_grantee(&state, &principal, &tenant_ctx, &internal).await;
     if !role.can_mint_share() {
         return Err(ServerError::Forbidden(format!(
@@ -512,7 +512,7 @@ pub async fn revoke_share(
 ) -> ServerResult<StatusCode> {
     // Confirm the session belongs to the caller's tenant (and get its workspace
     // root for the org-context role resolution) before authorizing the revoke.
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id, "revoke_share").await?;
     let (role, _authority) = resolve_grantee(&state, &principal, &tenant_ctx, &internal).await;
     if !role.can_mint_share() {
         return Err(ServerError::Forbidden(format!(
@@ -729,7 +729,8 @@ pub async fn resolve_shared(
     // Resolve the session under the grant's owning tenant (the token is the
     // authorization; tenant comes from the grant, not the caller).
     let grant_tenant = tenant_ctx_for(&rec.org_id);
-    let internal = require_tenant_session(&state, &grant_tenant, &session_id).await?;
+    let internal =
+        require_tenant_session(&state, &grant_tenant, &session_id, "resolve_shared").await?;
     let live = session_is_live(&internal);
 
     // Drive/suggest are never anonymous: intersect the grant mode with the
@@ -906,7 +907,8 @@ async fn authorize_drive(
 
     // Resolve the session under the grant's owning tenant (its workspace root is
     // the org-context source; the InternalSession is returned so callers reuse it).
-    let internal = require_tenant_session(state, &grant_tenant, session_id).await?;
+    let internal =
+        require_tenant_session(state, &grant_tenant, session_id, "authorize_drive").await?;
 
     // Drive is never anonymous: an authenticated grantee identity is required.
     let grantee_id = actor_id(principal, headers).ok_or_else(|| {

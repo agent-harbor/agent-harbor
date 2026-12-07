@@ -459,6 +459,74 @@ session_list_busy` against 14 answers. Each identical list waited for a
   (`running` sessions) read the sessions in that status through an indexed
   query, or the roster of active sessions. They never read the whole store
   to filter it in memory.
+- **Authorizing a session request reads no history (hotfix hff22).** Every
+  ordinary `/api/v1/sessions/{id}/...` route resolves its session in the
+  caller's tenant first. That resolution reads the session's stored row and
+  its recording summary row, never the recording itself:
+  - The session-scope middleware's organization-level check
+    (`org_level_session_authorized`) needs the session's workspace root. It
+    takes it from the row, or from the summary's fold state when the row
+    holds only the placeholder. Only a placeholder root with no summary row
+    is resolved in full (below), as before.
+  - A route that needs only to know the session exists in the tenant (the
+    composer's prompt history, the manager-decision routes) checks the row
+    alone (`require_tenant_session_row`): the roster, then the card row, then
+    the store.
+  - A route that needs the session's status and metadata
+    (`require_tenant_session`) reconciles the row with the summary row: the
+    status and its time, the prompt and first-prompt title, start and
+    latest-event times, activity, agent and model, and the workspace path,
+    with the running recorders, as the session list does. The detail and the
+    list therefore show the same session from the same summary, including
+    while the summary trails the recording: an appended event is folded one
+    writer batch after its append (the writer commits every row queued by
+    then), and at worst at the next rescan, 600 s (`RESCAN_INTERVAL`), when
+    the append's notification was lost. Until then the detail shows the
+    summary's state, as the list does. Only a session with no listable
+    summary row (none folded yet, or a fold state that does not parse) is
+    reconciled by decoding its recording, as before, and only while that
+    recording (`events.ahr`) is at most 64 MiB. A larger one is not decoded:
+    the session is answered from its stored row alone (its status as
+    stored), counted `size_guard`. A session with no
+    stored row (recording material only) is resolved the same way, summary
+    first, the stored `workspace_path` still preferred over the placeholder;
+    over the size guard it has no status of its own and is shown as a
+    recording with no events is (completed).
+    Only a server that keeps summary rows (a single-user server with a
+    recordings directory) has them; any other server decodes as before.
+  - Whether a session with no stored row exists (its legacy material) is
+    decided by its recording being present and not empty, never by decoding
+    it.
+  - Only a route that shows the history itself loads it
+    (`require_tenant_session_with_events`): the timeline. The session view
+    reads it only to date the latest execution of a failed or interrupted
+    session whose failure reason it looks up.
+- **A session resolved without its history holds no events, and says so.**
+  A session reconciled from its summary row, and a session list's copy of a
+  cached session, is marked as carrying no history
+  (`InternalSession::history_withheld`). A store given such a copy in
+  `update_session` (a stop, a pause, a checkpoint, an ACP cancel) keeps the
+  history it holds for the session (its events, logs and observed timeline,
+  taken over, not copied) and replaces the rest. Every store that holds a
+  session's history does so: the database-backed store's session cache
+  (production's), the in-memory store, and the mock dependencies' store.
+  The other writers of a cached session take no such copy: a create, an
+  insert and a cached persisted session write a session built whole, and a
+  refresh from the database merges the persisted row into the cached
+  entry. The control-plane mock store and the session-delivery test store
+  keep no history.
+- **Every resolution is counted by caller and by how it was answered.**
+  `ah_hub_tenant_session_resolutions_total{caller, source}`: `caller` is the
+  call site's fixed name (one per handler, a bounded set; the row check is
+  one caller, `require_tenant_session_row`), `source` one of `row`,
+  `summary`, `decode`, `legacy_summary`, `legacy_decode`, `size_guard`. A decode is also
+  counted in `ah_hub_history_loads_total{source="session_events", caller}`
+  as `tenant_session_check` (or `tenant_session_legacy`) for the fallback
+  and `tenant_session_events` for the history routes. Production 0.6.18
+  (hff14, 2026-12-05/06): the profile showed the whole-recording decode
+  (`load_ahr_session_events_from_path` → `reconstruct_session_events`) at
+  10–12% of the hub's CPU under its 3-core quota, with
+  `tenant_session_check` one of its three named callers.
 - **Observed.** `ah_hub_session_list_requests_total` counts each
   `GET /api/v1/sessions` once it answers, and
   `ah_hub_session_list_request_duration_seconds` is its time, both labelled
@@ -4843,7 +4911,8 @@ of the command.
 **Authorization** is that of the daemon's other mutating session routes
 (`POST /api/v1/sessions/{id}/stop`, `/pause`): the server's ordinary
 authentication, then each named session is resolved with the caller's tenant
-context (`require_tenant_session`).
+context (`require_tenant_session`), which reads the session's row and
+recording summary, not its recording (HPA-AREQ4).
 
 - A session of another tenant or user is not upgraded. With `sessions` the
   request is answered `404` for it, as `stop` answers.

@@ -194,8 +194,8 @@ async fn org_level_session_authorized(
         return Ok(false);
     };
 
-    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
-    let workspace_root = FsPath::new(session.session.workspace.mount_path.as_str());
+    let mount_path = org_level_workspace_root(state, tenant_ctx, session_id).await?;
+    let workspace_root = FsPath::new(mount_path.as_str());
     let project = claims.project_id.as_deref();
     let (role, authority) = state
         .grantee_resolver
@@ -203,6 +203,40 @@ async fn org_level_session_authorized(
         .await;
 
     Ok(role.can_mint_share() && authority.authenticated && authority.bound_identity)
+}
+
+/// The workspace root the organization-level check resolves the caller's
+/// role in (HPA-AREQ4: the session-scope middleware's hot path reads no
+/// history). The stored row's mount path, or, when the row holds only the
+/// placeholder, the recording summary row's workspace path. Only a
+/// placeholder root with no summary row is resolved in full, as before.
+async fn org_level_workspace_root(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<String> {
+    const CALLER: &str = "org_level_session_authorized";
+    let stored = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?;
+    if let Some(stored) = &stored {
+        let mount_path = stored.session.workspace.mount_path.trim();
+        if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+            count_tenant_session_resolution(CALLER, "row");
+            return Ok(mount_path.to_string());
+        }
+    }
+    if let Some(path) = summary_row_of(state, session_id).await.and_then(|s| s.workspace_path) {
+        count_tenant_session_resolution(CALLER, "summary");
+        return Ok(path);
+    }
+    let session = require_tenant_session(state, tenant_ctx, session_id, CALLER).await?;
+    Ok(session.session.workspace.mount_path)
 }
 
 /// Extract the one capability token accepted by a share-aware session route.
@@ -1306,7 +1340,13 @@ pub(crate) async fn locate_executor_snapshot(
     };
     // The session is authorized like every session route: a team-owned
     // session needs the caller's team.
-    let internal_session = require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    let internal_session = require_tenant_session(
+        state,
+        tenant_ctx,
+        &record.session_id,
+        "locate_executor_snapshot",
+    )
+    .await?;
     let workspace = crate::hosted_workspace::HostedWorkspace::for_session(
         state,
         tenant_ctx,
@@ -1496,7 +1536,13 @@ pub(crate) async fn create_hosted_session_snapshot(
     session_id: &str,
     name: Option<String>,
 ) -> ServerResult<SnapshotMetadata> {
-    let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let internal_session = require_tenant_session(
+        state,
+        tenant_ctx,
+        session_id,
+        "create_hosted_session_snapshot",
+    )
+    .await?;
     let label = name
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| format!("Snapshot {}", Utc::now().format("%H:%M:%S")));
@@ -2484,6 +2530,80 @@ pub(crate) async fn require_tenant_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
+    caller: &'static str,
+) -> ServerResult<InternalSession> {
+    resolve_tenant_session(state, tenant_ctx, session_id, caller, false).await
+}
+
+/// [`require_tenant_session`] with the session's history in `events`: only
+/// for a route that shows the history itself (HPA-AREQ4).
+pub(crate) async fn require_tenant_session_with_events(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    caller: &'static str,
+) -> ServerResult<InternalSession> {
+    resolve_tenant_session(state, tenant_ctx, session_id, caller, true).await
+}
+
+/// Count one resolution of a session in the caller's tenant
+/// (`ah_hub_tenant_session_resolutions_total{caller, source}`).
+pub(crate) fn count_tenant_session_resolution(caller: &'static str, source: &'static str) {
+    ah_hub_metrics::hub()
+        .tenant_session_resolutions_total
+        .with(&[caller, source])
+        .inc();
+    #[cfg(test)]
+    TENANT_SESSION_RESOLUTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((caller, source));
+}
+
+/// Every [`count_tenant_session_resolution`] (tests).
+#[cfg(test)]
+pub(crate) static TENANT_SESSION_RESOLUTIONS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(&'static str, &'static str)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The largest recording (`events.ahr`) a session's resolution decodes when
+/// it has no listable summary row (HPA-AREQ4). A larger one is not decoded:
+/// the session is answered from its row alone. The history routes are not
+/// bounded by it.
+pub(crate) const TENANT_DECODE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `session_id`'s recording is over [`TENANT_DECODE_MAX_BYTES`]: the
+/// recording its history would be read from.
+async fn recording_over_decode_guard(state: &AppState, session_id: &str) -> bool {
+    let Some(path) = select_ahr_events_path(
+        recorder_processes().await.out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    ) else {
+        return false;
+    };
+    tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|meta| meta.len() > TENANT_DECODE_MAX_BYTES)
+}
+
+/// `session_id`'s recording summary row, when it has a listable one
+/// ([`crate::recording_summaries::listed_summaries`]).
+async fn summary_row_of(state: &AppState, session_id: &str) -> Option<LegacySessionEventSummary> {
+    crate::recording_summaries::listed_summaries(state, &[session_id.to_string()])
+        .await
+        .remove(session_id)
+}
+
+/// The session `session_id` of the caller's tenant, reconciled with its
+/// recording summary row; decoded from its recording only when it has no
+/// summary row, or when `with_events` asks for its history (HPA-AREQ4).
+async fn resolve_tenant_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    caller: &'static str,
+    with_events: bool,
 ) -> ServerResult<InternalSession> {
     if let Some(session) = state
         .session_store
@@ -2494,9 +2614,32 @@ pub(crate) async fn require_tenant_session(
         )
         .await?
     {
-        let events = load_session_events(state, session_id, "tenant_session_check").await;
         let agent_config_authority =
             persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
+        if !with_events {
+            if let Some(summary) = summary_row_of(state, session_id).await {
+                count_tenant_session_resolution(caller, "summary");
+                return Ok(reconcile_internal_session_with_summary(
+                    session,
+                    &summary,
+                    agent_config_authority,
+                ));
+            }
+        }
+        if !with_events && recording_over_decode_guard(state, session_id).await {
+            count_tenant_session_resolution(caller, "size_guard");
+            let mut internal =
+                reconcile_internal_session_with_events(session, Vec::new(), agent_config_authority);
+            internal.history_withheld = true;
+            return Ok(internal);
+        }
+        count_tenant_session_resolution(caller, "decode");
+        let reader = if with_events {
+            "tenant_session_events"
+        } else {
+            "tenant_session_check"
+        };
+        let events = load_session_events(state, session_id, reader).await;
         return Ok(reconcile_internal_session_with_events(
             session,
             events,
@@ -2513,7 +2656,6 @@ pub(crate) async fn require_tenant_session(
         // a session as completed-at-this-instant while `ah session list`
         // (which loads the events) still showed it Running. Load the
         // events and reuse the same constructor so both endpoints agree.
-        let events = load_session_events(state, session_id, "tenant_session_legacy").await;
 
         // Adaptive-Execution-Loops in-place regression: when the session is
         // reconstructed from events (e.g. a *different* `ah` process auto-
@@ -2538,6 +2680,36 @@ pub(crate) async fn require_tenant_session(
                 .filter(|path| !path.trim().is_empty())
         };
 
+        if !with_events {
+            if let Some(mut summary) = summary_row_of(state, session_id).await {
+                count_tenant_session_resolution(caller, "legacy_summary");
+                if summary.workspace_path.is_none() {
+                    summary.workspace_path = db_workspace_path;
+                }
+                let mut internal =
+                    legacy_internal_session_from_summary(tenant_ctx, session_id, summary);
+                internal.history_withheld = true;
+                return Ok(internal);
+            }
+        }
+        if !with_events && recording_over_decode_guard(state, session_id).await {
+            count_tenant_session_resolution(caller, "size_guard");
+            let mut internal = legacy_internal_session_from_events_with_workspace(
+                tenant_ctx,
+                session_id,
+                &[],
+                db_workspace_path,
+            );
+            internal.history_withheld = true;
+            return Ok(internal);
+        }
+        count_tenant_session_resolution(caller, "legacy_decode");
+        let reader = if with_events {
+            "tenant_session_events"
+        } else {
+            "tenant_session_legacy"
+        };
+        let events = load_session_events(state, session_id, reader).await;
         return Ok(legacy_internal_session_from_events_with_workspace(
             tenant_ctx,
             session_id,
@@ -2693,10 +2865,12 @@ pub(crate) async fn legacy_session_material_exists(
     }
 
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
+        // HPA-AREQ4: a recording that exists and is not empty is the
+        // session's material; deciding that never decodes it (a recording
+        // can be gigabytes, and this runs for every request to a session
+        // with no stored row).
         let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-        if ahr_events::reconstruct_session_events(&events_path)
-            .is_ok_and(|events| !events.is_empty())
-        {
+        if std::fs::metadata(&events_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
             return Ok(true);
         }
 
@@ -2768,6 +2942,35 @@ fn legacy_internal_session_from_events_with_workspace(
     }
     let mut internal = legacy_internal_session_from_summary(tenant_ctx, session_id, summary);
     internal.events = events.to_vec();
+    internal
+}
+
+/// [`reconcile_internal_session_with_events`] from the session's recording
+/// summary row instead of its decoded history, as the session list
+/// reconciles it: the copy carries no events and says so
+/// ([`InternalSession::history_withheld`]).
+fn reconcile_internal_session_with_summary(
+    mut internal: InternalSession,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+) -> InternalSession {
+    internal.events = Vec::new();
+    internal.history_withheld = true;
+    if summary.event_count == 0 {
+        reconcile_session_with_live_recorder_process(&mut internal.session, false);
+        return internal;
+    }
+    reconcile_session_with_event_summary(&mut internal.session, summary, agent_config_authority);
+    reconcile_session_with_live_recorder_process(
+        &mut internal.session,
+        summary.recorder_ended_its_execution(),
+    );
+    if let Some(started_at) = internal.session.started_at {
+        internal.session.created_at = internal.session.created_at.min(started_at);
+    }
+    if let Some(latest_event_at) = summary.latest_event_at {
+        internal.touch_at_least(latest_event_at);
+    }
     internal
 }
 
@@ -3820,6 +4023,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        history_withheld: false,
     };
     let live =
         session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
@@ -4677,7 +4881,9 @@ async fn build_timeline_data(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<TimelineData> {
-    let mut internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let mut internal_session =
+        require_tenant_session_with_events(state, tenant_ctx, session_id, "build_timeline_data")
+            .await?;
 
     // The authorization above already rebuilt the session's history; it is
     // the same merge `load_session_events` would read a second time.
@@ -5540,6 +5746,7 @@ pub async fn create_session(
         observed_timeline: None,
         output: Some(output),
         fleet_assignment: None,
+        history_withheld: false,
     };
     let hosted_job = if hosted {
         Some(
@@ -7501,32 +7708,34 @@ pub async fn session_view(
     let state = state.clone();
     let tenant_ctx = tenant_ctx.clone();
     let session_id = session_id.to_string();
-    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
-    {
-        Ok(session) => session,
-        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
-        // servers, as that server reports it, with its origin.
-        Err(ServerError::SessionNotFound(missing)) => {
-            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
-                let session =
-                    crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
-                        .await;
-                return Ok(SessionView::new(session));
-            }
-            if let Some(upstream) = crate::handlers::fleet_sessions::upstream(&state) {
-                if let Some(session) = crate::handlers::fleet_sessions::unindexed_fleet_session(
-                    upstream.as_ref(),
-                    &session_id,
-                )
-                .await
-                {
+    let mut internal_session =
+        match require_tenant_session(&state, &tenant_ctx, &session_id, "session_view").await {
+            Ok(session) => session,
+            // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+            // servers, as that server reports it, with its origin.
+            Err(ServerError::SessionNotFound(missing)) => {
+                if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                    let session = crate::handlers::fleet_sessions::fleet_session_view(
+                        upstream.as_ref(),
+                        &entry,
+                    )
+                    .await;
                     return Ok(SessionView::new(session));
                 }
+                if let Some(upstream) = crate::handlers::fleet_sessions::upstream(&state) {
+                    if let Some(session) = crate::handlers::fleet_sessions::unindexed_fleet_session(
+                        upstream.as_ref(),
+                        &session_id,
+                    )
+                    .await
+                    {
+                        return Ok(SessionView::new(session));
+                    }
+                }
+                return Err(ServerError::SessionNotFound(missing));
             }
-            return Err(ServerError::SessionNotFound(missing));
-        }
-        Err(error) => return Err(error),
-    };
+            Err(error) => return Err(error),
+        };
     // Its wait and state, copied from its persisted wait-state row as the
     // session list and the inbox copy it (`specs/Session-Activity-States.md`
     // § The wait state is kept per session).
@@ -7538,10 +7747,20 @@ pub async fn session_view(
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
     {
+        // The history only for the start of its latest execution, read here
+        // when the resolution withheld it (HPA-AREQ4).
+        let latest_start = if internal_session.history_withheld {
+            count_tenant_session_resolution("session_view_failure", "decode");
+            latest_execution_start(
+                &load_session_events(&state, &session_id, "tenant_session_events").await,
+            )
+        } else {
+            latest_execution_start(&internal_session.events)
+        };
         internal_session.session.activity.failure_reason = local_report_failure(
             FsPath::new(&state.config.database_path),
             &session_id,
-            latest_execution_start(&internal_session.events),
+            latest_start,
         )
         .await;
     }
@@ -8169,6 +8388,7 @@ async fn create_hosted_session_branch(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        history_withheld: false,
     };
     let labels = if child_labels.is_empty() {
         None
@@ -8400,7 +8620,13 @@ async fn create_session_branch_from_request(
     // THE authorization. Everything read after this is read because the branch
     // needs it, not to decide whether the caller may have one — which is why
     // the two reads below may come back empty for a session this one admits.
-    let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+    let parent = require_tenant_session(
+        state,
+        tenant_ctx,
+        parent_session_id,
+        "create_session_branch_from_request",
+    )
+    .await?;
     let parent_team = state
         .session_store
         .session_team_scope_for_tenant(
@@ -8715,6 +8941,7 @@ async fn create_session_branch_from_request(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        history_withheld: false,
     };
 
     let labels = if child_labels.is_empty() {
@@ -9028,7 +9255,13 @@ pub async fn create_session_fs_snapshot(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionFsSnapshotRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionFsSnapshot>)> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session = require_tenant_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        "create_session_fs_snapshot",
+    )
+    .await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -9084,7 +9317,8 @@ pub async fn create_session_moment(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionMomentRequest>,
 ) -> ServerResult<(StatusCode, Json<SessionMoment>)> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "create_session_moment").await?;
     let label = request
         .label
         .filter(|label| !label.trim().is_empty())
@@ -9141,7 +9375,13 @@ pub async fn create_session_checkpoint(
     Path(session_id): Path<String>,
     Json(request): Json<CreateSessionCheckpointRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateSessionCheckpointResponse>)> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session = require_tenant_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        "create_session_checkpoint",
+    )
+    .await?;
     let message = request
         .message
         .map(|message| message.trim().to_string())
@@ -9489,6 +9729,8 @@ pub(crate) async fn require_tenant_session_row(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
+    // HPA-AREQ4: counted as one caller; it reads no history whatever its caller.
+    count_tenant_session_resolution("require_tenant_session_row", "row");
     // HHP-M6: a row the roster holds in the tenant's scope answers with no
     // read; anything else asks the store, its legacy-material probe included.
     if roster_holds_tenant_row(state, tenant_ctx, session_id) {
@@ -10079,7 +10321,8 @@ async fn local_session_diff(
         )?
         .snapshots;
     let Some(first) = snapshots.first() else {
-        let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+        let internal_session =
+            require_tenant_session(state, tenant_ctx, &session_id, "local_session_diff").await?;
         // The git-worktree fallback reads the session's workspace on THIS
         // server. A hosted session's workspace is a tenant-chosen path on its
         // executor, so a hosted deployment never falls back to it.
@@ -10160,7 +10403,8 @@ pub async fn resolve_session_path(
     Path(session_id): Path<String>,
     Json(request): Json<ah_rest_api_contract::ResolvePathRequest>,
 ) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "resolve_session_path").await?;
     // A hosted session's workspace is a path on its executor: indexing it here
     // would walk whatever this server holds at that tenant-chosen path. The
     // executor indexes its own workspace instead (`resolve_path_in_workspace`).
@@ -10319,7 +10563,9 @@ async fn list_session_files_scoped(
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            let internal_session =
+                require_tenant_session(state, tenant_ctx, &session_id, "list_session_files_scoped")
+                    .await?;
             // The git-worktree fallback reads the session's workspace on THIS
             // server. A hosted session's workspace is a tenant-chosen path on its
             // executor, so a hosted deployment never falls back to it.
@@ -10884,7 +11130,13 @@ pub async fn get_session_file_metadata(
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            let internal_session = require_tenant_session(
+                &state,
+                &tenant_ctx,
+                &session_id,
+                "get_session_file_metadata",
+            )
+            .await?;
             // The git-worktree fallback reads the session's workspace on THIS
             // server. A hosted session's workspace is a tenant-chosen path on its
             // executor, so a hosted deployment never falls back to it.
@@ -11137,7 +11389,13 @@ async fn read_session_file_content_scoped(
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            let internal_session = require_tenant_session(
+                state,
+                tenant_ctx,
+                &session_id,
+                "read_session_file_content_scoped",
+            )
+            .await?;
             // The git-worktree fallback reads the session's workspace on THIS
             // server. A hosted session's workspace is a tenant-chosen path on its
             // executor, so a hosted deployment never falls back to it.
@@ -11312,7 +11570,13 @@ async fn get_session_file_diff_scoped(
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            let internal_session = require_tenant_session(
+                state,
+                tenant_ctx,
+                &session_id,
+                "get_session_file_diff_scoped",
+            )
+            .await?;
             // The git-worktree fallback reads the session's workspace on THIS
             // server. A hosted session's workspace is a tenant-chosen path on its
             // executor, so a hosted deployment never falls back to it.
@@ -12303,7 +12567,8 @@ pub async fn update_session(
             })?;
     }
 
-    let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let updated =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "update_session").await?;
     Ok(Json(SessionView::new(updated.session)))
 }
 
@@ -12339,7 +12604,8 @@ pub async fn delete_session(
     Path(session_id): Path<String>,
     body: axum::body::Bytes,
 ) -> ServerResult<()> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "delete_session").await?;
     // Read before anything changes, so a body the server cannot read deletes
     // nothing.
     let reason = crate::session_deletion::parse_delete_body(&body)?;
@@ -12374,7 +12640,14 @@ pub async fn delete_session_deleted_upstream(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
-    let internal_session = match require_tenant_session(state, tenant_ctx, session_id).await {
+    let internal_session = match require_tenant_session(
+        state,
+        tenant_ctx,
+        session_id,
+        "delete_session_deleted_upstream",
+    )
+    .await
+    {
         Ok(internal_session) => internal_session,
         Err(ServerError::SessionNotFound(_)) => return Ok(()),
         Err(error) => return Err(error),
@@ -12550,7 +12823,8 @@ pub async fn stop_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "stop_session").await?;
     // Stop can delete the executor-side workspace. Finalize any active remote
     // launch before invoking the controller or mutating terminal state.
     teardown_active_vm_session_for_lifecycle(&state, &session_id, "stop session").await?;
@@ -12699,7 +12973,8 @@ pub async fn pause_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "pause_session").await?;
     internal_session.session.status = SessionStatus::Pausing;
     state.session_store.update_session(&session_id, &internal_session).await?;
     Ok(())
@@ -12719,7 +12994,8 @@ pub async fn resume_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "resume_session").await?;
 
     let resumed = crate::session_delivery::resume_session_continuation(
         state.session_store.clone(),
@@ -12935,7 +13211,7 @@ async fn admit_prompt(
     if let Some(operation_id) = payload.operation_id.as_deref() {
         validate_delivery_operation_id(operation_id)?;
     }
-    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let session = require_tenant_session(state, tenant_ctx, session_id, "admit_prompt").await?;
 
     // Multi-Participant-Sessions M0: authorize the additive `from` sender
     // against the caller's credential. Omitting `from` attributes the delivery
@@ -13264,7 +13540,13 @@ pub async fn reconcile_session_delivery(
             "reconciliation evidence must contain 1-4096 UTF-8 bytes".to_string(),
         ));
     }
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        "reconcile_session_delivery",
+    )
+    .await?;
 
     let authority = crate::handlers::running_agent::request_caller_authority(
         &state,
@@ -13356,7 +13638,9 @@ pub async fn get_session_participants(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionParticipantsResponse>> {
     // Authorize access to the session (tenant scoping) before reading.
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "get_session_participants")
+            .await?;
     let events = load_session_events(&state, &session_id, "participants").await;
     let roster = SessionRoster::from_events(&events).with_owner();
     let mut attachments: Vec<SessionAttachment> =
@@ -13593,7 +13877,8 @@ pub async fn get_session_logs(
     Path(session_id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> ServerResult<Response> {
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "get_session_logs").await?;
 
     // Self-Hosted-Fleet M20: a direct session's terminal is on the machine
     // that registered it, so its logs — its terminal output among them — are
@@ -16114,7 +16399,14 @@ pub async fn stream_session_pty(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+    let session = match require_tenant_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        "stream_session_pty",
+    )
+    .await
+    {
         Ok(session) => session,
         // Self-Hosted-Fleet M15: a fleet session's PTY stream, relayed from
         // its server with the session raised to its full stream (how the
@@ -16373,34 +16665,39 @@ pub async fn stream_session_terminal(
     // server for as long as it is open (`crate::request_activity`).
     let held = crate::request_activity::hold_upgraded(upgrade_activity);
     let auto = query.is_auto();
-    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
-        Ok(session) => session,
-        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
-        // servers is attached through the daemon's connection to it, with the
-        // catalog entry's credential; that server decides who may type.
-        Err(ServerError::SessionNotFound(missing)) => {
-            return match fleet_session_of(&state, &session_id) {
-                Some((upstream, entry)) => {
-                    // `auto` asks that server to type (explicit read-only
-                    // flags still apply); see `fleet_terminal_response`.
-                    if auto {
-                        query.settle_mode(ah_passthrough_protocol::attach::AttachMode::ReadWrite);
+    let session =
+        match require_tenant_session(&state, &tenant_ctx, &session_id, "stream_session_terminal")
+            .await
+        {
+            Ok(session) => session,
+            // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+            // servers is attached through the daemon's connection to it, with the
+            // catalog entry's credential; that server decides who may type.
+            Err(ServerError::SessionNotFound(missing)) => {
+                return match fleet_session_of(&state, &session_id) {
+                    Some((upstream, entry)) => {
+                        // `auto` asks that server to type (explicit read-only
+                        // flags still apply); see `fleet_terminal_response`.
+                        if auto {
+                            query.settle_mode(
+                                ah_passthrough_protocol::attach::AttachMode::ReadWrite,
+                            );
+                        }
+                        crate::handlers::fleet_sessions::fleet_terminal_response(
+                            upstream.as_ref(),
+                            &entry,
+                            &query,
+                            auto,
+                            ws,
+                            held,
+                        )
+                        .await
                     }
-                    crate::handlers::fleet_sessions::fleet_terminal_response(
-                        upstream.as_ref(),
-                        &entry,
-                        &query,
-                        auto,
-                        ws,
-                        held,
-                    )
-                    .await
-                }
-                None => Err(ServerError::SessionNotFound(missing)),
-            };
-        }
-        Err(error) => return Err(error),
-    };
+                    None => Err(ServerError::SessionNotFound(missing)),
+                };
+            }
+            Err(error) => return Err(error),
+        };
 
     // `mode=auto` (the WebUI panel): type if this caller may, else watch. It
     // is settled here, before the gate, so everything after sees an ordinary
@@ -18228,7 +18525,8 @@ pub async fn get_session_info(
 ) -> ServerResult<Json<SessionInfoResponse>> {
     use ah_rest_api_contract::FollowerInfo;
 
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "get_session_info").await?;
     let session = &internal_session.session;
 
     // Derive fleet info from the stored assignment (when present) or fall
@@ -18343,7 +18641,9 @@ async fn export_conversation_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let format = query.format.unwrap_or_else(|| "markdown".to_string()).to_ascii_lowercase();
-    let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+    let internal_session =
+        require_tenant_session(state, tenant_ctx, &session_id, "export_conversation_scoped")
+            .await?;
 
     let session = &internal_session.session;
     let events = load_conversation_export_events(state, &session_id).await;
@@ -18874,9 +19174,14 @@ mod tests {
         );
         // And the refusal is `require_tenant_session`'s, reached before either
         // read: the same caller cannot resolve the session at all.
-        let across_orgs_read = require_tenant_session(&state, &org_b, parent_id)
-            .await
-            .expect_err("org B must not resolve org A's session either");
+        let across_orgs_read = require_tenant_session(
+            &state,
+            &org_b,
+            parent_id,
+            "a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode",
+        )
+        .await
+        .expect_err("org B must not resolve org A's session either");
         assert!(
             matches!(&across_orgs_read, ServerError::SessionNotFound(id) if id == parent_id),
             "the boundary is the session lookup itself: {across_orgs_read:?}"
@@ -19567,6 +19872,7 @@ mod tests {
             observed_timeline: Some(timeline),
             output: None,
             fleet_assignment: None,
+            history_withheld: false,
         };
         let snapshot = SnapshotMetadata {
             id: "snapshot-grok".to_string(),
@@ -21360,6 +21666,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            history_withheld: false,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -21513,6 +21820,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            history_withheld: false,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -22774,6 +23082,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            history_withheld: false,
         };
 
         let base_time = choose_base_time(&internal_session, std::slice::from_ref(&event), &[]);
@@ -25642,13 +25951,292 @@ mod authorization_history_tests {
         );
         assert_eq!(history_loads_of(session_id), before, "nor did refusing");
 
-        // The counter sees a load: the full reconstruction still reads it.
-        require_tenant_session(&state, &org_a, session_id).await.expect("the session");
+        // Negative control: with no recording summary row the full
+        // resolution decodes the history, and the counter sees it.
+        let caller = "authorizing_a_session_request_loads_no_history";
+        require_tenant_session(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session");
         assert_eq!(
             history_loads_of(session_id),
             before + 1,
-            "require_tenant_session rebuilds the history, which is what the row check avoids"
+            "without a summary row require_tenant_session decodes the history"
         );
+        assert_eq!(resolutions_of(caller), ["decode"]);
+
+        // HPA-AREQ4: with its summary row it reads no history at all.
+        ah_local_db::RecordingSummaries::upsert(
+            state.db.pool(),
+            org_a.org_id().as_str(),
+            &crate::recording_summaries::test_listable_row(session_id, SessionStatus::Running),
+        )
+        .await
+        .expect("a summary row");
+        let resolved = require_tenant_session(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session");
+        assert_eq!(
+            history_loads_of(session_id),
+            before + 1,
+            "require_tenant_session reads the summary row, not the history"
+        );
+        assert_eq!(resolutions_of(caller), ["decode", "summary"]);
+        assert!(resolved.history_withheld && resolved.events.is_empty());
+    }
+
+    /// HPA-AREQ4, the session-scope middleware's hot path: a teamless
+    /// (organization-level) session addressed by a caller whose role is not
+    /// owner or operator resolves the caller's role in the session's
+    /// workspace root, read from the stored row, with no history.
+    ///
+    /// Revert check: `org_level_session_authorized` back to
+    /// `require_tenant_session` (no summary row here) decodes the history.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag security
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_organization_level_check_reads_no_history() {
+        let (state, org_a, _) = two_org_state().await;
+        let session_id = "hff22-org-level-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ? WHERE id = ?")
+            .bind("/srv/workspaces/hff22-org-level")
+            .bind(session_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        for at in 1..=3 {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(SessionStatus::Running, at))
+                .await
+                .expect("an event");
+        }
+        let principal = AuthenticatedTenantPrincipal {
+            user_id: Some("hff22-member".to_string()),
+            role: Some("member".to_string()),
+        };
+        let claims = crate::auth::Claims {
+            sub: "hff22-member".to_string(),
+            exp: 9_999_999_999,
+            iss: None,
+            aud: None,
+            org_id: Some(org_a.org_id().as_str().to_string()),
+            project_id: None,
+            roles: vec![],
+            active_team_id: None,
+        };
+        let request_principal = RequestPrincipal(Some(claims));
+        let team_ctx = ah_local_db::TeamContext::new(org_a.clone(), None);
+
+        let before = history_loads_of(session_id);
+        caller_may_address_session(
+            &state,
+            &team_ctx,
+            &principal,
+            &request_principal,
+            session_id,
+        )
+        .await
+        .expect("an answer");
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "the organization-level check reads no history"
+        );
+        assert_eq!(
+            resolutions_of("org_level_session_authorized"),
+            ["row"],
+            "the organization-level check ran, from the stored row"
+        );
+    }
+
+    /// A recording over [`TENANT_DECODE_MAX_BYTES`] at `session_id`'s path
+    /// in a new recordings directory of `state` (sparse: no bytes written).
+    fn big_recording(state: &mut AppState, session_id: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("a recordings directory");
+        state.config.recordings_dir = Some(dir.path().to_path_buf());
+        let path = ahr_events::events_ahr_path(dir.path(), session_id);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("its directory");
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(TENANT_DECODE_MAX_BYTES + 1))
+            .expect("a big recording");
+        (dir, path)
+    }
+
+    /// HPA-AREQ4: whether a session with no stored row has material is
+    /// decided from its recording's presence, never by decoding it.
+    ///
+    /// Revert check: decide it by decoding the recording, as before.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_existence_check_decodes_no_recording() {
+        let (mut state, org_a, _) = two_org_state().await;
+        state.config.deployment_mode = DeploymentMode::SingleUser;
+        let session_id = "hff22-existence-big-recording";
+        let (_dir, path) = big_recording(&mut state, session_id);
+
+        let exists = legacy_session_material_exists(&state, &org_a, session_id)
+            .await
+            .expect("an answer");
+        assert_eq!(
+            ahr_events::reconstructions_of(&path),
+            0,
+            "an existence check decodes no recording"
+        );
+        assert!(exists, "a non-empty recording is the session's material");
+
+        // Negative control: no recording, no material.
+        assert!(
+            !legacy_session_material_exists(&state, &org_a, "hff22-existence-none")
+                .await
+                .expect("an answer")
+        );
+    }
+
+    /// HPA-AREQ4: a session with no listable summary row whose recording is
+    /// over [`TENANT_DECODE_MAX_BYTES`] is resolved from its stored row
+    /// alone, not decoded. Its history route still reads it.
+    ///
+    /// Revert check: the size guard never holds, and the recording is
+    /// decoded.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_recording_over_the_size_guard_is_not_decoded() {
+        let (mut state, org_a, _) = two_org_state().await;
+        let session_id = "hff22-size-guard-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        let (_dir, path) = big_recording(&mut state, session_id);
+
+        let caller = "a_recording_over_the_size_guard_is_not_decoded";
+        let before = history_loads_of(session_id);
+        let resolved = require_tenant_session(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session");
+        assert_eq!(
+            (
+                history_loads_of(session_id),
+                ahr_events::reconstructions_of(&path)
+            ),
+            (before, 0),
+            "a recording over the size guard is not decoded"
+        );
+        assert_eq!(
+            resolved.session.status,
+            SessionStatus::Running,
+            "the status as stored"
+        );
+        assert!(
+            resolved.history_withheld,
+            "a copy without its history says so"
+        );
+        assert_eq!(resolutions_of(caller), ["size_guard"]);
+
+        // Vacuity guard: the history route still reads the recording.
+        require_tenant_session_with_events(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session with its history");
+        assert_eq!(
+            ahr_events::reconstructions_of(&path),
+            1,
+            "the history route decodes it"
+        );
+        assert_eq!(resolutions_of(caller), ["size_guard", "decode"]);
+    }
+
+    /// The resolutions counted for `caller`, in order.
+    fn resolutions_of(caller: &str) -> Vec<&'static str> {
+        TENANT_SESSION_RESOLUTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(counted, _)| *counted == caller)
+            .map(|(_, source)| *source)
+            .collect()
+    }
+
+    /// HPA-AREQ4: a session's resolution shows its summary row's state, as
+    /// the session list does, even while the summary trails the recording
+    /// (an event appended and not yet folded). Its history route still shows
+    /// the recording.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_session_whose_summary_trails_its_recording_shows_the_summary() {
+        let (state, org_a, _) = two_org_state().await;
+        let session_id = "hff22-summary-trails-recording";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        ah_local_db::RecordingSummaries::upsert(
+            state.db.pool(),
+            org_a.org_id().as_str(),
+            &crate::recording_summaries::test_listable_row(session_id, SessionStatus::Running),
+        )
+        .await
+        .expect("a summary row");
+        // The recording has gone on: it ended, and that is not folded yet.
+        for (at, status) in [(1, SessionStatus::Running), (2, SessionStatus::Completed)] {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(status, at))
+                .await
+                .expect("an event");
+        }
+
+        let before = history_loads_of(session_id);
+        let caller = "a_session_whose_summary_trails_its_recording_shows_the_summary";
+        let shown = require_tenant_session(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session");
+        assert_eq!(
+            shown.session.status,
+            SessionStatus::Running,
+            "the detail shows the summary's state, as the list does"
+        );
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "and reads no history for it"
+        );
+
+        // Vacuity guard: the recording does say otherwise.
+        let decoded = require_tenant_session_with_events(&state, &org_a, session_id, caller)
+            .await
+            .expect("the session with its history");
+        assert_eq!(decoded.session.status, SessionStatus::Completed);
+        assert!(!decoded.history_withheld && decoded.events.len() >= 2);
+        assert_eq!(resolutions_of(caller), ["summary", "decode"]);
     }
 }
 
@@ -25763,7 +26351,15 @@ mod recorder_table_tests {
                         0 => drop(load_session_events(&state, &id, "test").await),
                         // GET /sessions/{id}: the history and the sync
                         // reconcile with the recorder after it.
-                        1 => drop(require_tenant_session(&state, &tenant, &id).await),
+                        1 => drop(
+                            require_tenant_session(
+                                &state,
+                                &tenant,
+                                &id,
+                                "no_process_walk_on_async_workers",
+                            )
+                            .await,
+                        ),
                         // GET /sessions: the live recorders of the page.
                         _ => drop(recorder_processes().await.session_ids()),
                     }

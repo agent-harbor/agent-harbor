@@ -672,8 +672,13 @@ pub async fn approve_session_budget(
     Path(session_id): Path<String>,
     Json(request): Json<ApproveBudgetRequest>,
 ) -> ServerResult<Json<ApproveBudgetResponse>> {
-    let internal =
-        crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = crate::handlers::sessions::require_tenant_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        "approve_session_budget",
+    )
+    .await?;
     let Some(paused) = paused_session(&state, &internal.session).await? else {
         return Err(refusal(
             StatusCode::CONFLICT,

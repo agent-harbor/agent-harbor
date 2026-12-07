@@ -341,6 +341,13 @@ pub struct InternalSession {
     /// releases it. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
+    /// Whether this copy was resolved without its history: `events` is then
+    /// empty because it was not read, not because the session has none
+    /// (HPA-AREQ4, "Authorizing a session request reads no history"). A store
+    /// given such a copy in `update_session` keeps the events it holds.
+    /// Never stored or sent.
+    #[serde(skip)]
+    pub history_withheld: bool,
 }
 
 /// The cleanup handle of a workspace the executor provisioned for a session
@@ -398,6 +405,23 @@ impl StoredExtensionsRequest {
 }
 
 impl InternalSession {
+    /// For a store's `update_session`: when this copy was resolved without
+    /// its history ([`Self::history_withheld`]), take the history the store
+    /// holds for the session (`held`: its events, logs and observed
+    /// timeline) instead of replacing it with none. Taken, not cloned: the
+    /// entry it is taken from is replaced by this copy.
+    pub(crate) fn take_held_history(&mut self, held: Option<&mut InternalSession>) {
+        if !self.history_withheld {
+            return;
+        }
+        if let Some(held) = held {
+            self.events = std::mem::take(&mut held.events);
+            self.logs = std::mem::take(&mut held.logs);
+            self.observed_timeline = held.observed_timeline.take();
+        }
+        self.history_withheld = false;
+    }
+
     pub fn non_interactive(&self) -> bool {
         self.output.is_none_or(|output| output.non_interactive)
     }
@@ -2151,6 +2175,7 @@ impl SessionStore for InMemorySessionStore {
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
                     output: None,
                     fleet_assignment: None,
+                    history_withheld: false,
                 };
 
                 let mut sessions = self.sessions.write().await;
@@ -2291,9 +2316,12 @@ impl SessionStore for InMemorySessionStore {
         // metadata edits and executor progress updates funnel through.
         let mut stamped = session.clone();
         stamped.touch();
-        let session = &stamped;
         let mut sessions = self.sessions.write().await;
         let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
+        // A copy resolved without its history carries none: keep the history
+        // this store holds rather than replace it with none (HPA-AREQ4).
+        stamped.take_held_history(sessions.get_mut(session_id));
+        let session = &stamped;
         sessions.insert(session_id.to_string(), session.clone());
         drop(sessions);
         self.lifecycle.session_updated(&session.session, previous.as_ref(), Some(None));
@@ -2785,6 +2813,7 @@ fn summary_of(cached: &InternalSession) -> InternalSession {
         extensions_request,
         manager_request,
         provisioned_workspace_cleanup,
+        history_withheld: _,
     } = cached;
     InternalSession {
         session: session.clone(),
@@ -2796,6 +2825,9 @@ fn summary_of(cached: &InternalSession) -> InternalSession {
         extensions_request: extensions_request.clone(),
         manager_request: manager_request.clone(),
         provisioned_workspace_cleanup: provisioned_workspace_cleanup.clone(),
+        // A copy without its history says so: written back, a store keeps
+        // the history it holds (HPA-AREQ4).
+        history_withheld: true,
     }
 }
 
@@ -4166,6 +4198,7 @@ impl DatabaseSessionStore {
             extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
+            history_withheld: false,
         }
     }
 
@@ -5659,6 +5692,7 @@ impl DatabaseSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    history_withheld: false,
                 };
                 tracing::debug!(
                     session_id = %session_id,
@@ -6446,7 +6480,11 @@ impl SessionStore for DatabaseSessionStore {
                 return Ok(());
             }
             let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
-            sessions.insert(session_id.to_string(), session.clone());
+            // A copy resolved without its history carries none: the cache
+            // keeps the history it holds (HPA-AREQ4).
+            let mut stored = session.clone();
+            stored.take_held_history(sessions.get_mut(session_id));
+            sessions.insert(session_id.to_string(), stored);
             previous
         };
         log_terminal_transition(
@@ -8235,6 +8273,53 @@ mod tests {
         Ok(())
     }
 
+    /// HPA-AREQ4: a copy of a session resolved from its summary row carries
+    /// no events and says so; written back (a stop, a pause), the in-memory
+    /// store keeps the events it holds. An ordinary copy still replaces them
+    /// (the vacuity guard).
+    ///
+    /// Revert check: drop the in-memory store's `take_held_history` call,
+    /// and the held events are wiped.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn stopping_a_summary_built_session_keeps_its_events() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let session_id = store.create_session(&test_request(None)).await?.remove(0);
+        for at in 1..=3 {
+            store
+                .add_session_event(&session_id, SessionEvent::status(SessionStatus::Queued, at))
+                .await?;
+        }
+        let held = store.get_session_events(&session_id).await?.len();
+        assert!(held >= 3, "the store holds the session's events: {held}");
+
+        let mut withheld = store.get_session(&session_id).await?.expect("the session");
+        withheld.events = Vec::new();
+        withheld.history_withheld = true;
+        store.update_session(&session_id, &withheld).await?;
+        assert_eq!(
+            store.get_session_events(&session_id).await?.len(),
+            held,
+            "a summary-built copy leaves the store's events as they were"
+        );
+        assert!(
+            !store.get_session(&session_id).await?.expect("the session").history_withheld,
+            "the stored session holds its history"
+        );
+
+        let mut ordinary = store.get_session(&session_id).await?.expect("the session");
+        ordinary.events = Vec::new();
+        store.update_session(&session_id, &ordinary).await?;
+        assert!(
+            store.get_session_events(&session_id).await?.is_empty(),
+            "an ordinary copy replaces the events, as before"
+        );
+        Ok(())
+    }
+
     fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
         CreateTaskRequest {
             execution_profile: None,
@@ -9723,6 +9808,82 @@ mod tests {
         Ok(())
     }
 
+    /// HPA-AREQ4 on the database-backed store (production's): a stop or a
+    /// pause writes back a copy resolved from the session's summary row,
+    /// which carries no history. The cache keeps the live session's events,
+    /// logs and observed timeline; an ordinary copy still replaces them (the
+    /// vacuity guard).
+    ///
+    /// Revert check: the cache insert takes the copy as it is (a plain
+    /// insert), and the cached history is gone.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_database_store_keeps_a_cached_history_through_a_summary_built_write_back()
+    -> anyhow::Result<()> {
+        const EVENTS: usize = 50;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id = store.create_session(&test_request(None)).await?.pop().expect("an id");
+        {
+            let mut cache = store.sessions.write().await;
+            let cached = cache.get_mut(&session_id).expect("a created session is cached");
+            cached.events.extend((0..EVENTS).map(|index| {
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!("event {index}"),
+                    None,
+                    index as u64,
+                )
+            }));
+            cached.logs.push(LogEntry {
+                level: LogLevel::Info,
+                message: "a log line".to_string(),
+                ts: Utc::now(),
+            });
+        }
+        let cached_history = |store: &DatabaseSessionStore| {
+            let store = store.sessions.clone();
+            let session_id = session_id.clone();
+            async move {
+                let cache = store.read().await;
+                let cached = cache.get(&session_id).expect("the session stays cached");
+                (cached.events.len(), cached.logs.len())
+            }
+        };
+        let held = cached_history(&store).await;
+        assert!(
+            held.0 >= EVENTS && held.1 >= 1,
+            "the cache holds a history: {held:?}"
+        );
+
+        // A write-back (a stop, a pause, a checkpoint) of a summary-built
+        // copy; its status is left as it is so that no status event is added.
+        let mut withheld = store.get_session(&session_id).await?.expect("the session");
+        withheld.events = Vec::new();
+        withheld.logs = Vec::new();
+        withheld.history_withheld = true;
+        store.update_session(&session_id, &withheld).await?;
+        let after = cached_history(&store).await;
+        assert_eq!(
+            after, held,
+            "the cache keeps a live session's history through a summary-built write-back"
+        );
+
+        let mut ordinary = store.get_session(&session_id).await?.expect("the session");
+        ordinary.events = Vec::new();
+        ordinary.logs = Vec::new();
+        store.update_session(&session_id, &ordinary).await?;
+        assert_eq!(
+            cached_history(&store).await,
+            (0, 0),
+            "an ordinary copy replaces the history, as before"
+        );
+        Ok(())
+    }
+
     /// REST-Service/API.md HPA-AREQ4 (hotfix hff23): a list copies no cached
     /// session's history. Production 2026-12-06: the hub's memory climbed
     /// about 1.2 GB a minute while only session lists ran, 5-6 at once, each
@@ -9864,11 +10025,13 @@ mod tests {
             extensions_request,
             manager_request,
             provisioned_workspace_cleanup,
+            history_withheld,
         } = summary_of(&cached);
         assert!(
             events.is_empty() && logs.is_empty() && observed_timeline.is_none(),
             "a summary leaves the history behind"
         );
+        assert!(history_withheld, "and says so (HPA-AREQ4)");
         assert!(
             !cached.events.is_empty() && !cached.logs.is_empty(),
             "the cached session has a history to leave behind"
@@ -9889,6 +10052,7 @@ mod tests {
             extensions_request: cached_extensions_request,
             manager_request: cached_manager_request,
             provisioned_workspace_cleanup: cached_provisioned_workspace_cleanup,
+            history_withheld: _,
         } = &cached;
         assert!(same(&session, cached_session), "the session is kept");
         assert!(same(&output, cached_output), "the output is kept");
@@ -10399,6 +10563,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            history_withheld: false,
         };
         let launch_params = TaskLaunchParamsRecord {
             id: 0,

@@ -1279,8 +1279,13 @@ pub async fn respond_to_feedback(
     // Authorize the bound session independently of the feedback row. This
     // prevents a malformed or legacy cross-tenant session reference from
     // turning the response endpoint into a delivery confused deputy.
-    let session =
-        crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, session_id).await?;
+    let session = crate::handlers::sessions::require_tenant_session(
+        &state,
+        &tenant_ctx,
+        session_id,
+        "respond_to_feedback",
+    )
+    .await?;
     // The durable inbox is a *precondition* of session-bound delivery, not a
     // post-hoc lookup. Resolving it only after `deliver_feedback_response` had
     // already failed meant this check's `?` fired first and replaced the real

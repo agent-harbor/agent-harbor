@@ -430,7 +430,8 @@ pub async fn get_account_picker(
     let mut pinned = false;
     let mut session_affinity = None;
     if let Some(session_id) = query.session_id.as_deref().filter(|id| !id.trim().is_empty()) {
-        let session = require_tenant_session(&state, &tenant, session_id).await?;
+        let session =
+            require_tenant_session(&state, &tenant, session_id, "get_account_picker").await?;
         // "Launched with a named account": the launch's `agents[]` entry
         // carried `settings.account`.
         pinned = session

@@ -281,7 +281,8 @@ pub async fn handle_cross_agent_request(
 ) -> ServerResult<(StatusCode, Json<CrossAgentResponse>)> {
     // Validate the requesting session belongs to the tenant (and get its status
     // for the reply-return delivery + its workspace root for org resolution).
-    let requester = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let requester =
+        require_tenant_session(state, tenant_ctx, session_id, "handle_cross_agent_request").await?;
     let project = requester.session.project_id.clone();
     let workspace_root_buf = PathBuf::from(requester.session.workspace.mount_path.clone());
 
@@ -506,7 +507,13 @@ async fn dispatch_peer_agent(
     trust: ParticipantTrust,
     resolved_summaries: Vec<String>,
 ) -> ServerResult<(StatusCode, Json<CrossAgentResponse>)> {
-    let recipient = require_tenant_session(state, tenant_ctx, recipient_session_id).await?;
+    let recipient = require_tenant_session(
+        state,
+        tenant_ctx,
+        recipient_session_id,
+        "dispatch_peer_agent",
+    )
+    .await?;
     let sender = peer_agent_sender(from_session, from_display, trust);
     deliver_to_session_as(
         state.session_store.clone(),

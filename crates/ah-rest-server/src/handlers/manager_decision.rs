@@ -77,7 +77,8 @@ pub async fn deliver_manager_decision(
         Err(error) => return error.into_response(),
     };
     if let Err(error) =
-        crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await
+        crate::handlers::sessions::require_tenant_session_row(&state, &tenant_ctx, &session_id)
+            .await
     {
         return error.into_response();
     }
@@ -116,7 +117,7 @@ pub async fn manager_decision_here(
         Err(error) => return error.into_response(),
     };
     if let Err(error) =
-        crate::handlers::sessions::require_tenant_session(state, tenant_ctx, session_id).await
+        crate::handlers::sessions::require_tenant_session_row(state, tenant_ctx, session_id).await
     {
         return error.into_response();
     }

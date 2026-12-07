@@ -1748,12 +1748,33 @@ fn delivery_event_identity(payload: &[u8]) -> Option<(String, u64)> {
     ))
 }
 
+/// Every recording [`reconstruct_session_events`] decoded (tests).
+#[cfg(test)]
+pub(crate) static RECONSTRUCTED_PATHS: std::sync::LazyLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many times [`reconstruct_session_events`] decoded `path` (tests).
+#[cfg(test)]
+pub(crate) fn reconstructions_of(path: &Path) -> usize {
+    RECONSTRUCTED_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|decoded| decoded.as_path() == path)
+        .count()
+}
+
 /// Reconstruct session events from an AHR events file.
 ///
 /// Reads all `AgentEvent` records from the file and deserializes them back
 /// to `SessionEvent`. Events that fail to deserialize are skipped with a
 /// warning.
 pub fn reconstruct_session_events(events_ahr_path: &Path) -> Result<Vec<SessionEvent>> {
+    #[cfg(test)]
+    RECONSTRUCTED_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(events_ahr_path.to_path_buf());
     let mut session_events = Vec::new();
     visit_session_events(events_ahr_path, |event| session_events.push(event))?;
 

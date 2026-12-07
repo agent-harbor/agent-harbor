@@ -1939,6 +1939,33 @@ pub(crate) fn recording_wait_events(
     Some((events, i64::try_from(agent_events).unwrap_or(i64::MAX)))
 }
 
+/// A listable row whose fold says `status` as of now, its recording three
+/// agent events long (tests outside this module: a session's summary row).
+#[cfg(test)]
+pub(crate) fn test_listable_row(session_id: &str, status: SessionStatus) -> RecordingSummaryRecord {
+    let now = Utc::now();
+    let fold = Fold {
+        summary: LegacySessionEventSummary {
+            event_count: 3,
+            status: Some(status),
+            status_at: Some(now),
+            started_at: Some(now),
+            latest_event_at: Some(now),
+            ..LegacySessionEventSummary::default()
+        },
+        agent_events: 3,
+    };
+    let position = TailPosition {
+        file_identity: "identity".to_string(),
+        head: vec![0; 16],
+        boundary: vec![0; 16],
+        offset: 16,
+        stalled: false,
+        len: 16,
+    };
+    row_of(session_id, &fold, &position, now.timestamp_millis())
+}
+
 /// The recording summary [`Fold`] makes a row of.
 fn row_of(
     session_id: &str,

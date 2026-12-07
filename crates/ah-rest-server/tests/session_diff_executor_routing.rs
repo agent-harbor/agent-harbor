@@ -370,6 +370,7 @@ async fn insert_vm_session(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                history_withheld: false,
             },
             None,
             None,

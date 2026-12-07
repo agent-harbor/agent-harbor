@@ -315,7 +315,8 @@ async fn resolve_suggester(
 
         // Resolve the grantee's org-context authority against the session's
         // workspace root (the same seam S2 used in `sharing.rs`).
-        let internal = require_tenant_session(state, &grant_tenant, session_id).await?;
+        let internal =
+            require_tenant_session(state, &grant_tenant, session_id, "resolve_suggester").await?;
         let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
         let (_, authority) = state
             .grantee_resolver
@@ -362,7 +363,8 @@ async fn resolve_suggester(
         })
     } else {
         // Tenant caller (owner / advisor via internal credential).
-        let internal = require_tenant_session(state, tenant_ctx, session_id).await?;
+        let internal =
+            require_tenant_session(state, tenant_ctx, session_id, "resolve_suggester").await?;
         let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
         let (_, authority) = state
             .grantee_resolver
@@ -436,7 +438,9 @@ async fn resolve_approver_route(
     rec: &SessionSuggestionRecord,
 ) -> (String, Vec<String>) {
     let fallback = (FALLBACK_APPROVER_ROLE.to_string(), Vec::new());
-    let Ok(internal) = require_tenant_session(state, tenant_ctx, session_id).await else {
+    let Ok(internal) =
+        require_tenant_session(state, tenant_ctx, session_id, "resolve_approver_route").await
+    else {
         return fallback;
     };
     let root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
@@ -824,7 +828,8 @@ async fn deliver_approved(
     approver_name: &str,
     audit_events: Vec<SessionDeliveryAuditEvent>,
 ) -> ServerResult<(String, bool)> {
-    let internal = require_tenant_session(state, grant_tenant, session_id).await?;
+    let internal =
+        require_tenant_session(state, grant_tenant, session_id, "deliver_approved").await?;
     let suggester = suggester_participant(rec, /* elevated */ true);
 
     // Join announcement on first *approved* proposal (Session-Sharing.md
@@ -1629,7 +1634,8 @@ pub async fn post_agent_message(
     Path(session_id): Path<String>,
     Json(req): Json<InboundAgentMessageRequest>,
 ) -> ServerResult<(StatusCode, Json<InboundAgentMessageResponse>)> {
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal =
+        require_tenant_session(&state, &tenant_ctx, &session_id, "post_agent_message").await?;
     let body = req.message.trim().to_string();
     if body.is_empty() {
         return Err(ServerError::BadRequest(

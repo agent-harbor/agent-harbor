@@ -261,6 +261,7 @@ pub(crate) fn hosted_task_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        history_withheld: false,
     }
 }
 
@@ -687,6 +688,7 @@ async fn create_executor_startup_anchor_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        history_withheld: false,
     };
 
     state
@@ -5080,7 +5082,14 @@ async fn append_loop_state_sessions_to_task_sessions(
         if !seen.insert(session_id.clone()) {
             continue;
         }
-        match require_tenant_session(state, tenant_ctx, &session_id).await {
+        match require_tenant_session(
+            state,
+            tenant_ctx,
+            &session_id,
+            "append_loop_state_sessions_to_task_sessions",
+        )
+        .await
+        {
             Ok(session) => {
                 let mut session = session.session;
                 reconcile_task_session_status_from_events(state, &mut session).await;
@@ -5100,7 +5109,9 @@ async fn reconcile_task_sessions(
 ) -> ServerResult<()> {
     let mut reconciled = Vec::with_capacity(sessions.len());
     for mut session in sessions.drain(..) {
-        match require_tenant_session(state, tenant_ctx, &session.id).await {
+        match require_tenant_session(state, tenant_ctx, &session.id, "reconcile_task_sessions")
+            .await
+        {
             Ok(internal) => {
                 session = internal.session;
                 reconcile_task_session_status_from_events(state, &mut session).await;

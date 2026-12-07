@@ -32,7 +32,7 @@ use axum::{
 use chrono::{DateTime, TimeZone, Utc};
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::{require_tenant_session, require_tenant_session_row};
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::services::RepositoryService;
 use crate::state::AppState;
@@ -503,7 +503,13 @@ pub async fn composer_autocomplete(
     let service = RepositoryService::new(state.db.clone());
     let include_org = principal.can_access_org_level_resources();
     let context = if let Some(session_id) = &query.session_id {
-        let internal = require_tenant_session(&state, team_ctx.tenant(), session_id).await?;
+        let internal = require_tenant_session(
+            &state,
+            team_ctx.tenant(),
+            session_id,
+            "composer_autocomplete",
+        )
+        .await?;
         let mount = internal.session.workspace.mount_path.trim().to_string();
         let root = PathBuf::from(&mount);
         if mount.is_empty() || !root.is_dir() {
@@ -638,7 +644,7 @@ pub async fn prompt_history(
             let session_id = query.session_id.as_deref().ok_or_else(|| {
                 ServerError::BadRequest("`mode=session` reads a `session_id`'s messages".into())
             })?;
-            require_tenant_session(&state, team_ctx.tenant(), session_id).await?;
+            require_tenant_session_row(&state, team_ctx.tenant(), session_id).await?;
             let events =
                 state.session_store.get_session_events(session_id).await.map_err(|error| {
                     ServerError::Internal(format!(

@@ -182,7 +182,7 @@ pub async fn post_input(
     Path(session_id): Path<String>,
     Json(payload): Json<RunningAgentInputRequest>,
 ) -> ServerResult<Json<RunningAgentInputResponse>> {
-    let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal = require_tenant_session(&state, &tenant_ctx, &session_id, "post_input").await?;
 
     // Session-Lifecycle M1: a `Prompt` is dispatched through the unified
     // `Session::deliver` entry point — pushed to the live agent when the

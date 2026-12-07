@@ -97,6 +97,9 @@ pub struct HubMetrics {
     /// (the topic serves from history only, `HistoryOnlyReason`), or
     /// `page_failed` (reading the history gap failed) (HF-replay-filter).
     pub event_stream_history_replays_total: Family<Counter>,
+    /// A session request's resolution in the caller's tenant, by caller and
+    /// by what answered it (HPA-AREQ4: authorizing reads no history).
+    pub tenant_session_resolutions_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -411,6 +414,13 @@ impl HubMetrics {
                  topic, by reason (no_topic, gap, source_changed, producer_restarted, \
                  page_failed).",
                 &["reason"],
+                Counter::default,
+            ),
+            tenant_session_resolutions_total: Family::new(
+                "ah_hub_tenant_session_resolutions_total",
+                "Session resolutions in the caller's tenant, by caller (the call site) and source \
+                 (row, summary, decode, legacy_summary, legacy_decode).",
+                &["caller", "source"],
                 Counter::default,
             ),
             topic_history_only_total: Family::new(
@@ -846,6 +856,7 @@ impl HubMetrics {
             &self.job_duration_seconds,
             &self.history_loads_total,
             &self.event_stream_history_replays_total,
+            &self.tenant_session_resolutions_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
