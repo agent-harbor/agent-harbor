@@ -103,30 +103,28 @@
           in one commit, in the window VUC names (agreed 2026-11-27, question 4
           (a)): after =vuc-chunk= and then =vuc-integ= land, and infra#2492 is
           merged and deployed. (VUC-D3 closed on 2026-11-27 with no integration
-          into =minicpm.py=; its study's results land in =vuc-integ=.) Only the service moves
-          (=server.py=, =minicpm.py=, =onset.py=, =gpu/=, its tests and README);
-          =talker/spike/= and =talker/integ/= stay. =latency/= reaches the
-          talker through one =TALKER_DIR= constant; =brief/= citations follow.
+          into =minicpm.py=; its study's results land in =vuc-integ=.) What
+          moves and what stays: Inference-Node.md § Code layout, "The
+          talker's move"; =brief/= citations follow.
           The commit's verification runs, each exiting 0:
           =python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json=,
           =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json=,
           =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json=,
           =python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json=,
           and =PoC/voice-mode/talker/integ/tests=.
-          Until then the node runs the talker from =PoC/= (the =voice-talker=
-          program), and nothing edits its sources.
+          Until then nothing edits the talker's sources.
     - [x] NixOS module with per-engine CPU weight and nice (IN-AREQ8):
           =nix/nixos-modules/ah-inference-node.nix=, verified by
           =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
           engines' cgroup cpu.weight and nice as configured).
-    - [x] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
-          and Speaches (=API_KEY=) check it natively; the talker and
-          Kokoro-FastAPI have no key support, so the node fronts their ports
-          with a key-checking proxy (=src/front.rs=: the engine binds to
-          loopback on its port + 10000, the front checks the first request's
-          bearer key and then copies bytes both ways, WebSocket upgrades
-          included). Found by IN3's smoke run on 2026-11-29: the
-          =cpu= image's port 8080 answered without the key before the fix.
+    - [x] The key on every engine port (IN-AREQ9), as Inference-Node.md
+          § Configuration "Every engine sits behind the node's key check"
+          specifies (=src/front.rs=). Found by IN3's smoke
+          run on 2026-11-29: the =cpu= image's port 8080 answered without the
+          key before the front existed. Found again by IN12's check on
+          2026-12-04: llama-server answers =/health= and =/v1/models= without
+          its own key, so the front now covers engines with a key check too
+          (813a45f3cc).
 
 *** Verification
     - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,
@@ -141,10 +139,11 @@
    :END:
 
 *** Deliverables
-    - [ ] =openai-audio-http= ASR and TTS backends and a =realtime-ws=
-          dialogue backend, configured by URL, with manifest fields as
-          configuration and discovery filling the rest (IN-AREQ5).
-    - [ ] =llm-api-proxy= reads =/v1/node= when present (optional).
+    - [ ] The =openai-audio-http= and =realtime-ws= backends of
+          Voice-Backend-System.md § Self-Hosted Server Backends, with the
+          discovery of IN-AREQ5.
+    - [ ] =llm-api-proxy= reads =/v1/node= (optional; Inference-Node.md
+          § External inference stacks).
 
 *** Verification
     - Tests against the node of IN1 and against a server with no discovery
@@ -160,10 +159,8 @@
    :END:
 
 *** Deliverables
-    - [ ] The =inference-node= image variants (=cpu=, =llm=, =voice=, =all=) through
-          BPP's =mkServerImage=, from the module's derivations (IN-AREQ10): the
-          runtime-only closure test, =maxLayers= 120 with cuBLAS, cuDNN and PyTorch
-          in their own layers, variant-suffixed tags, amd64 only for GPU variants.
+    - [ ] The =inference-node= image variants of Inference-Node.md § Packaging
+          and build (IN-AREQ10), through BPP's =mkServerImage=.
     - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
           question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
           the closure test is =inference-node-image-llm-closure-check=.
@@ -217,7 +214,7 @@
           container, revert the PR.
 
 *** Verification
-    - The talker's =/health= (=sources=, =settings=) matches the pre-cut-over
+    - The talker's =/health= (=sources=, =settings=, IN-AREQ6) matches the pre-cut-over
       values; one VUC latency bench run (first audio, stalls) is within its
       recorded baseline.
 
@@ -251,8 +248,9 @@
     The operator chose on 2026-11-30 (Q43, question 17, option (a)): the
     clients send the key first, then the cut-over, so IN-AREQ9 holds on :8080
     too.
-    - [ ] The key: one per node (Q34 (a)), an agenix secret on the LLM
-          executor and dev-credentials copies on the client hosts.
+    - [ ] The node's key (Inference-Node.md § Configuration), an agenix
+          secret on the LLM executor and dev-credentials copies on the client
+          hosts.
     - [ ] A read-only census of :8080's direct callers, from the deployment's
           configs and =llm-api-proxy='s logs.
     - [ ] =llm-api-proxy='s backend entry for the LLM executor sends the key
@@ -330,33 +328,24 @@
    :END:
 
 *** Deliverables
-    - [ ] vLLM and SGLang packaged with uv2nix as =llm= engines behind the
-          node, with a 4-bit safetensors build of the default LLM pinned
-          in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
-          2026-11-29, Q29, text approved in question 14).
+    - [ ] vLLM and SGLang as =llm= engines, as IN-AREQ12 "Engines"
+          specifies, with the default LLM's 4-bit build pinned in the catalog.
     - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
           the operator as for Q24, before any image with them is pushed
           publicly: question 15; Q36 (b) approved by ZK, 2026-11-29 (the
           toolchain is fetched on first start).
-    - [ ] The first-start toolchain fetch for public vLLM and SGLang images
-          (Q36 (b)): nvcc, CCCL, Triton's NVIDIA tools and MathDx fetched
-          from PyPI, hash-pinned, only after an explicit licence-acceptance
-          flag, and kept in the volume; a closure test proving the image
-          holds none of them, and a refusal test without the flag.
-    - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
-          sharing, hybrid checkpoint sharing) as prepared bundles under
+    - [ ] The first-start toolchain fetch for public vLLM and SGLang images,
+          as Inference-Node.md § Packaging and build specifies (Q36 (b)); a
+          closure test proving the image holds none of it, and a refusal test
+          without the licence-acceptance flag.
+    - [ ] The llama.cpp patch series of IN-AREQ12 as prepared bundles under
           =upstream-patches/llama.cpp-*/=, carried in the node's build.
     - [ ] A measurement window on the LLM executor, under its GPU lock: all
           three engines against IN-AREQ12's benchmark; each GPU class's
           default recorded in Inference-Node.md with its numbers and hardware
           class (GPU model, RAM).
-    - [ ] Tiered offload (GPU, host RAM, NVMe) within configurable budgets
-          (32 GiB RAM and 200 GiB disk proposed per node).
-    - [ ] Tenant namespaces derived by the node or proxy from the
-          authenticated identity, a private-inference mode with a namespace
-          per request, and explicit cache handles with a TTL.
-    - [ ] Cached-token usage in the OpenAI and Anthropic fields, through
-          =llm-api-proxy=.
+    - [ ] IN-AREQ12's tiered offload, tenant namespaces, private-inference
+          mode, explicit cache handles and cached-token usage.
 
 *** Verification
     - IN-AREQ12's benchmark: a fan-out of forks from one prefix, an
@@ -380,12 +369,11 @@
    arrives there ahead of IN7, with this one engine.
 
 *** Deliverables
-    - [ ] The catalog's =qwen3guard-gen-0.6b-q8= (Qwen3Guard-Gen 0.6B,
-          Q8_0 GGUF, about 0.8 GB), pinned by revision and sha256.
+    - [ ] The classifier model of Inference-Node.md § Purposes in the
+          catalog, pinned by revision and sha256 (IN-AREQ2).
     - [ ] Infra PR: the module on the LLM executor with one =llm= engine
           serving it on the GPU with room, its GPU budget allowing the
-          hand-run LLM's use of that GPU, and the node's key (one per
-          node, as in IN7).
+          hand-run LLM's use of that GPU (IN-AREQ7), and the node's key.
     - [ ] Voice-apps gets the URL, model name and key path.
 
 *** Verification

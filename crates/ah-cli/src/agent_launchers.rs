@@ -3761,6 +3761,15 @@ impl AgentLaunch {
         if crate::supervised_cli_launch::requested(&self)? {
             return crate::supervised_cli_launch::run(self).await;
         }
+        // Only the daemon evaluates completion criteria (TCC-AREQ1): an
+        // unsupervised launch has no process that outlives its agent to do
+        // it, so it refuses them rather than run as if none were declared.
+        if self.common.completion_criteria.is_some() {
+            anyhow::bail!(
+                "--completion-criteria needs a supervised launch (--supervised): only the daemon \
+                 evaluates completion criteria"
+            );
+        }
         let server_target = self.common.server_target();
         // Every launch resolves this machine's `local` profile by default.
         // That default protects a local agent run and is not a request about
@@ -4878,13 +4887,11 @@ impl AgentLaunch {
         if let (Some(seed), Some(plan)) = (&written_seed, self.seed_plan.as_deref()) {
             match crate::run_sessions::RunSessions::open(&session_id).await {
                 Some(sessions) => {
-                    let affinity = plan.source.affinity.as_ref().map(|parent| {
-                        crate::session_seed::seed_affinity(
-                            parent,
-                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
-                        )
-                    });
-                    sessions.record_seed(&seed.record, affinity).await;
+                    let affinity = crate::session_seed::seed_affinity(
+                        &plan.affinity,
+                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    );
+                    sessions.record_seed(&seed.record, Some(affinity)).await;
                 }
                 None => tracing::warn!(
                     session_id = %session_id,

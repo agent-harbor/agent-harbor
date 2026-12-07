@@ -1602,10 +1602,13 @@ operator can tune a single provider without disturbing the others. The current d
 "subject to change" — they should be revised once we have operational data on which signals are
 dominant in practice for each provider.
 
-`Auto` falls back to most-recently-used when every candidate is hard-excluded (everything in
-back-off / past expiry / at the concurrency cap), surfaced via
-`SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
-happy" from "policy gave up and we picked the least-bad option".
+When the scored selection places nothing, `Auto` falls back to the most-recently-used account
+among those it may still bind: below its concurrency bound and not refused by admission
+([§ Five-hour admission](#mas-admission), "Every binding path"), so an account in back-off or past
+`telemetry.expires_at` can be chosen and an account at its bound never is. The choice is surfaced
+via `SelectionReason::PolicyFallbackMostRecentlyUsed` so operators can distinguish "policy was
+happy" from "policy gave up and we picked the least-bad option". With no such account the launch
+ends as "When no account passes" in [§ Five-hour admission](#mas-admission) says.
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
@@ -2256,15 +2259,19 @@ made no inference request yet is the manager's proposal, not the operator's word
     (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
     answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
     A session that has made no inference request counts for 30 minutes after it was issued
-    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    (proposed). The time survives a proxy restart with the session: the proxy keeps it in a file of
+    its own beside the session's record, so a proxy rolled back to a version that does not know it
+    still loads the record (a missing or unreadable file counts as no inference yet). The continuing affinity of an
     AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
     unchanged.
   - _Rationale_: a session waiting for its user is not load on the account, and a session that
     only reconnects or answers auth requests is not working; counting either against the cap
     turns working accounts away (LSM8 D13).
-  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
-    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
-    30 minutes and 3 hours of their last inference.
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule;
+    `ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4, approved by
+    observability-mgr on 2026-12-07) shows how many of them are within 5 minutes (`lt_5m`), 30
+    minutes (`lt_30m`) and 3 hours (`lt_3h`) of their last inference, in cumulative buckets; a
+    session live only by the grace is in none (Remote-LLM-Proxy.md, the metrics table).
 
 #### Design invariants (structural, must hold in any implementation)
 
@@ -3965,6 +3972,12 @@ fast and too tight when they wait on tests). Admission is therefore a hard filte
 exclusions and the scores (`MAS-INV1`). `five_hour_risk` stays as a soft ordering among admitted
 accounts.
 
+**Every window of 24 hours or less is tested.** The gate runs once for each such window of the
+account (`OD-5`), with that window's quantities in the inputs below; the candidate is admitted only
+when it passes every one of them, and the window with the largest load is the binding one, whose
+load and reset the decision reports. Independent quotas (a 5-hour and a daily window) are each
+tested, never only the shortest.
+
 **Inputs for account $a$** (all in the account's units): $\hat C_5$, the capacity of its 5-hour
 window (`limit_value`; for a window that reports only `used_percent`, 100, so one percentage
 point is one unit, unless a calibration from served units against `used_percent` as in
@@ -5057,9 +5070,10 @@ days))`, and `O` the time from the target to the reset. While the account still 
   when there is no telemetry (`MAS-INV4`), except for an account with no binding window, which
   takes the configured cap (`OD-40`; [Availability](#mas-admission)). This design writes no
   ceiling number.
-- **The admission window is the binding window.** Admission tests an account against the window
-  that binds it: the 5-hour window by default, another window of 24 hours or less where the
-  provider has one (`OD-5`). An account that has **no 5-hour limit** (a provider with none, and
+- **The admission window is the binding window.** Admission tests an account against every
+  window that can bind it: each window of 24 hours or less the provider reports (the 5-hour
+  window, a daily or per-minute one; `OD-5`), as [Five-hour admission](#mas-admission) says. An
+  account that has **no 5-hour limit** (a provider with none, and
   some Claude Code plan accounts) has no 5-hour window to test: admission does not invent one, and
   the account's binding window is the weekly one, as `AL48-SEL` already reads it
   ([AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)). Such an
@@ -5077,7 +5091,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
 | `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
-| `MAS-INV31` | **Which window gates an account is derived from its readings.** For each decision the admission window of a candidate is the 5-hour window when its 5-hour limit state is `present`, the weekly window when it is `absent`, and as before AL48 when it is `unknown`, except that an `absent` or `unknown` account that reports no window of 24 hours or less (read or not; an `unknown` one with a weekly reading) is gated on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                  | AREQ9, INV29, INV4, AL48-SEL            |
+| `MAS-INV31` | **Which gate tests an account is derived from its readings.** At each decision a candidate is tested as [Weekly-window admission](#mas-weekly-admission) derives it: by the 5-hour gate over every window of 24 hours or less, or, for an `absent` or `unknown` account that reports no such window (read or not; an `unknown` one with a weekly reading), by the weekly gate on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                                                                | AREQ9, INV29, INV4, AL48-SEL            |
 | `MAS-INV32` | **Weekly admission only admits or refuses inside stage 2.** It never adds a candidate that an earlier stage excluded (`MAS-INV2`), never lifts a refusal of a later stage, is never overridden by the expiry boost (`MAS-INV28`), and applies the outcome of `OD-25` when it refuses every candidate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | AREQ9, INV2, INV28, CON3                |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
@@ -5135,11 +5149,12 @@ account without stalling it"; for an account with no 5-hour limit the window tha
 weekly one, and the same question is asked of it, with a horizon of days instead of hours.
 
 - **Which window gates, derived.** For each candidate and at each decision the gating window is read
-  from its readings. `present`: the 5-hour window, exactly as before; a `present` account with no
-  `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
+  from its readings. `present`: every window of 24 hours or less it reports (the 5-hour one and any
+  daily or per-minute one), by the 5-hour gate of [Five-hour admission](#mas-admission); a
+  `present` account with no `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
   5-hour gate is `Unavailable { NoReading }` and the shipped cap of 2 applies). `absent` or `unknown`
   that reports a window of 24 hours or less, read or not (for `absent`, one other than the superseded
-  `rolling_5h` row; the telemetry carries none today): that window, by the 5-hour gate of
+  `rolling_5h` row): each such window, by the 5-hour gate of
   [Five-hour admission](#mas-admission) (`OD-5`; as before AL48 for `unknown`); a reported window
   that is unread makes that gate `Unavailable`, at the shipped cap, as the interim rule held it.
   `absent` with no such window, and `unknown` with no such window (no `rolling_5h` row) but a weekly
@@ -6458,8 +6473,8 @@ taken ahead of, the decisions OD-5 (admission on the binding window of 24 hours 
    - the superseded row is no held limit (`AccountLimits::limited_until` and the exhausted-window
      rule leave it out); a held weekly window still excludes the account;
    - the [Five-hour admission](#mas-admission) stage (stage 2 of `MAS-INV1`) tests no 5-hour window
-     for it, which it does not have: it tests its weekly window instead
-     ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
+     for it, which it does not have: it tests its other windows of 24 hours or less, or its weekly
+     window when it reports none ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
    - `weekly_pressure`, `new_window_bonus` and the reserve planner's weekly inputs are unchanged,
      and are the account's only limit terms;
    - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports

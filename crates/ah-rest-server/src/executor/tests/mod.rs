@@ -2269,6 +2269,11 @@ mod managed_launch;
 // The settlement of a supervised session's launcher exit (Agent Session
 // Supervision SS-15, `executor/tests/supervised_settlement.rs`).
 mod supervised_settlement;
+// Task completion criteria at an exit and at a turn end
+// (`specs/Task-Completion-Criteria.md`, `executor/tests/completion_criteria.rs`).
+// The validators are POSIX shell commands.
+#[cfg(unix)]
+mod completion_criteria;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -2376,6 +2381,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2507,6 +2513,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2700,6 +2707,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2902,6 +2910,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -3016,6 +3025,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
     let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -5711,6 +5721,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -10375,6 +10386,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     // Create a session (mimicking what the REST handler does).
@@ -10590,6 +10602,7 @@ fn m64_request_with_runtime(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -15666,6 +15679,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();
     let child = store
@@ -17735,16 +17749,24 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
     Ok(())
 }
 
-/// Department SaaS Connectors M7f S1: the route the pre-provisioning connector
-/// check assumes (`TaskExecutor::connector_check_route`). A session whose
-/// starting point resolves to an image artifact may be handed off by the image
-/// launch (a remote REST access point or a delegated VM), which does not
-/// deliver the Extension selection yet, so it counts as `MayHandOff`; a session
-/// of the same repository with no image (a repository branch) and one working
-/// in its contract-prepared view run on this server (`ThisServer`), where the
-/// launcher is handed the task's connectors and runs their patterns.
-/// Falsifying mutation: returning `ThisServer` for an image artifact turns the
-/// first assertion red.
+/// Department SaaS Connectors M7f S1 and S2: the route the pre-provisioning
+/// connector check assumes (`TaskExecutor::connector_check_route`).
+///
+/// - With no image launcher, an image starting point's launch cannot be told
+///   and counts as `MayRunInDelegatedVm` (fail closed).
+/// - With the production routed launcher (devcontainer OCI, local QEMU VM and
+///   cloud VM routes, over the real launchers), a cloud VM image may run the
+///   session in a delegated VM (`MayRunInDelegatedVm`, still refused a
+///   pattern-declaring connector: the guest is delivered no selection, S3),
+///   while a local VM image is handed to a remote REST access point, which
+///   delivers the selection (`MayHandOffOverRest`, S2).
+/// - A session of the same repository with no image (a repository branch)
+///   and one working in its contract-prepared view run on this server
+///   (`ThisServer`), where the launcher is handed the task's connectors.
+///
+/// Falsifying mutations: returning `ThisServer` for an image artifact turns
+/// the first assertion red; making `LocalVmImageLauncher` keep the default
+/// `may_run_in_delegated_vm` (true) turns the local VM assertion red.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
@@ -17767,11 +17789,44 @@ async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() ->
             chrono::Utc::now(),
         ))
         .await?;
+    let mut local_vm_params = layer4_params_created_at_for_environment(
+        repo_url,
+        commit,
+        Some("refs/heads/main"),
+        "clean",
+        "m7f-s2-route.qcow2",
+        StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "qemu".to_string(),
+        },
+        chrono::Utc::now(),
+    );
+    local_vm_params.artifact_kind = StartingPointArtifactKind::LocalVmImage;
+    local_vm_params.provider = "qemu".to_string();
+    let local_vm_image =
+        store.record_layer4_branch_starting_point_artifact(&local_vm_params).await?;
     let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
-    let route = |selector: Option<String>, from_named_view: bool| {
+    let bare = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    // The production route table, over the real launchers (none of them is
+    // asked to launch anything here).
+    let routed: Arc<dyn ProviderNativeImageLauncher> = Arc::new(
+        crate::starting_point_image_launcher::RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
+            Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new()),
+            Arc::new(LocalVmImageLauncher::unavailable("no local VM orchestrator in this test")),
+            Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(
+                "no cloud VM backend in this test",
+            )),
+        ),
+    );
+    let with_launchers = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+        .with_provider_native_image_launcher(routed);
+    let route = |executor: &'static str, selector: Option<String>, from_named_view: bool| {
         let session_store = Arc::clone(&session_store);
-        let executor = &executor;
+        let executor = if executor == "bare" {
+            &bare
+        } else {
+            &with_launchers
+        };
         async move {
             let ids = session_store
                 .create_session(&m64_request(repo_url, "main", commit, selector))
@@ -17781,19 +17836,39 @@ async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() ->
         }
     };
 
-    let image_route = route(Some(image.id.clone()), false).await?;
-    log.push_str(&format!("image starting point: {image_route:?}\n"));
+    let image_route = route("bare", Some(image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "image starting point, no launcher: {image_route:?}\n"
+    ));
     assert_eq!(
         image_route,
-        ServerLaunchRoute::MayHandOff,
-        "an image starting point may be handed off"
+        ServerLaunchRoute::MayRunInDelegatedVm,
+        "an image starting point with no launcher to ask counts as a delegated VM"
+    );
+    let cloud_route = route("routed", Some(image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "cloud VM image, routed launcher: {cloud_route:?}\n"
+    ));
+    assert_eq!(
+        cloud_route,
+        ServerLaunchRoute::MayRunInDelegatedVm,
+        "a cloud VM image may run the session in a delegated VM"
+    );
+    let local_vm_route = route("routed", Some(local_vm_image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "local VM image, routed launcher: {local_vm_route:?}\n"
+    ));
+    assert_eq!(
+        local_vm_route,
+        ServerLaunchRoute::MayHandOffOverRest,
+        "a local VM image is handed to a remote REST access point, which delivers the selection"
     );
     // No automatic selector picks a cloud image (CVA-AREQ1), so the session
     // resolves to its repository branch.
-    let branch_route = route(None, false).await?;
+    let branch_route = route("bare", None, false).await?;
     log.push_str(&format!("repository branch: {branch_route:?}\n"));
     assert_eq!(branch_route, ServerLaunchRoute::ThisServer);
-    let prepared_route = route(Some(image.id.clone()), true).await?;
+    let prepared_route = route("bare", Some(image.id.clone()), true).await?;
     log.push_str(&format!("contract-prepared view: {prepared_route:?}\n"));
     assert_eq!(
         prepared_route,

@@ -3244,3 +3244,86 @@ async fn a_limit_without_a_permitted_alternate_is_passed_on_and_counted() {
     );
     check_build(&mut log, &status);
 }
+
+/// Move `capture_session_id`'s issue time in its `session.json` back by
+/// `hours`, as if the session had been issued that long ago.
+fn backdate_issue(setup: &ProxySetup, capture_session_id: &str, hours: i64) {
+    let path = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id)
+        .join("session.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("session.json")).expect("json");
+    let issued: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(record["created_at"].clone()).expect("created_at");
+    record["created_at"] =
+        serde_json::to_value(issued - chrono::Duration::hours(hours)).expect("created_at");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).expect("json")).expect("write");
+}
+
+/// A non-inference request through `auth`'s capture session (the provider's
+/// model list): it binds, and after a restart reloads, the session, and is
+/// no inference.
+async fn call_models(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    let request = format!(
+        "GET /p/{PROVIDER_HOST}/v1/models HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n\r\n"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// EWS14 `test_last_inference_at_survives_a_restart` (MAS-AREQ10): a
+/// restarted proxy that reloads a session counts it by its persisted last
+/// inference, not by the reload. Both sessions were issued 5 hours ago (past
+/// the 30-minute grace); one made an inference before the restart, the
+/// other only non-inference requests. After the restart both are reloaded by
+/// a non-inference request: only the first is live load. (Before EWS14 both
+/// counted: a reload is a use.)
+///
+/// Mocks: the simulated provider (`ProviderSim`), as in every test of this
+/// file; the proxy, its state directory and the restart are real.
+#[tokio::test]
+async fn test_last_inference_at_survives_a_restart() {
+    let mut log = TestLog::new("test_last_inference_at_survives_a_restart");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+    let live_line = |n: u32| {
+        format!("ah_llm_proxy_account_live_sessions{{agent=\"claude\",account=\"alpha\"}} {n}")
+    };
+
+    let working = open(&proxy, &ca_pem, session("infer-1")).await;
+    let waiting = open(&proxy, &ca_pem, session("infer-2")).await;
+    log.check(
+        working.status == 201 && waiting.status == 201 && working.account() == "alpha",
+        "both sessions are issued on alpha",
+    );
+    log.check(
+        call(&proxy, &ca_pem, &working.auth()).await.status == 200,
+        "the working session's inference is answered",
+    );
+    let models = call_models(&proxy, &ca_pem, &waiting.auth()).await;
+    log.line(format!("non-inference answer: {}", models.status));
+
+    drop(proxy);
+    backdate_issue(&setup, &working.id(), 5);
+    backdate_issue(&setup, &waiting.id(), 5);
+    let proxy = setup.start(&mut log, "second").await;
+    for opened in [&working, &waiting] {
+        let answer = call_models(&proxy, &ca_pem, &opened.auth()).await;
+        log.check(
+            answer.status != 407 && answer.status != 401,
+            format!("reloaded by a non-inference request: {}", answer.status),
+        );
+    }
+    let metrics = admin_get(&proxy, &ca_pem, "metrics").await;
+    let text = metrics.body_text();
+    log.line(format!("metrics:\n{text}"));
+    log.check(
+        text.lines().any(|line| line == live_line(1)),
+        "only the session whose inference survived the restart is live load",
+    );
+}

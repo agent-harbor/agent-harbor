@@ -9,12 +9,11 @@
 //! Every value set for one of these concepts gets an `unsupported` line whose
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
-//! item must. When a concept's module lands (`instructions.rs`,
-//! `subagents.rs`, `hooks.rs`, `permissions.rs`, `session.rs`), it replaces
+//! item must. When a concept's module lands (`hooks.rs`), it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
-use ah_scenario_format::agent_question::config_facet::{ConfigSupport, config_facet};
+use ah_scenario_format::agent_question::config_facet::ConfigSupport;
 
 use super::delivery::DeliveryPlanner;
 use super::report::{LaunchReport, ReportLine, ReportResult};
@@ -51,7 +50,7 @@ impl PendingConcept {
             "Agent Harbor does not deliver {} to any agent yet ({})",
             self.concept, self.milestone
         );
-        match config_facet(target.agent, target.version.as_deref(), &item.facet_key).support {
+        match target.facet(&item.facet_key).support {
             ConfigSupport::Unverified(reason) => format!("unverified: {reason}; {not_yet}"),
             ConfigSupport::Unsupported(reason) => format!("{reason}; {not_yet}"),
             ConfigSupport::Supported | ConfigSupport::Partial(_) => not_yet,
@@ -136,123 +135,6 @@ fn filtered_item(
     pending
 }
 
-/// A setting recorded in the facet under its own key.
-fn setting(key: &str, layer: String) -> PendingItem {
-    setting_under(key, key, layer)
-}
-
-/// A setting whose key has a per-value part (`env.<NAME>`,
-/// `model-tiers.<tier>.<agent>`), recorded in the facet under `facet_key`.
-fn setting_under(facet_key: &str, key: &str, layer: String) -> PendingItem {
-    PendingItem {
-        key: format!("agent-config.{key}"),
-        facet_key: facet_key.to_string(),
-        kind: "setting",
-        name: key.to_string(),
-        layer,
-        required: false,
-        excluded_by: None,
-    }
-}
-
-/// `agent-config.instructions`, `agent-config.rules.<name>` and the
-/// Extensions' `[[instructions]]`.
-pub static INSTRUCTIONS: PendingConcept = PendingConcept {
-    concept: "instructions and rules",
-    milestone: "SAC-M3",
-    collect: |inputs, target| {
-        let mut items = Vec::new();
-        for part in &inputs.resolution.instructions.parts {
-            let source = ItemSource::Config(part.layer.clone());
-            if part.text.is_some() {
-                items.push(item(&source, "instructions", "instructions", "text", false));
-            }
-            for file in &part.files {
-                items.push(item(&source, "instructions", "instructions", file, false));
-            }
-        }
-        if let Some(agents_md) = &inputs.resolution.instructions.agents_md {
-            items.push(setting(
-                "instructions.agents-md",
-                agents_md.layer.to_string(),
-            ));
-        }
-        for (name, rule) in &inputs.resolution.rules {
-            let source = ItemSource::Config(rule.defined_by.clone());
-            items.push(filtered_item(
-                &source,
-                "rules",
-                "rule",
-                name,
-                rule.entry.required == Some(true),
-                rule.entry.agents.as_deref(),
-                target,
-            ));
-        }
-        for extension in &inputs.extensions {
-            let source = extension_source(extension);
-            for rule in &extension.manifest.instructions {
-                items.push(filtered_item(
-                    &source,
-                    "instructions",
-                    "rule",
-                    &rule.name,
-                    rule.required,
-                    Some(&rule.agents),
-                    target,
-                ));
-            }
-        }
-        items
-    },
-};
-
-/// `agent-config.subagents.<name>` (with `model-tiers`) and the Extensions'
-/// `[[subagents]]`.
-pub static SUBAGENTS: PendingConcept = PendingConcept {
-    concept: "subagents",
-    milestone: "SAC-M4",
-    collect: |inputs, target| {
-        let mut items = Vec::new();
-        for (name, subagent) in &inputs.resolution.subagents {
-            let source = ItemSource::Config(subagent.defined_by.clone());
-            items.push(filtered_item(
-                &source,
-                "subagents",
-                "subagent",
-                name,
-                subagent.entry.required == Some(true),
-                subagent.entry.agents.as_deref(),
-                target,
-            ));
-        }
-        for (tier, per_agent) in &inputs.resolution.model_tiers {
-            for (agent, value) in per_agent {
-                items.push(setting_under(
-                    "model-tiers",
-                    &format!("model-tiers.{tier}.{agent}"),
-                    value.layer.to_string(),
-                ));
-            }
-        }
-        for extension in &inputs.extensions {
-            let source = extension_source(extension);
-            for subagent in &extension.manifest.subagents {
-                items.push(filtered_item(
-                    &source,
-                    "subagents",
-                    "subagent",
-                    &subagent.name,
-                    subagent.required,
-                    Some(&subagent.agents),
-                    target,
-                ));
-            }
-        }
-        items
-    },
-};
-
 /// `[[agent-config.hooks]]` and the Extensions' `[[hooks]]`.
 pub static HOOKS: PendingConcept = PendingConcept {
     concept: "hooks",
@@ -321,102 +203,6 @@ pub static SKILLS_AND_MCP: PendingConcept = PendingConcept {
     },
 };
 
-/// `agent-config.permissions`.
-pub static PERMISSIONS: PendingConcept = PendingConcept {
-    concept: "permission rules and approval modes",
-    milestone: "SAC-M6",
-    collect: |inputs, _target| {
-        let permissions = &inputs.resolution.permissions;
-        let mut items = Vec::new();
-        for (list, rules) in [
-            ("allow", &permissions.allow),
-            ("ask", &permissions.ask),
-            ("deny", &permissions.deny),
-        ] {
-            for rule in rules {
-                let mut line = setting(&format!("permissions.{list}"), rule.layer.to_string());
-                line.name = format!("permissions.{list} {}", rule.value);
-                items.push(line);
-            }
-        }
-        if let Some(mode) = &permissions.approval_mode {
-            items.push(setting("permissions.approval-mode", mode.layer.to_string()));
-        }
-        if let Some(strict) = &permissions.strict {
-            items.push(setting("permissions.strict", strict.layer.to_string()));
-        }
-        items
-    },
-};
-
-/// Model and effort, environment, context exclusion, the behaviour switches
-/// and the terminal presentation.
-pub static SESSION_SETTINGS: PendingConcept = PendingConcept {
-    concept: "session settings",
-    milestone: "SAC-M7",
-    collect: |inputs, target| {
-        let resolution = inputs.resolution;
-        let mut items = Vec::new();
-        if let Some(effort) = &resolution.effort {
-            items.push(setting("effort", effort.layer.to_string()));
-        }
-        for (agent, settings) in &resolution.agents {
-            if !applies_to(Some(std::slice::from_ref(agent)), target.agent) {
-                continue;
-            }
-            if let Some(model) = &settings.model {
-                items.push(setting(
-                    &format!("agents.{agent}.model"),
-                    model.layer.to_string(),
-                ));
-            }
-            if let Some(effort) = &settings.effort {
-                items.push(setting(
-                    &format!("agents.{agent}.effort"),
-                    effort.layer.to_string(),
-                ));
-            }
-        }
-        for (name, value) in &resolution.env {
-            items.push(setting_under(
-                "env",
-                &format!("env.{name}"),
-                value.layer.to_string(),
-            ));
-        }
-        for pattern in &resolution.context.ignore {
-            let mut line = setting("context.ignore", pattern.layer.to_string());
-            line.name = format!("context.ignore {}", pattern.value);
-            items.push(line);
-        }
-        if let Some(value) = &resolution.context.respect_gitignore {
-            items.push(setting(
-                "context.respect-gitignore",
-                value.layer.to_string(),
-            ));
-        }
-        if let Some(value) = &resolution.telemetry {
-            items.push(setting("telemetry", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.auto_memory {
-            items.push(setting("auto-memory", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.commit_attribution {
-            items.push(setting("commit-attribution", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.theme {
-            items.push(setting("ui.theme", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.notifications {
-            items.push(setting("ui.notifications", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.status_line {
-            items.push(setting("ui.status-line", value.layer.to_string()));
-        }
-        items
-    },
-};
-
 fn extension_source(extension: &super::ExtensionInput<'_>) -> ItemSource {
     ItemSource::Extension {
         name: extension.name.to_string(),
@@ -455,63 +241,60 @@ mod tests {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let inputs = AgentConfigInputs {
             resolution: &resolution,
             extensions: Vec::new(),
             consent: &NoConsent,
         };
-        let plan = crate::agent_config::plan(
-            &inputs,
-            &TargetAgent {
-                agent,
-                version: None,
-            },
-            &context,
-        );
+        let plan = crate::agent_config::plan(&inputs, &TargetAgent::new(agent, None), &context);
         assert!(plan.delivery.is_empty(), "a pending concept writes nothing");
         assert!(!root.path().join("home").exists() && !root.path().join("session").exists());
         plan.report
     }
 
-    const RULE_FOR_GEMINI: &str = r#"
-[agent-config.rules.style]
-text = "Use tabs."
+    /// A hook for Gemini CLI only (hooks are SAC-M5's) and a required skill
+    /// (configuration-declared skills have no emitter scheduled yet).
+    const PENDING_FOR_GEMINI: &str = r#"
+[[agent-config.hooks]]
+id = "audit"
+event = "stop"
+command = "./audit.sh"
 agents = ["gemini"]
-required = true
 
-[agent-config.subagents.reviewer]
-description = "Reviews code"
-prompt = "You review."
+[agent-config.skills.notes]
+path = "~/skills/notes"
+required = true
 "#;
 
     #[test]
     fn a_pending_item_is_unsupported_naming_its_milestone() {
-        let report = plan_for(RULE_FOR_GEMINI, AgentSoftware::Gemini);
-        let rule = report.lines.iter().find(|l| l.name == "style").expect("the rule is reported");
-        assert_eq!(rule.result, ReportResult::Unsupported, "{rule:?}");
-        assert!(rule.detail.contains("SAC-M3"), "{rule:?}");
+        let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Gemini);
+        let hook = report.lines.iter().find(|l| l.name == "audit").expect("the hook is reported");
+        assert_eq!(hook.result, ReportResult::Unsupported, "{hook:?}");
+        assert!(hook.detail.contains("SAC-M5"), "{hook:?}");
         assert!(
-            rule.detail.starts_with("unverified: no capability record"),
-            "the reason is the capability model's: {rule:?}"
+            hook.detail.starts_with("unverified: no capability record"),
+            "the reason is the capability model's: {hook:?}"
         );
+        let skill = report.lines.iter().find(|l| l.name == "notes").expect("the skill is reported");
+        assert_eq!(skill.result, ReportResult::Unsupported, "{skill:?}");
         assert!(
-            rule.fails_launch(),
+            skill.fails_launch(),
             "a required pending item fails the launch"
         );
-        let subagent = report.lines.iter().find(|l| l.name == "reviewer").unwrap();
-        assert!(subagent.detail.contains("SAC-M4"), "{subagent:?}");
     }
 
     #[test]
     fn a_pending_item_for_other_agents_is_ignored_not_dropped() {
-        let report = plan_for(RULE_FOR_GEMINI, AgentSoftware::Claude);
-        let rule = report.lines.iter().find(|l| l.name == "style").expect("reported, not dropped");
-        assert_eq!(rule.result, ReportResult::Ignored, "{rule:?}");
-        assert_eq!(rule.detail, "for gemini only");
+        let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Claude);
+        let hook = report.lines.iter().find(|l| l.name == "audit").expect("reported, not dropped");
+        assert_eq!(hook.result, ReportResult::Ignored, "{hook:?}");
+        assert_eq!(hook.detail, "for gemini only");
         assert!(
-            !rule.fails_launch(),
-            "`required` does not apply where `agents` excludes"
+            !hook.fails_launch(),
+            "an ignored item never fails the launch"
         );
     }
 }

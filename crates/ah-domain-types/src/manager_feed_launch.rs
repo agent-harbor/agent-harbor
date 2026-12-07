@@ -161,7 +161,7 @@ impl ManagerSandbox {
     /// ahead of the `--` that starts the agent's own arguments.
     pub fn launcher_args(self) -> Vec<String> {
         match self {
-            Self::LocalWithNetwork => ["--sandbox-type", "local", "--allow-network", "true"]
+            Self::LocalWithNetwork => ["--sandbox-profile", "local", "--allow-network", "true"]
                 .map(String::from)
                 .to_vec(),
             Self::Disabled => vec!["--no-sandbox".to_string()],
@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(default.to_setting()["launchConfig"]["sandbox"], "local");
         assert_eq!(
             ManagerSandbox::LocalWithNetwork.launcher_args(),
-            ["--sandbox-type", "local", "--allow-network", "true"]
+            ["--sandbox-profile", "local", "--allow-network", "true"]
         );
         let off = launch(serde_json::json!({ "workdir": "/w", "sandbox": "none" }));
         assert_eq!(off.sandbox(), Some(ManagerSandbox::Disabled));

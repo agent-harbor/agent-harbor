@@ -334,7 +334,7 @@ async fn a_child_handed_the_key_opens_the_keyed_file() {
 }
 
 /// The production gate (plan step 6): a release build keys on a platform
-/// whose release builds key the file (Linux, Windows) and not elsewhere,
+/// whose release builds key the file (Linux, Windows, macOS) and not elsewhere,
 /// whatever the environment says; a debug build keys only when the test hook
 /// asks.
 #[test]
@@ -378,11 +378,14 @@ fn keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_buil
             "only `1` turns it on"
         );
     }
-    // Linux and Windows are the keying platforms since step 6; macOS is not
-    // yet.
+    // Linux, Windows and macOS are the keying platforms since step 6.
     assert_eq!(
         RELEASE_BUILD_KEYS_DAEMON_DATABASE,
-        cfg!(any(target_os = "linux", target_os = "windows"))
+        cfg!(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        ))
     );
 }
 

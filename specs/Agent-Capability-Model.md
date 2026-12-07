@@ -1,7 +1,7 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 # Agent Capability Model
@@ -299,48 +299,187 @@ facet of the agent, not of a mode.
     file kind and the syntax inside it), with the value mapping where it is
     not the identity (an effort level, an inverted boolean, a unit
     conversion). For commands it is the command file kind and the template
-    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms)).
+    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms));
+    for subagents, the definition kind and how it restricts tools (allow
+    and deny lists, an allow list, a permission allow list, a read-only
+    switch, or none); for permission rules, where the rules go and how one is
+    spelled (Claude Code's `--settings` lists, Codex prefix rules, a Gemini
+    CLI policy file, OpenCode's `permission` object, Grok Build's flags),
+    which fixes how a shell pattern is matched. Which native tool names spell each neutral tool is
+    the launcher's per-agent tool mapping, not the facet's
+    ([Subagents.md § Neutral tool names](Shared-Agent-Configuration/Subagents.md#neutral-tool-names)).
+    For scoped rules it is the rule file kind (`RuleFile`: folded into the
+    instructions, a Claude Code rule, a Copilot instructions file, a Cursor
+    `.mdc`, an Amp included file, a Grok Build rule, an Antigravity rule),
+    which fixes the frontmatter that carries each `apply` value
+    ([Instructions-and-Rules.md § Rules](Shared-Agent-Configuration/Instructions-and-Rules.md#rules)).
     The launcher (`ah-agents`) renders the form and owns the locations it is
     written to under the three delivery rules; it never decides whether a
     value is delivered or in which form. An `unsupported` entry may name the
     form the agent reads where delivery cannot reach it (Muse's plugin
     commands);
   - `features`: for a concept with sub-features, each one's support (a command
-    template's `arguments`, `positional`, `shell` and `file` placeholders and
-    its per-command `model`, a hook's events, a sandbox's `network` field); a
-    feature the entry does not list is `unverified`;
+    template's `arguments`, `positional`, `shell` and `file` placeholders, its
+    per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
+    `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
+    instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
+    a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
+    `path-pattern`, `web-fetch-domain`, `mcp`) and whether its rules hold
+    under the launcher's unattended flag (`unattended`), an approval mode's
+    five modes, a sandbox's `network` field); a feature the entry does not
+    list is `unverified`. A `partial` `instructions` entry with no
+    `native_form` delivers only through its fallbacks (the Cursor CLI, Muse,
+    MiniMax Code: the first user turn);
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema
     accepts, which the native pass-through is limited to.
+
+  The keys are listed once (`CONFIG_KEYS`), each with the paths of the
+  `agent-config` schema it covers: most cover one path, `instructions` covers
+  its `text`, `files` and the `inherit` switch that only steers their merge,
+  `model-tiers` its three tiers, and a per-agent key (`agents.<agent>.model`)
+  is spelled with the agent's `--agent` name. A `supported` entry with no
+  `native_form` is a value the agent needs nothing for: an agent that already
+  reads `AGENTS.md`, an agent that adds no commit attribution, and
+  `permissions.strict`, which Agent Harbor applies at launch (SAC-M6's
+  records keep it `supported` for every agent).
+
 - **Version scopes.** As the question registry's: `Any`, `Exact([…])`,
   `From`, `Except([…])`; `Exact` wins over `From`. A version no entry covers
   answers **no record**, which the readers treat as `unverified` for every key,
-  and the upkeep check reports a release in use with no record.
+  and the upkeep check reports a release in use with no record. An entry
+  holds from the version its basis was measured or read on, so an older
+  release and a release whose version is unknown (a failed `--version` probe)
+  have no record. The exceptions are `Any`: agents with no version to anchor
+  to (Qwen Code, absent from the survey's hosts; ZCode, which is never run, so
+  its launch has no version; the Cursor and Antigravity GUI launchers,
+  measured on macOS in SAC-M9), Codex's `commands` entry before `0.118.0`,
+  and GitHub Copilot CLI's `skills` entry (read from its documentation, with
+  no version).
 - **Readers.** The Shared Agent Configuration translator (whether and how to
   deliver each value), the launch report, `ah agent-config preview` and
-  `ah <agent> --show-agent-config`. They read support from this facet and
-  from nothing else; no launcher keeps its own support table. The
-  native-forms tables in `specs/Shared-Agent-Configuration/` are the design
-  and a dated snapshot of it.
+  `ah <agent> --show-agent-config`, and the Extensions translator for an
+  Extension's skills and MCP servers (the `skills` and `mcp-servers`
+  entries). They read support from this facet and from nothing else; no
+  launcher keeps its own support table. The translator takes the facet as
+  part of its target (`TargetAgent::facets`, the authored records unless a
+  caller passes others), which is how a test changes one entry without a
+  switch in production code. The Extensions translator is handed no
+  installed version, so it reads the two entries at the version its plugin
+  facet was verified on (`extra_translation_capability().verified_version`);
+  an Extension's plugins are Agent Harbor's own concept and keep their facet
+  there. The native-forms tables in `specs/Shared-Agent-Configuration/` are
+  the design and a dated snapshot of it.
 - **Lookup.** `config_facet(agent, version, key)` takes the version as the
   agent prints it (`2.1.322 (Claude Code)`, `codex-cli 0.167.1`) and reads
   its first number (`normalize_agent_version`).
 - **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
-  beside `screen_facts.rs`), each citing the measurement or document it rests
-  on. ⚠ Only the `commands` key has records (SAC-M2, measured 2026-12-04 on
-  nixos-ci-bare-004):
-  - `supported` from the measured version, with every template feature and
+  beside `screen_facts.rs`, holds the `commands` entries;
+  `config_facet/session_settings.rs` the session settings SAC-M7 measured;
+  `config_facet_records.rs` beside it every other key's), each citing
+  the measurement or document it rests on. Every launcher agent (every agent
+  but the generic ACP bridge and the cloud adapters) has an entry for every
+  key of the schema:
+  - `commands` (SAC-M2, measured 2026-12-04 on nixos-ci-bare-004):
+    `supported` from the measured version, with every template feature and
     `model` listed: Claude Code `2.1.322`, Gemini CLI `0.68.0`, Cursor CLI
     `2026.11.10-731fb78`, OpenCode `1.19.5`, Grok Build `1.0.77`;
-  - `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
-    `1.4.15`, MiniMax Code from `0.7.6`;
-  - `unverified`, `Any`, with the reason and the documented form: Codex before
-    `0.118.0`, Qwen Code, GitHub Copilot CLI, Goose, Amp, ZCode, Antigravity
-    CLI, and the Cursor and Antigravity GUI launchers.
+    `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
+    `1.4.15`, MiniMax Code from `0.7.6`; `unverified`, `Any`, with the reason
+    and the documented form: Codex before `0.118.0`, Qwen Code, GitHub
+    Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the Cursor and
+    Antigravity GUI launchers.
+  - Every other key but `subagents` and `permissions.*` (SAC-M10, seeded 2026-12-04) from the
+    native-forms tables of Instructions-and-Rules.md, Hooks.md,
+    Permissions.md and Session-Settings.md: `measured` where the survey's
+    session-settings measurements
+    (`docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md`)
+    or Hooks.md's registration runs observed the installed agent, `documented`
+    elsewhere. `rules` lists each `apply` value as a feature, `hooks` each
+    neutral event, `permissions.approval-mode` each mode. A cell a table marks
+    unverified, leaves empty, or fills with "none documented" (MiniMax Code's
+    permission rules) is `unverified` with that reason, since a missing
+    document is no evidence the agent lacks the feature; the GUI
+    launchers are `unverified` for every key but `skills`, `mcp-servers` and
+    `permissions.strict`.
+    Where Session-Settings.md has no per-agent table, the entries rest on the
+    survey's measurements (`agents.<agent>.model`'s native forms,
+    `context.respect-gitignore`) or on the launcher's source (the model of
+    Qwen Code, Goose and ZCode). `env` is `supported` for every terminal
+    launcher (the launcher sets the agent process's environment);
+    `model-tiers` is `unverified` everywhere (a tier becomes a command's or
+    subagent's `model` and has no form of its own).
+  - The session settings SAC-M7 delivers (SAC-M7, measured 2026-12-04 and
+    2026-12-05; approval: pending): `effort`, `agents.<agent>.effort`,
+    `agents.<agent>.model`, `env`, `context.ignore`,
+    `context.respect-gitignore`, `telemetry`, `auto-memory`,
+    `commit-attribution`, `ui.theme`, `ui.notifications` and
+    `ui.status-line` (`model-tiers` is SAC-M4's). These entries carry the
+    **Session** form
+    (`NativeForm::Session(SessionForm)`), not `Native`: the flags, variables
+    or settings keys a value is written to, and the native value of each
+    shared value (an effort level per level, a theme name per theme, a
+    boolean's writes for `true` and for `false`, `Some(&[])` for a value that
+    holds with no setting, none for a value the agent cannot express). The
+    translator renders that form; `NativeForm::at` names its first target.
+    They come from
+    [Session-Settings-Measurements.md](../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md)
+    (from each measured version) and, for Qwen Code, Goose and ZCode, from
+    Session-Settings.md's documentation facts (`Any`), and they replace the
+    seeded entries of those agent and key pairs, so each pair has one
+    entry; the GUI launchers and every pair SAC-M7 does not record keep
+    their seeded entry. Beside them the facet holds `MODEL_EFFORT_LEVELS`
+    (the per-model levels the effort clamp reads, Codex 0.167.1's catalog)
+    and `ACP_LAUNCH_FLAGS` (the flags an agent's ACP stdio command takes).
+  - `skills` and `mcp-servers`: the Extensions translator's facets of SAC-M0,
+    moved here from `extra_translation_capability`, each scoped from the
+    version that table was verified on.
 
-  ☐ The records of every other key and agent, and the upkeep check, are
-  SAC-M10's.
+  The `commands` records of Claude Code and OpenCode list the `subagent`
+  feature `supported` and Gemini CLI's `unsupported` (SAC-M4, measured
+  2026-12-06).
+
+  The `subagents` records are SAC-M4's (measured 2026-12-05 and 2026-12-06
+  on nixos-ci-bare-003); they replace the ones SAC-M10 seeded from
+  Subagents.md's table:
+  - `supported` from the measured version: Claude Code `2.1.322`, Gemini CLI
+    `0.68.0`, OpenCode `1.19.5`, and the Cursor CLI `2026.11.10-731fb78`
+    (documented from the installed build's source); `partial` Codex from
+    `0.167.1`. Each lists `max-turns`, `skills` and `mcp-servers`:
+    supported, partial (OpenCode's soft `steps`), unsupported with the
+    reason, or (Codex) unverified with the reason;
+  - `unsupported`: Grok Build from `1.0.77` (measured), Amp, Goose, ZCode,
+    MiniMax Code;
+  - `unverified`, `Any`, with the documented form: Qwen Code, GitHub Copilot
+    CLI, Antigravity CLI, Muse, and the Cursor and Antigravity GUI launchers.
+
+  The `permissions.allow`, `.ask`, `.deny`, `.approval-mode` and `.strict`
+  records are SAC-M6's (`PERMISSION_RECORDS`, measured 2026-12-06 on
+  nixos-ci-bare-003); they replace the ones SAC-M10 seeded from
+  Permissions.md's table:
+  - rules `supported` from the measured version, each listing its rule kinds
+    and `unattended`: Claude Code `2.1.322` (every kind but `web-fetch`
+    domains), Gemini CLI `0.68.0` and OpenCode `1.19.5` (bare tools and
+    shell patterns), Codex `0.167.1` (`deny` and `ask`, shell patterns only;
+    its `ask` holds as a refusal under approval `never`), Grok Build
+    `1.0.77` (`deny`, shell patterns); Codex's and Grok Build's `allow`
+    `unverified` (not observable headless), Grok Build's `ask`
+    `unsupported`;
+  - `approval-mode` `supported` for Claude Code, Gemini CLI and OpenCode,
+    with `ask` and `never-ask` measured and the other modes unverified or
+    unsupported; OpenCode's `ask` is `partial` and its `never-ask`
+    `unsupported` (its catch-all `"*"` also overrides OpenCode's own agent
+    rules, so `"*": "allow"` would be wider than asked); `unverified` for
+    Codex and Grok Build;
+  - every key `unverified`, `Any`, with the reason, for Qwen Code, GitHub
+    Copilot CLI, Goose (not installed), the Cursor CLI, Amp, Muse, ZCode,
+    MiniMax Code, Antigravity CLI and the two GUI launchers; `strict`
+    `supported` everywhere.
+
+  ☐ The keys SAC-M11 promotes and SAC-M12's agent-specific keys, `native`
+  (with Cursor's `known_paths`) and `native-files.<id>` get entries with
+  their schema keys.
 
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
@@ -352,11 +491,23 @@ facet of the agent, not of a mode.
   `opencode debug config`), the hook's side effect. A value recorded
   supported whose effect is missing, or a value recorded unsupported that the
   release now accepts (its validator stops reporting the key unknown), is a
-  facet-diff line (`codex 0.170.0: agent-config.agent-sandbox.network
-allow-list, recorded: partial, observed: supported`). The proposed
-  adaptation of step (c) updates the facet; ZCode entries are checked from its
-  documentation and source only, since running `zcode` opens its desktop
-  application.
+  facet-diff line (`codex 0.170.0: agent-config.commands, recorded:
+unsupported, observed: accepted`). A line is per key; a feature's change
+  (a hook event, a template placeholder) is found by re-measuring the key's
+  features when the proposal is made. A value recorded
+  `unverified` that is observed in effect is a facet-diff line too: it is a
+  finding to record. For each key the check plan (`config_facet_check_plan`)
+  says what to look for: the effect of a `supported` or `partial` entry, the
+  validator's answer for an `unsupported` one, and any effect for an
+  `unverified` one. The observations are `in effect`, `no effect`,
+  `accepted` (by the validator, with no effect observed) and `rejected`, and
+  `config_facet_diff` turns them into the lines; a release no entry covers
+  gets the one line `<agent> <version>: no configuration-facet record covers
+this version`. The proposed adaptation of step (c) updates the facet: the
+  proposal carries one edit per line, naming the record, the release it
+  holds from and the support the observation suggests. ZCode entries are
+  checked from its documentation and source only, since running `zcode`
+  opens its desktop application.
 
 <a id="mode-events"></a>
 

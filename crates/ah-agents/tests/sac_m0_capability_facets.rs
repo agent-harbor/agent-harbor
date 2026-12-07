@@ -7,6 +7,10 @@
 //! (`docs/research/Agent-Configuration-Survey-2026-12/`), and the launchers
 //! write skills where those agents read them.
 //!
+//! The skill and MCP facets are read as the Extensions translator reads them,
+//! from the Agent Capability Model's configuration facet
+//! (`extension_piece_support`, SAC-M10).
+//!
 //! No mocks: the facets are the production tables, and the launch checks run
 //! the real `prepare_launch` of each launcher against temporary homes (nothing
 //! is executed and no real agent home is touched).
@@ -14,6 +18,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use ah_agents::extensions_translate::{ExtensionPieceKind, extension_piece_support};
 use ah_agents::{AgentExecutor, AgentLaunchConfig, SkillConfig};
 use ah_domain_types::{AgentSoftware, ExtensionPieceSupport};
 
@@ -202,18 +207,21 @@ fn sac_m0_capability_facets_match_survey() {
         );
     }
     for (software, skills, mcp, writes_skills) in SURVEY_ROWS {
-        let caps = software.extra_translation_capability();
-        log.record(&format!("{software:?}: {caps:?}"));
+        // The skill and MCP facets are the configuration facet's `skills`
+        // and `mcp-servers` records (SAC-M10), as the Extensions translator
+        // reads them.
+        let caps_skills = extension_piece_support(*software, ExtensionPieceKind::Skill);
+        let caps_mcp = extension_piece_support(*software, ExtensionPieceKind::Mcp);
+        log.record(&format!(
+            "{software:?}: skills {caps_skills:?}, mcp {caps_mcp:?}"
+        ));
         log.check(
-            caps.skills == *skills,
-            &format!(
-                "{software:?} skills facet {:?} == survey {skills:?}",
-                caps.skills
-            ),
+            caps_skills == *skills,
+            &format!("{software:?} skills facet {caps_skills:?} == survey {skills:?}"),
         );
         log.check(
-            caps.mcp == *mcp,
-            &format!("{software:?} MCP facet {:?} == survey {mcp:?}", caps.mcp),
+            caps_mcp == *mcp,
+            &format!("{software:?} MCP facet {caps_mcp:?} == survey {mcp:?}"),
         );
         let launcher = executor(*software).map(|agent| agent.supports_skills());
         log.check(

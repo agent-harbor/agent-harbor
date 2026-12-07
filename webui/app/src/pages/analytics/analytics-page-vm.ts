@@ -91,9 +91,15 @@ export function createAnalyticsPageVM(services: AnalyticsServices): AnalyticsPag
     enabled ? services.api.getPlatformAnalytics() : Promise.resolve(undefined),
   );
 
+  // The prevented-halt leaf names the halts tile labels its rows with; while
+  // they are not in, or when they cannot be read, the rows show leaf keys.
+  const [leafTable] = createResource(() =>
+    services.api.getPreventedHaltLeaves().catch(() => undefined),
+  );
+
   const view = createMemo<AnalyticsView | undefined>(() => {
     const r = rollup();
-    return r ? buildAnalyticsView(r) : undefined;
+    return r ? buildAnalyticsView(r, undefined, leafTable.latest) : undefined;
   });
 
   const commercialView = createMemo<CommercialAnalyticsView | undefined>(() => {

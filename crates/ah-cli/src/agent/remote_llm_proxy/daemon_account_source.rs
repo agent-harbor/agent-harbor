@@ -674,7 +674,22 @@ impl AccountSource for DaemonAccountSource {
     fn poll_interval(&self) -> Option<Duration> {
         Some(FALLBACK_POLL_INTERVAL)
     }
+
+    /// The hub fallback's FIRST read: within [`FALLBACK_FIRST_READ_SPREAD`]
+    /// of the launch (or of the relay going away), not anywhere in the 5
+    /// minutes, so the runway and the account show at once (issues/2026-12-03-
+    /// a-launch-without-a-daemon-relay-shows-no-runway-for-up-to-five-minutes.org).
+    /// One read, then the 5-minute cadence: no read is added.
+    fn first_poll_spread(&self) -> Option<Duration> {
+        Some(FALLBACK_FIRST_READ_SPREAD)
+    }
 }
+
+/// How long after a launch the hub fallback makes its one first read: drawn
+/// over this, as a stream's first connection is
+/// ([`ah_rest_client::herd::FIRST_CONNECT_SPREAD`]), so wrappers launched
+/// together still spread.
+pub const FALLBACK_FIRST_READ_SPREAD: Duration = ah_rest_client::herd::FIRST_CONNECT_SPREAD;
 
 /// The interval of the hub fallback's poll ([`DaemonAccountSource`]).
 pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -1010,6 +1025,19 @@ mod tests {
         let answer = source.limits().await.expect("the hub's answer");
         assert_eq!(used(&answer), Some(99.0));
         assert_eq!(fakes.hub_requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// issues/2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-
+    /// up-to-five-minutes.org: the hub fallback keeps its 5-minute cadence
+    /// and names a 3 s spread for its one first read, which the account
+    /// model draws the launch's read over (`account_popup`'s
+    /// `a_launch_on_the_hub_fallback_reads_once_at_launch_then_keeps_the_cadence`).
+    #[tokio::test]
+    async fn the_hub_fallback_reads_first_within_three_seconds_then_every_five_minutes() {
+        let (source, _fakes) = source(Daemon::Live, false, Some("home")).await;
+        settle(&source, |s| matches!(s, FeedState::NoRelay(_))).await;
+        assert_eq!(source.poll_interval(), Some(Duration::from_secs(5 * 60)));
+        assert_eq!(source.first_poll_spread(), Some(Duration::from_secs(3)));
     }
 
     #[tokio::test]

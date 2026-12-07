@@ -367,9 +367,11 @@ fn translate_and_materialize(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         delivery,
     )?;
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows (the task's own session, which this path always has).
-    ah_extensions::gateway_launch::require_session_for_write_gated(
+    // Decision B, widened by Department SaaS Connectors § "Every connector
+    // call has a session": every connector runs only for a session, here the
+    // task's own (the executor always passes it). A launch without one, which
+    // only `consume_task_extras` makes, is refused for any connector.
+    ah_extensions::gateway_launch::require_session_for_connectors(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         session_id,
     )?;
@@ -435,7 +437,7 @@ fn translate_and_materialize(
 
 /// Where a REST server's task runs its agent, as far as the server can tell
 /// before the session's workspace is provisioned (Department SaaS Connectors
-/// M7f, operator decision E).
+/// M7f, operator decision E; `TaskExecutor::connector_check_route`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerLaunchRoute {
     /// This server launches the agent itself, through the launcher it spawns
@@ -445,14 +447,23 @@ pub enum ServerLaunchRoute {
     /// route of a task another server handed to this one over REST: this
     /// server receives it as a task of its own.
     ThisServer,
-    /// The task's image starting point may hand the session elsewhere before
-    /// any consumption here: to a remote REST access point
-    /// (`dispatch_remote_rest_task`) or to a cloud VM that runs it as a child
-    /// VM session (a delegated VM, whose agent the guest's executor daemon
-    /// starts). Neither hand-off delivers the task's Extension selection yet
-    /// (Department SaaS Connectors M8), so nothing there could derive the
-    /// patterns; see [`HANDOFF_UNSHIELDED_WHY`].
-    MayHandOff,
+    /// The task's image starting point is launched by a launcher that returns
+    /// a local workspace (this server then launches the agent, as on
+    /// [`Self::ThisServer`]) or a remote REST access point, and never runs the
+    /// session itself. The remote REST hand-off (`dispatch_remote_rest_task`)
+    /// delivers the task's Extension selection as the target task's
+    /// `extensions` (SaaS M8 slice B1), and the target server, which receives
+    /// it as a task of its own, resolves it and shields it on
+    /// [`Self::ThisServer`] (M7f S2). The patterns are resolved here too, so an
+    /// unknown name refuses the task before anything is launched.
+    MayHandOffOverRest,
+    /// The task's image starting point may be launched as a child session in
+    /// a cloud VM (a delegated VM: the launcher runs the agent in the guest,
+    /// whose executor daemon starts it), or its launch cannot be told before
+    /// provisioning (no launcher, or a starting point that does not resolve),
+    /// which fails closed. Nothing delivers the selection to the guest yet
+    /// (M7f S3, after SaaS M8 slice B2); see [`DELEGATED_VM_UNSHIELDED_WHY`].
+    MayRunInDelegatedVm,
 }
 
 /// Which of a REST server's task's Extension sets a check is applied to.
@@ -464,12 +475,15 @@ enum ConnectorSetUse {
     RoleSet,
 }
 
-/// Why a task that may be handed off ([`ServerLaunchRoute::MayHandOff`]) is
-/// refused a connector declaring `shield_patterns`, for the shared M7f refusal
+/// Why a task that may run in a delegated VM
+/// ([`ServerLaunchRoute::MayRunInDelegatedVm`]) is refused a connector
+/// declaring `shield_patterns`, for the shared M7f refusal
 /// ([`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
-pub const HANDOFF_UNSHIELDED_WHY: &str = "the task's image starting point may hand the session to a remote REST access point or \
-     a cloud VM, and that hand-off does not yet deliver the task's Extension selection to \
-     the side that runs the session's LLM proxy";
+/// The remote REST hand-off is not refused: it delivers the selection, and
+/// the receiving server shields it (M7f S2).
+pub const DELEGATED_VM_UNSHIELDED_WHY: &str = "the task's image starting point may run the session as a child session in a cloud VM, \
+     and that hand-off does not yet deliver the task's Extension selection to the guest that \
+     runs the session's LLM proxy";
 
 /// Why a role's set is refused a connector declaring `shield_patterns`: the
 /// role's set is materialized for the role's sessions, and nothing hands its
@@ -485,12 +499,15 @@ pub const ROLE_SET_UNSHIELDED_WHY: &str = "the connector is in a role's Extensio
 ///
 /// - decision F3: a `third_party_no_store` session (`grant` present) is
 ///   refused every connector that declares a credential;
-/// - M7f, decision E: on [`ServerLaunchRoute::ThisServer`] the task set's
+/// - M7f, decision E: on [`ServerLaunchRoute::ThisServer`] and
+///   [`ServerLaunchRoute::MayHandOffOverRest`] the task set's
 ///   `shield_patterns` are resolved in the department registry (an unknown
-///   name refuses), since the launcher this server spawns runs them in the
-///   session's LLM proxy; a task that [`ServerLaunchRoute::MayHandOff`], and
-///   every role set, is refused any connector that declares one
-///   ([`HANDOFF_UNSHIELDED_WHY`], [`ROLE_SET_UNSHIELDED_WHY`]).
+///   name refuses), since the launcher this server spawns, or the target
+///   server the remote REST hand-off delivers the selection to, runs them in
+///   the session's LLM proxy (S1, S2); a task that
+///   [`ServerLaunchRoute::MayRunInDelegatedVm`], and every role set, is
+///   refused any connector that declares one ([`DELEGATED_VM_UNSHIELDED_WHY`],
+///   [`ROLE_SET_UNSHIELDED_WHY`]).
 fn refuse_connector_set_on_server_launch(
     resolved: &[ResolvedExtension],
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
@@ -502,13 +519,15 @@ fn refuse_connector_set_on_server_launch(
         grant,
     )?;
     match set {
-        ConnectorSetUse::TaskSet(ServerLaunchRoute::ThisServer) => {
+        ConnectorSetUse::TaskSet(
+            ServerLaunchRoute::ThisServer | ServerLaunchRoute::MayHandOffOverRest,
+        ) => {
             ah_extensions::gateway_launch::connector_shield_patterns(manifests())?;
         }
-        ConnectorSetUse::TaskSet(ServerLaunchRoute::MayHandOff) => {
+        ConnectorSetUse::TaskSet(ServerLaunchRoute::MayRunInDelegatedVm) => {
             ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
                 manifests(),
-                HANDOFF_UNSHIELDED_WHY,
+                DELEGATED_VM_UNSHIELDED_WHY,
             )?;
         }
         ConnectorSetUse::RoleSet => {
@@ -528,8 +547,8 @@ fn refuse_connector_set_on_server_launch(
 /// when `grant` is present (the session is `third_party_no_store`; operator
 /// decision F3); one declaring an unknown shield pattern; and one declaring
 /// `shield_patterns` in a role's set, or in the task's set when the task
-/// [`ServerLaunchRoute::MayHandOff`] (Department SaaS Connectors M7f, operator
-/// decision E).
+/// [`ServerLaunchRoute::MayRunInDelegatedVm`] (Department SaaS Connectors M7f,
+/// operator decision E).
 ///
 /// The executor calls this before the session's workspace is provisioned and
 /// before the launch is routed (local, remote REST executor or delegated VM),
@@ -730,6 +749,11 @@ where
 /// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
 /// Extension. A disabled `affects_sessions = true` Extension is excluded by the resolver
 /// (EX16 fail-safe) and nothing is materialized for it.
+///
+/// This seam consumes without a session, so a set with a connector is
+/// refused (Department SaaS Connectors § "Every connector call has a
+/// session"); the executor consumes through
+/// [`consume_task_extras_with_builtins`] with the task's session.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_task_extras(
     db: &Database,

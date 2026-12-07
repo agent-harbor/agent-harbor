@@ -1,0 +1,114 @@
+#+TITLE: Admission tests no window scoped to a model, so per-model RPM, TPM and RPD limits go ungated
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 4d38e6a35
+  :area: specs/Credentials-Management.md § Five-hour admission, § Weekly-window admission, MAS-INV31; crates/ah-credentials/src/selection_admission.rs (gate_input_from_limits), crates/ah-credentials/src/account_limits/snapshot.rs (AccountLimits)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the account-selection-policy-s2 cluster, batch s34001), checked 2026-12-06
+  :END:
+
+* Observed
+
+  § Five-hour admission says which windows the gate tests:
+
+  #+begin_quote
+  **Every window of 24 hours or less is tested.** The gate runs once for each such window of the
+  account (`OD-5`), with that window's quantities in the inputs below; the candidate is admitted only
+  when it passes every one of them [...]. Independent quotas (a 5-hour and a daily window) are each
+  tested, never only the shortest.
+  #+end_quote
+
+  It does not say whether a window scoped to one model (=scope= in
+  =account_limit_windows=) is one of them. Neither § Five-hour admission
+  nor § Weekly-window admission mentions a scope or a model, while the
+  spec's own provider research says such windows bind accounts in use
+  (§ Data contract questions for account-limits, question 32):
+
+  #+begin_quote
+  Gemini API keys are bound by per-project per-model RPM, TPM and RPD;
+  xAI API keys by per-team per-model RPS and TPM; Anthropic API keys by per-model-class RPM, ITPM
+  and OTPM. [...] Per model: xAI, Gemini API keys and Anthropic API keys yes
+  #+end_quote
+
+  The inputs a per-model window would need are not settled either: the
+  gate's inputs are "for each live session $i$ its burn $b_i$" in the
+  account's units, with nothing saying which live sessions count against a
+  window that only one model's requests consume.
+
+  The code has no scope at admission: =gate_input_from_limits= builds the
+  gate's windows from =AccountLimits=, whose window fields are the
+  account-wide =rolling_5h= and =weekly= (scope =""=).
+
+  Account-wide windows of 24 hours or less other than =rolling_5h= (a
+  daily or per-minute one) are not part of this record: the spec requires
+  them, and milestone EWS9b
+  (=milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org=,
+  deliverable "Windows of 24 hours or less other than the account-wide
+  5-hour one") plans feeding them to the gate.
+
+* Expected
+
+  Not specified. Proposed: a window of 24 hours or less scoped to a model
+  is tested for a candidate session that will run that model, with only
+  the live sessions of that model in its inputs; a window scoped to
+  another model is not tested. The scope is mapped to the canonical
+  =model_id= through the alias table the design already requires (question
+  1 of the data-contract questions). Open points the spec has to settle
+  first: a session whose model changes during its life (Claude Code
+  switching models), and the units of a TPM or RPM window against a burn
+  measured in account units.
+
+* Evidence
+
+  Measured by a search of the documents and the code at agent-harbor
+  =4d38e6a35=; no program was run.
+
+  #+begin_example
+  $ f=specs/Credentials-Management.md
+  $ a=$(grep -n '^#### Five-hour admission' $f|cut -d: -f1); b=$(awk -v s=$a 'NR>s && /^#### /{print NR; exit}' $f)
+  $ sed -n "${a},${b}p" $f | grep -n -i 'scope\|per-model\|per model'      # lines 3950-4289: no output
+  $ w=$(grep -n '^#### Weekly-window admission' $f|cut -d: -f1); w2=$(awk -v s=$w 'NR>s && /^#### /{print NR; exit}' $f)
+  $ sed -n "${w},${w2}p" $f | grep -n -i 'scope\|per-model\|per model'     # lines 5137-5286: no output
+  $ grep -n -i 'scope' crates/ah-credentials/src/admission.rs crates/ah-credentials/src/selection_admission.rs
+  (no output)
+  $ grep -n 'pub rolling_5h\|pub weekly\|pub limit_reached\|pub struct AccountLimits' crates/ah-credentials/src/account_limits/snapshot.rs
+  51:pub struct AccountLimits {
+  54:    pub rolling_5h: Option<RateLimitInfo>,
+  57:    pub weekly: Option<RateLimitInfo>,
+  66:    pub limit_reached: Option<RateLimitInfo>,
+  72:    pub limit_reached_beyond_five_hour: Option<RateLimitInfo>,
+  #+end_example
+
+  An independent reader upheld this part of the finding (per-model limits:
+  "an unacknowledged gap"); the other parts were either already specified
+  (every window of 24 hours or less, =d357fc8c8=), planned (EWS9b), or a
+  wording drift corrected in the same batch (=MAS-INV31= and the "Which
+  window gates, derived" bullet).
+
+  Searched =issues/= (live, and history with =git log -i -S= for
+  "per-model", "per_minute", "daily window", "binding window",
+  "MAS-INV31"): no record of admission over per-model windows. The
+  resolved =2026-10-25-the-account-limits-parsers-never-read-codex-model-and-reset-credit-fields.org=
+  (store side, =6b3d1a37e=) is about reading per-model windows into the
+  store, not about admission.
+
+* Suggested direction
+
+  Settle the proposal above in § Five-hour admission (one paragraph beside
+  "Every window of 24 hours or less is tested"), then extend EWS9b's
+  short-window deliverable to scoped windows, or add a milestone for it.
+  The alternative is to state a deliberate non-goal (per-model limits are
+  left to the runtime rate-limit failover) in the same place, with the
+  cost: an API-key account bound by a per-model RPD can admit sessions
+  that all stall on that limit.
+
+* Related
+
+  - =specs/Credentials-Management.md= § Data contract questions for account-limits, questions 1 and 32; =OD-5=.
+  - Milestone EWS9b (account-wide short windows in the gate's inputs).
+  - =issues/2026-12-06-the-scored-policy-calls-back-off-and-expiry-hard-exclusions-and-its-fallback-chooses-them.org=
+    (same review cluster).

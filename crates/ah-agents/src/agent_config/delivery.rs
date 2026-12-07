@@ -89,6 +89,11 @@ pub struct DeliveryContext {
     pub home: AgentHome,
     /// The directory the agent runs in (rule 3's project root).
     pub workspace: PathBuf,
+    /// Whether the launch has an initial user turn that text can be prepended
+    /// to (a prompt given at launch). Without one, the last step of the
+    /// instructions' fallback chain (`Instructions-and-Rules.md` § Delivery:
+    /// "prepended to the first user turn") has nowhere to go.
+    pub first_turn: bool,
 }
 
 /// A rule-1 site: a subdirectory of the session directory and the launch
@@ -178,10 +183,17 @@ pub struct DeliveryPlanner<'a> {
     context: &'a DeliveryContext,
     files: Vec<PlannedFile>,
     launch_args: Vec<String>,
+    env: Vec<(String, String)>,
+    model: Option<String>,
+    launch: super::LaunchFacts,
+    keyed_files: Vec<super::keyed_files::KeyedFile>,
+    system_prompt: Vec<String>,
+    first_turn: Vec<String>,
     named_launch_dirs: BTreeSet<&'static str>,
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
     git_probed: bool,
+    permissions: Option<super::permissions::NativePermissions>,
 }
 
 impl<'a> DeliveryPlanner<'a> {
@@ -191,16 +203,86 @@ impl<'a> DeliveryPlanner<'a> {
             context,
             files: Vec::new(),
             launch_args: Vec::new(),
+            env: Vec::new(),
+            model: None,
+            launch: super::LaunchFacts::default(),
+            keyed_files: Vec::new(),
+            system_prompt: Vec::new(),
+            first_turn: Vec::new(),
             named_launch_dirs: BTreeSet::new(),
             exclude_entries: BTreeSet::new(),
             git: None,
             git_probed: false,
+            permissions: None,
         }
     }
 
     /// The launch context.
     pub fn context(&self) -> &DeliveryContext {
         self.context
+    }
+
+    /// What the launch tells the emitters beyond where it runs: its own model,
+    /// whether it is an ACP stdio launch, the model-tier defaults.
+    pub fn launch(&self) -> &super::LaunchFacts {
+        &self.launch
+    }
+
+    /// The model the launch itself names (`--model`, a `default-agents`
+    /// entry's `model`), which a configured default model does not replace.
+    pub fn launch_model(&self) -> Option<&str> {
+        self.launch.model.as_deref()
+    }
+
+    /// Record what the launch tells the emitters (see [`Self::launch`]).
+    pub fn set_launch(&mut self, launch: super::LaunchFacts) {
+        self.launch = launch;
+    }
+
+    /// Rule 2 for a settings file Agent Harbor does not own alone: merge the
+    /// session's values into `file` inside the managed home `home` (key by
+    /// key, removed again at teardown; [`super::keyed_files`]). Refused when
+    /// `home` is not this launch's managed home, when the path leaves the
+    /// home (lexically, `..` included), when `file` names another home, or
+    /// when it passes through a symbolic link.
+    pub fn merge_into_managed_file(
+        &mut self,
+        home: &Path,
+        file: super::keyed_files::KeyedFile,
+    ) -> Result<(), NotPlaced> {
+        // Only the launch's own managed home is ever merged into; the user's
+        // home (a host-home launch) never is.
+        if !matches!(&self.context.home, AgentHome::Managed(managed) if managed == home) {
+            return Err(NotPlaced::NoSessionPrivateLocation);
+        }
+        if file.home != home {
+            return Err(NotPlaced::Unsafe(file.path.clone()));
+        }
+        if let Some(at) = super::keyed_files::unsafe_location(home, &file.path) {
+            return Err(NotPlaced::Unsafe(at));
+        }
+        self.keyed_files.push(file);
+        Ok(())
+    }
+
+    /// Rule 1 with no file: launch arguments the agent reads a setting from
+    /// (`--effort max`, `-c key=value`), appended in order.
+    pub fn add_launch_args<I: IntoIterator<Item = String>>(&mut self, args: I) {
+        self.launch_args.extend(args);
+    }
+
+    /// Rule 1 with no file: a variable of the agent process's environment.
+    /// A later value of the same name replaces an earlier one.
+    pub fn set_env(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        self.env.retain(|(existing, _)| *existing != name);
+        self.env.push((name, value.into()));
+    }
+
+    /// The model the agent is launched with when the launch names none
+    /// (`agent-config.agents.<agent>.model`).
+    pub fn set_default_model(&mut self, model: impl Into<String>) {
+        self.model = Some(model.into());
     }
 
     /// Place `contents` at `relative` under the first location `sites` offers
@@ -287,6 +369,55 @@ impl<'a> DeliveryPlanner<'a> {
         ))
     }
 
+    /// Pass `args` to the agent's launch (rule 1 for a value the launch
+    /// carries inline, such as Claude Code's `--agents '<json>'`): nothing is
+    /// written.
+    pub fn pass_arguments(&mut self, args: impl IntoIterator<Item = String>) -> DeliveryRule {
+        self.launch_args.extend(args);
+        DeliveryRule::LaunchArgument
+    }
+
+    /// Append `text` to the agent's system prompt through Agent Harbor's
+    /// system-prompt delivery (`lite`, `specs/Configuration.md` § "System
+    /// Prompt Modes & Delivery Channels"). The caller has read from the
+    /// capability model that the agent's launcher carries one; texts are
+    /// joined in the order they are added.
+    pub fn append_system_prompt(&mut self, text: String) {
+        self.system_prompt.push(text);
+    }
+
+    /// Prepend `text` to the launch's initial user turn, or `false` when the
+    /// launch has none ([`DeliveryContext::first_turn`]).
+    pub fn prepend_first_turn(&mut self, text: String) -> bool {
+        if !self.context.first_turn {
+            return false;
+        }
+        self.first_turn.push(text);
+        true
+    }
+
+    /// Withdraw a file placed earlier in this plan (an artifact that turned
+    /// out to be unusable once a later artifact it depends on could not be
+    /// placed). Its launch arguments stay: they name a directory that may
+    /// hold other files.
+    pub fn withdraw(&mut self, placement: &Placement) {
+        self.files.retain(|file| file.path != placement.path);
+        if placement.rule == DeliveryRule::Workspace {
+            if let Some(entry) =
+                self.git.as_ref().and_then(|git| git.exclude_entry(&placement.path))
+            {
+                self.exclude_entries.remove(&entry);
+            }
+        }
+    }
+
+    /// Hand the adapter the permission values it merges into its own
+    /// arguments and settings (SAC-M6, [`super::permissions`]): nothing is
+    /// written.
+    pub fn set_permissions(&mut self, permissions: super::permissions::NativePermissions) {
+        self.permissions = Some(permissions);
+    }
+
     fn claimed(&self, path: &Path) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -315,12 +446,19 @@ impl<'a> DeliveryPlanner<'a> {
         } else {
             self.git_workspace().map(|git| git.exclude_file.clone())
         };
+        let join = |texts: Vec<String>| (!texts.is_empty()).then(|| texts.join("\n\n"));
         DeliveryPlan {
             session_dir: self.context.session_dir.clone(),
             files: self.files,
             launch_args: self.launch_args,
+            env: self.env,
+            model: self.model,
+            keyed_files: self.keyed_files,
+            system_prompt: join(self.system_prompt),
+            first_turn: join(self.first_turn),
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
+            permissions: self.permissions,
         }
     }
 }
@@ -334,17 +472,53 @@ pub struct DeliveryPlan {
     pub files: Vec<PlannedFile>,
     /// Arguments the agent's launch gets (rule 1).
     pub launch_args: Vec<String>,
+    /// Variables the agent process's environment gets (rule 1).
+    pub env: Vec<(String, String)>,
+    /// The model the agent is launched with when the launch names none.
+    pub model: Option<String>,
+    /// Session values merged into settings files of the managed home.
+    pub keyed_files: Vec<super::keyed_files::KeyedFile>,
+    /// Text appended to the agent's system prompt (`lite`).
+    pub system_prompt: Option<String>,
+    /// Text prepended to the launch's initial user turn.
+    pub first_turn: Option<String>,
     /// The repository's `info/exclude` file, when rule 3 placed anything.
     pub exclude_file: Option<PathBuf>,
     /// The workspace paths excluded for the session (`/`-rooted gitignore
     /// patterns).
     pub exclude_entries: Vec<String>,
+    /// The permission values the adapter merges into its own arguments and
+    /// settings (`AgentLaunchConfig::agent_config_permissions`); `None` when
+    /// no permission value reaches the agent.
+    pub permissions: Option<super::permissions::NativePermissions>,
 }
 
 impl DeliveryPlan {
-    /// Whether nothing is to be written.
+    /// Whether nothing is to be written, passed to the launch or handed to
+    /// it as prompt text.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+            && self.launch_args.is_empty()
+            && self.system_prompt.is_none()
+            && self.first_turn.is_none()
+            && self.permissions.is_none()
+    }
+
+    /// Whether the plan changes the launch at all: a file, a launch argument,
+    /// a variable, a default model, a settings-file value, text for the
+    /// system prompt or the initial user turn, or permission values the
+    /// adapter merges into its own settings (SAC-M6: a Claude Code `deny`
+    /// rule alone is neither a file nor an argument, and must still reach
+    /// the agent).
+    pub fn affects_launch(&self) -> bool {
+        !self.files.is_empty()
+            || !self.launch_args.is_empty()
+            || !self.env.is_empty()
+            || self.model.is_some()
+            || !self.keyed_files.is_empty()
+            || self.system_prompt.is_some()
+            || self.first_turn.is_some()
+            || self.permissions.is_some()
     }
 }
 
@@ -376,6 +550,7 @@ pub struct DeliveredAgentConfig {
     files: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
     exclude: Option<ExcludeBlock>,
+    keyed: Vec<super::keyed_files::KeyedRestore>,
     torn_down: bool,
 }
 
@@ -403,6 +578,10 @@ fn deliver_into(
     plan: &DeliveryPlan,
     delivered: &mut DeliveredAgentConfig,
 ) -> Result<(), DeliveryError> {
+    for file in &plan.keyed_files {
+        let restore = file.deliver(&mut delivered.created_dirs)?;
+        delivered.keyed.push(restore);
+    }
     if plan.is_empty() {
         return Ok(());
     }
@@ -469,6 +648,16 @@ impl DeliveredAgentConfig {
             return;
         }
         self.torn_down = true;
+        for keyed in &self.keyed {
+            if let Err(error) = keyed.restore() {
+                tracing::warn!(
+                    target: "ah::agent::agent_config",
+                    path = %keyed.path().display(),
+                    %error,
+                    "agent-config teardown could not remove the session's values from a settings file"
+                );
+            }
+        }
         for file in &self.files {
             if let Err(error) = std::fs::remove_file(file) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -716,6 +905,7 @@ mod tests {
             session_dir: root.join("session"),
             home,
             workspace: root.join("ws"),
+            first_turn: true,
         }
     }
 
@@ -740,6 +930,63 @@ mod tests {
             !home.join(".agent").exists(),
             "created directories are removed too"
         );
+    }
+
+    /// `merge_into_managed_file` takes only a file inside this launch's
+    /// managed home: a `..` escape, a host home and another directory are
+    /// refused, and nothing is planned for them.
+    #[test]
+    fn merge_into_managed_file_refuses_escapes_and_the_users_home() {
+        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let keyed = |home: &Path, relative: &str| KeyedFile {
+            home: home.to_path_buf(),
+            path: home.join(relative),
+            format: KeyedFormat::Json,
+            values: serde_json::json!({"a": 1}),
+            write: true,
+        };
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert!(matches!(
+            planner.merge_into_managed_file(&home, keyed(&home, "../escape.json")),
+            Err(NotPlaced::Unsafe(_))
+        ));
+        let other = root.path().join("other");
+        assert!(planner.merge_into_managed_file(&other, keyed(&other, "x.json")).is_err());
+        assert!(planner.merge_into_managed_file(&home, keyed(&home, ".x/ok.json")).is_ok());
+        assert_eq!(planner.finish().keyed_files.len(), 1);
+
+        let ctx = context(root.path(), AgentHome::Host(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert_eq!(
+            planner.merge_into_managed_file(&home, keyed(&home, ".x/ok.json")),
+            Err(NotPlaced::NoSessionPrivateLocation)
+        );
+        assert!(planner.finish().keyed_files.is_empty());
+    }
+
+    /// A plan whose only effect is prompt text (instructions in a host-home
+    /// launch, the Cursor CLI's first turn) still changes the launch: the
+    /// launch skips delivery entirely when `affects_launch` is false, so the
+    /// text would otherwise be dropped. Each kind of text counts on its own.
+    #[test]
+    fn prompt_text_alone_affects_the_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), AgentHome::Host(root.path().join("home")));
+        assert!(!DeliveryPlanner::new(&ctx).finish().affects_launch());
+
+        let mut planner = DeliveryPlanner::new(&ctx);
+        planner.append_system_prompt("SYSTEM".to_string());
+        let plan = planner.finish();
+        assert!(plan.affects_launch() && !plan.is_empty(), "{plan:?}");
+
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert!(planner.prepend_first_turn("FIRST".to_string()));
+        let plan = planner.finish();
+        assert!(plan.affects_launch() && !plan.is_empty(), "{plan:?}");
     }
 
     #[test]

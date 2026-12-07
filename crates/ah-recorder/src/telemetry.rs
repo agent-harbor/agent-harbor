@@ -495,21 +495,12 @@ impl RecorderTelemetry {
             return;
         }
         let turn = state.trace.turn(state.turn.index);
-        if let Some(source) = state
+        let recovered = state
             .metrics
             .as_ref()
-            .and_then(|metrics| metrics.observe_in(event, Some(&turn)))
-        {
-            if let Some(span) = state.turn.span.as_mut() {
-                span.add_event(
-                    EVENT_RECOVERY_CONFIRMED,
-                    vec![ah_otel::Attribute::new(
-                        ah_analytics::prevented_halts::ATTR_RECOVERY_SOURCE,
-                        source,
-                    )],
-                );
-            }
-        }
+            .map(|metrics| metrics.observe_in(event, Some(&turn)))
+            .unwrap_or_default();
+        Self::record_recoveries(&mut state, &recovered);
         match event {
             SessionEvent::SessionAwaitingInput(_) => {
                 if state.turn.parked_at_unix_nanos.is_none() {
@@ -543,6 +534,33 @@ impl RecorderTelemetry {
                 }
             },
             _ => {}
+        }
+    }
+
+    /// Mark each exported prevented halt on the open turn's span with the
+    /// same two attributes its `ah.prevented_halts.count` point carries: the
+    /// leaf it was counted in and that leaf's source.
+    fn record_recoveries(
+        state: &mut State,
+        leaves: &[&'static ah_analytics::prevented_halts::leaf::Leaf],
+    ) {
+        let Some(span) = state.turn.span.as_mut() else {
+            return;
+        };
+        for leaf in leaves {
+            span.add_event(
+                EVENT_RECOVERY_CONFIRMED,
+                vec![
+                    ah_otel::Attribute::new(
+                        ah_analytics::prevented_halts::ATTR_PREVENTED_HALTS_LEAF,
+                        leaf.key,
+                    ),
+                    ah_otel::Attribute::new(
+                        ah_analytics::prevented_halts::ATTR_RECOVERY_SOURCE,
+                        ah_analytics::prevented_halts::recovery_source(leaf),
+                    ),
+                ],
+            );
         }
     }
 
@@ -735,6 +753,17 @@ impl RecorderTelemetry {
             return;
         }
         state.finished = true;
+        // A prevented halt still waiting for its refinement is final now: no
+        // more events will be observed. Exported before the turn closes, so
+        // its span carries it.
+        let turn = state.trace.turn(state.turn.index);
+        let recovered: Vec<_> = state
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.flush(Some(&turn)))
+            .into_iter()
+            .collect();
+        Self::record_recoveries(&mut state, &recovered);
         let end = state.turn.parked_at_unix_nanos.unwrap_or_else(now_unix_nanos);
         Self::close_turn(&mut state, end);
         if let Some(mut span) = state.session_span.take() {

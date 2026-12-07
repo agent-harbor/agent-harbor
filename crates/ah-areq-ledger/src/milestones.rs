@@ -41,6 +41,15 @@ pub struct Milestone {
     /// 2026-11-24: "We can count the deliverables for the circles").
     pub deliverables_done: u32,
     pub deliverables_total: u32,
+    /// The ids of the milestones of the same file it depends on: its
+    /// `:depends_on:` property (`ah-lib/specs/Milestones-Files.md`), empty when
+    /// absent or `none`. Prerequisites in other files are written in
+    /// `:external_prereqs:`, which is not read here.
+    pub depends_on: Vec<String>,
+    /// The executor features its work needs: its `:requires:` property, in the
+    /// vocabulary executors advertise (`os.macos`, `gpu.metal`), empty when
+    /// absent or `none`.
+    pub requires: Vec<String>,
 }
 
 /// The first word of a passed review's `:review:` value.
@@ -151,6 +160,8 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
                             review_passed: false,
                             deliverables_done: 0,
                             deliverables_total: 0,
+                            depends_on: Vec::new(),
+                            requires: Vec::new(),
                         },
                         String::new(),
                     ));
@@ -187,6 +198,16 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
             }
             continue;
         }
+        if part == Part::Intro {
+            if let Some(value) = trimmed.strip_prefix(":depends_on:") {
+                milestone.depends_on = property_list(value);
+                continue;
+            }
+            if let Some(value) = trimmed.strip_prefix(":requires:") {
+                milestone.requires = property_list(value);
+                continue;
+            }
+        }
         if let Some(status) = trimmed.strip_prefix(":status:") {
             if part == Part::Intro && milestone.status == "unknown" {
                 milestone.status = status.trim().to_string();
@@ -206,6 +227,21 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
     }
     close(&mut open, &mut milestones);
     milestones
+}
+
+/// A list-valued milestone property (`:depends_on:`, `:requires:`), split as
+/// `ah-cli`'s milestone parser splits them (`normalized_dependency_list` and
+/// `milestone_required_features` in `crates/ah-cli/src/milestone.rs`): on
+/// commas and whitespace, each entry's trailing `.` trimmed (a property
+/// written as a sentence), and `none` (any case) or an empty value giving no
+/// entry.
+fn property_list(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|entry| entry.trim().trim_end_matches('.'))
+        .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case("none"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// A milestone id: a letter, then letters, digits, `.` or `-` (`M3`, `FM15`, `RS2b`, `M4.1`).
@@ -336,6 +372,73 @@ mod tests {
         assert_eq!(doc.current_milestone.as_deref(), Some("FM1"));
         assert_eq!(doc.landing_branch.as_deref(), Some("manager-ux"));
         assert_eq!(doc.manager.as_deref(), Some("@fm-mgr"));
+    }
+
+    /// `:depends_on:` and `:requires:` split as `ah-cli`'s milestone parser
+    /// splits them (`normalized_dependency_list`,
+    /// `milestone_required_features`): commas or whitespace, a trailing `.`
+    /// trimmed, `none` or empty giving no entry.
+    #[test]
+    fn depends_on_and_requires_are_split_on_commas_and_whitespace() {
+        let plan = "\
+* Milestones
+** M1: First
+   :PROPERTIES:
+   :status: completed
+   :depends_on: none
+   :END:
+** M2: Second
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M1.5 FM-2.
+   :requires: os.macos,gpu.metal
+   :external_prereqs: other.milestones.org:M9
+   :END:
+** M3: Third
+   :PROPERTIES:
+   :status: planned
+   :depends_on: None.
+   :requires:
+   :END:
+*** Verification
+    :depends_on: M99
+** M4: Fourth
+   :PROPERTIES:
+   :status: planned
+   :END:
+";
+        let milestones = parse_milestones(plan);
+        let lists: Vec<(Vec<&str>, Vec<&str>)> = milestones
+            .iter()
+            .map(|m| {
+                (
+                    m.depends_on.iter().map(String::as_str).collect(),
+                    m.requires.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            vec![
+                (vec![], vec![]),
+                (vec!["M1", "M1.5", "FM-2"], vec!["os.macos", "gpu.metal"]),
+                // A `:depends_on:` outside the properties is not the milestone's.
+                (vec![], vec![]),
+                (vec![], vec![]),
+            ]
+        );
+    }
+
+    /// The lists are read only from the milestone's own properties: neither an
+    /// `:external_prereqs:` value nor a cross-file reference enters them.
+    #[test]
+    fn external_prereqs_are_not_dependencies() {
+        let milestones = parse_milestones(
+            "** M1: A\n   :PROPERTIES:\n   :status: planned\n   \
+             :external_prereqs: x.milestones.org:M2\n   :END:\n",
+        );
+        assert!(milestones[0].depends_on.is_empty());
+        assert!(milestones[0].requires.is_empty());
     }
 
     #[test]
