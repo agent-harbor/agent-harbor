@@ -3779,6 +3779,7 @@ impl DatabaseSessionStore {
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
             origin_front_end: session.session.origin_front_end.clone(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
     }
@@ -5681,6 +5682,7 @@ impl DatabaseSessionStore {
                         history_exposed_repositories: Vec::new(),
                         priority,
                         origin_front_end: origin_front_end.clone(),
+                        workspace_facts: None,
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {

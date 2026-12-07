@@ -24705,7 +24705,7 @@
         "properties": {
           "handoff": {
             "type": "object",
-            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`). Stored as JSON bytes so the SSZ union stays\na flat list; the JSON surface renders the object."
+            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`, `workspace_facts`). Stored as JSON bytes so\nthe SSZ union stays a flat list; the JSON surface renders the object."
           },
           "timestamp": {
             "type": "integer",
@@ -34252,6 +34252,13 @@
               "type": "string"
             },
             "description": "$\\text{GovernedRepos}(S)$: the repositories whose code is in the\nsession's transcript, which the target continues to be governed by."
+          },
+          "workspace_facts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The workspace facts of the session's launch, recorded beside the\nexposure set (`repositories`, the repositories the workspace includes;\n`view_is_subset`, whether the session's view is a subset of it). They\ndo not decide which accounts may take the session over, and a fork or\nseed does not inherit them: its own launch records its facts. Absent\nfrom a handoff written before they were recorded."
           }
         }
       },

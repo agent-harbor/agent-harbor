@@ -6760,7 +6760,7 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
-**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
+**History exposure, in general.** ✓ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
 session's history exposure is the set of additional permissions it obtained dynamically
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository is one such resource and a governing data source is another;

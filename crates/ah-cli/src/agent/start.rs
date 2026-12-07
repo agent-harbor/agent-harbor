@@ -15590,6 +15590,24 @@ impl AgentStartArgs {
         )
         .await;
         let session_record = launch_affinity.record().await;
+        // FM2 Spec Changes record 23: the launch records its workspace facts
+        // (the repositories the workspace includes and whether the session's
+        // view is a subset of it) on the session's exposure record, beside
+        // the exposure set, whatever account it then runs on and whether or
+        // not a policy restricts the workspace. They narrow no account choice
+        // below. The recording's account handoff carries them from its next
+        // refresh point on (`ah_rest_api_contract::account_handoff`).
+        if let Some(record) = session_record.as_ref() {
+            let start = match &self.cwd {
+                Some(cwd) => Some(cwd.clone()),
+                None => std::env::current_dir().ok(),
+            };
+            let facts = start
+                .as_deref()
+                .map(crate::agent::repo_llm_policy::launch_workspace_facts)
+                .unwrap_or_default();
+            launch_affinity.record_workspace_facts(record, &facts).await;
+        }
 
         // The repository LLM policy of the session's governed repositories
         // (RAR3): every credential choice below — the launch account, the

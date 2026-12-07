@@ -387,6 +387,7 @@ fn test_session_record(
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -848,6 +849,7 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
         .await
@@ -1011,6 +1013,7 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
         .await
