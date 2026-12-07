@@ -679,9 +679,10 @@ test-nixos-hub-pg-failover:
 
 # The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
 # repository, the restore drill, and a point-in-time restore behind the
-# restore-barrier hook (t_hub_pg_backup_restore).
+# restore barrier, raised and obeyed by the locally built `ah` (build it
+# first; t_hub_pg_backup_restore, Durable-HA M20).
 test-nixos-hub-pg-backup-restore:
-    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+    {{root-dir}}/tests/nix-nixos-hub-pg-backup-restore/run-hub-pg-backup-restore-test.sh
 
 # The hub database modules without a VM: their evaluation and refusals, and
 # the alert rules' promtool unit tests (FHA-M6).
