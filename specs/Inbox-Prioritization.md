@@ -94,7 +94,7 @@ manager's **draft answer** is shown on the item once it exists
 | AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 | Call verdict to confirm      | none (the call has ended)  | no            |
-| ☐ Unreviewed note            | none (no agent waits)      | no            |
+| Unreviewed note              | none (no agent waits)      | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -208,9 +208,7 @@ user has not yet confirmed or discarded
 
 _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
-☐ Proposed 2026-12-07 (mobile-pwa, PHN-M5, from the operator's decision of 2026-12-07: "one
-item per note. The priority at creation should be configurable. low by default is OK";
-approval pending): an **unreviewed note** (`unreviewed_note`) is a rough note the user has
+An **unreviewed note** (`unreviewed_note`) is a rough note the user has
 not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes),
 "Listing").
 
@@ -253,6 +251,10 @@ not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Chan
 - **What it shows.** Its explanation is "Note · <the start of its transcript>", or "Note ·
   couldn't transcribe", and how long it has waited ("waiting 2 hours"). The item carries
   `note` (`id`, `capturedAt`, `surface`, `excerpt`).
+
+_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item); the operator's decision:
+"one item per note. The priority at creation should be configurable. low by default is
+OK")._
 
 ## Session Priority
 
@@ -797,8 +799,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   (`degraded` names a server that could not be read, which this one was);
   `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
   records the open question. An item with no `session` (an `unreviewed_note`, or a
-  `call_verdict` no session raised) is not checked against the index and is kept (☐ proposed
-  2026-12-07 with `unreviewed_note`, approval pending).
+  `call_verdict` no session raised) is not checked against the index and is kept
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._).
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -811,7 +813,7 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`
-  (☐ proposed 2026-12-07 with `unreviewed_note`, approval pending) is opened on
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._) is opened on
   its `server`'s origin (an `unreviewed_note` at `/notes?note=<note id>` there),
   and its priority cannot be changed: a priority is a session's, and the item
   has none.
