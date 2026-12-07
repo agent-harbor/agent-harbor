@@ -391,6 +391,9 @@ configuration defaults do not apply to a retry; a key reused for a different
 request is `409`. A key is the launching principal's in its team: a key
 already used by another team or principal is `409` too, and the answer names
 neither that launch nor its contract.
+A key does not expire: it is kept as long as the contract it was admitted
+under, which is immutable and never deleted (step 3 above), so a retry is
+answered from its contract however long after the launch it comes.
 
 **Dispatch.** When the executor launches a session it reads the session's
 contract (its own, or its task's — through the store's cache binding while
