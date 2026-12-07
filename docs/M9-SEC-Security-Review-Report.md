@@ -910,6 +910,14 @@ secretsFile = lib.mkOption {
 };
 ```
 
+> [!WARNING]
+> The init-script and `EnvironmentFile` steps below do not give a role a
+> password: nothing turns the environment file into the
+> `app.agent_harbor_password` setting, and a role that already exists is never
+> updated. The application role needs no password. The module's design is
+> [`nix/nixos-modules/README.md` § PgBouncer authentication](../nix/nixos-modules/README.md#pgbouncer-authentication),
+> which also covers TCP roles and password rotation.
+
 Update init script to use secrets:
 
 ```sql
