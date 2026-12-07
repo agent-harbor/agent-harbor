@@ -211,6 +211,61 @@ pub struct GateWait {
     pub since: DateTime<Utc>,
 }
 
+/// A command the session's agent handed to a person and that is still with
+/// the person, as its `command_handed_to_person` event announced it
+/// (`specs/REST-Service/API.md` § Inbox, `interactive_command`). Its text is
+/// the agent's and the process's, bounded as it is kept
+/// ([`COMMAND_TEXT_MAX_CHARS`], [`COMMAND_OUTPUT_MAX_LINES`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandedCommand {
+    /// The `cmd-…` id.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    pub reason: String,
+    /// The last screen lines at the hand-over.
+    pub last_output: Vec<String>,
+    /// The path of the command's PTY stream.
+    pub pty: String,
+    /// When it was handed over: the item's `enteredAt`, and its id's
+    /// second half.
+    pub since: DateTime<Utc>,
+}
+
+/// How many characters of a handed-over command's line, reason and each
+/// output line the inbox keeps.
+pub const COMMAND_TEXT_MAX_CHARS: usize = 2000;
+
+/// How many of a handed-over command's last output lines the inbox keeps.
+pub const COMMAND_OUTPUT_MAX_LINES: usize = 40;
+
+/// The reason an item shows when the hand-over gave none (the spec's
+/// fallback when the command printed nothing).
+const NO_REASON: &str = "The agent asked for a person";
+
+impl HandedCommand {
+    /// The item's `command` block.
+    fn block(&self) -> ah_rest_api_contract::InboxInteractiveCommand {
+        ah_rest_api_contract::InboxInteractiveCommand {
+            id: self.id.clone(),
+            command_line: self.command_line.clone(),
+            classification: self.classification.clone(),
+            reason: self.reason.clone(),
+            last_output: self.last_output.clone(),
+            pty: self.pty.clone(),
+        }
+    }
+}
+
+/// `text` bounded to [`COMMAND_TEXT_MAX_CHARS`] characters, with `…` where
+/// it was cut.
+fn bounded_command_text(text: &str) -> String {
+    match text.char_indices().nth(COMMAND_TEXT_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 /// The gate and broker request id of an `approval_required` event that is a
 /// gate's: category `sudo` or `egress`, request `<category>:<id>`.
 fn gate_of(
@@ -226,6 +281,19 @@ fn gate_of(
     let (prefix, id) = request.split_once(':')?;
     (prefix.as_bytes() == approval.category.as_slice()).then_some(())?;
     Some((gate, id.parse().ok()?))
+}
+
+/// Whether `status` starts a later execution (`queued`, `provisioning`),
+/// whose launcher and terminal replace the earlier one's. Not `resuming`: a
+/// paused session passes through it back to the same execution (`SIGCONT`),
+/// and a resume after a final status follows the final status, which ends
+/// the execution already.
+fn ends_launcher_execution(status: &ah_rest_api_contract::SessionStatus) -> bool {
+    matches!(
+        status,
+        ah_rest_api_contract::SessionStatus::Queued
+            | ah_rest_api_contract::SessionStatus::Provisioning
+    )
 }
 
 /// How many characters of the agent's last message an ended turn keeps.
@@ -341,6 +409,10 @@ pub struct WaitFold {
     /// them all.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     gates: std::collections::BTreeMap<String, GateWait>,
+    /// The commands the session's agent handed to a person, by command id,
+    /// until each comes back ([`Self::commands`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    commands: std::collections::BTreeMap<String, HandedCommand>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -486,20 +558,61 @@ impl WaitFold {
             | SessionEvent::ToolUse(_) => true,
             // The agent's message, which an ended turn carries.
             SessionEvent::Thought(thought) => !is_thinking(thought),
-            SessionEvent::Status(status) => status.status.is_terminal(),
+            // A final status, and a later execution's start, which voids the
+            // gates and commands of the execution before it.
+            SessionEvent::Status(status) => {
+                status.status.is_terminal() || ends_launcher_execution(&status.status)
+            }
             SessionEvent::SessionActivityObservation(observation) => {
                 observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
                     || observation.name.as_slice() == GATE_DECIDED.as_bytes()
             }
+            SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => true,
             _ => false,
         }
     }
 
-    /// A gate's event, which changes only [`Self::gates`]: `true` when
-    /// `event` was one (a final status also clears the gates, and goes on to
-    /// the session's own wait).
+    /// A gate's or a handed-over command's event, which changes only
+    /// [`Self::gates`] or [`Self::commands`]: `true` when `event` was one (a
+    /// final status, or a later execution's start, also clears both, and
+    /// goes on to the session's own wait).
     fn apply_gate(&mut self, event: &SessionEvent) -> bool {
         match event {
+            SessionEvent::CommandHandedToPerson(handed) => {
+                let Some(since) = crate::handlers::sessions::event_timestamp_to_datetime(handed.ts)
+                else {
+                    return true;
+                };
+                let text = |bytes: &[u8]| bounded_command_text(&String::from_utf8_lossy(bytes));
+                let command = &handed.command;
+                let reason = text(&command.reason);
+                let lines = command.last_output.len();
+                // The id is the key a return names: kept whole.
+                let id = String::from_utf8_lossy(&command.id).into_owned();
+                self.commands.entry(id.clone()).or_insert(HandedCommand {
+                    id,
+                    command_line: text(&command.command_line),
+                    classification: text(&command.classification),
+                    reason: if reason.trim().is_empty() {
+                        NO_REASON.to_string()
+                    } else {
+                        reason
+                    },
+                    // The last lines, the ones nearest the prompt.
+                    last_output: command.last_output
+                        [lines.saturating_sub(COMMAND_OUTPUT_MAX_LINES)..]
+                        .iter()
+                        .map(|line| text(line))
+                        .collect(),
+                    pty: text(&command.pty),
+                    since,
+                });
+                true
+            }
+            SessionEvent::CommandReturned(returned) => {
+                self.commands.remove(String::from_utf8_lossy(&returned.command_id).as_ref());
+                true
+            }
             SessionEvent::ApprovalRequired(approval) => {
                 let Some((gate, request_id)) = gate_of(approval) else {
                     return false;
@@ -530,20 +643,17 @@ impl WaitFold {
             // The launcher's broker ends with its execution: a final status
             // (a stop or an interruption included) voids every request it
             // parked, and so does the start of a later execution (`queued`,
-            // `provisioning`, `resuming`), whose launcher has a broker of its
-            // own. A `session_resumed` does not: an answered question, an
-            // approved budget pause or a released AREQ step records one while
+            // `provisioning`), whose launcher has a broker of its own. A pause
+            // and its resume (`paused`, `resuming`) do not, nor does a
+            // `session_resumed` (an answered question, a released AREQ step):
             // the same launcher, and its broker, keeps running.
+            // A command handed to a person runs in the execution's terminal,
+            // and ends with it too.
             SessionEvent::Status(status)
-                if status.status.is_terminal()
-                    || matches!(
-                        status.status,
-                        ah_rest_api_contract::SessionStatus::Queued
-                            | ah_rest_api_contract::SessionStatus::Provisioning
-                            | ah_rest_api_contract::SessionStatus::Resuming
-                    ) =>
+                if status.status.is_terminal() || ends_launcher_execution(&status.status) =>
             {
                 self.gates.clear();
+                self.commands.clear();
                 false
             }
             _ => false,
@@ -581,9 +691,17 @@ impl WaitFold {
         self.gates.values()
     }
 
-    /// Whether `event` is a gate's park or decision ([`Self::gates`]).
+    /// The commands the session's agent handed to a person that are still
+    /// with the person.
+    pub fn commands(&self) -> impl Iterator<Item = &HandedCommand> {
+        self.commands.values()
+    }
+
+    /// Whether `event` is a gate's park or decision ([`Self::gates`]), or a
+    /// command's hand-over or return ([`Self::commands`]).
     pub fn touches_gates(event: &SessionEvent) -> bool {
         match event {
+            SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => true,
             SessionEvent::ApprovalRequired(approval) => gate_of(approval).is_some(),
             SessionEvent::SessionActivityObservation(observation) => {
                 observation.name.as_slice() == GATE_DECIDED.as_bytes()
@@ -961,6 +1079,8 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         // An AREQ approval does not stop the agent: like an async feedback
         // request, it never hides a wait that does.
         ah_inbox::InboxItemKind::AreqApproval => 0,
+        // Nor does a call's verdict: no agent waits on it.
+        ah_inbox::InboxItemKind::CallVerdict => 0,
         ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
             3
         }
@@ -1079,9 +1199,11 @@ impl SessionEventObserver for InboxTracker {
             Some(tracked) if tracked.hydrated => {
                 let before = tracked.fold.waiting().cloned();
                 let gates_before = tracked.fold.gates().cloned().collect::<Vec<_>>();
+                let commands_before = tracked.fold.commands().cloned().collect::<Vec<_>>();
                 tracked.fold.apply(event);
                 tracked.fold.waiting() != before.as_ref()
                     || !tracked.fold.gates().eq(gates_before.iter())
+                    || !tracked.fold.commands().eq(commands_before.iter())
             }
             Some(tracked) if tracked.loading > 0 => {
                 // A history load is in flight: it may have read the store
@@ -1279,6 +1401,27 @@ impl InboxTracker {
         }
     }
 
+    /// The commands `session_id`'s agent handed to a person that are still
+    /// with the person ([`WaitFold::commands`]): from the hydrated fold, else
+    /// from `history`.
+    pub async fn commands<F, Fut>(&self, session_id: &str, history: F) -> Vec<HandedCommand>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<SessionEvent>>,
+    {
+        let hydrated = {
+            let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+            sessions
+                .get(session_id)
+                .filter(|tracked| tracked.hydrated)
+                .map(|tracked| tracked.fold.commands().cloned().collect::<Vec<_>>())
+        };
+        match hydrated {
+            Some(commands) => commands,
+            None => WaitFold::of(&history().await).commands().cloned().collect(),
+        }
+    }
+
     /// What a hydrated `session_id` waits on, from its kept fold.
     fn hydrated_waiting(&self, session_id: &str) -> Option<Waiting> {
         let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1344,6 +1487,8 @@ struct ItemContext {
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
     /// The AREQ of an AREQ approval.
     areq: Option<ah_rest_api_contract::InboxAreqApproval>,
+    /// The command of an `interactive_command` item.
+    command: Option<ah_rest_api_contract::InboxInteractiveCommand>,
     /// An ended turn's last agent message.
     last_message: Option<String>,
 }
@@ -1363,6 +1508,7 @@ struct SideItem {
     request_id: Option<String>,
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
     areq: Option<ah_rest_api_contract::InboxAreqApproval>,
+    command: Option<ah_rest_api_contract::InboxInteractiveCommand>,
     since: DateTime<Utc>,
 }
 
@@ -1541,7 +1687,7 @@ async fn ranked_inbox(
         ))
         .await?;
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
-        side.extend(gates_from_rows(state, filters, org_id, team, allow_unscoped).await?);
+        side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
         let mut ranked = rank_waiting_sessions(state, waiting, side).await;
         ranked.completeness = progress;
@@ -1577,35 +1723,71 @@ fn gate_item(session: Session, gate: GateWait) -> SideItem {
             summary: gate.summary,
         }),
         areq: None,
+        command: None,
         since: gate.since,
     }
 }
 
-/// The gates the caller's sessions' brokers parked, read from the rows that
-/// hold any ([`ah_local_db::SessionWaitStateStore::gated`]): the rows path's
-/// side of [`WaitFold::gates`], beside each session's own wait.
-async fn gates_from_rows(
+/// The `interactive_command` item of a command `session`'s agent handed to a
+/// person.
+fn command_item(session: Session, handed: HandedCommand) -> SideItem {
+    SideItem {
+        priority: session.priority,
+        session,
+        kind: ah_inbox::InboxItemKind::InteractiveCommand,
+        request_id: None,
+        security: None,
+        areq: None,
+        command: Some(handed.block()),
+        since: handed.since,
+    }
+}
+
+/// The side items the rows hold beside each session's own wait: the gates
+/// the caller's sessions' brokers parked
+/// ([`ah_local_db::SessionWaitStateStore::gated`], [`WaitFold::gates`]) and
+/// the commands their agents handed to a person
+/// ([`ah_local_db::SessionWaitStateStore::commanded`], [`WaitFold::commands`]).
+async fn side_items_from_rows(
     state: &AppState,
     filters: &FilterQuery,
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
 ) -> anyhow::Result<Vec<SideItem>> {
-    let rows =
-        ah_local_db::SessionWaitStateStore::gated(state.db.pool(), org_id, allow_unscoped).await?;
-    if rows.is_empty() {
+    let pool = state.db.pool();
+    let gated = ah_local_db::SessionWaitStateStore::gated(pool, org_id, allow_unscoped).await?;
+    let commanded =
+        ah_local_db::SessionWaitStateStore::commanded(pool, org_id, allow_unscoped).await?;
+    if gated.is_empty() && commanded.is_empty() {
         return Ok(Vec::new());
     }
-    let mut gates: Vec<(String, GateWait)> = Vec::new();
-    for (session_id, json) in rows {
-        match serde_json::from_str::<Vec<GateWait>>(&json) {
-            Ok(parked) => gates.extend(parked.into_iter().map(|gate| (session_id.clone(), gate))),
-            Err(error) => {
-                tracing::warn!(session_id = %session_id, "a row's gates could not be read: {error}")
+    // Each row's JSON array, by session.
+    enum Held {
+        Gate(GateWait),
+        Command(HandedCommand),
+    }
+    fn read<T: serde::de::DeserializeOwned>(
+        rows: Vec<(String, String)>,
+        what: &str,
+        held: fn(T) -> Held,
+        into: &mut Vec<(String, Held)>,
+    ) {
+        for (session_id, json) in rows {
+            match serde_json::from_str::<Vec<T>>(&json) {
+                Ok(values) => {
+                    into.extend(values.into_iter().map(|value| (session_id.clone(), held(value))));
+                }
+                Err(error) => {
+                    tracing::warn!(session_id = %session_id, "a row's {what} could not be read: {error}")
+                }
             }
         }
     }
-    let mut ids: Vec<String> = gates.iter().map(|(id, _)| id.clone()).collect();
+    let mut pending = Vec::new();
+    read(gated, "gates", Held::Gate, &mut pending);
+    read(commanded, "commands", Held::Command, &mut pending);
+    let mut ids: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
     ids.sort();
     ids.dedup();
     let mut sessions = state
@@ -1641,9 +1823,15 @@ async fn gates_from_rows(
         })
         .map(|session| (session.id.clone(), session))
         .collect();
-    Ok(gates
+    Ok(pending
         .into_iter()
-        .filter_map(|(session_id, gate)| Some(gate_item(sessions.get(&session_id)?.clone(), gate)))
+        .filter_map(|(session_id, held)| {
+            let session = sessions.get(&session_id)?.clone();
+            Some(match held {
+                Held::Gate(gate) => gate_item(session, gate),
+                Held::Command(handed) => command_item(session, handed),
+            })
+        })
         .collect())
 }
 
@@ -1718,6 +1906,7 @@ async fn areq_approvals(
                 request_id: None,
                 security: None,
                 areq: Some(areq),
+                command: None,
                 since,
             })
         })
@@ -1796,6 +1985,7 @@ async fn security_gates(
                 request_id: Some(security.request_id.to_string()),
                 security: Some(security),
                 areq: None,
+                command: None,
                 since: DateTime::<Utc>::from(parked_at),
             })
         })
@@ -2049,6 +2239,9 @@ async fn waiting_sessions_from_history(
             for gate in state.inbox.gates(&session.id, load).await {
                 gate_items.push(gate_item(session.clone(), gate));
             }
+            for handed in state.inbox.commands(&session.id, load).await {
+                gate_items.push(command_item(session.clone(), handed));
+            }
         }
         let Some(waiting) =
             waiting.filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
@@ -2132,6 +2325,7 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: None,
                 areq: None,
+                command: None,
                 last_message: (waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
                     .then_some(waiting.last_message)
                     .flatten(),
@@ -2197,6 +2391,7 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: item.security,
                 areq: item.areq,
+                command: item.command,
                 last_message: None,
             },
         );
@@ -2279,6 +2474,7 @@ fn budget_item(
         manager: None,
         security: None,
         areq: None,
+        command: None,
         last_message: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
@@ -2344,6 +2540,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
         ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
         ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
+        ah_inbox::InboxItemKind::CallVerdict => InboxItemKind::CallVerdict,
     }
 }
 
@@ -2417,7 +2614,8 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         manager_composing: None,
         security: context.security,
         areq: context.areq,
-        command: None,
+        command: context.command,
+        call: None,
         last_message: context.last_message,
         manager_disposition: None,
     }
@@ -2436,6 +2634,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict => ah_inbox::InboxItemKind::CallVerdict,
     }
 }
 
@@ -2655,6 +2854,31 @@ pub(crate) fn default_inbox_scope(state: &AppState) -> (String, bool) {
             crate::config::DeploymentMode::SingleUser
         ),
     )
+}
+
+/// The sessions of `org_id` that wait in its inbox now, by id: what the fleet
+/// balance counts as work waiting on the operator, and not as running
+/// (`specs/Fleet-Balance/Balance-Model.md`, Snapshot additions, `fleet.work`:
+/// "A session blocked in the inbox counts as waiting and not as running").
+///
+/// The same read `GET /api/v1/inbox` answers from, unfiltered and over the
+/// whole organization (team scoping of the balance is out of scope, see
+/// `crate::handlers::fleet_balance`), so the two cannot disagree about which
+/// sessions wait.
+pub(crate) async fn waiting_session_ids(
+    state: &AppState,
+    org_id: &str,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<String>> {
+    let ranked = Box::pin(ranked_inbox(
+        state,
+        &FilterQuery::default(),
+        org_id,
+        None,
+        allow_unscoped,
+    ))
+    .await?;
+    Ok(ranked.items.into_iter().map(|(item, _)| item.candidate.session_id).collect())
 }
 
 /// One waiting item of the default inbox, with what the evaluation scheduler

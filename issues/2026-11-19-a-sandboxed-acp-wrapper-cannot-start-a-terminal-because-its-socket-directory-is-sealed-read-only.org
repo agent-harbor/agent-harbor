@@ -1,0 +1,76 @@
+#+TITLE: A sandboxed ACP wrapper cannot start any terminal: its session socket directory is the sealed, read-only endpoint directory
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-19
+  :observed_in: agents 1f39764c08 (v0.6.16-1714), Linux, private daemon (AH_DEV_MODE=1), session created over REST with a sandbox; the sealed directory rechecked on agents 75d3204b6f (2026-12-06)
+  :area: crates/ah-agents/src/paths.rs (=default_session_socket_dir=), crates/ah-agents/src/tui_session.rs, crates/ah-agents/src/terminal_executor.rs, crates/ah-tui/src/acp_client.rs, specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1
+  :END:
+
+* Observed
+
+  An ACP agent launched through =ah acp client= in a sandboxed REST session
+  (=has_sandbox=true=) sends =terminal/create= for every command it runs. Every
+  one is refused. The JSON-RPC answer the agent receives, captured byte for byte
+  on the wire between the wrapper and the agent:
+
+  #+begin_example
+  {"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"terminal/create failed: Terminal executor error: Terminal recorder failed to start: Terminal recorder failed to start: Read-only file system (os error 30)"}}
+  #+end_example
+
+  The agent (here the official =mock-agent --disable-follower=) logs the
+  failure and ends the turn with =stopReason: end_turn=, so the session reports
+  a normal, completed turn in which no command ran. Nothing reaches the
+  daemon's log: the wrapper runs inside the sandbox, where the daemon's
+  =AH_LOG_FILE= under the host =/tmp= is hidden.
+
+  Reproduced twice on 2026-11-19 by IsoNim's editor scenario suite
+  (=scenario_execute.native=, barrier "actual provider tool entered"), which
+  drives the real daemon, wrapper and mock-agent.
+
+* Cause
+
+  - The wrapper (=ah tui acp-client=) builds its =TuiSessionConfig= with the
+    default =session_socket_dir=, =default_session_socket_dir()= =
+    =ah_core::task_manager_wire::socket_dir().join("sessions")=, that is
+    =$XDG_RUNTIME_DIR/ah/sessions=. =TerminalCommandExecutor::create_terminal=
+    starts a =PassthroughRecorder= whose session socket lives there.
+  - That directory is the task manager socket's directory. The launcher
+    carries it into the sandbox read-only (=start.rs=, "carrying the task
+    manager socket directory read-only"), as Local-Sandboxing-on-Linux.md
+    §5.4.1 requires: "Agent Harbor endpoint directories are read-only — in
+    every posture ... a sandboxed process must never be able to put a
+    listener where an unsandboxed Agent Harbor client connects."
+  - The wrapper is itself the sandboxed process, so its terminal recorder
+    cannot create =sessions/= or bind =<execution>.sock=: =EROFS=.
+
+  Rechecked on =agents= 75d3204b6f (2026-12-06), after the sandbox changes of
+  ff04f2a5c4: =default_session_socket_dir()= is still
+  =socket_dir().join("sessions")=, the launcher still carries the task manager
+  socket directory read-only, and a process in the local sandbox
+  (=ah agent start --sandbox=, =AH_TASK_MANAGER_SOCKET= under
+  =$XDG_RUNTIME_DIR/ah=) that writes =$XDG_RUNTIME_DIR/ah/sessions/<name>.sock=
+  gets =Read-only file system=.
+
+* Why this needs a decision
+
+  The spec and the wrapper disagree about who may bind terminal-execution
+  sockets. The obvious repairs trade off against each other:
+
+  1. Inside a sandbox, put the executor's sockets in the sandbox's private
+     =/tmp=. Terminals run again and nothing becomes writable that §5.4.1
+     seals, but host-side followers (=SandboxCommandStarted.session_socket_path=,
+     live viewers) can no longer reach the execution's socket.
+  2. Have the launcher create a per-session socket directory that the
+     sandbox may write and host clients treat as untrusted (connect only after
+     verifying the peer). Keeps followers working, but widens §5.4.1 and needs
+     a security review.
+
+  Either way the failure should not look like a successful turn: an agent
+  whose every =terminal/create= is refused currently ends with =end_turn=.
+
+* Expected
+
+  A command an agent runs through =terminal/create= in a sandboxed session
+  executes inside the sandbox, as it does unsandboxed.

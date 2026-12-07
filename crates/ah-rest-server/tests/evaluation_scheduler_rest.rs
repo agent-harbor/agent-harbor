@@ -366,7 +366,9 @@ impl Fixture {
             .into_iter()
             .filter_map(|frame| match frame {
                 InjectedFrame::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                InjectedFrame::Resize(..) | InjectedFrame::ManagerQuestionAnswer(_) => None,
+                InjectedFrame::Resize(..)
+                | InjectedFrame::ManagerQuestionAnswer(_)
+                | InjectedFrame::GateDecision(_) => None,
             })
             .collect()
     }

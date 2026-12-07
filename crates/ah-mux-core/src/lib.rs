@@ -32,20 +32,90 @@ pub fn validate_pane_marker_key(key: &str) -> Result<(), MuxError> {
     Ok(())
 }
 
+/// The character between the markers of a visible marker name
+/// ([`merge_pane_marker_name`]). It cannot occur in a key
+/// ([`validate_pane_marker_key`]) and is refused in a value
+/// ([`pane_marker_name`]), so a name splits back into its markers
+/// unambiguously.
+pub const PANE_MARKER_SEPARATOR: char = ',';
+
 /// The visible name a backend without hidden per-pane storage gives a pane
-/// to mark it (`<key>=<value>`): zellij keeps it as the pane's name, GNU
-/// screen as the window's title. Both survive the program in the pane setting
-/// its terminal title. The value must not contain whitespace or control
-/// characters, so the name stays one token in every listing.
+/// to mark it with one marker (`<key>=<value>`): zellij keeps it as the
+/// pane's name, GNU screen as the window's title. Both survive the program in
+/// the pane setting its terminal title. The value must not contain
+/// whitespace, control characters or [`PANE_MARKER_SEPARATOR`], so the name
+/// stays one token in every listing and several markers can share it
+/// ([`merge_pane_marker_name`]).
 pub fn pane_marker_name(key: &str, value: &str) -> Result<String, MuxError> {
     validate_pane_marker_key(key)?;
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == PANE_MARKER_SEPARATOR)
+    {
         return Err(MuxError::ConfigurationError(format!(
             "pane marker value {value:?} cannot be kept in a pane name: it must be non-empty \
-             and contain no whitespace or control characters"
+             and contain no whitespace, control characters or {PANE_MARKER_SEPARATOR:?}"
         )));
     }
     Ok(format!("{key}={value}"))
+}
+
+/// The markers a visible pane name carries, in order, or `None` when `name`
+/// is not a marker name (a title the pane's program or the user set).
+///
+/// A marker name is one or more `<key>=<value>` markers
+/// ([`pane_marker_name`]) joined by [`PANE_MARKER_SEPARATOR`]; this is the
+/// one parser of that encoding, which every backend that keeps its markers
+/// in a visible name (zellij, GNU screen) reads them with.
+pub fn parse_pane_marker_name(name: &str) -> Option<Vec<(&str, &str)>> {
+    name.split(PANE_MARKER_SEPARATOR)
+        .map(|marker| {
+            let (key, value) = marker.split_once('=')?;
+            // Re-validating through the encoder keeps the two in step.
+            pane_marker_name(key, value).ok().map(|_| (key, value))
+        })
+        .collect()
+}
+
+/// Whether the visible pane name `name` carries the marker `key = value`
+/// (alone or beside other markers, [`merge_pane_marker_name`]).
+pub fn pane_marker_name_carries(name: &str, key: &str, value: &str) -> bool {
+    parse_pane_marker_name(name)
+        .is_some_and(|markers| markers.iter().any(|(k, v)| *k == key && *v == value))
+}
+
+/// The visible name a pane gets when it is marked `key = value` while its
+/// name is `current`: a backend that keeps its markers in one visible name
+/// (zellij's pane name, GNU screen's window title) holds every marker of a
+/// pane there, as tmux holds one pane option per key. The markers `current`
+/// already carries are kept in their order, `key`'s value is replaced in
+/// place, and a new key is appended. A `current` that is not a marker name
+/// (the title the pane's program set, or no name yet) is replaced.
+///
+/// For example the viewer's split routine marks a pane it opens
+/// `ah_side_split=<anchor>`, and a workspace tool then marks the same pane
+/// `ah_workspace_tool=<session>:<tool>`: the pane is named
+/// `ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>` and both
+/// lookups find it.
+pub fn merge_pane_marker_name(
+    current: Option<&str>,
+    key: &str,
+    value: &str,
+) -> Result<String, MuxError> {
+    let added = pane_marker_name(key, value)?;
+    let Some(mut markers) = current.and_then(parse_pane_marker_name) else {
+        return Ok(added);
+    };
+    match markers.iter_mut().find(|(k, _)| *k == key) {
+        Some(marker) => marker.1 = value,
+        None => markers.push((key, value)),
+    }
+    Ok(markers
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(&PANE_MARKER_SEPARATOR.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +226,10 @@ pub trait Multiplexer {
 
     /// Split the given target pane (or initial window) and return the new PaneId.
     /// If window is None, splits the active/current window.
+    ///
+    /// The id names the pane that was opened, so it can be focused and
+    /// marked: a backend that opened no pane, or cannot tell which pane it
+    /// opened, returns an error rather than an id that names no pane.
     fn split_pane(
         &self,
         window: Option<&WindowId>,
@@ -202,6 +276,20 @@ pub trait Multiplexer {
     /// Discover windows (best effort). Implementations may filter by title substring.
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError>;
 
+    /// The windows whose title is exactly `title`.
+    ///
+    /// Unlike [`Multiplexer::list_windows`]'s substring filter, a window
+    /// titled `ah-editor-s-10` is not one titled `ah-editor-s-1`: this is
+    /// the lookup that finds a placement again by the title it was opened
+    /// with (a backend without separate pane markers, or whose markers are
+    /// window titles). The default returns [`MuxError::NotAvailable`]: a
+    /// backend whose window listing does not give titles cannot match one
+    /// exactly.
+    fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+        let _ = title;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
     /// Discover panes within a window (best effort).
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError>;
 
@@ -229,6 +317,12 @@ pub trait Multiplexer {
     /// the marker as a visible name (zellij pane names, GNU screen window
     /// titles; see [`Multiplexer::pane_markers_replace_window_titles`]).
     ///
+    /// A pane carries any number of markers, one per key, on every backend:
+    /// marking it with a second key keeps the first. A backend that keeps
+    /// them in one visible name holds them all there
+    /// ([`merge_pane_marker_name`]), and its
+    /// [`Multiplexer::find_tagged_panes`] finds a pane by any one of them.
+    ///
     /// Backends without any per-pane storage keep this default, which returns
     /// [`MuxError::NotAvailable`]; callers then fall back to matching window
     /// titles through [`Multiplexer::list_windows`].
@@ -247,8 +341,8 @@ pub trait Multiplexer {
     }
 
     /// The live panes whose `key` marker (set by [`Multiplexer::tag_pane`])
-    /// equals `value`, across every window this backend can see. Panes whose
-    /// process has exited are not reported.
+    /// equals `value`, whatever other markers they carry, across every window
+    /// this backend can see. Panes whose process has exited are not reported.
     ///
     /// The default returns [`MuxError::NotAvailable`] (see
     /// [`Multiplexer::tag_pane`]).
@@ -257,8 +351,53 @@ pub trait Multiplexer {
         Err(MuxError::NotAvailable(self.id()))
     }
 
+    /// Whether [`Multiplexer::split_pane`] ignores its `target` and splits
+    /// the pane that has the focus instead, which [`Multiplexer::focus_pane`]
+    /// moves (zellij: `zellij run` opens its pane beside the focused one). A
+    /// caller that must split one particular pane focuses it first
+    /// (`specs/Clickable-Identifiers.md` § Split routine, "zellij").
+    ///
+    /// `false` (the default) for a backend that honours `target`, and for
+    /// one whose [`Multiplexer::focus_pane`] cannot move the focus between
+    /// the panes of one screen (GNU screen's selects a window into the
+    /// focused region instead, which would replace what that region shows).
+    ///
+    /// Known limit: zellij 0.44.1 does not honour it: a pane `zellij run` opened from the CLI
+    /// keeps a focus of its own, which `zellij action focus-pane-id` does
+    /// not move, so `run` splits the newest pane whatever was focused.
+    /// The viewer's split routine still focuses first (right for a zellij
+    /// that honours it); with 0.44.1 the session's pane is split only once,
+    /// and from the fourth view on zellij halves the newest side pane
+    /// instead of the planner's largest, accepted by the operator's decision
+    /// of 2026-12-03 (`issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org`).
+    fn split_pane_splits_the_focused_pane(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend can split a pane its caller chooses: by honouring
+    /// [`Multiplexer::split_pane`]'s `target`, or by focusing the pane first
+    /// ([`Multiplexer::split_pane_splits_the_focused_pane`]). `true` by
+    /// default.
+    ///
+    /// GNU screen answers `false`: its `split` divides the region that has
+    /// the focus, and it cannot move the focus to a given region (its
+    /// `focus_pane` selects a window into the focused region). So does a
+    /// zellij older than 0.44, which cannot list the pane a split opened to
+    /// mark or focus it, or one whose version cannot be read. A caller that
+    /// must split one particular pane does not use such a backend for it
+    /// (the viewer's split routine, `specs/Clickable-Identifiers.md` § Split
+    /// routine, then lays the view out inside the viewer instead).
+    fn can_split_a_chosen_pane(&self) -> bool {
+        true
+    }
+
     /// Get the current pane ID that this process is running in (best effort).
     /// Returns None if not in a multiplexer or if detection fails.
+    ///
+    /// The id has the form the backend's other operations take and report
+    /// ([`Multiplexer::focus_pane`], [`Multiplexer::split_pane`],
+    /// [`Multiplexer::find_tagged_panes`]), so it can be compared with them
+    /// and focused.
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
         let _ = self;
         Ok(None)
@@ -354,6 +493,9 @@ impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         (**self).list_windows(title_substr)
     }
+    fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+        (**self).list_windows_titled(title)
+    }
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
         (**self).list_panes(window)
     }
@@ -368,6 +510,12 @@ impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
     }
     fn pane_markers_replace_window_titles(&self) -> bool {
         (**self).pane_markers_replace_window_titles()
+    }
+    fn split_pane_splits_the_focused_pane(&self) -> bool {
+        (**self).split_pane_splits_the_focused_pane()
+    }
+    fn can_split_a_chosen_pane(&self) -> bool {
+        (**self).can_split_a_chosen_pane()
     }
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
         (**self).current_pane()
@@ -561,9 +709,92 @@ mod tests {
             assert!(pane_marker_name("k", bad).is_err(), "{bad:?}");
         }
         assert!(pane_marker_name("bad key", "v").is_err());
+        assert!(
+            pane_marker_name("k", "a,b").is_err(),
+            "the separator of several markers is no value"
+        );
         assert!(!StubMultiplexer.pane_markers_replace_window_titles());
         let boxed: Box<dyn Multiplexer> = Box::new(StubMultiplexer);
         assert!(!boxed.pane_markers_replace_window_titles());
+        assert!(!StubMultiplexer.split_pane_splits_the_focused_pane());
+        assert!(!boxed.split_pane_splits_the_focused_pane());
+        assert!(StubMultiplexer.can_split_a_chosen_pane());
+        assert!(boxed.can_split_a_chosen_pane());
+    }
+
+    /// One visible name holds every marker of a pane: a second key is
+    /// appended, the same key is replaced in place, and a name that is not a
+    /// marker name (a program's title) is replaced. Each marker is then found
+    /// by itself, and only an exact key and value matches.
+    #[test]
+    fn test_marker_names_hold_several_markers() {
+        let side = merge_pane_marker_name(None, "ah_side_split", "zs.terminal_0").expect("first");
+        assert_eq!(side, "ah_side_split=zs.terminal_0");
+        let both =
+            merge_pane_marker_name(Some(&side), "ah_workspace_tool", "s-1:terminal").expect("add");
+        assert_eq!(
+            both,
+            "ah_side_split=zs.terminal_0,ah_workspace_tool=s-1:terminal"
+        );
+        assert_eq!(
+            parse_pane_marker_name(&both),
+            Some(vec![
+                ("ah_side_split", "zs.terminal_0"),
+                ("ah_workspace_tool", "s-1:terminal")
+            ])
+        );
+        for (key, value) in [
+            ("ah_side_split", "zs.terminal_0"),
+            ("ah_workspace_tool", "s-1:terminal"),
+        ] {
+            assert!(pane_marker_name_carries(&both, key, value), "{key}");
+        }
+        assert!(!pane_marker_name_carries(
+            &both,
+            "ah_workspace_tool",
+            "s-1:editor"
+        ));
+        assert!(!pane_marker_name_carries(
+            &both,
+            "ah_side_split",
+            "zs.terminal"
+        ));
+        assert!(!pane_marker_name_carries(&both, "ah_attach_session", "s-1"));
+        // Marking the same key again replaces its value where it stood.
+        assert_eq!(
+            merge_pane_marker_name(Some(&both), "ah_side_split", "zs.terminal_3").expect("again"),
+            "ah_side_split=zs.terminal_3,ah_workspace_tool=s-1:terminal"
+        );
+        assert_eq!(
+            merge_pane_marker_name(Some(&both), "ah_workspace_tool", "s-1:terminal")
+                .expect("idempotent"),
+            both
+        );
+        // A title the pane's program set is not a marker name: replaced.
+        for title in [
+            "bash",
+            "user@host: ~",
+            "sleep 300",
+            "",
+            "a=b c",
+            "=v",
+            "k=",
+            "k=v,",
+        ] {
+            assert_eq!(parse_pane_marker_name(title), None, "{title:?}");
+            assert!(!pane_marker_name_carries(title, "k", "v"), "{title:?}");
+            assert_eq!(
+                merge_pane_marker_name(Some(title), "ah_side_split", "1").expect("replace"),
+                "ah_side_split=1",
+                "{title:?}"
+            );
+        }
+        // A one-marker name is what `pane_marker_name` makes.
+        assert_eq!(
+            parse_pane_marker_name("ah_attach_session=0f1e-42"),
+            Some(vec![("ah_attach_session", "0f1e-42")])
+        );
+        assert!(merge_pane_marker_name(None, "k", "a,b").is_err());
     }
 
     /// Verifies that the default `start_session` does not panic when all

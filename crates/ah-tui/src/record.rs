@@ -65,6 +65,7 @@ use ah_recorder::{
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use ah_scenario_format::agent_question::question_agent_from_software;
+use ah_server::producer_account_handoff::{PendingHandoff, ProducerAccountHandoff};
 use anyhow::{Context, Result};
 
 /// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
@@ -504,13 +505,20 @@ fn traffic_source_event_from_wire(
 /// An older nested recorder reading a newer enclosing recorder's socket would
 /// still be sent the frame, which it cannot decode; that pairing is not
 /// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+///
+/// The same endpoints are declared, the same way, for the capture's
+/// `RateLimitAbsorbedReason` frames
+/// ([`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`]):
+/// `ExpectedEventsClient` folds the reason into the absorbed episode it
+/// precedes, which this recorder writes as the hold and its reason
+/// (Session-Analytics M7 D2).
 fn usage_timing_declaration(
     socket: Option<&str>,
     sink: Option<&Path>,
     nested: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if nested {
-        return None;
+        return Vec::new();
     }
     let endpoints: Vec<PathBuf> = socket
         .map(PathBuf::from)
@@ -518,13 +526,19 @@ fn usage_timing_declaration(
         .chain(sink.map(Path::to_path_buf))
         .collect();
     if endpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let declared = env::join_paths(&endpoints).ok()?;
-    Some((
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-        declared.to_string_lossy().into_owned(),
-    ))
+    let Ok(declared) = env::join_paths(&endpoints) else {
+        return Vec::new();
+    };
+    let declared = declared.to_string_lossy().into_owned();
+    [
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
+        ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), declared.clone()))
+    .collect()
 }
 
 /// What the recorder declares to the capture it records
@@ -535,7 +549,18 @@ mod usage_timing_declaration_tests {
 
     #[test]
     fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
+        let declared = |value: &str| {
+            vec![
+                (
+                    ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+                    value.to_string(),
+                ),
+                (
+                    ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
+                    value.to_string(),
+                ),
+            ]
+        };
         let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
             .expect("a path list")
             .to_string_lossy()
@@ -546,18 +571,18 @@ mod usage_timing_declaration_tests {
                 Some(Path::new("/run/notify/sink.sock")),
                 false,
             ),
-            Some((name.clone(), both))
+            declared(&both)
         );
         assert_eq!(
             usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            Some((name, "/run/notify/sink.sock".to_string()))
+            declared("/run/notify/sink.sock")
         );
-        assert_eq!(usage_timing_declaration(None, None, false), None);
+        assert_eq!(usage_timing_declaration(None, None, false), Vec::new());
         // A recorder nested in an enclosing capture reads that capture's
         // socket, which the enclosing recorder declared or not.
         assert_eq!(
             usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
-            None
+            Vec::new()
         );
     }
 }
@@ -925,10 +950,19 @@ async fn forward_captured_request(
         // An overload the capture absorbed: the prevented halt the foreground
         // recorder records too (`specs/Prevented-Halts-Metric.md`), counted
         // in `ah.anti_halting.recoveries`.
-        Ok(Request::RateLimitAbsorbed(data)) => (
-            session_event_from_rate_limit_absorbed(&data),
-            "an absorbed provider overload",
-        ),
+        Ok(Request::RateLimitAbsorbed(data)) => {
+            // The hold, then its reason when the capture sent one
+            // (Session-Analytics M7 D2).
+            for event in session_events_from_rate_limit_absorbed(&data) {
+                let tag = ah_recorder::format::session_event_kind_tag(&event);
+                if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await
+                {
+                    warn!(%error, "Failed to record an absorbed provider overload");
+                    return ControlFlow::Break(());
+                }
+            }
+            return ControlFlow::Continue(());
+        }
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
         Ok(_) => return ControlFlow::Continue(()),
@@ -1460,196 +1494,7 @@ fn native_session_entry_kind(entry: &ah_agents::SessionEntryType) -> &'static st
 }
 
 #[cfg(test)]
-mod native_event_projection_tests {
-    use super::{
-        agent_software_to_watcher_agent_type, fusion_feed_from_session_file_event,
-        should_forward_native_event_to_api,
-    };
-    use ah_agents::{SessionEntryType, SessionFileEvent};
-    use ah_core::observed_events::AgentType;
-    use ah_domain_types::AgentSoftware;
-    use ah_rest_api_contract::SessionEvent;
-    use std::collections::{HashMap, HashSet};
-    use std::io::Write as _;
-
-    #[test]
-    fn antigravity_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "antigravity-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::AntiGravity);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::AntiGravity),
-            "AntiGravity bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn copilot_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "copilot-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Copilot);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Copilot),
-            "Copilot bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test output reports the full-log path.
-    fn gemini_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "gemini-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Gemini);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Gemini),
-            "Gemini bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        println!("test log: {}", log_path.display());
-        Ok(())
-    }
-
-    #[test]
-    fn qwen_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "qwen-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Qwen);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Qwen),
-            "Qwen bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rest_projection_stays_bounded_while_ahr_fusion_retains_native_payload() -> anyhow::Result<()>
-    {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "bounded-rest-full-ahr-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut log = std::fs::File::create(&log_path)?;
-        let hidden_tail = "NATIVE_PAYLOAD_AFTER_REST_BOUND";
-        let content = format!(
-            "{}{}",
-            "x".repeat(ah_agents::NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 1),
-            hidden_tail
-        );
-        let tool_result = SessionFileEvent::new(
-            "tool-result".to_owned(),
-            SessionEntryType::ToolResult {
-                tool_id: "read:call-1".to_owned(),
-                content: content.clone(),
-                is_error: false,
-            },
-            0,
-            AgentType::Codex,
-        );
-
-        let (fusion_event, _, _, _) =
-            fusion_feed_from_session_file_event(&tool_result, &mut HashMap::new())
-                .expect("tool result must enter AHR fusion");
-        let api_event = ah_agents::native_session_file_event_to_api_event(&tool_result)
-            .expect("tool result must enter the REST projection");
-        let SessionEvent::ToolResult(fusion_result) = fusion_event else {
-            anyhow::bail!(
-                "AHR projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let SessionEvent::ToolResult(api_result) = api_event else {
-            anyhow::bail!(
-                "REST projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let fusion_output = String::from_utf8(fusion_result.tool_output)?;
-        let api_output = String::from_utf8(api_result.tool_output)?;
-
-        let user = |id: &str| {
-            SessionFileEvent::new(
-                id.to_owned(),
-                SessionEntryType::UserMessage {
-                    content: "replayed prompt".to_owned(),
-                },
-                0,
-                AgentType::Codex,
-            )
-        };
-        let mut seen = HashSet::new();
-        let first_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-1"), &mut seen);
-        let duplicate_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-2"), &mut seen);
-        writeln!(
-            log,
-            "fusion_chars={} api_chars={} first_user={} duplicate_user={}",
-            fusion_output.chars().count(),
-            api_output.chars().count(),
-            first_user,
-            duplicate_user
-        )?;
-
-        anyhow::ensure!(
-            fusion_output.contains(hidden_tail),
-            "AHR fusion lost the complete native payload; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            api_output.contains("truncated native session tool output")
-                && !api_output.contains(hidden_tail),
-            "REST projection exceeded its historical bound; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            first_user && !duplicate_user,
-            "Codex replayed-user de-duplication regressed; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-}
+mod native_event_projection_tests;
 
 /// Feed one watcher-parsed session-file event into the recorder's
 /// [`EventFusionBuffer`] (via [`RecordingSession::feed_session_event`]), so the
@@ -3282,19 +3127,40 @@ fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCall
     at_ns / 1_000_000_000
 }
 
-/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
-/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
-/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
-/// "Rate-limit absorbed").
-fn session_event_from_rate_limit_absorbed(
+/// The AHR events of one request whose provider overload the proxy absorbed
+/// (`specs/Halt-Discovery.md` § "Provider overload absorption";
+/// `specs/Prevented-Halts-Metric.md`, "Rate-limit absorbed"): the
+/// `ProxyRateLimitAbsorbed` prevented-halt event, then the
+/// `ProxyRateLimitAbsorbedReason` that says whether the held answer was a
+/// rate limit or an overload (Session-Analytics M7 D2). The reason is left
+/// out when the capture did not send one (an older proxy, or an unknown
+/// code): the metric then counts the hold as the rate limit it proves.
+fn session_events_from_rate_limit_absorbed(
     data: &ah_core::expected_events_client::RateLimitAbsorbedData,
-) -> SessionEvent {
-    SessionEvent::proxy_rate_limit_absorbed(
-        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
-        data.attempts,
-        data.cumulative_wait_ms,
-        data.received_at_ns / 1_000_000_000,
-    )
+) -> Vec<SessionEvent> {
+    use ah_core::expected_events_client::hold_reasons;
+    let upstream_request_id = String::from_utf8_lossy(&data.upstream_request_id).into_owned();
+    let timestamp = data.received_at_ns / 1_000_000_000;
+    let reason = match data.reason {
+        hold_reasons::RATE_LIMIT => Some(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+        hold_reasons::OVERLOAD => Some(ah_rest_api_contract::ProxyHoldReason::Overload),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => SessionEvent::proxy_rate_limit_absorbed_pair(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            reason,
+            timestamp,
+        ),
+        None => vec![SessionEvent::proxy_rate_limit_absorbed(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            timestamp,
+        )],
+    }
 }
 
 /// The AHR spend event of one spend signal
@@ -4181,6 +4047,9 @@ fn transcript_usage_record(
 mod request_capture_record_tests;
 
 #[cfg(test)]
+mod prevented_halts_leaves_tests;
+
+#[cfg(test)]
 mod state_feed_withdraw_tests;
 
 #[cfg(unix)]
@@ -4569,13 +4438,6 @@ fn build_live_switchable_session(
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
     // § External focus commands).
     session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
-    // The workspace tools behind leader `t`, `g` and `e` (`specs/TUI-PRD.md`
-    // § Task Window and Workspace Tools, TWT-AREQ2). No `[workspace-tools]`
-    // implementation is wired yet, so every tool reports that it is not
-    // configured and names the key to set; the TUI-Workspace-Tools plan's M3
-    // replaces this with the port that reads `[workspace-tools]` and runs the
-    // tool through `ah session run`.
-    session.set_workspace_tools(Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools));
     session
 }
 
@@ -5746,15 +5608,21 @@ impl PassthroughSessionEventForwarder {
             }
             let session_id = session_id.to_owned();
             let emitted = Arc::clone(&emitted);
+            let mut account_handoff = ProducerAccountHandoff::from_environment(&session_id);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    send_daemon_session_event_best_effort(
-                        &mut client,
-                        event,
-                        &emitted,
-                        "queued passthrough event",
-                    )
-                    .await;
+                    let pending = account_handoff.refresh(&event).await;
+                    for (event, handoff) in PendingHandoff::in_order(pending, event) {
+                        let what = match handoff {
+                            Some(_) => "account handoff",
+                            None => "queued passthrough event",
+                        };
+                        send_daemon_session_event_best_effort(&mut client, event, &emitted, what)
+                            .await;
+                        if let Some(handoff) = handoff {
+                            account_handoff.numbered(handoff);
+                        }
+                    }
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -6042,6 +5910,20 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         .ok()
         .and_then(|raw| raw.parse::<u16>().ok())
         .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
+    // The boot the pid and start time count in: a supervisor reading this
+    // manifest after a host restart knows the process is gone.
+    #[cfg(target_os = "linux")]
+    let host_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let host_boot_id: Option<String> = None;
+    // Every field below is identity, path or version, never a secret (Agent
+    // Session Supervision M4 deliverable 4, `specs/Daemon-Hot-Upgrades.md`
+    // § Session Runner Manifest): the agent's arguments are redacted as a
+    // launch capsule's are, so an inline key or token on the command line is
+    // absent, and no environment value is written.
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
@@ -6049,14 +5931,29 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         // time), so a reused pid is not mistaken for the runner.
         "process_start_ticks": ah_server::session_adoption::RecorderProcess::of(std::process::id())
             .start_ticks,
+        "host_boot_id": host_boot_id,
         "session_id": args.session_id,
+        // The supervised execution this runner serves, as the daemon's launch
+        // handed it: written before the agent starts, so a daemon that lost
+        // its memory validates a reconnecting runner against the obligation's
+        // current epoch and published execution (§4 step 3).
+        "execution_epoch": args.supervision.execution_epoch,
+        "execution_id": args.supervision.execution_id,
+        // A runner is a local process: it has no native or remote substrate
+        // identity (a VM, container or provider job) of its own.
+        "substrate": { "kind": "local_process" },
         "payload_version": runtime_version,
         "payload_root": runtime_root,
         "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
-        "args": args.args,
+        "args": ah_local_db::redact_launch_arguments(&args.args),
         "task_manager_socket": args.task_manager_socket,
+        // The daemon's stable task-manager socket, the address the control
+        // link reconnects to once `task_manager_socket` no longer answers
+        // (Agent Session Supervision §4, operator decision 2026-12-06,
+        // requirement 2); absent when the launch passed none.
+        "daemon_socket": args.supervision.daemon_socket,
         "session_socket": args.session_socket,
         // The runner's generation, and whether it is still writing: a
         // replacement starts only once this one's manifest says `final`
@@ -6125,6 +6022,7 @@ mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
 mod stop_signal_handover;
 pub use self::stop_signal_handover::StopSignalHandover;
+mod hand_over;
 mod memory_warning;
 use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
@@ -6275,6 +6173,10 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 /// number the stream has spent, including those of events still queued behind
 /// one that is stalled on a slow daemon (`specs/Live-Upgrades.md` § Stop and
 /// resume, step 5).
+///
+/// [`Self::send`] never waits for the daemon; at an account-handoff refresh
+/// point (never a terminal byte) it waits at most `ROW_READ_TIMEOUT` for one
+/// read of the session's row ([`ah_server::producer_account_handoff`]).
 struct DaemonEventForwarder {
     tx: tokio::sync::mpsc::Sender<(u64, SessionEvent)>,
     worker: tokio::task::JoinHandle<()>,
@@ -6288,6 +6190,9 @@ struct DaemonEventForwarder {
     /// first.
     accepted: Arc<std::sync::atomic::AtomicU64>,
     settled: Arc<std::sync::atomic::AtomicU64>,
+    /// The session's account handoff, numbered into this stream (boxed: the
+    /// forwarder travels by value).
+    account_handoff: Box<ProducerAccountHandoff>,
 }
 
 impl DaemonEventForwarder {
@@ -6299,6 +6204,9 @@ impl DaemonEventForwarder {
         if let Some(last_emitted) = continue_from {
             client.continue_from(last_emitted);
         }
+        let account_handoff = Box::new(ProducerAccountHandoff::from_environment(
+            client.session_id(),
+        ));
         let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
             client.last_assigned_seq(),
         ));
@@ -6332,6 +6240,7 @@ impl DaemonEventForwarder {
             emitted,
             accepted,
             settled,
+            account_handoff,
         }
     }
 
@@ -6354,7 +6263,22 @@ impl DaemonEventForwarder {
         Arc::clone(&self.emitted)
     }
 
+    /// Number `event` and queue it, with the account handoff when it changed.
     fn send(&mut self, event: SessionEvent) {
+        let pending = self.account_handoff.refresh_blocking(&event);
+        for (event, handoff) in PendingHandoff::in_order(pending, event) {
+            // A handoff dropped for backpressure is not counted as written.
+            if self.queue(event) {
+                if let Some(handoff) = handoff {
+                    self.account_handoff.numbered(handoff);
+                }
+            }
+        }
+    }
+
+    /// Number `event` and queue it for the worker; `false` when the queue was
+    /// full and it was dropped (its number stays spent).
+    fn queue(&mut self, event: SessionEvent) -> bool {
         let seq = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if self.tx.try_send((seq, event)).is_err() {
             self.dropped += 1;
@@ -6364,8 +6288,10 @@ impl DaemonEventForwarder {
                     "Daemon live projection backpressure; events remain in AHR"
                 );
             }
+            false
         } else {
             self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 
@@ -6545,7 +6471,16 @@ mod prevented_halts_publication_tests {
         let first = rx.try_recv().expect("the source event");
         assert!(matches!(first, SessionEvent::AntiHaltingResumeConfirmed(_)));
         let second = rx.try_recv().expect("its publication");
-        assert_eq!(second, SessionEvent::prevented_halts(1, 10));
+        assert_eq!(
+            second,
+            SessionEvent::prevented_halts(
+                vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                    "stall.interactive",
+                    1
+                )],
+                10
+            )
+        );
     }
 }
 
@@ -9538,6 +9473,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     &supervision,
                     args.runner_manifest.as_deref(),
                     session_id,
+                    args.supervision.daemon_sockets(),
                 ),
                 questions: None,
             })
@@ -10254,51 +10190,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
 
-    // M10: record the live monitor's session events (resume confirmations)
-    // in the recording and on the REST socket. The recorder stops native
-    // producers when the child exits (`session_watcher_stop`) and waits for
-    // their feed senders to close, so this one closes on the same signal.
+    // M10: record the live monitor's session events (resume confirmations,
+    // hand-overs) in the recording and on the REST socket, until the stop
+    // signal (`hand_over::spawn_anti_halting_forwarder`).
     let anti_halting_forwarder = anti_halting_bridge.as_ref().map(|_| {
-        let mut events = anti_halting_events_rx;
-        let feed = feed_tx.clone();
-        let sink = event_forwarder.as_ref().map(|forwarder| forwarder.sender());
-        let stop = session_watcher_stop.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            loop {
-                tokio::select! {
-                    event = events.recv() => match event {
-                        Some(event) => {
-                            if let Err(error) = forward_passthrough_session_event(
-                                &feed,
-                                sink.as_ref(),
-                                event,
-                                EVENT_TAG_SESSION_INFO,
-                            )
-                            .await
-                            {
-                                warn!(%error, "Failed to record an anti-halting session event");
-                            }
-                        }
-                        None => break,
-                    },
-                    _ = tick.tick() => {
-                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            while let Ok(event) = events.try_recv() {
-                                let _ = forward_passthrough_session_event(
-                                    &feed,
-                                    sink.as_ref(),
-                                    event,
-                                    EVENT_TAG_SESSION_INFO,
-                                )
-                                .await;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        })
+        hand_over::spawn_anti_halting_forwarder(
+            anti_halting_events_rx,
+            feed_tx.clone(),
+            event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            session_watcher_stop.clone(),
+            anti_halting_input.clone(),
+        )
     });
 
     // Passthrough mode has its own event loop and therefore must install the
@@ -11926,7 +11828,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 use crate::recorder_control_link as link;
                 let manifest = args.runner_manifest.as_deref();
                 let spool = runner_supervision::report_spool(&supervision, manifest, session_id);
-                Some(link::RecorderControlLink::spawn_reporting(
+                Some(link::RecorderControlLink::spawn_supervised(
                     link::LinkConfig {
                         socket: PathBuf::from(task_manager_socket),
                         session_id: session_id.clone(),
@@ -11944,6 +11846,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
+                    args.supervision.daemon_sockets(),
                 ))
             }
             (Some(_), None) => {
@@ -12322,8 +12225,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             let _ = llm_request_event_tx.send(usage);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
-                            let _ = llm_request_event_tx
-                                .send(session_event_from_rate_limit_absorbed(&data));
+                            for event in session_events_from_rate_limit_absorbed(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)
@@ -13437,6 +13341,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_config,
             recorded_agent_short_name(&args),
         );
+        // The workspace tools behind leader `t`, `g` and `e`
+        // (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
+        // `[workspace-tools]`, each tool run through `ah session run` in this
+        // session, opened in the multiplexer this pane runs in (or hosted by
+        // the viewer without one). The workspace is the post-record viewer's
+        // (`recorded_session_workspace`: `--repo`, else the working
+        // directory); a recording with no session id gets a port that
+        // reports every tool not configured.
+        switchable.set_workspace_tools(crate::workspace_tools::workspace_tools_for_session(
+            &deps.settings,
+            args.session_id.as_deref(),
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref()),
+        ));
         // The status row's gutter matches the agent's own rows and its
         // changes segment follows the launch's snapshot mode
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
@@ -13727,6 +13644,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the row when an answer arrived or the countdown's minute changed.
     // RA-M4b: no timer of its own. The loop sleeps to the model's next look
     // (the poll's deadline or the countdown's minute) and wakes on an answer.
+
+    // Pumps the panes of workspace tools the live viewer hosts itself.
+    let mut hosted_view_tick = tokio::time::interval(std::time::Duration::from_millis(30));
+    hosted_view_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -14279,6 +14200,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // every row but the status bar's.
                                         viewer_config.terminal_cols = width;
                                         viewer_config.terminal_rows = height;
+                                        // A tool the viewer hosts follows the
+                                        // terminal too (no-op without one).
+                                        switchable.resize_interactive_panes(width, height);
                                         let view_model = switchable.native_mut();
                                         view_model.terminal_cols = width;
                                         view_model.terminal_rows = height;
@@ -15931,6 +15855,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             needs_redraw |= switchable.tick_account();
                         }
                     }
+                    // A workspace tool the viewer hosts itself (no external
+                    // multiplexer, `specs/TUI-PRD.md` § Task Window and
+                    // Workspace Tools): its PTY is drained into its view, and
+                    // the view closes once its process has ended and its last
+                    // frame was drawn. The tick runs only while one is hosted.
+                    _ = hosted_view_tick.tick(), if viewer_setup
+                        .as_ref()
+                        .is_some_and(|(switchable, _, _)| switchable.has_hosted_views()) => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.pump_and_reap_editors();
+                        }
+                    }
                     // An answer or a pushed change: the redraw below takes the flag.
                     _ = async {
                         match &account_answers {
@@ -16659,12 +16595,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // M5: workspace root for the post-record click-to-open viewer. Recomputed
         // here because the earlier `workspace_root` binding is moved into the
         // session-event forwarding task above.
-        let viewer_workspace_root: Option<PathBuf> = args
-            .repo
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .and_then(|p| p.canonicalize().ok());
+        let viewer_workspace_root: Option<PathBuf> =
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref());
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -16717,6 +16649,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // The recorded session's workspace tools, opened from the status
+            // row's chips in its workspace (`viewer_workspace_root`), as the
+            // live recorder opens them: the session ended, but its workspace
+            // stays the tools' working directory until branch cleanup
+            // (`specs/TUI-PRD.md` § Task Window and Workspace Tools).
+            workspace_tools_session_id: args.session_id.clone(),
             // Post-record playback is a local session with no REST server, so the
             // Share popup (M12) has no live mint/list/revoke seam here.
             session_share_api: None,
@@ -20160,638 +20098,10 @@ mod passthrough_session_event_forwarder_tests {
 }
 
 #[cfg(test)]
-mod daemon_session_client_migration_tests {
-    //! N2b coverage: the migrated `send_sse_event` routes `SessionEvent`s
-    //! through the M9 `DaemonSessionClient` and the events land in the
-    //! daemon's `events.ahr`. Reverting the migration breaks this test
-    //! because the legacy code path bypasses the daemon entirely.
+mod daemon_session_client_migration_tests;
 
-    use super::{daemon_spawn_args_for_recording, send_sse_event};
-    use ah_rest_api_contract::types::{SessionEvent, SessionStatus};
-    use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
-    use ah_server::client::EnsureDaemonOptions;
-    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
-    use chrono::Utc;
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    #[test]
-    fn test_daemon_spawn_args_launch_unified_daemon_child() {
-        let (spawn_args, _spawn_env) = daemon_spawn_args_for_recording();
-        let args = spawn_args
-            .iter()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect::<Vec<_>>();
-
-        assert!(
-            args.windows(3).any(|window| window[0] == "daemon"
-                && window[1] == "serve"
-                && window[2] == "--daemon-child"),
-            "daemon session client must spawn the unified daemon, got {args:?}"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--log-file" && !window[1].is_empty()),
-            "daemon child spawn args should include a log file"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--rest-port" && window[1] == "0"),
-            "recording auto-daemons should use an OS-assigned REST port, got {args:?}"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--pid-file" && !window[1].is_empty()),
-            "daemon child spawn args should pin the PID file path"
-        );
-        assert!(
-            args.windows(2)
-                .any(|window| window[0] == "--control-sock" && !window[1].is_empty()),
-            "daemon child spawn args should pin the control socket path"
-        );
-        assert!(
-            args.windows(2)
-                .any(|window| window[0] == "--task-manager-sock" && !window[1].is_empty()),
-            "daemon child spawn args should pin the task-manager socket path"
-        );
-    }
-
-    struct InProcDaemon {
-        _tmp: tempfile::TempDir,
-        pid_file: PathBuf,
-        control_sock: PathBuf,
-        task_manager_sock: PathBuf,
-        recordings_dir: PathBuf,
-    }
-
-    impl InProcDaemon {
-        fn new() -> Self {
-            let tmp = tempfile::tempdir().expect("tmpdir");
-            let pid_file = tmp.path().join("daemon.pid");
-            let control_sock = tmp.path().join("daemon.sock");
-            let task_manager_sock = tmp.path().join("tm.sock");
-            let recordings_dir = tmp.path().join("recordings");
-            std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
-            Self {
-                _tmp: tmp,
-                pid_file,
-                control_sock,
-                task_manager_sock,
-                recordings_dir,
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct InProcDaemonHandles {
-        pid_file: PathBuf,
-        control_sock: PathBuf,
-        task_manager_sock: PathBuf,
-        recordings_dir: PathBuf,
-    }
-
-    impl From<&InProcDaemon> for InProcDaemonHandles {
-        fn from(d: &InProcDaemon) -> Self {
-            Self {
-                pid_file: d.pid_file.clone(),
-                control_sock: d.control_sock.clone(),
-                task_manager_sock: d.task_manager_sock.clone(),
-                recordings_dir: d.recordings_dir.clone(),
-            }
-        }
-    }
-
-    async fn run_inproc_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
-        let InProcDaemonHandles {
-            pid_file,
-            control_sock,
-            task_manager_sock,
-            recordings_dir,
-        } = env;
-        let aggregator = RecordingAggregator::new(recordings_dir);
-        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
-        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
-
-        // On Unix, `IpcListener::bind` creates a socket file at the given
-        // path, so the daemon-client's `read_pid_file` poll - which waits
-        // for `task_manager_sock.exists()` before dialing - observes the
-        // socket coming online. On Windows the listener is a named pipe and
-        // no file is ever created at the filesystem path, so that poll would
-        // spin until timeout. Drop placeholder marker files so the poll sees
-        // the sockets as published, faithfully emulating the Unix daemon.
-        #[cfg(windows)]
-        {
-            let _ = std::fs::File::create(&control_sock);
-            let _ = std::fs::File::create(&task_manager_sock);
-        }
-
-        let pid_contents = DaemonPidFile {
-            pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            started_at: Utc::now().to_rfc3339(),
-            control_sock: control_sock.clone(),
-            task_manager_sock: Some(task_manager_sock.clone()),
-            ..Default::default()
-        };
-        write_pid_file_atomic(&pid_file, &pid_contents)?;
-
-        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
-
-        tokio::spawn(async move {
-            while let Ok(stream) = tm_listener.accept().await {
-                let agg = aggregator.clone();
-                tokio::spawn(async move {
-                    let _ = agg.handle_connection(stream).await;
-                });
-            }
-        });
-
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        Ok(())
-    }
-
-    fn make_inproc_client(env: &InProcDaemon, session_id: &str) -> DaemonSessionClient {
-        let handles = InProcDaemonHandles::from(env);
-        DaemonSessionClient::open_for_tests(
-            session_id.to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_inproc_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        )
-    }
-
-    async fn wait_for_event_count(
-        events_path: &std::path::Path,
-        expected: usize,
-        timeout: Duration,
-    ) -> Vec<SessionEvent> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if events_path.exists() {
-                if let Ok(events) = reconstruct_session_events(events_path) {
-                    if events.len() >= expected {
-                        return events;
-                    }
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let got = if events_path.exists() {
-                    reconstruct_session_events(events_path).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                panic!(
-                    "timed out waiting for {expected} events at {}; got {} so far",
-                    events_path.display(),
-                    got.len()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// The fake child only supplies PTY ownership; watcher parsing, fusion,
-    /// IPC transport and the daemon AHR writer are real.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn record_direct_fusion_routes_tool_use_into_daemon_events_ahr() {
-        use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
-        let env = InProcDaemon::new();
-        let session_id = "sess-direct-fusion";
-        let mut client = Some(super::DaemonEventForwarder::new(
-            make_inproc_client(&env, session_id),
-            None,
-        ));
-        let writer = AhrWriter::create(
-            env._tmp.path().join("recording.ahr"),
-            WriterConfig::default(),
-        )
-        .unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PtyEvent>();
-        drop(tx);
-        let mut session = RecordingSession::new(
-            None,
-            std::thread::spawn(|| Ok(())),
-            Box::new(super::fm1_recorder_fusion_tests::NoopChildKiller),
-            rx,
-            Some(writer),
-            None,
-        );
-        session.enable_fusion_buffer(super::FusionConfig::default());
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
-        let events = super::fm1_recorder_fusion_tests::drain_codex_events(fixture).await;
-        assert!(!events.is_empty());
-        let mut tool_names = std::collections::HashMap::new();
-        let mut projector = ah_agents::NativeSessionApiProjector::default();
-        for event in &events {
-            super::feed_direct_session_file_event(
-                &mut session,
-                &mut tool_names,
-                &mut projector,
-                &mut client,
-                event,
-            )
-            .await;
-        }
-        session.flush_fusion_all().unwrap();
-        session.finalize().await.unwrap();
-        send_sse_event(
-            &mut client,
-            SessionEvent::status(
-                SessionStatus::Completed,
-                Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await
-        .unwrap();
-        client.take().unwrap().close().await.unwrap();
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if matches!(events.last(), Some(SessionEvent::Status(status)) if status.status == SessionStatus::Completed) { break events; }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }).await.expect("daemon must persist final status barrier");
-        let log = super::session_metadata_tests::write_test_log(
-            "record_direct_fusion_routes_tool_use_into_daemon_events_ahr",
-            &format!("{events:#?}"),
-        );
-        assert!(
-            events.iter().any(|event| matches!(event, SessionEvent::ToolUse(tool)
-            if tool.timestamp > 1_000_000_000_000)),
-            "tool_use in milliseconds missing; log={}",
-            log.display()
-        );
-        assert!(
-            events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
-            "agent log missing; log={}",
-            log.display()
-        );
-    }
-
-    /// The native old runner of a failed hand-over keeps its daemon connection
-    /// until the outcome is known (so the daemon's disconnected-recorder grace
-    /// does not stop the session while the new runner starts), says why it
-    /// failed with a reason code on that connection, and then closes it and
-    /// exits `EX_TEMPFAIL`. The daemon is the real aggregator and event writer.
-    ///
-    /// The rollback that follows the failure (§ Failure and rollback) has
-    /// nothing to restore here (no state directory), so it fails at once; the
-    /// daemon is then told why, with the command that resumes the agent's own
-    /// session by hand, and that the session ended `interrupted`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-handover-failed";
-        let mut forwarder =
-            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
-        let emitted = forwarder.emitted_counter();
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 1));
-        // What the manifest's last sequence is read from: the queue has reached
-        // the client, and the connection is still open.
-        forwarder.drain().await;
-        assert!(emitted.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-
-        let outcome = super::SuccessorOutcome::Failed(
-            crate::runner_handover::HandoverFailure::SuccessorExited,
-            Vec::new(),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let context = crate::runner_handover::HandoverContext {
-            session_id: session_id.into(),
-            generation: 1,
-            manifest_path: dir.path().join("s.json"),
-            environment: Vec::new(),
-            session_socket: dir.path().join("s.sock"),
-            recording: None,
-            pty: (80, 24),
-            workspace: None,
-            command: "ah".into(),
-            args: Vec::new(),
-            software: "claude".into(),
-            recorder: Default::default(),
-            resume_launch: None,
-            launch_sandbox: None,
-            own_exe: None,
-            rollback: false,
-        };
-        let plan = crate::runner_handover::StopPlan {
-            handoff_file: dir.path().join("s.handoff.json"),
-            quit: Vec::new(),
-            clear_input: Vec::new(),
-            program: "ah".into(),
-            native_session_id: "native-1".into(),
-            previous_agent: None,
-        };
-        let slot = super::RecorderTerminalStatus::default();
-        let error = super::conclude_native_handover(
-            &context,
-            &plan,
-            &[],
-            Some(forwarder),
-            outcome,
-            Some(&slot),
-        )
-        .await
-        .expect_err("a failed hand-over is an error");
-        // The rollback failed too, so the session ended: the launch hosting
-        // this runner keeps the terminal status `interrupted` and is not told
-        // the session went on under another runner.
-        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
-        assert!(
-            !slot.handed_over(),
-            "a failed rollback leaves no hand-over mark"
-        );
-        let exit = error
-            .downcast_ref::<crate::runner_handover::RunnerExit>()
-            .expect("it ends the runner with EX_TEMPFAIL");
-        assert_eq!(exit.code, crate::runner_handover::EX_TEMPFAIL);
-
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if events.iter().any(|event| matches!(event,
-                    SessionEvent::SessionActivityObservation(o) if o.name == b"session.upgrade.failed"))
-                {
-                    break events;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the daemon must record the failure");
-        let payload = events
-            .iter()
-            .find_map(|event| match event {
-                SessionEvent::SessionActivityObservation(o)
-                    if o.name == b"session.upgrade.failed" =>
-                {
-                    Some(o.payload.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
-            serde_json::json!({ "reason": "successor-exited" })
-        );
-
-        // The rollback could not go on: the daemon is told, and the session
-        // ends `interrupted`.
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if events.iter().any(|event| {
-                    matches!(event,
-                    SessionEvent::Status(status) if status.status == SessionStatus::Interrupted)
-                }) {
-                    break events;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the daemon must record that the session ended interrupted");
-        let failed = events
-            .iter()
-            .find_map(|event| match event {
-                SessionEvent::SessionActivityObservation(o)
-                    if o.name == b"session.upgrade.rollback_failed" =>
-                {
-                    Some(o.payload.clone())
-                }
-                _ => None,
-            })
-            .expect("the rollback's failure is recorded");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&failed).unwrap(),
-            serde_json::json!({
-                "reason": "native-files-not-restored",
-                "resume_command": "claude --resume native-1",
-            })
-        );
-    }
-
-    /// A daemon that accepts the recorder's connections and never reads them:
-    /// one too slow to read (a blocked event loop). The only stand-in in the
-    /// test below: it is the real client over a real socket, and what is
-    /// under test is how the runner reads its own numbering while the daemon
-    /// stalls it.
-    async fn run_stalled_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
-        let InProcDaemonHandles {
-            pid_file,
-            control_sock,
-            task_manager_sock,
-            ..
-        } = env;
-        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
-        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
-        write_pid_file_atomic(
-            &pid_file,
-            &DaemonPidFile {
-                pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                started_at: Utc::now().to_rfc3339(),
-                control_sock: control_sock.clone(),
-                task_manager_sock: Some(task_manager_sock.clone()),
-                ..Default::default()
-            },
-        )?;
-        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok(stream) = tm_listener.accept().await {
-                held.push(stream);
-            }
-        });
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        Ok(())
-    }
-
-    /// `last_emitted_frame_seq` is exact: it covers an event whose send is
-    /// stalled on a daemon that does not read, because the event is numbered
-    /// when it is queued. Read after the flush, as it was, the count lagged by
-    /// the event in flight, the successor's first event took that event's
-    /// number, and the daemon, which drops a sequence it has seen, lost one of
-    /// the two (the "drain() undercount" of the LU-M6 hand-off).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn last_emitted_frame_seq_counts_an_event_whose_send_is_stalled() {
-        let env = InProcDaemon::new();
-        let handles = InProcDaemonHandles::from(&env);
-        let client = DaemonSessionClient::open_for_tests(
-            "sess-stalled".to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_stalled_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        );
-        let mut forwarder = super::DaemonEventForwarder::new(client, None);
-        let emitted = forwarder.emitted_counter();
-        // Larger than the socket's buffers, so its write cannot finish while
-        // the daemon does not read.
-        let big = "x".repeat(32 * 1024 * 1024);
-        forwarder.send(SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            big,
-            None,
-            1,
-        ));
-        // What the hand-over waits for before it reads the number: the queue to
-        // be sent, which a stalled daemon does not allow, so it gives up at its
-        // bound and not after a fixed pause.
-        let started = std::time::Instant::now();
-        forwarder.drain().await;
-        assert!(
-            started.elapsed() >= Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            emitted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the event in flight is numbered: the successor must start after it"
-        );
-    }
-
-    /// The count covers the events still queued behind a stalled one, not only
-    /// the one in flight: they are numbered when accepted, so the successor
-    /// starts after all of them even though the worker never reached them and
-    /// `drain` gave up.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn last_emitted_frame_seq_counts_events_queued_behind_a_stalled_one() {
-        let env = InProcDaemon::new();
-        let handles = InProcDaemonHandles::from(&env);
-        let client = DaemonSessionClient::open_for_tests(
-            "sess-stalled-queue".to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_stalled_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        );
-        let mut forwarder = super::DaemonEventForwarder::new(client, Some(10));
-        let emitted = forwarder.emitted_counter();
-        let big = "x".repeat(32 * 1024 * 1024);
-        forwarder.send(SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            big,
-            None,
-            1,
-        ));
-        // Let the worker take the first and stall in its flush.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 2));
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 3));
-        assert_eq!(
-            emitted.load(std::sync::atomic::Ordering::SeqCst),
-            13,
-            "10 from the predecessor, then the stalled event and the two queued behind it"
-        );
-    }
-
-    /// `drain` waits for the queue to be sent and no longer than that: with a
-    /// healthy daemon it returns as soon as the events are through, with no
-    /// fixed pause.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn drain_returns_once_the_queued_events_are_sent() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-drain-prompt";
-        let mut forwarder =
-            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
-        for n in 1..=3 {
-            forwarder.send(SessionEvent::status(SessionStatus::Running, n));
-        }
-        let started = std::time::Instant::now();
-        forwarder.drain().await;
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            forwarder.emitted_counter().load(std::sync::atomic::Ordering::SeqCst),
-            3
-        );
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        wait_for_event_count(&events_path, 3, Duration::from_secs(10)).await;
-    }
-
-    /// A deliberately unread bounded channel models a stalled socket writer;
-    /// the producer's real queue path must stay nonblocking and count overflow.
-    #[tokio::test]
-    async fn recorder_daemon_backpressure_never_blocks_the_producer() {
-        let log = std::env::temp_dir().join(format!(
-            "recorder-backpressure-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut client = super::DaemonEventForwarder {
-            tx,
-            worker: tokio::spawn(async {}),
-            dropped: 0,
-            emitted: Default::default(),
-            accepted: Default::default(),
-            settled: Default::default(),
-        };
-        for _ in 0..100 {
-            client.send(SessionEvent::status(SessionStatus::Running, 1));
-        }
-        std::fs::write(&log, format!("dropped={}\n", client.dropped)).unwrap();
-        assert_eq!(client.dropped, 99, "{}", log.display());
-        client.close().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-record-1";
-        let mut client = Some(super::DaemonEventForwarder::new(
-            make_inproc_client(&env, session_id),
-            None,
-        ));
-
-        let status_event =
-            SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);
-        send_sse_event(&mut client, status_event).await.expect("send");
-
-        let completed_event = SessionEvent::status(
-            SessionStatus::Completed,
-            Utc::now().timestamp_millis() as u64,
-        );
-        send_sse_event(&mut client, completed_event).await.expect("send");
-
-        // Drain pending events to disk.
-        if let Some(c) = client.take() {
-            c.close().await.expect("close");
-        }
-
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = wait_for_event_count(&events_path, 2, Duration::from_secs(10)).await;
-        assert_eq!(events.len(), 2, "expected exactly two status events");
-        match (&events[0], &events[1]) {
-            (SessionEvent::Status(first), SessionEvent::Status(second)) => {
-                assert_eq!(first.status, SessionStatus::Running);
-                assert_eq!(second.status, SessionStatus::Completed);
-            }
-            other => panic!("unexpected event variants: {other:?}"),
-        }
-    }
-}
+#[cfg(test)]
+mod hand_over_recording_tests;
 
 #[cfg(test)]
 mod fm1_recorder_fusion_tests {

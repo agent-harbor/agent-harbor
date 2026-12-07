@@ -1677,13 +1677,31 @@ So the daemon acknowledges what it wrote:
 3. The producer keeps every frame it wrote until an acknowledgement
    covers it, and after a reconnect sends the kept frames again, first,
    with a registration that claims the last acknowledged number. It
-   keeps at most 64 MiB of encoded frames; past that it gives the oldest
-   up, says so, and claims past them.
-4. A producer that hears no acknowledgement within 2 s of registering
-   is talking to an older daemon: for that connection, a frame flushed
-   into the socket counts as delivered, the behaviour before
-   acknowledgements. A producer that predates acknowledgements never
-   sends the request and receives nothing.
+   keeps at most 64 MiB of encoded frames, written or still queued;
+   past that it gives the oldest up, counts them (written and not
+   acknowledged, or never written), says so, and claims past them. A
+   slow daemon delays delivery; only the bound loses events, and every
+   loss is counted.
+4. No frame counts as delivered without an acknowledgement, however
+   long the daemon takes to answer. A daemon too busy to answer within
+   seconds cannot be told from one that predates acknowledgements, and
+   counting a flushed frame as delivered after 2 s of silence lost every
+   event such a daemon read and never wrote (hub-perf, 2026-12-06: a
+   recorder claimed 58.3M events whose recording held 19.1M). Against a
+   daemon that never answers, the kept frames are given up only by the
+   bound. Closing, the producer waits for acknowledgements within its
+   close budget only on a connection that has answered or is within 2 s
+   of registering; a connection silent for longer is closed with its
+   frames written and unconfirmed, and the count of them is logged. A
+   producer that predates acknowledgements never sends the request and
+   receives nothing.
+5. A registration that claims more events than the recording holds is
+   warned once, naming what tells the lost frames' cause apart: the
+   handshake (`RegisterRunner` with its protocol version, or the older
+   `RegisterSession`), whether the connection's first frame asks for
+   acknowledgements (`unknown` when none comes within 5 s or the
+   connection ends first), and the producer's executable when it is a Nix
+   store path.
 
 **At least once.** With acknowledgements, an event reaches
 `events.ahr` at least once. An event written and not yet acknowledged
@@ -2290,6 +2308,41 @@ AD-AREQ5):
    session's local `events.ahr` is replayed to the upstream from the
    last acknowledged offset, after any registration still owed
    (step 0).
+
+**A server's slow answers and refusals.** Every request to a server has a
+timeout. A request of one session that times out defers that session alone,
+with a backoff of its own, and the uploader goes on with the other sessions;
+a second session timing out in the same pass means the server is slow for
+every session, and the pass stops and backs off. A bulk registration whose
+request times out is not sent whole again on that connection: its chunk is
+halved, down to one registration per session. A refusal (`4xx`) is one of
+three classes:
+
+- _Permanent_: the upload of the session to that server is given up, and the
+  reason is kept with it. A `403` to any request (the server does not take
+  this machine's upload of the session); a `410` with the code
+  `session_deleted` (the session was deleted there); a registration's `409`
+  (the session is another device's); a registration's `400` whose detail is
+  one of the server's own registration rules
+  (`ah_rest_api_contract::direct_sessions::DIRECT_REGISTRATION_REFUSALS`),
+  which this daemon's registrations pass, so such a refusal is a rule the two
+  disagree on and is logged as an error.
+- _Transient_: `408`, `425`, `429` (after the wait its `retryAfterSeconds`
+  asks for, when it names one) and `413`: retried for that session, never
+  given up.
+- _Bounded_: every other refusal (a `400` with another detail, such as a
+  proxy's or a body-parser's rejection or a server of another version's
+  wording): retried up to 3 times per session and connection, then given up
+  with its reason.
+
+A `401` is no refusal of the session: the uploader stops the pass and backs
+off while the credential is renewed. A finalize the server refuses for
+holding another number of records than it names (`409`,
+`final_event_seq does not match server acknowledged_seq`) resumes the upload
+from the server's acknowledged number and finalizes again when the server
+holds fewer records; when it holds more, the upload is given up, naming both.
+An upload given up on that refusal is taken up again once at a daemon start,
+and its outbox records that it was, so it is never taken up twice.
 
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the

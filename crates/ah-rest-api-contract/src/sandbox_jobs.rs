@@ -184,6 +184,11 @@ pub struct SandboxJobOptions {
     /// `--allow-kvm`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_kvm: Option<bool>,
+    /// `--allow-nested-sandbox`: the job's workload may start its own
+    /// sandbox (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31).
+    /// Omitted means no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_nested_sandbox: Option<bool>,
     /// `--memory-max` (e.g. `4G`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
@@ -262,6 +267,7 @@ impl SandboxJobOptions {
         push_bool("allow-network", self.allow_network);
         push_bool("allow-containers", self.allow_containers);
         push_bool("allow-kvm", self.allow_kvm);
+        push_bool("allow-nested-sandbox", self.allow_nested_sandbox);
         let mut push_val = |flag: &str, v: Option<String>| {
             if let Some(v) = v {
                 args.push(format!("--{flag}"));
@@ -1091,6 +1097,34 @@ mod tests {
                 "--pids-max",
                 "128"
             ]
+        );
+    }
+
+    /// `allowNestedSandbox` reaches the launcher as its flag, both ways,
+    /// and an omitted value passes nothing (the launcher's default is no).
+    #[test]
+    fn allow_nested_sandbox_maps_to_its_flag() {
+        let parsed: SandboxJobOptions =
+            serde_json::from_value(serde_json::json!({ "allowNestedSandbox": true })).unwrap();
+        assert_eq!(parsed.allow_nested_sandbox, Some(true));
+        let args = parsed.to_cli_args();
+        assert_eq!(
+            args[3..],
+            ["--allow-nested-sandbox".to_string(), "yes".to_string()]
+        );
+        let off = SandboxJobOptions {
+            allow_nested_sandbox: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            off.to_cli_args()
+                .ends_with(&["--allow-nested-sandbox".to_string(), "no".to_string()])
+        );
+        assert!(
+            !SandboxJobOptions::default()
+                .to_cli_args()
+                .iter()
+                .any(|arg| arg == "--allow-nested-sandbox")
         );
     }
 

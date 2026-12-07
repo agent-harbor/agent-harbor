@@ -290,6 +290,7 @@ async fn create_live_review_task(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await.context("create live review task")?;

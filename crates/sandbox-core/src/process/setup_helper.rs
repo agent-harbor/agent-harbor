@@ -653,6 +653,15 @@ impl ProcessManager {
         let has_pid_ns = self.namespace_config.as_ref().map(|c| c.pid_ns).unwrap_or(false);
         let has_mount_ns = self.namespace_config.as_ref().map(|c| c.mount_ns).unwrap_or(false);
 
+        // A sandbox that allows nesting: enter the delegated `job/` cgroup
+        // first, so the cgroup namespace unshared below is rooted there
+        // (`nested_cgroup`, §31.2).
+        if let Some(placement) = &self.launch_options.nested_cgroup {
+            if let Err(e) = super::nested_cgroup::enter_job_cgroup(placement) {
+                abort_sandbox_setup(format_args!("{}", e));
+            }
+        }
+
         // Create namespaces in this child process
         // Returns true if 2 UIDs are mapped (privilege dropping to UID 1 is possible)
         let can_drop_to_uid_1 = if let Some(ref ns_config) = self.namespace_config {
@@ -676,6 +685,15 @@ impl ProcessManager {
         // Close sync pipes (no longer needed)
         let _ = close(child_to_parent_write);
         let _ = close(parent_to_child_read);
+
+        // ... and leave `job/` for `job/workload/` before anything else is
+        // forked, so `job/` holds no process and a nested launcher can
+        // distribute controllers from it.
+        if let Some(placement) = &self.launch_options.nested_cgroup {
+            if let Err(e) = super::nested_cgroup::enter_workload_cgroup(placement) {
+                abort_sandbox_setup(format_args!("{}", e));
+            }
+        }
 
         // Die with the supervisor. Armed only now because the
         // credential change made while anchoring the inside-ns

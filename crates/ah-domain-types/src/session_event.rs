@@ -782,10 +782,29 @@ pub enum SessionEvent {
     /// "N halts prevented" hold it instead of counting anything themselves.
     /// Being a level rather than an increment, the last one received wins.
     PreventedHalts {
-        /// Deduplicated prevented-halt episodes attributed to the session.
+        /// Deduplicated prevented-halt episodes attributed to the session:
+        /// the sum of `leaves`.
         count: u64,
+        /// The non-zero leaves the episodes are counted in, in the leaf
+        /// table's order (`specs/Prevented-Halts-Metric.md` § "Publication of
+        /// the leaves"), as the host published them. A view holds them for
+        /// the halts popup; it never derives them.
+        #[serde(default)]
+        leaves: Vec<PreventedHaltLeafCount>,
         ts: DateTime<Utc>,
     },
+}
+
+/// One leaf of [`SessionEvent::PreventedHalts`]: a leaf key
+/// (`<source>.<cause>`, e.g. `proxy.rate_limit`) and the episodes counted in
+/// it. Bridged from `ah_rest_api_contract::SessionPreventedHaltLeafCount`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreventedHaltLeafCount {
+    /// The leaf key, as the leaf table in `ah_analytics::prevented_halts::leaf`
+    /// holds it.
+    pub leaf: String,
+    /// Episodes counted in the leaf.
+    pub count: u64,
 }
 
 /// See [`SessionEvent::AgentSessionReport`].

@@ -115,6 +115,9 @@ ah-executor-control-proto = { workspace = true }
 # EX5 Extensions management REST surface — the shared list/info/add/remove/install
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
+# The fleet balance model (specs/Fleet-Balance/Balance-Model.md; FBAL-M1):
+# the aggregator in `fleet_balance` gathers its inputs and serves its snapshot.
+ah-fleet-balance = { workspace = true }
 # SDS3: the daemon process never parses a foreign database; it declares
 # that and installs the helper that does (`ah_foreign_helper`).
 ah-foreign-helper = { workspace = true }

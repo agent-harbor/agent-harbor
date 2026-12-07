@@ -318,6 +318,30 @@ async fn waiting_item_session(
     Ok(crate::inbox_claims::item_session(item_id).filter(|_| waits).map(str::to_string))
 }
 
+/// Whether `item_id` is an item of the inbox of the caller's organization,
+/// whatever its team: what a feedback request's `reframes` must name
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-AREQ55). The same
+/// one-item read a claim makes ([`waiting_item_session`]), at the
+/// organization's scope.
+pub(crate) async fn item_in_organization(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    item_id: &str,
+) -> ServerResult<bool> {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    Box::pin(crate::inbox::item_waits(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        None,
+        allow_unscoped,
+        item_id,
+    ))
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))
+}
+
 /// The contract form of a claim.
 pub(crate) fn claim_body(claim: &crate::inbox_claims::InboxClaim) -> InboxClaim {
     InboxClaim {

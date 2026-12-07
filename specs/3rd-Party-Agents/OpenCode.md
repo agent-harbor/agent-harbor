@@ -93,8 +93,8 @@ checked 2026-12-04.
   with the same `type` field.
 - Agent Harbor's Extensions translator has no verified OpenCode surface yet:
   its skill and MCP facets are `unverified`, so an Extension's MCP server is
-  reported rather than written
-  (`AgentSoftware::extra_translation_capability`).
+  reported rather than written (the `skills` and `mcp-servers` entries of
+  the [configuration facet](../Agent-Capability-Model.md#configuration-facet)).
 
 ### Support for custom hooks
 

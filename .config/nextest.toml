@@ -2517,8 +2517,9 @@ package(ah-mux) & (
 | package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-cli) & binary(split_routine_zellij)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor|workspace_tools_screen)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2528,7 +2529,7 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
-  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e|workspace_tools_e2e)$/)
   | binary(credentials_secret_prompts)
   | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
@@ -3052,8 +3053,9 @@ package(ah-mux) & (
 | package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-cli) & binary(split_routine_zellij)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor|workspace_tools_screen)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -3063,7 +3065,7 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
-  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e|workspace_tools_e2e)$/)
   | binary(credentials_secret_prompts)
   | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)

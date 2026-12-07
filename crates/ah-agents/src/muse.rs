@@ -308,11 +308,16 @@ impl MuseAgent {
     /// installed into the operator's own home would outlive the session and
     /// fire in every later Muse session there.
     pub fn snapshot_hooks_config_override(snapshot_cmd: &str) -> String {
-        let hooks = serde_json::json!([{
+        let hooks = serde_json::Value::Array(vec![Self::snapshot_hook_group(snapshot_cmd)]);
+        format!("hooks.PostToolUse={hooks}")
+    }
+
+    /// The `PostToolUse` matcher group of [`Self::snapshot_hooks_config_override`].
+    fn snapshot_hook_group(snapshot_cmd: &str) -> serde_json::Value {
+        serde_json::json!({
             "matcher": ".*",
             "hooks": [{ "type": "command", "command": format!("{snapshot_cmd} || true") }]
-        }]);
-        format!("hooks.PostToolUse={hooks}")
+        })
     }
 
     /// Install and trust the AH snapshot plugin in an isolated launch home
@@ -391,7 +396,7 @@ impl MuseAgent {
     async fn prepare_snapshot_hook(
         &self,
         config: &AgentLaunchConfig,
-    ) -> AgentResult<Option<String>> {
+    ) -> AgentResult<Option<serde_json::Value>> {
         let Some(snapshot_cmd) = config.snapshot_cmd.as_deref() else {
             return Ok(None);
         };
@@ -403,12 +408,30 @@ impl MuseAgent {
             self.install_snapshot_plugin(config, &snapshot_cmd).await?;
             Ok(None)
         } else {
-            Ok(Some(Self::snapshot_hooks_config_override(&snapshot_cmd)))
+            Ok(Some(Self::snapshot_hook_group(&snapshot_cmd)))
         }
     }
 
-    fn apply_hook_override(cmd: &mut Command, hook_override: &Option<String>) {
-        if let Some(setting) = hook_override {
+    /// The `-c hooks.<Event>=…` settings of a launch: Agent Harbor's own
+    /// snapshot group (a host-home launch), then the Shared Agent
+    /// Configuration hook entries (`specs/Shared-Agent-Configuration/Hooks.md`),
+    /// one setting per event, since a second `-c` for an event replaces the
+    /// first ([`crate::agent_config::hooks::registration::muse_hook_overrides`]).
+    fn hook_overrides(
+        own_snapshot_group: Option<serde_json::Value>,
+        config: &AgentLaunchConfig,
+    ) -> Vec<String> {
+        let own: Vec<(&'static str, serde_json::Value)> =
+            own_snapshot_group.into_iter().map(|group| ("PostToolUse", group)).collect();
+        let shared = config.agent_config_hooks.as_ref().filter(|hooks| {
+            hooks.registration
+                == ah_scenario_format::agent_question::config_facet::HookRegistration::MuseConfigFlag
+        });
+        crate::agent_config::hooks::registration::muse_hook_overrides(&own, shared)
+    }
+
+    fn apply_hook_override(cmd: &mut Command, hook_overrides: &[String]) {
+        for setting in hook_overrides {
             cmd.arg("-c").arg(setting);
         }
     }
@@ -686,7 +709,8 @@ impl MuseAgent {
             );
         }
         Self::seed_settings(&config).await?;
-        let hook_override = self.prepare_snapshot_hook(&config).await?;
+        let hook_override =
+            Self::hook_overrides(self.prepare_snapshot_hook(&config).await?, &config);
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
         Self::apply_env(&mut cmd, &config);
@@ -703,6 +727,9 @@ impl MuseAgent {
                 // Root options may stand on either side of `resume`
                 // (`muse resume --help`), so the operator's arguments keep
                 // their place before the subcommand.
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 match resume {
                     Some(session) => {
@@ -764,6 +791,9 @@ impl MuseAgent {
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
                 Self::apply_hook_override(&mut cmd, &hook_override);
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 cmd.arg(prompt);
                 cmd.stdin(Stdio::null());
@@ -782,6 +812,9 @@ impl MuseAgent {
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
                 Self::apply_hook_override(&mut cmd, &hook_override);
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 // The MSP client owns stdin and stdout; it is the host's only
                 // connection (`muse serve --help`).

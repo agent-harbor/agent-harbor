@@ -405,6 +405,7 @@ fn item(
         security: None,
         areq: None,
         command: None,
+        call: None,
         last_message: None,
         manager_disposition: None,
     }

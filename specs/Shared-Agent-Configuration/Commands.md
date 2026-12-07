@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration — Commands
 status: proposed
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -100,8 +100,19 @@ spell something, the command is `unsupported` with the reason:
   its own name, `$N` `arg<N>`; a second parameter is refused.
 - **Model and subagent.** `model` is carried where the facet records the
   native form's `model` feature supported (Claude Code, OpenCode) and is a
-  `partial` loss, with the facet's reason, elsewhere; `subagent`
-  is a `partial` loss until subagents are delivered (SAC-M4).
+  `partial` loss, with the facet's reason, elsewhere. A `model` naming a tier
+  (`fast`, `balanced`, `strongest`) resolves first, through the resolver
+  subagents use ([Session-Settings.md](Session-Settings.md#model-and-reasoning-effort));
+  a tier with no model for the agent is a `partial` loss. `subagent` is
+  carried where the facet records the form's `subagent` feature supported:
+  Claude Code writes `context: fork` and `agent: <subagent>` (both are needed;
+  `agent` alone runs in the main conversation) and OpenCode `agent:
+<subagent>` and `subtask: true`, and the command's request is then made as
+  that subagent, with its prompt and tools (measured 2026-12-06 on 2.1.322
+  and 1.19.5). It names the subagent as the subagents emitter delivers it.
+  Elsewhere it is a `partial` loss with the facet's reason (Gemini CLI's
+  command file has only `prompt` and `description`) and the command runs in
+  the main conversation.
 - **A `prompt-file` reference** is read at launch relative to its layer's file
   (`~/` and absolute paths as written); `ah-lib://` and `ah-db://` references
   are not resolved at launch yet and make the command `unsupported`. An
@@ -128,13 +139,13 @@ reported so.
 
 | Agent (launcher)                    | Facet (version measured)                            | Native form and delivery                                                                                                                                                                                                                                                          | Native name                           | Placeholders available                                                                                                                                                                           |
 | ----------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Claude Code                         | supported (2.1.322)                                 | `.claude/commands/<ns>/<name>.md` (frontmatter `description`, `argument-hint`, `model`) in a session directory named with `--add-dir` (rule 1). A `--plugin-dir` plugin's commands are namespaced `/<plugin>:<name>`, so commands do not use it                                   | `/<name>`, `/<ns>:<name>`             | `$ARGUMENTS`; `$N` **0-based** (`$1` → `$0`), quotes group; `` !`cmd` `` after whitespace; `@path` after whitespace (partial: the file is attached, not inlined); no escape for `$`              |
+| Claude Code                         | supported (2.1.322)                                 | `.claude/commands/<ns>/<name>.md` (frontmatter `description`, `argument-hint`, `model`, `context`, `agent`) in a session directory named with `--add-dir` (rule 1). A `--plugin-dir` plugin's commands are namespaced `/<plugin>:<name>`, so commands do not use it               | `/<name>`, `/<ns>:<name>`             | `$ARGUMENTS`; `$N` **0-based** (`$1` → `$0`), quotes group; `` !`cmd` `` after whitespace; `@path` after whitespace (partial: the file is attached, not inlined); no escape for `$`              |
 | Codex CLI                           | unsupported (0.167.1)                               | `$CODEX_HOME/prompts/<name>.md` existed before 0.118.0 (openai/codex `48144a7fa4` removed it); 0.167.1 answers `/prompts:<name>` with "Unrecognized command". Releases before 0.118.0 are `unverified`                                                                            | (`/prompts:<name>` before 0.118.0)    | (before 0.118.0: `$ARGUMENTS`, `$1`–`$9`, named `$UPPER` as `KEY=value`, `$$`)                                                                                                                   |
 | Gemini CLI                          | supported (0.68.0)                                  | `.gemini/commands/<ns>/<name>.toml` (`description`, `prompt`) in the managed home (rule 2) or the workspace (rule 3)                                                                                                                                                              | `/<name>`, `/<ns>:<name>`             | `{{args}}` (= `$ARGUMENTS`); `!{…}` (partial: asks unless the session auto-approves, and appends a `[Shell command … terminated by signal 0]` note); `@{…}`; no positional                       |
 | Qwen Code                           | unverified (not installed on the measuring host)    | `.qwen/commands/<ns>/<name>.md` (frontmatter `description`), managed home or workspace                                                                                                                                                                                            | `/<name>`, `/<ns>:<name>`             | as Gemini (survey)                                                                                                                                                                               |
 | GitHub Copilot CLI                  | unverified (not installed)                          | a user-invocable skill `.copilot/skills/<name>/SKILL.md` (`disable-model-invocation: true`) in the managed home                                                                                                                                                                   | `/<name>`                             | `$ARGUMENTS` (survey)                                                                                                                                                                            |
 | Cursor CLI                          | supported (2026.11.10-731fb78)                      | `.cursor/commands/<name>.md`, plain Markdown, managed home or workspace. Subdirectories are not read, so `:` namespaces are flattened to `-`                                                                                                                                      | `/<name>`, `/<ns>-<name>`             | `$ARGUMENTS`; `$N` 1-based (partial: split at spaces, quotes not grouped); arguments appended when there is no placeholder; no shell, no file; no escape for `$` (the survey's "none" was wrong) |
-| OpenCode                            | supported (1.19.5)                                  | `opencode/commands/<ns>/<name>.md` (frontmatter `description`, `model`) under the managed home's `.config` (rule 2), or `.opencode/commands/` in the workspace                                                                                                                    | `/<name>`, `/<ns>/<name>`             | `$ARGUMENTS`; `$N` 1-based, quotes group (partial: the last placeholder takes the remaining words); `` !`cmd` ``; no file inclusion; no escape for `$`                                           |
+| OpenCode                            | supported (1.19.5)                                  | `opencode/commands/<ns>/<name>.md` (frontmatter `description`, `model`, `agent`, `subtask`) under the managed home's `.config` (rule 2), or `.opencode/commands/` in the workspace                                                                                                | `/<name>`, `/<ns>/<name>`             | `$ARGUMENTS`; `$N` 1-based, quotes group (partial: the last placeholder takes the remaining words); `` !`cmd` ``; no file inclusion; no escape for `$`                                           |
 | Amp                                 | unverified (0.0.1794369644: listed, not invoked)    | a skill `.config/amp/skills/<name>/SKILL.md` (managed home) or `.agents/skills/` (workspace); `amp skill list` lists both, but invoking one needs a logged-in Amp, which the measuring host lacks                                                                                 | `/<name>`                             | none                                                                                                                                                                                             |
 | Goose                               | unverified (not installed)                          | a recipe (`parameters`, `prompt` with Jinja `{{ name }}`) plus a `slash_commands` entry in the user's `config.yaml`, which delivery does not edit                                                                                                                                 | `/<name>`                             | one parameter; more only with defaults                                                                                                                                                           |
 | Grok Build                          | supported (1.0.77)                                  | `$GROK_HOME/commands/<name>.md` (frontmatter `description`, `argument-hint`) in the managed home. Subdirectories are not read (`:` flattened to `-`); the workspace's `.grok/commands/` loads only in a folder Grok trusts, so it is not used                                     | `/<name>` (`/user:<name>` also works) | `$ARGUMENTS`; `$N` **0-based** (partial: split at whitespace, quotes not grouped); arguments appended when there is no placeholder; no named, no shell, no file; no escape for `$`               |
@@ -148,7 +159,7 @@ Where an agent offers both a command file and a user-invocable skill, the
 launcher uses the one that keeps the bare `/<name>`.
 
 The Facet column, the native form and dialect, the placeholders and the
-per-command `model` field are recorded in the Agent Capability Model's
+per-command `model` and `subagent` fields are recorded in the Agent Capability Model's
 configuration facet
 ([Agent-Capability-Model.md § Configuration Facet](../Agent-Capability-Model.md#configuration-facet),
 `ah_scenario_format::agent_question::config_facet`), keyed by agent and

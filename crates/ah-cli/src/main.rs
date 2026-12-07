@@ -1285,6 +1285,8 @@ async fn run() -> Result<()> {
             #[cfg(unix)]
             AgentCommands::Kill(ref args) => args.run(cli.json),
             #[cfg(unix)]
+            AgentCommands::AskUser(ref args) => args.run(cli.json),
+            #[cfg(unix)]
             AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
@@ -1400,6 +1402,9 @@ async fn run() -> Result<()> {
         Some(Commands::AgentConfig(args)) => {
             args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
         }
+        // Normally answered on the argv fast path before this point; the
+        // full path runs the same function (with `AH_HOOK_FAST_PATH=0`).
+        Some(Commands::AgentHook(args)) => std::process::exit(args.run()),
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
@@ -1512,6 +1517,7 @@ async fn run() -> Result<()> {
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
         Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
+        Some(Commands::Approvals(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {

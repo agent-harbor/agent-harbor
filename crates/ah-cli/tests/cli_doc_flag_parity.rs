@@ -72,6 +72,11 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah implement (milestone execution)",
         argv: &["implement"],
     },
+    // SAC-M5: the hook shim agents run (`specs/CLI/agent-config.md`).
+    DocumentedCommand {
+        heading: "ah agent-hook run",
+        argv: &["agent-hook", "run"],
+    },
     DocumentedCommand {
         heading: "ah review milestone",
         argv: &["review", "milestone"],
@@ -195,6 +200,11 @@ const COMMANDS: &[DocumentedCommand] = &[
     DocumentedCommand {
         heading: "ah agent kill",
         argv: &["agent", "kill"],
+    },
+    // ICH1 D1: handing a taken-over command to a person.
+    DocumentedCommand {
+        heading: "ah agent ask-user",
+        argv: &["agent", "ask-user"],
     },
     // Workspace Templates M5: the terminal org-chart. Pinned so `--json` (the
     // REST projection) is the flag the document promises and the binary accepts.

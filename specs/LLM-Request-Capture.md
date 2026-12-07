@@ -3298,9 +3298,15 @@ the `google-genai` SDK's local tokenizer maps the Gemini 2.0 and 2.5 models to
 the Gemma 3 tokenizer (`gemma_pytorch` revision `33b652c4`). That tokenizer is
 distributed under Google's Gemma Terms of Use, which define "Distribution" of
 Gemma and Model Derivatives and incorporate a prohibited-use policy, and the
-operator chose not to bundle it. So no Gemma or SentencePiece file is in the
-counting crates' data, and neither `ah-llm-cost` nor `llm-api-proxy` declares a
-SentencePiece reader in its manifest (`tokenizer_data_tests` checks both); every
+operator chose not to bundle it. The tokenizer data directory
+(`crates/ah-llm-cost/data/tokenizers/`) is a closed set: it holds its
+`THIRD-PARTY.md` note and only the files the note's sections name (`file`,
+`license-files`), each bundled tokenizer pinned by version or hash, so no
+unlisted file, Gemma's or another's, enters it under any name. Neither
+`ah-llm-cost` nor `llm-api-proxy` declares a SentencePiece reader
+(`sentencepiece`, `tokenizers`) or a Gemma dependency in its manifest.
+`tokenizer_data_tests` fails the build on an unlisted file, a Gemma or
+SentencePiece file name, or such a dependency; every
 Gemini model is counted by the scaled estimate, reconciled to the provider's
 total and marked `estimated`. The build contains a SentencePiece-capable reader
 through `ah-semantic-index`: `llm-api-proxy` reaches it via `ah-server` and
@@ -3371,8 +3377,11 @@ answer or log it.
 - Hub carrier: the hub holds a bounded queue of asks per capture session; the
   proxy's long poll (`GET /api/v1/llm-proxy/context-requests`, at most 30 s)
   takes them and answers on `POST /api/v1/llm-proxy/context-requests/{id}`.
-  Identical asks of one session are joined into one. An ask waits 60 s, and a
-  hub that has seen no poll from a proxy for 45 s answers `503` at once.
+  Identical asks of one session are joined into one. An ask waits 60 s. A
+  proxy is polling while one of its long polls waits, and for 45 s after its
+  last poll ended (on its own or because the proxy went away); a hub with no
+  proxy polling answers `503` at once. The 45 s is the hub's
+  `context_poller_fresh` setting, which tests shorten.
 - Limits: 4 outstanding asks per owner and 256 per organisation answer `429`;
   `refresh` is honoured once a minute per session, inside which the holder
   serves its cached answer.
