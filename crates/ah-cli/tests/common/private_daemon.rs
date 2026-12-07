@@ -263,23 +263,21 @@ impl PrivateDaemon {
     /// namespace is scanned again until it has stayed empty for `quiet`, or
     /// `deadline` has passed.
     ///
-    /// Linux only (it reads `/proc/<pid>/environ`); elsewhere it reaps
-    /// nothing.
+    /// Linux and macOS (the environment is read as [`is_namespace_daemon`]
+    /// reads it, the candidates listed from `/proc` on Linux and from one
+    /// `ps -A -E` listing on macOS); elsewhere it reaps nothing.
     pub fn reap_namespace(
         &self,
         quiet: std::time::Duration,
         deadline: std::time::Duration,
     ) -> Vec<u64> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::time::{Duration, Instant};
             let own = u64::from(std::process::id());
             let members = || -> Vec<u64> {
-                std::fs::read_dir("/proc")
+                candidate_pids(&self.home)
                     .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
                     .filter(|pid| *pid != own && is_namespace_daemon(*pid, &self.home))
                     .collect()
             };
@@ -323,12 +321,52 @@ impl PrivateDaemon {
             }
             reaped
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (quiet, deadline);
             Vec::new()
         }
     }
+}
+
+/// The PIDs [`PrivateDaemon::reap_namespace`] checks with
+/// [`is_namespace_daemon`]. Linux: every numeric entry of `/proc`.
+#[cfg(target_os = "linux")]
+fn candidate_pids(_home: &Path) -> Vec<u64> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok())
+        .collect()
+}
+
+/// The PIDs [`PrivateDaemon::reap_namespace`] checks with
+/// [`is_namespace_daemon`]. macOS has no `/proc`, and a `ps -E` per process
+/// would start hundreds of `ps` on every scan, so one listing,
+/// `ps -A -E -ww -o pid=,command=` (`ps(1)`: `-E` appends the environment,
+/// which macOS shows only for the caller's own processes), names the
+/// processes whose environment holds `AH_HOME=<home>`; each is checked again
+/// before it is signalled.
+#[cfg(target_os = "macos")]
+fn candidate_pids(home: &Path) -> Vec<u64> {
+    use ah_process_output::ReliableOutput as _;
+    let wanted = format!("AH_HOME={}", home.display());
+    let Ok(output) = Command::new("ps")
+        .args(["-A", "-E", "-ww", "-o", "pid=,command="])
+        .reliable_output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            holds_environment_entry(&format!(" {rest}"), &wanted)
+                .then(|| pid.parse::<u64>().ok())
+                .flatten()
+        })
+        .collect()
 }
 
 /// Stop the Windows daemon `pid` of the namespace `home`, with every process

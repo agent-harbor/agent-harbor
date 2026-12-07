@@ -4,7 +4,11 @@
 // Per the Logging Guidelines, test code may use print macros for progress.
 #![allow(clippy::disallowed_methods)]
 #![allow(clippy::print_stderr)]
-#![cfg(target_os = "linux")]
+// Linux and macOS: the launch (`ah claude --no-sandbox --working-copy
+// in-place --fs-snapshots disable --home-isolation host` in a private tmux
+// server) runs on both, and the process tree is read from `/proc` on Linux
+// and from one `ps` listing on macOS (`descendants`). Windows has no tmux.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! The session TUI opens its workspace tools in the multiplexer it runs in
 //! (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2; M3 of
@@ -602,11 +606,7 @@ impl Tools {
     /// this session: the tool runs through it, not in the pane's own shell.
     fn runs_through_session_run(&self, pid: u32) -> bool {
         let needle = format!("session run {} --tty --", self.session_id);
-        descendants(pid).into_iter().any(|child| {
-            std::fs::read(format!("/proc/{child}/cmdline"))
-                .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " ").contains(&needle))
-                .unwrap_or(false)
-        })
+        descendants(pid).into_iter().any(|(_, command)| command.contains(&needle))
     }
 }
 
@@ -645,8 +645,11 @@ impl Drop for Tools {
     }
 }
 
-/// Every descendant of `pid` (children read from `/proc/<pid>/task/*/children`).
-fn descendants(pid: u32) -> Vec<u32> {
+/// Every descendant of `pid`, with its command line (its arguments joined by
+/// spaces). Linux: children read from `/proc/<pid>/task/*/children`, command
+/// lines from `/proc/<pid>/cmdline` (`proc(5)`).
+#[cfg(target_os = "linux")]
+fn descendants(pid: u32) -> Vec<(u32, String)> {
     let mut found = Vec::new();
     let mut queue = vec![pid];
     while let Some(parent) = queue.pop() {
@@ -658,9 +661,50 @@ fn descendants(pid: u32) -> Vec<u32> {
             let children =
                 std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
             for child in children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()) {
-                found.push(child);
+                let command = std::fs::read(format!("/proc/{child}/cmdline"))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+                    .unwrap_or_default();
+                found.push((child, command));
                 queue.push(child);
             }
+        }
+    }
+    found
+}
+
+/// Every descendant of `pid`, with its command line. macOS has no `/proc`:
+/// the parent links and command lines come from one listing of every
+/// process, `ps -A -ww -o pid=,ppid=,command=` (`ps(1)`: `-ww` keeps the
+/// command line whole; `command` is the arguments joined by spaces, as the
+/// Linux variant builds it), so the tree is read from one snapshot.
+#[cfg(target_os = "macos")]
+fn descendants(pid: u32) -> Vec<(u32, String)> {
+    use ah_process_output::ReliableOutput as _;
+    let Ok(output) = Command::new(ah_test_process_tree::ps_program())
+        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .reliable_output()
+    else {
+        return Vec::new();
+    };
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let table: Vec<(u32, u32, &str)> = listing
+        .lines()
+        .filter_map(|line| {
+            let (child, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (parent, command) = rest.trim_start().split_once(char::is_whitespace)?;
+            Some((
+                child.parse().ok()?,
+                parent.parse().ok()?,
+                command.trim_start(),
+            ))
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        for (child, _, command) in table.iter().filter(|(_, ppid, _)| *ppid == parent) {
+            found.push((*child, (*command).to_string()));
+            queue.push(*child);
         }
     }
     found
