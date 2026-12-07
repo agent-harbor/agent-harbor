@@ -2880,13 +2880,18 @@ max_total_size = "1GB"
 
 Until `output_dir`, `retention_hours` and `max_total_size` are honoured (M23; see "Not honoured
 yet" under the configuration reference), the guard writes each redirect log as
-`output-guard-<pid>-<millis>.log` in `/tmp`. `<pid>` is the process that wrote it, the log's
-_writer_: the `ah` process hosting the agent. Unbounded, these logs filled hosts' disks: a single
+`output-guard-<pid>-<millis>.log` in `agent-harbor/output-guard` under the user's cache directory
+(`${XDG_CACHE_HOME:-$HOME/.cache}`, `%LOCALAPPDATA%` on Windows), created `0700` if missing, or in
+the system temporary directory when there is no such directory or it cannot be created
+(`ah_output_guard::default_redirect_dir`). `<pid>` is the process that wrote it, the log's
+_writer_: the `ah` process hosting the agent. A sandboxed agent can read the log there, since the
+sandbox leaves paths outside the workspace readable. Unbounded, these logs filled hosts' disks: a single
 live log reached 9.3 GB, and one host held 92 GB of logs whose writers were gone
 (`issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org`).
 On a host whose `/tmp` is a 32 GB tmpfs, the logs used its quota and failed an unrelated release
-build. Four rules bound them, so that the default `/tmp` stays safe on such a host
-(`ah_output_guard::retention`):
+build, and later other lanes' compiles (`Disk quota exceeded`): a tmpfs holds the logs in RAM and
+counts them against the user's quota there, so they no longer go to `/tmp`. Four rules bound them
+wherever they go (`ah_output_guard::retention`):
 
 1. **Each log is capped**, at 64 MiB by default (`max_redirect_file_bytes`). The log is written in
    two halves: when the current half is full it moves to `<log>.1`, discarding the half before it,
@@ -2901,7 +2906,8 @@ build. Four rules bound them, so that the default `/tmp` stays safe on such a ho
 3. **A writer that exits normally removes its logs** (an exit handler: returning from `main` or
    calling `exit`). A log must outlive its command, since the agent is told to read it, but
    nothing reads it once its writer is gone.
-4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory. A
+4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory,
+   and from `/tmp`, where builds before the move wrote them. A
    writer is dead when its pid no longer exists (`kill(pid, 0)` fails with `ESRCH`; another
    user's live process answers `EPERM` and counts as live). Of each dead writer's logs, the sweep
    keeps the newest, for diagnosing the death, until it is a day old by its last write, and

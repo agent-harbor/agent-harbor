@@ -937,6 +937,18 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A supervision record (Agent Session Supervision §10.1): a view
+        // notes its phase.
+        ah_rest_api_contract::SessionEvent::SessionSupervision(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "supervision: {} ({})",
+                String::from_utf8_lossy(&event.phase),
+                String::from_utf8_lossy(&event.subject)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // A runner's report to its daemon (Agent Session Supervision §3.3),
         // never served; one that reaches a client is only noted.
         ah_rest_api_contract::SessionEvent::RunnerReport(_) => SessionEvent::Log {

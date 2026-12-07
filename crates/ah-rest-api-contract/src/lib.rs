@@ -305,6 +305,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionCommandHandedToPersonEvent,
             CommandReturnOutcome,
             SessionCommandReturnedEvent,
+            SessionSupervisionEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
