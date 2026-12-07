@@ -3024,7 +3024,7 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
-  `interactive_command` or `call_verdict`. A blocked question carries its text as
+  `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
@@ -3113,19 +3113,46 @@ and `project_id` query filters.
   ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
   confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
-- `session.label` is how every client names the session: its `title` (the
+- _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._ An `unreviewed_note` item is
+  one rough note of the caller's not yet reviewed
+  ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)). A server
+  lists one for each note `GET /api/v1/voice/notes?status=unreviewed` returns to the caller.
+  - Its `id` is `note:<note id>`; its `priority` is the one the hub's
+    `[voice.notes] inbox_priority` gave it when the note was stored (default `low`); its
+    `enteredAt` is the note's capture time.
+  - It carries `note`: `id`, `capturedAt`, `surface` and `excerpt` (the start of the
+    redacted transcript, at most 120 characters, or `null` when transcription failed).
+  - It has no `session`. Its id has no `@`, so no session is read from it: `claim`, its
+    release and `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
+    skips it.
+  - It has no answer route: the client opens `/notes?note=<note id>` on the hub that holds
+    it. It leaves when the note is reviewed or deleted.
+  - It is listed to the user who captured the note, on a read with no filter or with that
+    user's `org_id`, and to a daemon whose fleet credential for the hub is that user's. A read with a
+    `project_id` filter, or scoped to a team, does not list it.
+  - A note stored, reviewed or deleted wakes `GET /api/v1/inbox/events`, whose `changed`
+    frame names the item in `entered` or `left`.
+
+- `session` is optional
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._): it is absent on
+  an `unreviewed_note` item and on a
+  `call_verdict` that no session raised, and every client shows an item
+  without one, naming it by its `explanation`.
+- `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
   agent, the host and the first segment of the id
   (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
   is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
-  item waits and differs for the session's next wait.
+  item waits and differs for the session's next wait. An item without a
+  `session` has an id with no `@` (`verdict:…`, `note:…`).
 - `boost` is present only while the item is boosted. `reasons` lists every
   reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
-- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `enteredAt` is when the agent stopped, or when the feedback was requested;
+  on an `unreviewed_note` item, the note's capture time.
 - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
   LLM request id), `manager` (the session's `manager` block) and
@@ -7169,7 +7196,7 @@ this list only names them, so that a client can find them here.
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
-- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement.
+- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement. _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item):_ the hub keeps the uploading user with the note, a repeated id is the existing note only for that user, and another user's upload with an id the hub holds is refused with `409 Conflict`.
 - `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
