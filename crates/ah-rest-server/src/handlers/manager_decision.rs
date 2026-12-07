@@ -447,7 +447,7 @@ async fn checked_delivery(
         .for_gate(decision_point.gate())
         .evaluate(action.clone());
     let action = match deadline_step(&consent, held) {
-        DeadlineStep::Deliver(action) => action,
+        DeadlineStep::Deliver(action) => *action,
         DeadlineStep::Nothing => {
             let reason = match consent {
                 ConsentDecision::DeferToHuman(_) => MANAGER_DECISION_NOT_CONSENTED,
@@ -492,9 +492,13 @@ async fn checked_delivery(
     )))
 }
 
-/// The Manager's decision as the wire carries it.
-pub(crate) fn wire_action(action: &ManagerAction) -> ManagerDecisionAction {
-    ManagerDecisionAction {
+/// The Manager's decision as the wire carries it; `None` for a reframe or a
+/// pass-on, which do not cross to another server: a reframed question is
+/// created on the item's task, which is on its owning server, and neither
+/// sends anything into the session (`specs/Manager-Agent.md` FM-AREQ55, "An
+/// item of another server is not reframed").
+pub(crate) fn wire_action(action: &ManagerAction) -> Option<ManagerDecisionAction> {
+    Some(ManagerDecisionAction {
         action: match action.action {
             ManagerActionKind::Continue => ManagerDecisionActionKind::Continue,
             ManagerActionKind::ContinueWhileAskingAsync => {
@@ -506,13 +510,14 @@ pub(crate) fn wire_action(action: &ManagerAction) -> ManagerDecisionAction {
             ManagerActionKind::MakeProductDecision => {
                 ManagerDecisionActionKind::MakeProductDecision
             }
+            ManagerActionKind::Reframe | ManagerActionKind::PassOn => return None,
         },
         message: action.message.clone(),
         feedback_question: action.feedback_question.clone(),
         answer: action.answer.clone(),
         decision: action.decision.clone(),
         rationale: action.rationale.clone(),
-    }
+    })
 }
 
 /// The wire's decision as the Manager made it.
@@ -535,6 +540,10 @@ pub(crate) fn manager_action(action: &ManagerDecisionAction) -> ManagerAction {
         answer: action.answer.clone(),
         decision: action.decision.clone(),
         rationale: action.rationale.clone(),
+        reason: None,
+        spec_refs: Vec::new(),
+        sources: Vec::new(),
+        reframed_request_id: None,
     }
 }
 
@@ -589,13 +598,26 @@ mod tests {
             r#"{"action":"make_product_decision","decision":"Adopt B."}"#,
         ] {
             let action = ManagerAction::parse(reply).expect("a Manager reply");
-            let wire = wire_action(&action);
+            let wire = wire_action(&action).expect("crosses the wire");
             assert_eq!(
                 serde_json::to_value(&wire).unwrap(),
                 serde_json::to_value(&action).unwrap(),
                 "{reply}"
             );
             assert_eq!(manager_action(&wire), action, "{reply}");
+        }
+    }
+
+    /// A reframe or a pass-on does not cross to another server
+    /// (FM-AREQ55, "An item of another server is not reframed").
+    #[test]
+    fn a_reframe_or_a_pass_on_does_not_cross_the_wire() {
+        for reply in [
+            r#"{"action":"reframe","reason":"gap","reframed_request_id":"7"}"#,
+            r#"{"action":"pass_on","reason":"the developer's call"}"#,
+        ] {
+            let action = ManagerAction::parse(reply).expect("a Manager reply");
+            assert_eq!(wire_action(&action), None, "{reply}");
         }
     }
 }

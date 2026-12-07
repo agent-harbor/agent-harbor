@@ -362,6 +362,8 @@ fn manager_reply_text(action: &ah_manager_agent::decision::ManagerAction) -> Opt
         }
         ManagerActionKind::AnswerBlockingQuestion => action.answer.clone(),
         ManagerActionKind::MakeProductDecision => action.decision.clone(),
+        // Neither sends anything: the reply says why.
+        ManagerActionKind::Reframe | ManagerActionKind::PassOn => action.reason.clone(),
     }
 }
 
@@ -376,6 +378,9 @@ fn actionable_sub_prompt(action: &ah_manager_agent::decision::ManagerAction) -> 
         // Answering a blocking question is delivered to the session directly by
         // the answer path, not a fresh sub-prompt dispatch.
         ManagerActionKind::AnswerBlockingQuestion => None,
+        // A reframe or a pass-on leaves the question with the developer: no
+        // work is dispatched for it.
+        ManagerActionKind::Reframe | ManagerActionKind::PassOn => None,
     }
 }
 
