@@ -9,8 +9,7 @@
 //! Every value set for one of these concepts gets an `unsupported` line whose
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
-//! item must. When a concept's module lands (`hooks.rs`,
-//! `permissions.rs`), it replaces
+//! item must. When a concept's module lands (`hooks.rs`), it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
@@ -136,25 +135,6 @@ fn filtered_item(
     pending
 }
 
-/// A setting recorded in the facet under its own key.
-fn setting(key: &str, layer: String) -> PendingItem {
-    setting_under(key, key, layer)
-}
-
-/// A setting whose key has a per-value part (`env.<NAME>`,
-/// `model-tiers.<tier>.<agent>`), recorded in the facet under `facet_key`.
-fn setting_under(facet_key: &str, key: &str, layer: String) -> PendingItem {
-    PendingItem {
-        key: format!("agent-config.{key}"),
-        facet_key: facet_key.to_string(),
-        kind: "setting",
-        name: key.to_string(),
-        layer,
-        required: false,
-        excluded_by: None,
-    }
-}
-
 /// `[[agent-config.hooks]]` and the Extensions' `[[hooks]]`.
 pub static HOOKS: PendingConcept = PendingConcept {
     concept: "hooks",
@@ -218,34 +198,6 @@ pub static SKILLS_AND_MCP: PendingConcept = PendingConcept {
                 name,
                 server.entry.required == Some(true),
             ));
-        }
-        items
-    },
-};
-
-/// `agent-config.permissions`.
-pub static PERMISSIONS: PendingConcept = PendingConcept {
-    concept: "permission rules and approval modes",
-    milestone: "SAC-M6",
-    collect: |inputs, _target| {
-        let permissions = &inputs.resolution.permissions;
-        let mut items = Vec::new();
-        for (list, rules) in [
-            ("allow", &permissions.allow),
-            ("ask", &permissions.ask),
-            ("deny", &permissions.deny),
-        ] {
-            for rule in rules {
-                let mut line = setting(&format!("permissions.{list}"), rule.layer.to_string());
-                line.name = format!("permissions.{list} {}", rule.value);
-                items.push(line);
-            }
-        }
-        if let Some(mode) = &permissions.approval_mode {
-            items.push(setting("permissions.approval-mode", mode.layer.to_string()));
-        }
-        if let Some(strict) = &permissions.strict {
-            items.push(setting("permissions.strict", strict.layer.to_string()));
         }
         items
     },

@@ -1,0 +1,19 @@
+== interactive
+program <bin>/zcode
+arg --cwd
+arg <workspace>
+arg --mode
+arg yolo
+== prompt
+program <bin>/zcode
+arg --cwd
+arg <workspace>
+arg --prompt
+arg say ok
+arg --mode
+arg yolo
+arg --disallowed-tools
+arg AskUserQuestion EnterPlanMode ExitPlanMode
+arg --output-format
+arg text
+arg --no-color

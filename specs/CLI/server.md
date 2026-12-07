@@ -329,6 +329,20 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               `Secure` attribute (Q29), as one behind a TLS
                               front end does. Without the flag the listener
                               stays plain HTTP, as today.
+  --rest-tls-client-ca <FILE> (not implemented yet; gap:
+                              issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org)
+                              Require every client of the HTTPS listener to
+                              present a certificate that chains to the CA in
+                              `<FILE>` (PEM); a handshake without one, or with
+                              one that does not chain, fails. Requires
+                              `--rest-tls-dir`. Honors AH_REST_TLS_CLIENT_CA.
+                              This is how a replica behind a load balancer on
+                              another host admits only the load balancer
+                              (mutual TLS,
+                              Durable-Execution-State-and-HA.md §4
+                              "Load-balancer-to-replica transport"). The file
+                              is re-read when its modification time changes,
+                              as the server certificate is.
   --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
                               `--rest-tls-dir` on a hub that serves the
                               bootstrap redemption (`AH_HUB_STATE_DIR` set).

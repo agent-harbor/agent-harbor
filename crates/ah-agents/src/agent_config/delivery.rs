@@ -193,6 +193,7 @@ pub struct DeliveryPlanner<'a> {
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
     git_probed: bool,
+    permissions: Option<super::permissions::NativePermissions>,
 }
 
 impl<'a> DeliveryPlanner<'a> {
@@ -212,6 +213,7 @@ impl<'a> DeliveryPlanner<'a> {
             exclude_entries: BTreeSet::new(),
             git: None,
             git_probed: false,
+            permissions: None,
         }
     }
 
@@ -409,6 +411,13 @@ impl<'a> DeliveryPlanner<'a> {
         }
     }
 
+    /// Hand the adapter the permission values it merges into its own
+    /// arguments and settings (SAC-M6, [`super::permissions`]): nothing is
+    /// written.
+    pub fn set_permissions(&mut self, permissions: super::permissions::NativePermissions) {
+        self.permissions = Some(permissions);
+    }
+
     fn claimed(&self, path: &Path) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -449,6 +458,7 @@ impl<'a> DeliveryPlanner<'a> {
             first_turn: join(self.first_turn),
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
+            permissions: self.permissions,
         }
     }
 }
@@ -477,6 +487,10 @@ pub struct DeliveryPlan {
     /// The workspace paths excluded for the session (`/`-rooted gitignore
     /// patterns).
     pub exclude_entries: Vec<String>,
+    /// The permission values the adapter merges into its own arguments and
+    /// settings (`AgentLaunchConfig::agent_config_permissions`); `None` when
+    /// no permission value reaches the agent.
+    pub permissions: Option<super::permissions::NativePermissions>,
 }
 
 impl DeliveryPlan {
@@ -487,11 +501,15 @@ impl DeliveryPlan {
             && self.launch_args.is_empty()
             && self.system_prompt.is_none()
             && self.first_turn.is_none()
+            && self.permissions.is_none()
     }
 
     /// Whether the plan changes the launch at all: a file, a launch argument,
-    /// a variable, a default model, a settings-file value, or text for the
-    /// system prompt or the initial user turn.
+    /// a variable, a default model, a settings-file value, text for the
+    /// system prompt or the initial user turn, or permission values the
+    /// adapter merges into its own settings (SAC-M6: a Claude Code `deny`
+    /// rule alone is neither a file nor an argument, and must still reach
+    /// the agent).
     pub fn affects_launch(&self) -> bool {
         !self.files.is_empty()
             || !self.launch_args.is_empty()
@@ -500,6 +518,7 @@ impl DeliveryPlan {
             || !self.keyed_files.is_empty()
             || self.system_prompt.is_some()
             || self.first_turn.is_some()
+            || self.permissions.is_some()
     }
 }
 
