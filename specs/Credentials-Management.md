@@ -6787,6 +6787,7 @@ exposure set. Every writer of the record merges into what it holds: a resource i
 added, and the allow-lists derived from the set are only ever narrowed, so no write (a
 launch's re-bind, a projection, a fork's inheritance) drops an exposed resource or widens the
 accounts the set admits.
+_Approved 2026-12-07 by ZK (record 23)._
 
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
