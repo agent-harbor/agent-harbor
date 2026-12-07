@@ -1214,6 +1214,30 @@ mod tests {
             &["sh", "-c", "ah agent fs snapshot --provider auto"],
             &[],
         );
+        // A Nix-installed `ah` names its hooks by `current_exe()`, which is
+        // `makeWrapper`'s `.ah-wrapped`.
+        feed.start(
+            74,
+            70,
+            "/bin/sh",
+            &[
+                "sh",
+                "-c",
+                "/nix/store/x-ah/bin/.ah-wrapped agent fs snapshot --provider auto",
+            ],
+            &[],
+        );
+        feed.start(
+            75,
+            70,
+            "/bin/sh",
+            &[
+                "sh",
+                "-c",
+                "/nix/store/x-ah/bin/.ah-wrapped agent notification-hook --event pre-tool-use",
+            ],
+            &[],
+        );
         feed.knows(80, 1, "/usr/bin/cron", &["cron"]);
         feed.start(81, 80, "/bin/sh", &["sh", "-c", "backup"], &[]);
         feed.observe(&Request::CommandStart(CommandStart {
@@ -1226,7 +1250,7 @@ mod tests {
             env: Vec::new(),
             start_time_ns: 0,
         }));
-        for pid in [71, 72, 81, 70] {
+        for pid in [71, 72, 74, 75, 81, 70] {
             feed.end(pid);
         }
         assert!(feed.events.is_empty(), "{:?}", feed.events);

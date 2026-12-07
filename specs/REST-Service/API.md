@@ -3058,8 +3058,10 @@ and `project_id` query filters.
   server with several organizations, a proposal whose conversation another
   organization holds falls back to the sessions the ledger tracks for it.
   A kept Manager conversation session holds its items, so the item's claim
-  may name that session; the Manager never decides it. `interactive_command`
-  is not listed yet.
+  may name that session; the Manager never decides it. A server lists
+  `interactive_command` items too, one for each command the session's agent
+  handed to a person that has not come back, beside the session's own wait;
+  a hand-over and a return wake the inbox stream.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
@@ -3085,16 +3087,19 @@ and `project_id` query filters.
     array of strings. The item is folded from the session's
     `command_handed_to_person` and `command_returned` events
     ([§ Logs and Events](#logs-and-events), "Commands handed to a person"). These events
-    are built (ICH1 D0); the item is not built yet. It enters on
-    `command_handed_to_person`, with `enteredAt` that event's `ts`. Its id is
-    `<sessionId>@<ms>` and carries no command id. `ms` is `enteredAt`, or the
-    next free millisecond when that one already names another item of the
-    session (its own wait, or another item beside it), so a client takes the
-    id from the inbox, not from the event. The recorder and
-    `ah agent ask-user` quote no item id: they name a hand-over by its
-    session id, command id and `ts`. It leaves on the command's
-    `command_returned`, whatever the `outcome`. A command item sits beside
-    the session's own wait: a session can have both.
+    are built (ICH1 D0), and so is the item. It enters on
+    `command_handed_to_person`, and its id is `<sessionId>@<enteredAtMs>`,
+    where `enteredAt` is that event's `ts`, so the id carries no command id
+    (when the session's own wait, or another of its items, already holds
+    that millisecond, the item takes the next free one, as every side item
+    does). The recorder, its control socket and `ah agent ask-user` quote no
+    item id: they name a hand-over by its session id, command id and `ts`,
+    and a client takes the item's id from the inbox. It
+    leaves on the command's `command_returned`, whatever the `outcome`, or
+    when the execution whose terminal holds the command ends (the session
+    stops, is interrupted or ends, or a later execution starts; a pause and
+    its resume keep it). A command
+    item sits beside the session's own wait: a session can have both.
 
 - A `call_verdict` item is a call's verdict the user has not yet confirmed or
   discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
@@ -4181,6 +4186,23 @@ Responses:
   server knows of: why no transport could reach the session, or the error the durable
   operation recorded. `stopReason` is the stable code to branch on; `stopDetail` is
   for the reader deciding what to do next, and its wording is not a contract.
+- `originQueued: true` (a direct session only) says the session's origin is still
+  delivering the prompt: it answers a relayed prompt within its answer budget (10 s,
+  under this server's 30 s wait), and past it answers `accepted: false`,
+  `stopReason: delivery_uncertain`, `deliveryState: pending` and the `operationId`
+  while the delivery goes on. A retry with that `operationId` gets the settled outcome
+  (delivered, or the refusal); a retry while it is still being delivered gets the same
+  answer and starts no second delivery. A daemon stopped after answering that a relayed
+  prompt is still being delivered, and before that delivery settled, leaves what its
+  delivery journal holds: a prompt the journal did not hold yet is delivered by the
+  sender's next retry with the same operationId; one it held as pending or claimed is
+  delivered when the session's structured consumer next registers, or by that retry once
+  its claim expired (a PTY-only session only by the retry); one in flight stays uncertain
+  until an operator reconciles it. No test covers a stop between the journal's enqueue and
+  its transport: the journal has no hook there.
+- `429` `{"code": "origin_busy", "retryAfterSeconds"}` with `Retry-After` (a direct
+  session only): the session's origin is delivering as many relayed prompts as it takes
+  (64 at once); nothing was sent, and a retry after that time is safe.
 
 - `4xx` Problem+JSON on validation/auth errors as per convention.
 
@@ -4606,10 +4628,10 @@ session's other events, and the inbox folds them into its
 ```
 
 - `ts` is Unix milliseconds. On `command_handed_to_person` it is the
-  item's `enteredAt`, from which the inbox gives the item its id
-  ([§ Inbox](#inbox): `<sessionId>@<ts>`, or the next free millisecond when
-  `ts` already names another item of the session). One session's hand-overs
-  never share a millisecond.
+  item's `enteredAt`, and the item id is `<sessionId>@<ts>`, or the next free
+  millisecond when the session's own wait or another of its items already
+  holds that one ([§ Inbox](#inbox)). One session's hand-overs never share a
+  millisecond, so two items of a session never share an id.
 - `command.classification` is the hang classification of the takeover. It is
   empty when the recorder recorded none. `command.reason` is the agent's
   `--reason`. When the agent ran `ask-user` without one, it is the command's
@@ -4838,7 +4860,7 @@ them identically:
   - `fileMetadata`: `{"id", "kind": "fileMetadata", "sessionId", "path", "query": {"snapshotId"?}}` — one file's metadata, as `GET /api/v1/sessions/{id}/files/{path}` would answer it there.
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
-  - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
+  - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>, "sentAtMs"?}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ `gateDecision`: `{"id", "kind": "gateDecision", "sessionId", "decision": {"gate", "requestId", "verdict", "scope", "credential"?}}`. It carries a person's decision on a sudo or egress request the session's launcher parked, answered as `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` (or `…/domain-approvals/…`) would answer it on that machine: `200` `{"id", "resolved": true}` once it is sent down to the session's recorder, `404` when the request is not parked there, `503` when the recorder cannot be reached ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport)). `verdict` is 0 allow, 1 deny, 2 allow and persist, 3 deny and persist; `scope`, for a persisting verdict, 0 session, 1 user, 2 project, 3 organization; `credential`, the fallback backend's transient credential, comes with an approval only and is never logged. The origin delivers only to a session it uploads to this server, as for `prompt`, and never relays it further; the server waits 4 s for its answer, as for a claim.
@@ -5356,12 +5378,17 @@ A feedback request flows through four stages:
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
-  - ☐ `reframes` _(set by the server, never by the caller)_: on a request a
-    Manager's event fork creates while it evaluates an inbox item,
-    `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
-    sends `reframes` naming any other item is refused with `400`
-    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+  - `reframes` _(optional)_: on a request a Manager creates to reframe an
+    inbox item, `{inboxItemId, sessionId, requestId?}` naming that item. The
+    caller sends it; the server checks only that the named item is waiting in
+    the caller's organization's inbox, and refuses one that is not with `400`.
+    Reads carry it as stored. A Manager's request is raised as the Manager's
+    own session (`sessionId`); one that names another session is refused with
+    `403`. A Manager token has every feedback route, as any session token has
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+    _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+    _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes,
+    full feedback routes)._
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded
@@ -6875,6 +6902,43 @@ of:
 
 `message` is the human-readable text the log carries.
 
+##### Adopt a Seeded Baseline
+
+- `POST /api/v1/manager/baseline`
+
+The local daemon's Manager adopts a baseline conversation S that
+`ah manager tui` seeded, and forks it at events
+([Manager-Agent.md → The seed script](../Manager-Agent.md#the-seed-script);
+[CLI/manager.md](../CLI/manager.md)).
+
+Request:
+
+```json
+{
+  "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+  "stateDir": "<ah state>/manager-seed/4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f/feed",
+  "workspaceRoot": "/home/op/m/manager",
+  "launchConfig": { "workdir": "/home/op/dotfiles", "env": { "PATH": "/usr/bin" } }
+}
+```
+
+Response `200 OK`: `{"adopted": "<S>", "replaced": "<the previously adopted S>" | null}`.
+
+The route admits only a human UI credential (a GUI token or the WebUI
+cookie) of an owner or admin of the server's own organization, since the
+launch configuration chooses what the Manager's forks run. It refuses:
+
+- `403 Forbidden`: another role, another organization, or an agent's session
+  token;
+- `409 Conflict`: the server runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` is
+  unset), or its Manager is for another workspace than `workspaceRoot`;
+- `409 Conflict`: S's seed failed: the seed state the proxy keeps in
+  `stateDir` says so, or cannot be read. S was never handed off, so no fork
+  of it is made. _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
+- `400 Bad Request`: S is not a UUID, `stateDir` is not an absolute
+  directory on this host, or `launchConfig` is unusable, names no `workdir`,
+  or pins an executor.
+
 ##### List Channels
 
 - `GET /api/v1/manager/channels`
@@ -7464,16 +7528,22 @@ the Manager session is configured with (B39: the Manager follows the configured 
 profile like any session).
 
 A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` holds it and
-`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
-session's capability token, and each launch or relaunch of the session mints a new one (no live
-refresh: the running process's environment is fixed). The token is never part of a session's
+`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime (FM23 step 5,
+approved 2026-11-29 by operator, relayed by fm-mgr) depends on where the session runs: for a session
+placed on an executor it expires at the placement's hard deadline (the placement time plus the
+deployment's maximum session lifetime); for a session the server launches on its own executor it lives
+as long as the session's capability token (30 days by default) from the launch. Each launch, relaunch, dispatch or resume of the session mints a new one (no live
+refresh: the running process's environment is fixed). Its `sub`, the installer, is stored with the
+session (`manager_session_installers`), so a restarted server still mints it. A resumed Manager
+session receives the pair in its `ResumeAgent` the way a dispatch does (sealed behind the command's
+credential reference), only from an executor whose `sessions.resume` is 1.1.0 or later. The token is never part of a session's
 stored launch record, an event, an API answer or a log line. A Manager session placed on an
 organization's executor (FM23 step 4b, approved 2026-11-28 by operator, relayed by fm-mgr) gets
 the same two variables from the hub, minted at each dispatch and carried in the `ExecuteAgent`
 request's `credential_env`: the placement's stored request never holds them, and the durable command
 carries only its single-use credential reference (the token sealed in the command's credential grant
 until the executor redeems it). There `AH_API_BASE_URL` is the deployment's canonical origin
-(`platform.canonical_origin`), the origin executors reach the hub by (approval: pending). On a real-hosted server the platform
+(`platform.canonical_origin`), the origin executors reach the hub by (approved 2026-11-29 by operator, relayed by fm-mgr). On a real-hosted server the platform
 router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
 middleware, answers `403` `a Manager token may not call the platform routes` to a token that
 carries the claim.
@@ -10027,6 +10097,47 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Prevented-Halt Leaf Names
+
+The names of the prevented-halt leaves, for a surface that cannot link Rust
+([Prevented-Halts-Metric.md § Leaf counters and their names](../Prevented-Halts-Metric.md#leaf-counters-and-their-names)).
+A session's published level (`SessionEvent::PreventedHalts`) carries leaf keys
+and counts only; the WebUI's halts popup
+([Session-Viewer-Status-Bar.md § Halts popup](../Session-Viewer-Status-Bar.md#halts-popup))
+and its analytics view join them to this table by key and show no name it
+does not hold. The server generates the answer from the one table in code,
+`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and their notes),
+and adds nothing to it.
+
+- `GET /api/v1/analytics/prevented-halt-leaves` → `200`
+  `PreventedHaltLeafTable`, the same for every caller (it names causes and
+  carries no session's data), under the analytics routes' authentication:
+
+  ```json
+  {
+    "leaves": [
+      { "key": "proxy.rate_limit", "name": "Rate limit waited out", "group": "proxy" },
+      { "key": "safety.prompt", "name": "Safety prompt answered", "group": "safety" }
+    ],
+    "groups": [
+      { "key": "proxy", "name": "LLM provider" },
+      {
+        "key": "stall",
+        "name": "Stuck commands",
+        "note": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      }
+    ]
+  }
+  ```
+
+  (abridged: `leaves` holds every leaf of the table, in its order, which is
+  the order a surface lists leaves in; `groups` every group, in the spec's
+  order.) A leaf's `group` is the `<source>` part of its key; a leaf whose
+  `group` names no entry of `groups` (`safety`, a source with one leaf) is
+  never headed. `note` is absent for a group the spec gives no note. A
+  publication key the table does not hold (one a newer host counts) is listed
+  under its key.
 
 #### OpenTelemetry Export Health
 

@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ah_rest_api_contract::{Participant, SessionDeliverer};
+use ah_rest_api_contract::{AwaitingInputKind, Participant, SessionDeliverer};
 use ah_running_agent::{RunningAgentError, Session, SessionDeliveryOutcome};
 use async_trait::async_trait;
 
@@ -261,7 +261,21 @@ impl ManagerDelivery {
         // the live-push path (the M4 crux: a turn-end steer of a still-live
         // session must be counted). A resume/push that resolves the wait clears
         // the flag inside `Session::deliver`, so the continuation counts once.
-        session.set_awaiting_input(true);
+        //
+        // The kind of the wait is what the delivery ends, and it follows the
+        // resume as its `SessionResumedKind` (Session-Analytics M7 D2): an
+        // answer to the question the session parked on is `QuestionPending`
+        // (the metric's `manager.answer`), a continuation of a turn-end report
+        // is `TurnEnded` (`manager.continue`). It is decided by the same
+        // decision point as the path below, so the two cannot disagree.
+        session.set_awaiting(match &decision_point.implementer_state {
+            ImplementerState::ParkedOnQuestion { .. }
+                if action.kind() == ManagerActionKind::AnswerBlockingQuestion =>
+            {
+                AwaitingInputKind::QuestionPending
+            }
+            _ => AwaitingInputKind::TurnEnded,
+        });
 
         // The parked-vs-turn-end distinction is driven by *what woke the
         // Manager*, not by the action kind — so a continuation is never
@@ -622,6 +636,65 @@ mod tests {
             manager_resumes, 1,
             "a live-awaiting turn-end steer emits exactly one Manager SessionResumed"
         );
+    }
+
+    /// Session-Analytics M7 D2: a Manager continuation records what it ended,
+    /// right after its `SessionResumed` and with the same timestamp — an
+    /// answer to the question the session parked on as `QuestionPending`
+    /// (the prevented-halts metric's `manager.answer`), a continuation of a
+    /// turn-end report as `TurnEnded` (`manager.continue`) — on the live push
+    /// path and on the dormant resume path alike.
+    #[tokio::test]
+    async fn manager_continuation_records_the_wait_it_ended() {
+        use ah_rest_api_contract::AwaitingInputKind;
+        for (what, dormant, answer) in [
+            ("answer, live", false, true),
+            ("answer, dormant", true, true),
+            ("turn-end continue, live", false, false),
+            ("turn-end continue, dormant", true, false),
+        ] {
+            let feedback = Arc::new(RecordingFeedback::default());
+            let delivery = ManagerDelivery::new(feedback);
+            let sink = Arc::new(RecordingSink::default());
+            let mut session = if dormant {
+                dormant_session("s-kind", sink.clone())
+            } else {
+                live_session("s-kind", sink.clone())
+            };
+            let (dp, action, expected) = if answer {
+                (
+                    DecisionPoint::parked("fr-3", "Which DB?", vec![]),
+                    answer_action("Use SQLite."),
+                    AwaitingInputKind::QuestionPending,
+                )
+            } else {
+                (
+                    DecisionPoint::turn_end("Implemented parser.", vec![]),
+                    continue_action("please continue"),
+                    AwaitingInputKind::TurnEnded,
+                )
+            };
+            let outcome = act_outcome(action, &dp);
+            delivery.carry_out(&mut session, &dp, &outcome).await.expect(what);
+
+            let events = sink.events.lock().unwrap();
+            let at = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::SessionResumed(_)))
+                .unwrap_or_else(|| panic!("{what}: a SessionResumed in {events:?}"));
+            match (&events[at], events.get(at + 1)) {
+                (
+                    SessionEvent::SessionResumed(resumed),
+                    Some(SessionEvent::SessionResumedKind(kind)),
+                ) => {
+                    assert_eq!(resumed.deliverer, SessionDeliverer::Manager, "{what}");
+                    assert_eq!(kind.kind, expected, "{what}");
+                    assert_eq!(kind.timestamp, resumed.timestamp, "{what}");
+                }
+                other => panic!("{what}: expected the resume and then its kind, got {other:?}"),
+            }
+            assert!(!session.is_awaiting_input(), "{what}: the wait is resolved");
+        }
     }
 
     /// A routine Manager message to a live session that was NOT awaiting user

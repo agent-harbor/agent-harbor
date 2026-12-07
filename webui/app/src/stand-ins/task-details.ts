@@ -394,6 +394,7 @@ export const oauth2Milestones: MilestoneProgressResponse = {
 
 export { LOCAL_CAPABILITIES } from './capabilities';
 import { LOCAL_CAPABILITIES } from './capabilities';
+import { HALTS_POPUP_FIXTURE, STAND_IN_LEAF_TABLE } from './halts-popup';
 
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
@@ -418,6 +419,7 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
     {
       type: 'prevented_halts',
       count: 1,
+      leaves: [{ leaf: 'proxy.rate_limit', count: 1 }],
       timestamp: Date.parse('2026-01-26T10:24:10Z'),
     } as unknown as SessionEvent,
     {
@@ -430,6 +432,10 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
     {
       type: 'prevented_halts',
       count: 2,
+      leaves: [
+        { leaf: 'proxy.rate_limit', count: 1 },
+        { leaf: 'proxy.rotation', count: 1 },
+      ],
       timestamp: Date.parse('2026-01-26T10:24:20Z'),
     } as unknown as SessionEvent,
   ];
@@ -538,6 +544,28 @@ export function defaultTaskDetailsFixture(
   };
 }
 
+/**
+ * The default fixture whose stream ends with the halts popup fixture's
+ * publication (`stand-ins/halts-popup.ts`): the parity session's level, which
+ * the TUI popup's rows in that fixture were drawn from. The `HaltsPopup` story
+ * and `webui_halts_chip_opens_popup` open the chip over it.
+ */
+export function haltsPopupTaskDetailsFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  const publication = HALTS_POPUP_FIXTURE.publication as unknown as SessionEvent;
+  return {
+    ...base,
+    session: {
+      ...base.session,
+      recent_events: [
+        ...((base.session as { recent_events?: SessionEvent[] }).recent_events ?? []),
+        publication,
+      ],
+    } as Session,
+    events: [...base.events, publication],
+  };
+}
+
 /** The OAuth2 session's open feedback requests: a choice and a question. */
 export function oauth2FeedbackRequests(sessionId: string): FeedbackResponseItem[] {
   return [
@@ -635,6 +663,9 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
+    // The leaf names as the server serves them, generated from the Rust
+    // table (stand-ins/halts-popup.ts): the halts popup names its rows with them.
+    getPreventedHaltLeaves: async () => STAND_IN_LEAF_TABLE,
     listSessionFsSnapshots: async () => {
       const recorded = fixture.recordedChanges ?? { snapshots: [] };
       const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>

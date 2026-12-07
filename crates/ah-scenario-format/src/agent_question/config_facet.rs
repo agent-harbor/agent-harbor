@@ -41,10 +41,20 @@
 //!
 //! The keys are [`CONFIG_KEYS`], each covering one or more paths of the
 //! `agent-config` schema; every launcher agent has a record for every key
-//! (SAC-M10). The `commands` records are below; every other key's are in
+//! (SAC-M10). The `commands` records (SAC-M2) and the `subagents` records
+//! (SAC-M4) are below; every other key's are in
 //! [`super::config_facet_records`]. [`config_facet_diff`] is the upkeep
 //! workflow's configuration-facet check (ACM-AREQ1 step (b)): it compares
 //! what a release was observed to do with the record.
+//!
+//! The session settings SAC-M7 delivers (effort, the per-agent model and
+//! effort, `env`, context exclusion, the behaviour switches and the
+//! user-scope `ui.*` keys) are recorded
+//! in [`session_settings`], measured, with the [`NativeForm::Session`] form
+//! the translator renders; they replace the seeded records of those pairs, so
+//! the table still holds one record per agent and key.
+
+pub mod session_settings;
 
 use ah_domain_types::AgentSoftware;
 
@@ -52,6 +62,10 @@ use super::capabilities::{VersionScope, resolve_version_scoped};
 
 /// The facet key of user-defined slash commands (`agent-config.commands`).
 pub const COMMANDS: &str = "commands";
+
+/// The facet key of custom subagents (`agent-config.subagents`), whose
+/// records ([`SUBAGENT_RECORDS`]) are in this file.
+pub use super::config_facet_records::SUBAGENTS;
 
 /// Whether an agent hosts a key, or one feature of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +147,36 @@ pub enum CommandFile {
     FlatMarkdown,
 }
 
+/// The form a scoped rule (`agent-config.rules.<name>`) becomes
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md` § Native
+/// forms). Each names the file kind and the frontmatter that carries the
+/// rule's `apply` value; which `apply` values the agent honours is the
+/// entry's `features` (`always`, `paths`, `model-decision`, `manual`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuleFile {
+    /// The agent has no scoped rules: an `always` rule is folded into the
+    /// user-level instructions.
+    Folded,
+    /// Claude Code `rules/<name>.md`, `paths:` (a list of globs) for a
+    /// path-scoped rule.
+    ClaudeRule,
+    /// GitHub Copilot CLI `instructions/<name>.instructions.md`, `applyTo:`
+    /// (comma-separated globs; `**` for an `always` rule).
+    CopilotInstructions,
+    /// Cursor `rules/<name>.mdc`: `description`, `globs` (comma-separated) and
+    /// `alwaysApply`.
+    CursorMdc,
+    /// Amp: a file `@`-mentioned from the user-level `AGENTS.md`, with
+    /// `globs:` for a path-scoped rule (an `always` rule is folded).
+    AmpInclude,
+    /// Grok Build `rules/<name>.md`: plain Markdown, always loaded.
+    GrokRule,
+    /// Antigravity `rules/<name>.md` with `trigger:` (`always_on`, `glob`,
+    /// `model_decision`, `manual`), plus `globs` or `description`; agy drops a
+    /// rule without `trigger:`.
+    AntigravityRule,
+}
+
 /// The native form a value is delivered as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -143,6 +187,11 @@ pub enum NativeForm {
         file: CommandFile,
         /// The template syntax inside it.
         dialect: TemplateDialect,
+    },
+    /// A scoped rule's file kind.
+    Rule {
+        /// The file the rule becomes.
+        file: RuleFile,
     },
     /// Every other key's form: the channel, where in it, and how a value maps
     /// to the native one (`specs/Agent-Capability-Model.md` § Configuration
@@ -157,15 +206,29 @@ pub enum NativeForm {
         /// How a value maps to the native one.
         mapping: ValueMapping,
     },
+    /// A subagent definition and how its tool set can be restricted.
+    Subagent {
+        /// The definition the subagent becomes.
+        file: SubagentFile,
+        /// How the definition restricts the subagent's tools.
+        tools: ToolRestriction,
+    },
+    /// A session setting's flags, variables or settings keys and the native
+    /// value of each shared value ([`session_settings::SessionForm`]), as
+    /// measured for SAC-M7.
+    Session(session_settings::SessionForm),
 }
 
 impl NativeForm {
-    /// Where a non-command form is delivered, as the agent spells it; `None`
-    /// for a command form (its file kind and dialect say it).
+    /// Where a `Native` form is delivered, as the agent spells it; `None`
+    /// for a command or subagent form (its file kind says it).
     pub fn at(self) -> Option<&'static str> {
         match self {
             NativeForm::Native { at, .. } => Some(at),
-            NativeForm::Command { .. } => None,
+            NativeForm::Session(form) => Some(form.at()),
+            NativeForm::Command { .. } | NativeForm::Subagent { .. } | NativeForm::Rule { .. } => {
+                None
+            }
         }
     }
 }
@@ -193,6 +256,59 @@ pub enum ValueMapping {
     Inverted,
     /// A conversion, described (an effort level renamed, a unit converted).
     Converted(&'static str),
+}
+
+/// The definition a custom subagent becomes
+/// (`specs/Shared-Agent-Configuration/Subagents.md` § Native forms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubagentFile {
+    /// Claude Code: one entry of the `--agents '<json>'` launch argument
+    /// (`description`, `prompt`, `tools`, `disallowedTools`, `model`,
+    /// `effort`, `maxTurns`, `skills`).
+    ClaudeAgentsJson,
+    /// Grok Build and Muse: one entry of an `--agents '<json>'` launch
+    /// argument in Claude Code's shape.
+    AgentsJsonFlag,
+    /// Codex: `agents/<name>.toml` (`name`, `description`,
+    /// `developer_instructions`, `model`, `model_reasoning_effort`).
+    CodexAgentToml,
+    /// Gemini CLI: `agents/<name>.md`, frontmatter `name`, `description`,
+    /// `tools`, `model`, `max_turns`.
+    GeminiAgentMarkdown,
+    /// Qwen Code: `agents/<name>.md`, frontmatter `name`, `description`,
+    /// `tools`, `disallowedTools`, `model`.
+    QwenAgentMarkdown,
+    /// GitHub Copilot CLI: `agents/<name>.agent.md`, frontmatter `name`,
+    /// `description`, `tools`, `model`, `reasoningEffort`.
+    CopilotAgentMarkdown,
+    /// Cursor: `agents/<name>.md`, frontmatter `name`, `description`,
+    /// `model`, `readonly`.
+    CursorAgentMarkdown,
+    /// OpenCode: `agents/<name>.md`, frontmatter `description`,
+    /// `mode: subagent`, `model`, `permission`.
+    OpenCodeAgentMarkdown,
+    /// Antigravity CLI: `agents/<name>.md`, frontmatter `name`,
+    /// `description`, `tools`, `model`, `skills`, `mcpServers`.
+    AntigravityAgentMarkdown,
+}
+
+/// How a subagent definition restricts the subagent's tools. Which native
+/// tool names spell each neutral tool, and what a switch removes, are the
+/// launcher's per-agent tool mapping (`ah_agents::agent_config::tools`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolRestriction {
+    /// An allow list and a deny list of native tool names (Claude Code's
+    /// `tools` and `disallowedTools`).
+    AllowAndDenyLists,
+    /// An allow list of native tool names only.
+    AllowList,
+    /// Permission rules that deny every tool (`"*": deny`) and allow named
+    /// permission keys (OpenCode); tools sharing a key are allowed together.
+    PermissionAllowList,
+    /// One switch that removes a fixed group of tools (Cursor's `readonly`).
+    ReadOnlySwitch,
+    /// No per-subagent restriction: the subagent has the main agent's tools.
+    None,
 }
 
 /// What a record rests on.
@@ -295,6 +411,12 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
                 ),
             ),
             ("model", ConfigSupport::Supported),
+            // SAC-M4 measurement (2026-12-06): with `context: fork` and
+            // `agent: <subagent>` the command's request is made as that
+            // subagent (its prompt and tools) and the main conversation makes
+            // none; `agent` without `context: fork` runs in the main
+            // conversation.
+            ("subagent", ConfigSupport::Supported),
         ],
         known_paths: NO_PATHS,
         basis: measured("2.1.322 (Claude Code)"),
@@ -351,6 +473,13 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
             ),
             ("file", ConfigSupport::Supported),
             ("model", NO_COMMAND_MODEL),
+            (
+                "subagent",
+                ConfigSupport::Unsupported(
+                    "a Gemini CLI 0.68.0 command file has only `prompt` and `description` \
+                     (`FileCommandLoader`)",
+                ),
+            ),
         ],
         known_paths: NO_PATHS,
         basis: measured("0.68.0"),
@@ -420,6 +549,10 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
                 ConfigSupport::Unsupported("OpenCode does not include files in a command"),
             ),
             ("model", ConfigSupport::Supported),
+            // SAC-M4 measurement (2026-12-06): with `agent: <subagent>` and
+            // `subtask: true` the expanded template runs as that subagent (its
+            // tools only), which the main conversation sees as a `task` call.
+            ("subagent", ConfigSupport::Supported),
         ],
         known_paths: NO_PATHS,
         basis: measured("1.19.5"),
@@ -569,6 +702,383 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
     },
 ];
 
+// --- SAC-M4: `subagents` record helpers ---------------------------------
+
+/// Where the SAC-M4 measurements are recorded.
+const SAC_M4_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M4 Implementation \
+     Details: Measurements (nixos-ci-bare-003, 2026-12-05 and 2026-12-06)";
+
+/// The native-forms table of the subagents page, for rows with no measurement.
+const SUBAGENTS_TABLE: Basis = Basis::Documented {
+    source: "specs/Shared-Agent-Configuration/Subagents.md § Native forms",
+    date: "2026-12-05",
+};
+
+const fn measured_subagents(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: SAC_M4_MEASUREMENTS,
+    }
+}
+
+/// Codex's subagent fields beyond model and effort: not measured, because
+/// `codex exec` offers no subagent tool in the launch Agent Harbor makes.
+const CODEX_SUBAGENT_FIELD_UNMEASURED: ConfigSupport = ConfigSupport::Unverified(
+    "not measured: Codex 0.167.1 offers its subagent tool only with `multi_agent_v2`, which \
+     the launch does not enable",
+);
+
+/// The subagent fields Cursor has no counterpart for. Its agent-file parser
+/// (cursor-agent 2026.11.10-731fb78 `index.js`) reads `name`, `description`,
+/// `model`, `force-default-model`, `readonly`, `background` (or
+/// `is_background`) and `tools`, and nothing else.
+const CURSOR_SUBAGENT_FIELD_ABSENT: ConfigSupport = ConfigSupport::Unsupported(
+    "a Cursor CLI 2026.11.10-731fb78 subagent file has no such field (its parser reads `name`, \
+     `description`, `model`, `force-default-model`, `readonly`, `background` and `tools`)",
+);
+
+const fn subagent(file: SubagentFile, tools: ToolRestriction) -> Option<NativeForm> {
+    Some(NativeForm::Subagent { file, tools })
+}
+
+/// The authored `subagents` records (`specs/Agent-Capability-Model.md`
+/// § Configuration Facet), measured in SAC-M4. They replace the records
+/// SAC-M10 seeded from the Subagents.md table: every launcher agent has one.
+pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
+    // A subagent's features: `tools` (whether the form's restriction takes
+    // effect), `model`, `effort`, `max-turns`, `skills` and `mcp-servers`. A
+    // feature an entry does not list is unverified. The translator carries a
+    // supported field, carries a `partial` one with its loss, and drops any
+    // other with a `partial` loss. Never wider: a tool restriction the
+    // agent cannot express makes the subagent unsupported
+    // (`ah_agents::agent_config::subagents`).
+    //
+    // Claude Code: an `--agents` entry is listed to the model, and invoking it
+    // sends exactly the `tools` named (`Read`, `Glob`, `Grep`), the
+    // `disallowedTools` removed, the `model` alias resolved (`haiku`) and the
+    // `effort` as `output_config.effort`. `maxTurns: 2` stopped a subagent
+    // answered with tool calls after its second request ("stopped at its
+    // 2-turn limit"); `skills` put the named skill's text in the subagent's
+    // first message (a subagent without it did not get it); `mcpServers`
+    // naming a configured server changed nothing in either direction.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Claude,
+        versions: VersionScope::From("2.1.322"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Supported,
+        native_form: subagent(
+            SubagentFile::ClaudeAgentsJson,
+            ToolRestriction::AllowAndDenyLists,
+        ),
+        features: &[
+            ("tools", ConfigSupport::Supported),
+            ("model", ConfigSupport::Supported),
+            ("effort", ConfigSupport::Supported),
+            ("max-turns", ConfigSupport::Supported),
+            ("skills", ConfigSupport::Supported),
+            (
+                "mcp-servers",
+                ConfigSupport::Unsupported(
+                    "measured on Claude Code 2.1.322 (2026-12-06): `mcpServers` naming a \
+                     configured server neither grants nor removes that server's tools; a \
+                     server's tools reach a subagent through `tools` (`mcp:<server>`)",
+                ),
+            ),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_subagents("2.1.322 (Claude Code)"),
+    },
+    // Codex 0.167.1: `$CODEX_HOME/agents/<name>.toml` is listed as a role of
+    // `spawn_agent` with its model and effort, but `codex exec` offers
+    // `spawn_agent` only with the `multi_agent_v2` feature on.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Codex,
+        versions: VersionScope::From("0.167.1"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Partial(
+            "Codex offers its subagent tool (`spawn_agent`) only with the `multi_agent_v2` feature \
+             enabled, which Agent Harbor's launch does not enable",
+        ),
+        native_form: subagent(SubagentFile::CodexAgentToml, ToolRestriction::None),
+        features: &[
+            (
+                "tools",
+                ConfigSupport::Unsupported("a Codex agent file has no tool list"),
+            ),
+            ("model", ConfigSupport::Supported),
+            ("effort", ConfigSupport::Supported),
+            ("max-turns", CODEX_SUBAGENT_FIELD_UNMEASURED),
+            ("skills", CODEX_SUBAGENT_FIELD_UNMEASURED),
+            ("mcp-servers", CODEX_SUBAGENT_FIELD_UNMEASURED),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_subagents("codex-cli 0.167.1"),
+    },
+    // Gemini CLI 0.68.0: `~/.gemini/agents/<name>.md` of the session's home is
+    // listed in `<available_subagents>`; invoking it sends only the listed
+    // tools (`read_file`, `glob`, `grep_search`, plus its own
+    // `complete_task`) to the `model` named. `max_turns: 2` ended a subagent
+    // answered with tool calls after two turns and one grace request
+    // ("Termination Reason: MAX_TURNS"). The file's schema
+    // (`localAgentSchema`) rejects any key it does not list, `mcpServers`
+    // among them (the whole file is then not loaded).
+    ConfigFacetEntry {
+        agent: AgentSoftware::Gemini,
+        versions: VersionScope::From("0.68.0"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Supported,
+        native_form: subagent(
+            SubagentFile::GeminiAgentMarkdown,
+            ToolRestriction::AllowList,
+        ),
+        features: &[
+            ("tools", ConfigSupport::Supported),
+            ("model", ConfigSupport::Supported),
+            ("max-turns", ConfigSupport::Supported),
+            (
+                "skills",
+                ConfigSupport::Unsupported(
+                    "a Gemini CLI 0.68.0 agent file has no skills field (`localAgentSchema`)",
+                ),
+            ),
+            (
+                "mcp-servers",
+                ConfigSupport::Unsupported(
+                    "a Gemini CLI 0.68.0 agent file's `mcp_servers` takes inline server \
+                     definitions, not the names of configured servers (`localAgentSchema`; \
+                     measured 2026-12-06)",
+                ),
+            ),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_subagents("0.68.0"),
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Qwen,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified("Qwen Code is not installed on the measuring host"),
+        native_form: subagent(
+            SubagentFile::QwenAgentMarkdown,
+            ToolRestriction::AllowAndDenyLists,
+        ),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Copilot,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified(
+            "GitHub Copilot CLI is not installed on the measuring host",
+        ),
+        native_form: subagent(
+            SubagentFile::CopilotAgentMarkdown,
+            ToolRestriction::AllowList,
+        ),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    // Cursor CLI: the installed bundle reads `<workspace>/.cursor/agents`
+    // (`computeAgentsDirs`), and `readonly: true` replaces the write, delete,
+    // shell and MCP executors with a refusal ("restricts shell, write, delete,
+    // and MCP operations"). Read from the installed build's source, not from
+    // a model request: its agent stream is not captured on this host.
+    ConfigFacetEntry {
+        agent: AgentSoftware::CursorCli,
+        versions: VersionScope::From("2026.11.10-731fb78"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Supported,
+        native_form: subagent(
+            SubagentFile::CursorAgentMarkdown,
+            ToolRestriction::ReadOnlySwitch,
+        ),
+        features: &[
+            (
+                "tools",
+                ConfigSupport::Partial(
+                    "Cursor restricts a subagent's tools only with `readonly`, which removes the \
+                     edit, write, shell and MCP tools together",
+                ),
+            ),
+            ("max-turns", CURSOR_SUBAGENT_FIELD_ABSENT),
+            ("skills", CURSOR_SUBAGENT_FIELD_ABSENT),
+            ("mcp-servers", CURSOR_SUBAGENT_FIELD_ABSENT),
+        ],
+        known_paths: NO_PATHS,
+        basis: Basis::Documented {
+            source: "cursor-agent 2026.11.10-731fb78 bundle (index.js: computeAgentsDirs and \
+                     the readonly executors), read on nixos-ci-bare-003",
+            date: "2026-12-05",
+        },
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Cursor,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified("the Cursor GUI launcher is measured on macOS (SAC-M9)"),
+        native_form: subagent(
+            SubagentFile::CursorAgentMarkdown,
+            ToolRestriction::ReadOnlySwitch,
+        ),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    // OpenCode 1.19.5: `$XDG_CONFIG_HOME/opencode/agents/<name>.md` with
+    // `mode: subagent` is listed by the `task` tool; with
+    // `permission: {"*": deny, read: allow, glob: allow, grep: allow}` the
+    // subagent is sent only `read`, `glob` and `grep`, on its `model`. With
+    // `steps: 2`, from the second request on the subagent's model was told
+    // that the maximum steps were reached, but `glob` was still offered and
+    // its calls still ran (11 requests). The agent fields (`name`, `model`,
+    // `variant`, `prompt`, `description`, `temperature`, `top_p`, `mode`,
+    // `hidden`, `color`, `steps`, `options`, `permission`, `disable`,
+    // `tools`) have no skills or MCP server list.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Opencode,
+        versions: VersionScope::From("1.19.5"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Supported,
+        native_form: subagent(
+            SubagentFile::OpenCodeAgentMarkdown,
+            ToolRestriction::PermissionAllowList,
+        ),
+        features: &[
+            ("tools", ConfigSupport::Supported),
+            ("model", ConfigSupport::Supported),
+            (
+                "max-turns",
+                ConfigSupport::Partial(
+                    "OpenCode's `steps` is a soft limit: past it the model is told to answer in \
+                     text, but tool calls it still makes run (measured on 1.19.5)",
+                ),
+            ),
+            (
+                "skills",
+                ConfigSupport::Unsupported("an OpenCode 1.19.5 agent has no skills field"),
+            ),
+            (
+                "mcp-servers",
+                ConfigSupport::Unsupported(
+                    "an OpenCode 1.19.5 agent has no MCP server list; MCP tools are reached \
+                     through `permission` keys",
+                ),
+            ),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_subagents("1.19.5"),
+    },
+    // Grok Build 1.0.77 accepts `--agents '<json>'`, but `spawn_subagent` has
+    // no agent-type parameter ("To use a role that project files describe,
+    // put the instructions for that role in the prompt") and the definitions
+    // are not listed to the model.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Grok,
+        versions: VersionScope::From("1.0.77"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Unsupported(
+            "measured on Grok Build 1.0.77 (2026-12-05): an `--agents` definition is accepted but \
+             never offered to the model, whose `spawn_subagent` tool takes no agent type",
+        ),
+        native_form: subagent(SubagentFile::AgentsJsonFlag, ToolRestriction::AllowList),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: measured_subagents("1.0.77"),
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::AntiGravity,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified(
+            "Antigravity CLI is reachable only through an HTTPS test backend, which the SAC-M4 \
+             measurements did not set up",
+        ),
+        native_form: subagent(
+            SubagentFile::AntigravityAgentMarkdown,
+            ToolRestriction::AllowList,
+        ),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Antigravity,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified(
+            "the Antigravity GUI launcher is measured on macOS (SAC-M9)",
+        ),
+        native_form: subagent(
+            SubagentFile::AntigravityAgentMarkdown,
+            ToolRestriction::AllowList,
+        ),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Muse,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unverified(
+            "Muse's `--agents` JSON format is undocumented and was not measured",
+        ),
+        native_form: subagent(SubagentFile::AgentsJsonFlag, ToolRestriction::AllowList),
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Amp,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unsupported(
+            "Amp defines custom agents only in plugin code (`amp.createAgent`)",
+        ),
+        native_form: None,
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Goose,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unsupported(
+            "Goose has no subagent definition files; its subagents are recipes",
+        ),
+        native_form: None,
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::Zcode,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unsupported("ZCode documents no custom subagent definitions"),
+        native_form: None,
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+    ConfigFacetEntry {
+        agent: AgentSoftware::MinimaxCode,
+        versions: VersionScope::Any,
+        key: SUBAGENTS,
+        support: ConfigSupport::Unsupported(
+            "MiniMax Code's custom agent files are undocumented for its CLI",
+        ),
+        native_form: None,
+        features: NO_FEATURES,
+        known_paths: NO_PATHS,
+        basis: SUBAGENTS_TABLE,
+    },
+];
+
 /// A table of configuration-facet records: the authored one
 /// ([`CONFIG_FACETS`]) or, in a test, one with a record changed. Readers take
 /// it as a value (the translator's target carries it), so a test of "the
@@ -652,8 +1162,13 @@ impl std::fmt::Debug for ConfigFacets {
 
 /// The authored configuration facet: the records every production reader
 /// uses. A `static`, so every copy of it compares equal.
-pub static CONFIG_FACETS: ConfigFacets =
-    ConfigFacets::new(&[COMMAND_RECORDS, super::config_facet_records::RECORDS]);
+pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
+    COMMAND_RECORDS,
+    SUBAGENT_RECORDS,
+    session_settings::SESSION_SETTINGS_FACETS,
+    session_settings::LAUNCHER_FACETS,
+    super::config_facet_records::RECORDS,
+]);
 
 /// What the model says of one key in one agent version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -935,7 +1450,8 @@ impl ConfigFacetDiff {
 }
 
 /// The file the authored records live in, which step (c)'s proposal edits
-/// (the `commands` records are in `config_facet.rs` beside it).
+/// (the `commands` and `subagents` records are in `config_facet.rs` beside
+/// it).
 pub const CONFIG_FACET_RECORDS_FILE: &str =
     "crates/ah-scenario-format/src/agent_question/config_facet_records.rs";
 
@@ -1045,6 +1561,45 @@ pub fn normalize_agent_version(output: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SAC-M7's measured session-settings records replace the seeded ones of
+    /// the same agent and key: no pair is recorded in both tables (a seeded
+    /// record left beside a measured one would still answer for the versions
+    /// before the measured one), and no record in the whole table repeats an
+    /// agent, key and version scope (the later one would never be read).
+    #[test]
+    fn each_agent_and_key_is_recorded_in_one_table_without_duplicates() {
+        let measured: Vec<&ConfigFacetEntry> = session_settings::SESSION_SETTINGS_FACETS
+            .iter()
+            .chain(session_settings::LAUNCHER_FACETS)
+            .collect();
+        assert!(!measured.is_empty());
+        for entry in &measured {
+            assert!(
+                !super::super::config_facet_records::RECORDS
+                    .iter()
+                    .chain(COMMAND_RECORDS)
+                    .any(|seeded| seeded.agent == entry.agent && seeded.key == entry.key),
+                "{:?} {} has a measured record and a seeded one",
+                entry.agent,
+                entry.key
+            );
+        }
+        let all: Vec<&ConfigFacetEntry> = CONFIG_FACETS.entries().collect();
+        for (index, entry) in all.iter().enumerate() {
+            for other in &all[index + 1..] {
+                assert!(
+                    !(entry.agent == other.agent
+                        && entry.key == other.key
+                        && format!("{:?}", entry.versions) == format!("{:?}", other.versions)),
+                    "duplicate record {:?} {} {:?}",
+                    entry.agent,
+                    entry.key,
+                    entry.versions
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_measured_version_and_later_ones_are_supported_and_earlier_ones_unverified() {
@@ -1268,5 +1823,67 @@ mod tests {
             ["gemini 0.70.0: agent-config.model-tiers, recorded: unverified, observed: in effect"]
         );
         assert!(covered[0].proposed_edit().starts_with(CONFIG_FACET_RECORDS_FILE));
+    }
+
+    /// The `subagents` records: every delivering record names a subagent
+    /// form and starts at a version it rests on; every agent of the
+    /// Subagents.md table has a record, and the agents without the concept
+    /// name no form.
+    #[test]
+    fn the_subagent_records_name_their_forms() {
+        let mut delivering: Vec<&str> = Vec::new();
+        for entry in SUBAGENT_RECORDS.iter() {
+            if entry.support.delivers() {
+                assert!(
+                    matches!(entry.native_form, Some(NativeForm::Subagent { .. })),
+                    "{entry:?}"
+                );
+                assert!(
+                    matches!(entry.versions, VersionScope::From(_)),
+                    "a delivering record starts at the version it rests on: {entry:?}"
+                );
+                delivering.push(entry.agent.cli_arg());
+            }
+        }
+        delivering.sort_unstable();
+        assert_eq!(
+            delivering,
+            ["claude", "codex", "cursor-cli", "gemini", "opencode"]
+        );
+        for agent in [
+            AgentSoftware::Amp,
+            AgentSoftware::Goose,
+            AgentSoftware::Zcode,
+            AgentSoftware::MinimaxCode,
+        ] {
+            let facet = config_facet(agent, Some("1.0.0"), SUBAGENTS);
+            assert!(
+                matches!(facet.support, ConfigSupport::Unsupported(_)),
+                "{agent:?}: {facet:?}"
+            );
+            assert_eq!(facet.native_form, None, "{agent:?}");
+        }
+        let grok = config_facet(
+            AgentSoftware::Grok,
+            Some("grok 1.0.77 (50ca579fa996)"),
+            SUBAGENTS,
+        );
+        assert!(
+            matches!(grok.support, ConfigSupport::Unsupported(_)),
+            "{grok:?}"
+        );
+        let cursor = config_facet(
+            AgentSoftware::CursorCli,
+            Some("2026.11.10-731fb78"),
+            SUBAGENTS,
+        );
+        assert_eq!(
+            cursor.native_form,
+            subagent(
+                SubagentFile::CursorAgentMarkdown,
+                ToolRestriction::ReadOnlySwitch
+            )
+        );
+        assert!(matches!(cursor.feature("tools"), ConfigSupport::Partial(_)));
     }
 }

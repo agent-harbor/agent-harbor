@@ -8,10 +8,12 @@
 //! REST can report what happened after process restarts without invoking any
 //! destructive cleanup path itself.
 //!
-//! It also holds the read side REST uses for the daemon's durable cloud image
-//! intents ([`CloudImageIntentStatusStore`]). Both tables are written only by
-//! the local daemon (SQLite); hosted serving only reads them, each read in the
-//! owning org's signed tenant transaction.
+//! It also holds the daemon's durable cloud image intents: the daemon's own
+//! read-write store ([`CloudImageIntentRecordStore`]) and the read side REST
+//! uses ([`CloudImageIntentStatusStore`]). Both tables are written only by the
+//! local daemon (on SQLite, or on PostgreSQL in single-owner mode); hosted
+//! serving only reads them, each read in the owning org's signed tenant
+//! transaction.
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -327,6 +329,74 @@ impl<'a> CloudImageIntentStatusStore<'a> {
     /// Every intent of this tenant as its stored JSON, oldest update first.
     /// Decoding is left to the caller, which counts malformed rows.
     pub async fn list_intent_json(&self) -> Result<Vec<String>> {
+        list_tenant_intent_json(self.database, self.tenant).await
+    }
+}
+
+/// The local daemon's read-write access to its durable cloud image intents
+/// (`cloud_image_intents`): the intent store behind the cloud image adapter
+/// and the startup image-GC pass (`specs/Session-Starting-Points.md` § Image
+/// Artifact Cleanup). The daemon runs on SQLite or, as a hub, on PostgreSQL in
+/// single-owner mode, so every statement is written once in the portable
+/// form: `?` placeholders rewritten for PostgreSQL by [`portable_conn`], and
+/// the `org_id` bound through [`org_id_parameter`] because the PostgreSQL
+/// column is UUID. Each operation is one tenant transaction opened by
+/// [`Database::begin_tenant_tx`], like [`CloudImageIntentStatusStore`]'s read.
+///
+/// The intents are stored as opaque JSON: their shape belongs to the adapter
+/// (`ah_starting_point::CloudImageIntent`), and `updated_at` is its RFC 3339
+/// text, which orders correctly as text.
+#[derive(Clone)]
+pub struct CloudImageIntentRecordStore {
+    database: Database,
+    tenant: TenantContext,
+}
+
+impl CloudImageIntentRecordStore {
+    pub fn new(database: &Database, tenant: &TenantContext) -> Self {
+        Self {
+            database: database.clone(),
+            tenant: tenant.clone(),
+        }
+    }
+
+    /// Record the intent of `logical_artifact_id`, replacing the one already
+    /// recorded for it.
+    pub async fn put_intent_json(
+        &self,
+        logical_artifact_id: &str,
+        intent_json: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = org_id_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            INSERT INTO cloud_image_intents
+                (org_id, logical_artifact_id, intent_json, updated_at)
+            VALUES ({org_id}, ?, ?, ?)
+            ON CONFLICT (org_id, logical_artifact_id)
+            DO UPDATE SET
+                intent_json = excluded.intent_json,
+                updated_at = excluded.updated_at
+            "#
+            ),
+        );
+        sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(logical_artifact_id)
+            .bind(intent_json)
+            .bind(updated_at)
+            .execute(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// The stored JSON of `logical_artifact_id`'s intent, if one is recorded.
+    pub async fn get_intent_json(&self, logical_artifact_id: &str) -> Result<Option<String>> {
         let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
         let org_id = org_id_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
         let sql = portable_conn(
@@ -335,18 +405,51 @@ impl<'a> CloudImageIntentStatusStore<'a> {
                 r#"
             SELECT intent_json
             FROM cloud_image_intents
-            WHERE org_id = {org_id}
-            ORDER BY updated_at ASC, logical_artifact_id ASC
+            WHERE org_id = {org_id} AND logical_artifact_id = ?
             "#
             ),
         );
-        let rows = sqlx::query(&sql)
+        let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
-            .fetch_all(transaction.as_mut())
+            .bind(logical_artifact_id)
+            .fetch_optional(transaction.as_mut())
             .await?;
         transaction.commit().await?;
-        rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+        row.map(|row| Ok(row.try_get(0)?)).transpose()
     }
+
+    /// Every intent of this tenant as its stored JSON, oldest update first
+    /// (ties by artifact id), finished or not; the caller decodes and filters.
+    pub async fn list_intent_json(&self) -> Result<Vec<String>> {
+        list_tenant_intent_json(&self.database, &self.tenant).await
+    }
+}
+
+/// The one read of a tenant's intents, shared by the hosted status view and
+/// the daemon's store.
+async fn list_tenant_intent_json(
+    database: &Database,
+    tenant: &TenantContext,
+) -> Result<Vec<String>> {
+    let mut transaction = database.begin_tenant_tx(tenant.org_id().as_str()).await?;
+    let org_id = org_id_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+    let sql = portable_conn(
+        transaction.as_mut(),
+        &format!(
+            r#"
+        SELECT intent_json
+        FROM cloud_image_intents
+        WHERE org_id = {org_id}
+        ORDER BY updated_at ASC, logical_artifact_id ASC
+        "#
+        ),
+    );
+    let rows = sqlx::query(&sql)
+        .bind(tenant.org_id().as_str())
+        .fetch_all(transaction.as_mut())
+        .await?;
+    transaction.commit().await?;
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
 }
 
 fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ImageGcReconciliationRun> {

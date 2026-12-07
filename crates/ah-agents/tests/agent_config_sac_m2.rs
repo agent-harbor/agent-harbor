@@ -283,7 +283,8 @@ fn sac_m2_command_golden_per_agent() {
         };
         let translated = translate_template(template, &command.arguments, dialect)
             .unwrap_or_else(|missing| panic!("{agent:?}: {missing:?}"));
-        let native = render(file, &command, &translated, carries_model(&facet));
+        let model = command.model.as_deref().filter(|_| carries_model(&facet));
+        let native = render(file, &command, &translated, model, None);
         assert_eq!(native.relative, Path::new(relative), "{agent:?}");
         assert_eq!(native.native_name, native_name, "{agent:?}");
         check_golden(golden, &native.contents, &mut log);
@@ -302,6 +303,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(home),
             workspace,
+            first_turn: true,
         };
         let target = TargetAgent::new(agent, version);
         let launch = plan(&inputs, &target, &context);
@@ -354,6 +356,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,
@@ -409,6 +412,7 @@ prompt = "Summarise $ARGUMENTS."
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(home.clone()),
         workspace,
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -485,6 +489,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(root.path().join("home")),
         workspace: root.path().join("workspace"),
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -562,6 +567,7 @@ required = true
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,

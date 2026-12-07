@@ -1,0 +1,8 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ 2 × Rate limit waited out                                │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

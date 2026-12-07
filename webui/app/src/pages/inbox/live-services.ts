@@ -26,6 +26,7 @@ import { currentRequestScope } from '../../state/live-store';
 import { createLiveTaskChangesApi } from '../task-details/live-services';
 import type { InboxCardServices } from './card-services';
 import type { InboxPageServices } from './services';
+import { sendReply } from './reply';
 
 export function createLiveInboxPageServices(
   navigate: InboxPageServices['navigate'],
@@ -115,9 +116,8 @@ function createLiveInboxCardServices(): InboxCardServices {
         response,
       } as Parameters<typeof apiClient.respondToFeedback>[2]);
     },
-    reply: async (item, text) => {
-      await apiClient.promptSession(item.session.id, text);
-    },
+    reply: (item, text) =>
+      sendReply((id, prompt) => apiClient.promptSession(id, prompt), item.session.id, text),
     approvalRequestsFor: async item =>
       (await apiClient.listApprovalRequests('pending', item.session.id)).items,
     decideApprovalRequest: (requestId, decision) =>

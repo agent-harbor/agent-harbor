@@ -145,20 +145,23 @@ lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
 
   Agreed 2026-12-04 between the ask-user lane and the inbox lane
-  (tmux-ah-buttons): the item is folded from two session events, which are
-  built (ICH1 D0); the item itself is not built yet.
+  (tmux-ah-buttons): the item is folded from two session events (ICH1 D0).
   - `command_handed_to_person {command, ts}`, with the `command` block
-    above, opens the item, with `enteredAt` the event's `ts`. Its id has the
-    form of every inbox item id, `<sessionId>@<ms>`, and carries no command
-    id, because the inbox reads the session back by splitting at the last
-    `@`. `ms` is `enteredAt`, or the next free millisecond when that one
-    already names another item of the session (its own wait, or another item
-    beside it). One session's hand-overs never share a millisecond. The
-    recorder and `ah agent ask-user` quote no item id: they name a hand-over
-    by its session id, command id and `ts`.
+    above, opens the item. Its id is
+    `<sessionId>@<enteredAtMs>`, the form of every inbox item id, with
+    `enteredAt` the event's `ts`. The id carries no command id, because the
+    inbox reads the session back by splitting at the last `@`. One session's
+    hand-overs never share a millisecond. When the session's own wait, or
+    another of its items, already holds that millisecond, the item takes the
+    next free one, so two items of a session never share an id. The
+    recorder, its control socket and `ah agent ask-user` quote no item id:
+    they name a hand-over by its session id, command id and `ts`, and a
+    client takes the item's id from the inbox.
   - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
     closes the item of that command, whatever the `outcome` (`exited`,
-    `handed_back` or `killed`).
+    `handed_back` or `killed`). The end of the execution whose terminal
+    holds the command (a final status, or a later execution's start; not a
+    pause and its resume) closes it too.
   - A command item sits beside the session's own wait. A session that has
     stopped with a question and also has a command with a person has two
     items.

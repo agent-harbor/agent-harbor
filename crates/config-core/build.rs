@@ -59,6 +59,12 @@ mod manager;
 #[path = "../ah-config-types/src/milestones.rs"]
 mod milestones;
 
+// `[fleet-balance]` (Fleet Balance FBAL-M2) is included from its one
+// declaration: the file needs only `std`, `serde`, `serde_json` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/fleet_balance.rs"]
+mod fleet_balance;
+
 // `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
 // one declaration: the file needs only `std`, `serde` and `schemars`.
 #[allow(dead_code)]
@@ -1301,6 +1307,9 @@ mod schema {
         pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        // Mirrors `SchemaRoot::fleet_balance` (attributes included).
+        #[serde(default, rename = "fleet-balance")]
+        pub fleet_balance: Option<super::fleet_balance::FleetBalanceConfig>,
         pub history: Option<History>,
         pub import: Option<Import>,
         #[serde(rename = "data-sources")]

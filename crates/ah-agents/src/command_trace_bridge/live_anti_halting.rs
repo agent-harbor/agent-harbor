@@ -187,8 +187,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
 // What a command is: the selection shared with the command-trace shim, which
 // applies it at spawn time for the takeover transport.
-use ah_command_trace_proto::command_selection::env_value;
 pub use ah_command_trace_proto::command_selection::invokes_shell_command;
+use ah_command_trace_proto::command_selection::{env_value, is_agent_harbor_program};
 
 pub(crate) use super::command_placement::StartMarks;
 use super::command_placement::{CommandPlacement, Placement, TracedStart};
@@ -3556,8 +3556,7 @@ fn is_agent_harbor_monitor(executable: &str, args: &[String]) -> bool {
     let words: Vec<&str> =
         std::iter::once(executable).chain(args.iter().map(String::as_str)).collect();
     words.iter().enumerate().any(|(index, word)| {
-        let program = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        matches!(program, "ah" | "ah.exe")
+        is_agent_harbor_program(word)
             && words[index + 1..]
                 .windows(2)
                 .take(8)
@@ -4037,6 +4036,15 @@ mod tests {
         assert!(is_agent_harbor_monitor(
             "/nix/store/x/bin/ah",
             &args(&["ah", "--config", "c.toml", "agent", "monitor"])
+        ));
+        assert!(is_agent_harbor_monitor(
+            "/nix/store/x/bin/.ah-wrapped",
+            &args(&[
+                "/nix/store/x/bin/.ah-wrapped",
+                "agent",
+                "monitor",
+                "--session=s"
+            ])
         ));
         assert!(!is_agent_harbor_monitor(
             "/usr/local/bin/ah",
@@ -4955,6 +4963,8 @@ mod tests {
                 (9_003, AGENT),
                 (9_004, AGENT),
                 (9_005, 9_004),
+                (9_006, AGENT),
+                (9_007, 9_006),
             ],
         );
         start(
@@ -5009,6 +5019,39 @@ mod tests {
             monitored(&live),
             [9_003],
             "the notification monitor waits by design"
+        );
+
+        // A Nix-installed `ah` bootstraps the monitor with its own
+        // `current_exe()`, which is `makeWrapper`'s `.ah-wrapped`, and
+        // Claude Code's Bash tool evals it inside a snapshot-sourcing shell.
+        start(
+            &mut live,
+            9_006,
+            AGENT,
+            &[
+                "/nix/store/x-bash/bin/bash",
+                "-c",
+                "source /h/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true \
+                 && eval 'AH_SESSION_ID=s /nix/store/x-ah/bin/.ah-wrapped agent monitor \
+                 '\"'\"'--session=s'\"'\"'' < /dev/null && pwd -P >| /tmp/cwd",
+            ],
+        );
+        assert_eq!(monitored(&live), [9_003, 9_006]);
+        start(
+            &mut live,
+            9_007,
+            9_006,
+            &[
+                "/nix/store/x-ah/bin/.ah-wrapped",
+                "agent",
+                "monitor",
+                "--session=s",
+            ],
+        );
+        assert_eq!(
+            monitored(&live),
+            [9_003],
+            "the Nix-wrapped notification monitor waits by design too"
         );
     }
 

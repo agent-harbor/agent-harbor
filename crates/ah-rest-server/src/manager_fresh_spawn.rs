@@ -946,6 +946,23 @@ fn default_acp_command(agent: AgentSoftware) -> Option<String> {
         .map(|command| command.to_command_string())
 }
 
+/// Refuse an agy Manager that names no `manager.account`: agy runs in the
+/// ACP agent's own isolated home, which holds no login but the account the
+/// launch projects into it (`specs/Manager-Agent.md` § The long-lived ACP
+/// agent host, "Start").
+fn agy_manager_account_check(
+    kind: ManagerAcpAgentKind,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    if kind == ManagerAcpAgentKind::Agy && account.is_none_or(|name| name.trim().is_empty()) {
+        anyhow::bail!(
+            "a Manager on agy needs `manager.account`, an agy account to log in with: agy runs \
+             in the ACP agent's own home, which holds no other login"
+        );
+    }
+    Ok(())
+}
+
 /// The long-lived ACP host for the Manager running `command`: started with
 /// `ah agent start --acp-stdio` (this server's own `ah`), recorded in the
 /// session store, its feeds checked in the ACP launch's capture directory,
@@ -959,6 +976,7 @@ fn acp_host(
 ) -> anyhow::Result<crate::manager_acp_host::LongLivedAcpHost> {
     use crate::manager_acp_host::LongLivedAcpHost;
     use crate::manager_acp_launch::{AhAgentStartStarter, StateDirRegistry};
+    agy_manager_account_check(kind, state.config.manager_account.as_deref())?;
     // The fresh-spawn host's checks of the directory (absolute, outside any
     // repository, allowed) were made above; this is the same directory.
     let workdir = dunce::canonicalize(&spawn.workdir).map_err(|error| {
@@ -1203,6 +1221,22 @@ mod tests {
         assert_eq!(acp_agent_kind("agy acp"), Some(ManagerAcpAgentKind::Agy));
         assert_eq!(acp_agent_kind("opencode acp"), None);
         assert_eq!(acp_agent_kind("  "), None);
+    }
+
+    /// An agy Manager needs `manager.account`, since its isolated home holds
+    /// no other login; claude-code-acp does not (its credential reaches it by
+    /// other routes).
+    #[test]
+    fn an_agy_manager_needs_an_account() {
+        let error =
+            agy_manager_account_check(ManagerAcpAgentKind::Agy, None).expect_err("no account");
+        assert!(
+            format!("{error:#}").contains("manager.account"),
+            "{error:#}"
+        );
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::Agy, Some("  ")).is_err());
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::Agy, Some("work")).is_ok());
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::ClaudeCodeAcp, None).is_ok());
     }
     use super::*;
 
