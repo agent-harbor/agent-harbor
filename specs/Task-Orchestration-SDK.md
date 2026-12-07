@@ -831,7 +831,7 @@ number, not the unit. Both the object and the daemon's own `agentHarbor.*`
 label namespace refuse a key they do not recognise, and so does a
 top-level field name that was aiming at `budget` and missed. That
 strictness is the point rather than pedantry: a label map has no schema,
-so a caller who misspelled the key used to receive a `201` and an
+so a misspelled key that was ignored would give the caller a `201` and an
 **uncapped** task, and nothing downstream could tell — from admission's
 point of view an uncapped task is simply a task with no ceiling. A
 ceiling that cannot be read refuses the task; it never silently removes
@@ -891,14 +891,21 @@ at an invented rate:
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
-the `429`, whichever server process receives them. The serialization is
-the database's: admission reads the spend and reservations and records the
-admitted sub-session, which holds the reservation, in one transaction that
-first takes the task's admission lock (on PostgreSQL a transaction-scoped
-advisory lock keyed by the task; on SQLite a write as the transaction's
-first statement, which takes the writer lock). Every process serving the
-task therefore admits against the same committed state. Nothing in flight
-is ever killed to make room.
+the `429`, whichever server process receives them. On PostgreSQL the
+serialization is the database's: before admission reads the spend and
+reservations, it opens a transaction that takes the task's admission lock
+(a transaction-scoped advisory lock keyed by the task), and it keeps that
+transaction open until the admitted sub-session, which holds the
+reservation, is committed. The reads and the sub-session's record run in
+their own transactions while the lock is held, so the next admission, in
+any process, reads after that record exists. Every process serving the
+task therefore admits against the same committed state. SQLite serves one
+server process ([Durable-Execution-State-and-HA.md § 9](Durable-Execution-State-and-HA.md#9-how-the-gates-run-local-multi-node-cell-harness)),
+and that process's in-process admission lock serializes it; its writer lock
+cannot be held across an admission, which writes on other connections
+before the sub-session is recorded. Two server processes over one SQLite
+file are not a supported deployment. Nothing in flight is ever killed to
+make room.
 
 **Admitted work stays under the ceiling.** A reservation is an estimate, so
 admission alone does not bound what an admitted session spends. Every model

@@ -245,7 +245,7 @@ async fn found(store: &Fts5HistoryStore, conn: &mut sqlx::AnyConnection) -> Foun
 
 /// The ranks of a store's session-index hits per query: their order and
 /// tiers. The scores are not compared: they are FTS5 `bm25()` sums
-/// (SDS-AREQ16), and the previous format's word rows (one per segment, no
+/// (SDS-AREQ17), and the previous format's word rows (one per segment, no
 /// classes) give other statistics than the current format's.
 async fn ranks(
     store: &Fts5HistoryStore,

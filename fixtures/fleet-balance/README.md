@@ -54,7 +54,8 @@ Each scenario has these fields:
 
 The scenarios cover each resource binding (compute, inference, backlog, and
 the operator both present and away), two and three binding, balanced,
-unknown, perishable surplus, no remedies, stale, the daemon asleep with and
+unknown (by unknown accounts, and by an unknown backlog in
+`backlog-unknown`), perishable surplus, no remedies, stale, the daemon asleep with and
 without a last snapshot, an other pool in deficit (macOS in
 `backlog-binding`) and more than six machines (`compute-binding`, where
 `fleet.machines.executors` is `null`).
@@ -69,10 +70,14 @@ on the wall clock.
 - **Consistent inputs.** The supplies agree with the inputs the snapshot
   also reports:
   - `B` is running plus ready work, and `C` is at least the running work.
+    Without a source of ready work (`unknown.backlog` 1, decided
+    2026-11-27) every pool's `backlog`, the total's and `fleet.work.ready`
+    are `null` and every state is `unknown`; `unknown.backlog` is the same
+    in every pool and the total.
   - `O` is `A_H / a`, or the latency cap's value when the operator is
     `overwhelmed`.
   - Inference and operator supply are split across pools by running and
-    ready work.
+    ready work (by running work alone while the backlog is unknown).
   - Offline executors count as unknown.
   - Every executor named in `perishable` is in the fleet.
 

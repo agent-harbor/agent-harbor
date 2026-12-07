@@ -121,7 +121,7 @@ that is not committed and published in its repository.
 _Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
 infra)._
 
-### SDS-AREQ16: Chat-history and coding-session search rank by one rule, read from the index
+### SDS-AREQ17: Chat-history and coding-session search rank by one rule, read from the index
 
 A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
 and the structured search) and a coding-session search (the session index
@@ -1680,7 +1680,7 @@ out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
 
 #### One ranking for chat-history and coding-session search
 
-Serves: SDS-AREQ16 (_Approved 2026-12-03 by ZK (one ranking for chat and
+Serves: SDS-AREQ17 (_Approved 2026-12-03 by ZK (one ranking for chat and
 coding-session search)._). Cited by the session index's ranking (§ "Search
 ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
 it replaces. Before it, the FTS5 store found a chat-history search's
@@ -2308,7 +2308,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         an entry row carries `index_updated_at` and `index_agent`, which
         the ranking orders and filters by.
       - **The rank** (`chat_history::session_index::index_rank`, shared).
-        **Replaced as the order by SDS-AREQ16 (approved 2026-12-03 and
+        **Replaced as the order by SDS-AREQ17 (approved 2026-12-03 and
         2026-12-05):** hits are ordered by the class-weighted score of
         [One ranking for chat-history and coding-session
         search](#one-ranking-for-chat-history-and-coding-session-search);
@@ -3337,13 +3337,15 @@ harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
 `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
 a test run without injected keys never reaches the OS store.
 
-**Keying at daemon start (SDS3 step 4, 2026-11-19; on in Linux release
-builds since 2026-11-30).**
+**Keying at daemon start (SDS3 step 4, 2026-11-19; on in release builds on
+Linux since 2026-11-30, Windows since 2026-12-01 and macOS since
+2026-12-06).**
 
 - **The switch.** `ah_local_db::daemon_db_key::keying_enabled` returns
-  true in a release build on Linux and false in a release build on macOS or
-  Windows (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a compile-time constant;
-  plan step 6, 2026-11-30). A release build follows the platform alone; the
+  true in a release build on Linux, Windows and macOS and false in a release
+  build on any other platform (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a
+  compile-time constant; plan step 6: Linux 2026-11-30, Windows 2026-12-01,
+  macOS 2026-12-06). A release build follows the platform alone; the
   test hook neither turns it on nor off. A debug build ignores the platform
   and reads only the test hook `AH_TEST_DAEMON_DB_KEYING=1`, which follows
   `TestKeyCustody`: it is read only under `debug_assertions`, and a shipped
@@ -3751,23 +3753,52 @@ Closing it (an AppContainer or restricted-token launch; see the issue below)
 is separate, still-open work.
 
 **Observation.** This decision does not close the gap above; the issue it is
-recorded in stays open. It also does not, by itself, change the conversion
-path a release daemon runs once keying is on
-(`Database::open_daemon_database`, decision 3b): an unused plaintext
-`daemon.sqlite` is converted to encrypted at the daemon's next start, with no
-escrow or backup step of its own, the same path Linux has run since
-2026-11-30. SDS30 is building the gate that path needs before it runs against
-real, already-deployed installs (an escrow check outside the directory,
-backup verification, a progress log) — the one-way door a prior incident
-went through on the hub (53 minutes down, no rollback) was exactly this
-conversion, unguarded. Until SDS30's gated conversion has landed, a new
-`daemon.sqlite` may start keyed, but an existing plaintext one must stay as
-it is; this Windows switch is built and tested (`sds3-win-keying`, eli-pc,
-2026-12-01) but is not promoted past `agents` before SDS30's gate lands, or
-together with it, never before.
+recorded in stays open. It also converts nothing at start. Since SDS30
+(`89fd6433c2`), a release daemon's start opens an existing plaintext
+`daemon.sqlite` as it is and logs why (`Database::open_daemon_database`,
+`DaemonDatabaseKeying::LeftPlaintext`; SDS-AREQ14), on Windows as on Linux;
+only a new `daemon.sqlite` is created keyed. An existing plaintext file is
+converted only by the gated, operator-run `ah server encrypt-database` (an
+escrow check outside the directory, backup verification, a progress log):
+the gate a prior incident showed was needed, when the hub's unguarded
+conversion at start took it down for 53 minutes with no rollback. This
+Windows switch was built and tested on eli-pc (`sds3-win-keying`,
+2026-12-01) and landed on `agents` after SDS30's gate, on 2026-12-06.
 
 _Approved 2026-12-01 by ZK (switch Windows release keying on now; the
 Credential Manager reach stays open)._
+
+**The macOS Keychain was in a workload's reach (measured, fixed); macOS
+release keying is on (2026-12-06, SDS3 macOS driver, m3).** On macOS the
+daemon key is an item of the file-based login Keychain
+(`apple-native-keyring-store`), and a workload can run `security` or `ah`
+itself, which the item's access list trusts, so the profile's file rules
+are what keep it out of reach. The operator-approved measurement
+(2026-12-01, a throw-away `-dev` Keychain beside the login Keychain, deleted
+afterwards; the login Keychain and the real `agent-harbor.*` items untouched)
+found that an `ah agent start` workload with the network allowed read the
+item and could open the Keychain file, and with the network denied could
+still open the file; `ah sandbox` reached neither. `configure_macos_launcher`,
+the base of both profiles, now denies reading `~/Library/Keychains` of the
+account and of `HOME`, and after that change no cell reads the item or opens
+the file (SDS-AREQ16 in [Sensitive Data Sources](Sensitive-Data-Sources.md),
+which holds the measurement, the tests and the helpers a workload loses).
+With the key out of reach, the macOS sandbox marker set (above) and SDS3's
+suites passing on macOS, `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for macOS
+release builds too (plan step 6, `cfg!(any(target_os = "linux", target_os =
+"windows", target_os = "macos"))`). As on Linux and Windows, it converts
+nothing at start: an existing plaintext `daemon.sqlite` stays plaintext until
+the gated `ah server encrypt-database` converts it (SDS-AREQ14), and only a
+new file is created keyed. Built on m3 (Darwin 25.5 arm64): the
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`
+assertion was extended for macOS first (red against the unmodified
+constant), then the constant changed (green); `ah-local-db`'s SDS3 suites
+(`sds3_daemon_db_keying`, `sds3_segment_format_upgrade`, `sds3_migration`,
+`sds3_daemon_encrypt`, `sds3_daemon_keyed_open` and the rest) 73/73, `ah-cli`'s
+(`sds3_daemon_db_keying`, `sds3_sandboxed_daemon_routes`,
+`sds3_foreign_helper`, `sds3_session_writer_helper`,
+`session_search_server`) 28/28 with 1 skipped, and `ah-foreign-helper`
+`helper_fail_closed` 2/2.
 
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
@@ -4092,12 +4123,13 @@ true in release builds only after these steps, each with its tests:
    an offline CLI command and a sandboxed agent's hooks, against one keyed
    file, with no opener refused. Built on Linux, 2026-11-26 (above): no
    opener refused.
-6. The switch: `keying_enabled` returns true in release builds on Linux and
-   Windows. macOS follows when SDS3's suite passes there (Outstanding
-   Tasks), a separate change. The test hook stays for debug builds.
-   Built on Linux, 2026-11-30, and Windows, 2026-12-01:
+6. The switch: `keying_enabled` returns true in release builds on Linux,
+   Windows and macOS. The test hook stays for debug builds.
+   Built on Linux, 2026-11-30, Windows, 2026-12-01, and macOS, 2026-12-06
+   (after SDS3's suites passed there and the Keychain was put out of a
+   workload's reach, SDS-AREQ16):
    `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is `cfg!(any(target_os = "linux",
-target_os = "windows"))`, tested by `ah-local-db`
+target_os = "windows", target_os = "macos"))`, tested by `ah-local-db`
    `sds3_daemon_db_keying`
    (`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
    Until 2026-12-01 the first start of a release daemon after the update
@@ -4460,12 +4492,35 @@ searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
   structured listing, search and facets, counts and sizes) from the
   `record` column, newest first, at most `MAX_SCAN` records a read. A chat
   is written as the member's row, replaced whole by the next write of the
-  same id. The backfill's sync state machine, bundle import and export and
-  `ChatSessionStore::sync_state` are not served there and answer
-  `InvalidArgument`: the backfill does not run on a multi-tenant server
-  ("Sync state" below), and a move imports the sync state with the rows.
-  So `GET /api/v1/chat-history/status` lists no backfill cursor on
-  PostgreSQL until a move writes them.
+  same id. On a multi-tenant server, the backfill's sync state machine,
+  bundle import and export and `ChatSessionStore::sync_state` are not
+  served and answer `InvalidArgument`: the backfill does not run on a
+  multi-tenant server ("Sync state" below), and a move imports the sync
+  state with the rows. So there `GET /api/v1/chat-history/status` lists no
+  backfill cursor until a move writes them.
+- **A single-owner hub on PostgreSQL serves them** (HSS6; session-search-mgr,
+  2026-12-06; follows from the operator decisions HSS-AREQ1 (OSS hub first)
+  and the fleet hub HA move to PostgreSQL (FHA); fsa-mgr and hub-ha may
+  object). On a single-owner hub PostgreSQL replaces SQLite, so refusing
+  import there would remove session import from the HA hub. Under
+  `DeploymentMode::SingleOwner` the content store serves bundle import
+  (`import_target`, `upsert_imported_session`, `bundle_session_ids`) and
+  the sync state (`sync_state`, `apply_envelope_page`, `store_sync_read`),
+  with the same results as the SQLite store: the same cases run against
+  both stores, and their hits and order agree. Every statement still names
+  the tenant and the owner and runs in a transaction signed for both, as
+  FSA12 requires. Under `DeploymentMode::MultiTenant` they keep answering
+  `InvalidArgument`, for the reason above.
+  - **At rest.** On such a hub the rows are not page-encrypted the way
+    `history.sqlite` is. The protection at rest is the encrypted volume
+    (LUKS2) under the data directory, the WAL and the backup staging, plus
+    pgBackRest's encrypted backups, with no database-level encryption: the
+    operator's choice for the fleet hub's HA setup
+    ([Durable-Execution-State-and-HA.md §10, FHA-AREQ6](./Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)).
+  - **Not decided here.** This single-owner path does not decide how a
+    multi-tenant server stores a tenant's history. That direction stays one
+    PostgreSQL database per tenant (above, and
+    [Hosted-Tenant-Isolation.md](./Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)).
 - **`history_sync_cursors`** has the two leading columns and is the
   member's: its owner is never `''` and its owner policy is the strict
   one, because no coding session has a sync cursor
@@ -4525,6 +4580,13 @@ imported by a member. Under FSA12:
   member's browser profiles (§6). There a tenant data move writes the
   tables, and the status route and the sources route read them, once the
   content routes are served.
+- On a single-owner hub on PostgreSQL the store reads and writes these
+  tables as it does on SQLite, scoped to the hub's one organization and
+  member ("A single-owner hub on PostgreSQL serves them" above; HSS6;
+  session-search-mgr, 2026-12-06; follows from the operator decisions
+  HSS-AREQ1 (OSS hub first) and the fleet hub HA move to PostgreSQL (FHA);
+  fsa-mgr and hub-ha may object). The multi-tenant refusal above is
+  unchanged.
 - `chat_fts_snapshots` gets no PostgreSQL version, because SDS3 removes it.
   SDS3 also moves the SDS9 adapter tables (`history_conversations`,
   `history_blind_index`) and the SDS8 `history_sync_cursors` into

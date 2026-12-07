@@ -1,0 +1,62 @@
+#+TITLE: A hand-over's successor exits 1 after commit and leaves no trace of why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: out-of-band rollouts with =ah daemon activate-installed-version= (=--storage-mode external-immutable --runtime-channel nix=), Linux per-user daemons: home-pc 0.6.17 → 0.6.20 (2026-12-06 01:50); nixos-ci-bare-003, gpu-server-002 and nixos-ci-bare-002 0.6.20 → 0.6.22 (=ee80ab75f9eb=, 05:07–05:18)
+  :area: =crates/ah-cli/src/daemon/upgrade_overlap.rs= (the successor's spawn, =Stdio::null()= for stdout and stderr), the successor's start after commit (=crates/ah-cli/src/daemon/runtime.rs=)
+  :severity: medium (each time no daemon serves for about one second, once for 15–30 s; the cause is undiagnosable)
+  :END:
+
+* Observed
+
+  Four of five hand-overs that day failed the same way. One, 0.6.17 → 0.6.22 on
+  high-mem-server, was clean. The coordinator reported:
+
+  #+begin_example
+  Error: successor daemon pid 2958747 exited with status exit status: 1 after predecessor daemon
+  pid 1714547 was told to drain, before taking over .../server.pid (last phase failed-after-commit
+  (the successor stopped after commit before publishing its PID file)); ... the activation pointer
+  already names /nix/store/5zxmi6ad…-agent-harbor-cli-0.6.22 (published when the successor
+  committed); its log is .../agent-harbor.log
+  #+end_example
+
+  - =server.pid.handover= reads =phase=failed-after-commit=. The successor exits
+    1 to 2 s after the commit (bare-003: commit 03:07:43.8Z, record updated
+    03:07:45.9Z).
+  - The predecessor drained and exited cleanly.
+  - The successor wrote no line to =daemon.log=, to its rotations or to
+    =agent-harbor.log= (bare-003, gpu-server-002, bare-002). On home-pc
+    (0.6.17 → 0.6.20) it logged its start up to the startup re-establishment
+    pass and then stopped without an error line.
+  - Recovery depended on clients. On three hosts a client's next =ah= started
+    the new version within about a second, because the pointer had already
+    moved. On bare-002 none did within the coordinator's 15 s, so no daemon
+    served until the activation was run again.
+
+* Expected
+
+  =specs/Daemon-Hot-Upgrades.md= § _Current implementation: signal-based hand-over_, steps 4
+  and 5: a successor that fails after commit records =failed-after-commit=, and
+  the report names where its log is, "the daemon log, =daemon.log= in the
+  standard log directory, which the successor writes like an auto-spawned
+  daemon". The operator can then see why it stopped. Here the cause leaves no
+  record: the successor's =stdout= and =stderr= are =Stdio::null()=
+  (=upgrade_overlap.rs=, the spawn), so an error returned from its =main= is
+  lost. The report also names =agent-harbor.log=, which holds none of it.
+
+* Cause
+
+  Unknown. The exit itself needs its error first, which is the point of this
+  issue. Facts so far:
+  - Seen on 0.6.17 → 0.6.20 and on 0.6.20 → 0.6.22, never on 0.6.17 → 0.6.22.
+  - The running build was a client-spawned daemon in each case, not one under
+    the systemd user unit.
+  - The activation ran inside =systemd-run --user --scope -p KillMode=process=,
+    so the successor was not killed with a transient unit.
+
+* Fix
+
+  Not decided. Keep the successor's =stderr=: for example, a file next to
+  =server.pid.handover= that the report names. Then find the exit.

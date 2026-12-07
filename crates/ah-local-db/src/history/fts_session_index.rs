@@ -909,7 +909,7 @@ impl Fts5HistoryStore {
         // At most the cap, the most recently updated first; `considered` is
         // at most the cap and one, which says there were more.
         let (candidates, considered, truncated) = capped_candidates(found, query);
-        // The score (SDS-AREQ16): for each query word, each entry's best
+        // The score (SDS-AREQ17): for each query word, each entry's best
         // class-weighted `bm25()`, read in the same snapshot.
         let mut per_word = Vec::with_capacity(plan.words.len());
         if !candidates.is_empty() {

@@ -169,6 +169,18 @@ pub struct BackgroundProcess {
     /// Last captured PTY snapshot containing recent output.
     /// This is `None` if no snapshot has been captured yet.
     pub last_snapshot: Option<PtySnapshot>,
+
+    /// The hang classification the command was taken over under
+    /// (`interactive`, …), when the owner recorded one. Carried into the
+    /// inbox item when the command is handed to a person.
+    pub classification: Option<String>,
+
+    /// Whether the auto-termination deadline is suspended: the command is
+    /// **with a person** (`ah agent ask-user`), who is not an agent that
+    /// forgot it. While suspended the process never expires and
+    /// [`Self::time_remaining`] reports the full timeout, which is what it
+    /// gets back when it is handed back ([`Self::resume_deadline`]).
+    pub deadline_suspended: bool,
 }
 
 impl BackgroundProcess {
@@ -209,6 +221,8 @@ impl BackgroundProcess {
             timeout,
             status: ProcessStatus::Running,
             last_snapshot: None,
+            classification: None,
+            deadline_suspended: false,
         }
     }
 
@@ -246,6 +260,8 @@ impl BackgroundProcess {
             timeout,
             status: ProcessStatus::Running,
             last_snapshot: None,
+            classification: None,
+            deadline_suspended: false,
         }
     }
 
@@ -255,16 +271,22 @@ impl BackgroundProcess {
     /// `cleanup_expired` method.
     /// The deadline is wall-clock: time the machine spent asleep counts (see
     /// [`Self::wall_clock_anchor`]).
+    /// A process whose deadline is suspended ([`Self::deadline_suspended`])
+    /// never expires.
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.elapsed_toward_timeout() > self.timeout
+        !self.deadline_suspended && self.elapsed_toward_timeout() > self.timeout
     }
 
     /// Returns the duration remaining before the process times out.
     ///
-    /// Returns `Duration::ZERO` if the process has already expired.
+    /// Returns `Duration::ZERO` if the process has already expired, and the
+    /// full timeout while its deadline is suspended.
     #[must_use]
     pub fn time_remaining(&self) -> Duration {
+        if self.deadline_suspended {
+            return self.timeout;
+        }
         self.timeout.saturating_sub(self.elapsed_toward_timeout())
     }
 
@@ -312,6 +334,19 @@ impl BackgroundProcess {
     pub fn refresh_timeout(&mut self) {
         self.created_at = Instant::now();
         self.wall_clock_anchor = SystemTime::now();
+    }
+
+    /// Suspend the auto-termination deadline: the process is with a person.
+    pub fn suspend_deadline(&mut self) {
+        self.deadline_suspended = true;
+    }
+
+    /// Resume the auto-termination deadline with the **full** timeout,
+    /// counted from now: the process is the agent's again, and the time it
+    /// spent with a person is not held against it.
+    pub fn resume_deadline(&mut self) {
+        self.deadline_suspended = false;
+        self.refresh_timeout();
     }
 }
 
@@ -509,5 +544,27 @@ mod tests {
             assert!(restored.is_ok(), "Failed to deserialize {:?}", status);
             assert_eq!(restored.ok(), Some(status));
         }
+    }
+
+    /// A suspended deadline never expires and reports the full timeout; a
+    /// resumed one runs again from the full timeout, counted from the
+    /// resumption rather than from the original anchor.
+    #[test]
+    fn a_suspended_deadline_never_expires_and_resumes_in_full() {
+        let timeout = Duration::from_millis(50);
+        let mut process = BackgroundProcess::new(1, "passwd".to_string(), timeout);
+        process.suspend_deadline();
+        std::thread::sleep(timeout * 3);
+        assert!(!process.is_expired());
+        assert_eq!(process.time_remaining(), timeout);
+
+        process.resume_deadline();
+        assert!(!process.deadline_suspended);
+        assert!(
+            !process.is_expired(),
+            "the old anchor is not held against it"
+        );
+        std::thread::sleep(timeout * 2);
+        assert!(process.is_expired(), "a resumed deadline runs again");
     }
 }

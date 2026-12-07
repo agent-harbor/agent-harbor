@@ -546,14 +546,17 @@ credential is transmitted — approval alone authorizes the daemon run.
   - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` — resolves a
     pending approval; the body carries a `SudoDecision`
     (`{"action":"allow"}` / `{"action":"deny"}` /
-    `{"action":"allow-persist","scope":"session|user"}` / `deny-persist`) plus an
+    `{"action":"allow-persist","scope":"session|user|project|organization"}` / `deny-persist`) plus an
     OPTIONAL transient `credential` for the fallback backend. The credential is
     moved out-of-band straight into the broker outcome and is never persisted,
     logged, or audited. With a privileged root daemon, no credential is sent —
     approval alone authorizes the daemon run.
     Both endpoints are tenant-scoped (the caller must own the session). When no
-    broker is armed for the session, the list endpoint returns an empty list and
-    the decision endpoint returns `404`.
+    broker is armed for the session, the list endpoint returns an empty list.
+    The decision endpoint returns `404` for a request that is not parked
+    (unknown, already decided, or its session's execution ended), `503` when
+    the session's recorder cannot be reached, and `200` once the decision is
+    handed on toward the broker.
 - All new fields are optional and default to "sudo disabled", preserving
   current behavior (no `[sudo]` config ⇒ no env/PATH/prompt change and no
   approval endpoints active for the session).
@@ -610,9 +613,15 @@ requests take the same path
   (`AH_RECORDER_IPC_SOCKET`), which the agent reaches, refuses every gate
   report. After a runner handover the successor serves the fresh launcher
   it starts a link of its own; a limit rollover's re-made launch is handed
-  none. On Windows no recorder serves a link. The link carries reports
-  only, from the launcher to the recorder; a decision's way back to the
-  broker is the next bullets'.
+  On Windows no recorder serves a link. A person's decision travels the
+  other way on the same connection: the recorder writes it to the launcher
+  (the request id, the decision and its scope, and the fallback backend's
+  transient credential when there is one), and the launcher resolves the
+  parked request on its broker. The recorder takes a decision only from its
+  attested control link to the daemon (never its session socket, which
+  followers reach), refuses (denies) one it cannot read for certain, and
+  waits at most 5 s to write it; a decision that cannot reach the launcher
+  is dropped and logged, and the request waits on, or expires.
 - **What the recorder appends.** For a park, an `approval_required` event:
   `category` `sudo` (or `egress`), `request` the broker's request id
   (`sudo:<id>`, `egress:<id>`), `summary` the command and the user it runs
@@ -651,10 +660,11 @@ requests take the same path
   parked (decided elsewhere, expired) answers `404`.
 - **A request lives as long as its launcher.** When the launcher's execution
   ends (the session stops, is interrupted or ends) or a later execution
-  starts (`queued`, `provisioning`, `resuming`), its broker and every request
-  it parked are gone, and every server takes their items out without a
-  decision. A `session_resumed` event within the execution (an answered
-  question, an approved budget pause) leaves them.
+  starts (`queued`, `provisioning`), its broker and every request it parked
+  are gone, and every server takes their items out without a decision. A
+  pause and its resume (`paused`, `resuming`) keep the execution, and so does
+  a `session_resumed` event within it (an answered question): they leave
+  them.
 - **Inside one process.** The TUI decider decides in the launcher's process. A
   broker that runs in the server's own process (an in-process launch, tests)
   is reached through the server's `SudoApprovalBridge` directly.

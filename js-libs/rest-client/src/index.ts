@@ -178,6 +178,8 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionPreventedHaltsEvent,
+  SessionPreventedHaltLeafCount,
   StatusEvent,
   LogEvent,
   ProgressEvent,
@@ -678,6 +680,9 @@ export type {
   AnalyticsCounter,
   AnalyticsSample,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
+  PreventedHaltLeafName,
+  PreventedHaltLeafGroup,
   TokenDirection,
   UserTokenTotal,
   ServedTokenFact,

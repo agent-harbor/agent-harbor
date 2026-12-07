@@ -113,6 +113,11 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionAwaitingInputKind(_) => EVENT_TAG_SESSION_INFO,
+        // The refinements of an absorbed hold and of a resume (Session-Analytics
+        // M7 D2), tagged like the events they refine.
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) | SessionEvent::SessionResumedKind(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
         // Badge attribution facts (`specs/Public-Telemetry-Badges.md`).
         SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
@@ -133,6 +138,12 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::RunnerReport(_)
         // The session's account handoff (FM2 Spec Changes record 20).
         | SessionEvent::SessionAccountHandoff(_) => EVENT_TAG_SESSION_INFO,
+        // A command handed to a person and its return (ICH1 D0,
+        // `specs/Agent-Anti-Halting.md` § "Handing a command to a person"):
+        // session lifecycle facts, recorded by the live recorder.
+        SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
     }
 }
 

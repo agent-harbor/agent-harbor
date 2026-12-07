@@ -35,3 +35,13 @@
   make each script check =sys.version_info= first and refuse with "run this
   from the dev shell (=direnv exec .=)". AGENTS.md "Landing on =agents=" says
   the same for a new clone.
+
+* Observed again: the pre-push clippy hook on Linux (2026-12-06)
+
+  On nixos-ci-bare-001 (Linux), =git push origin halt-leaves= from a plain
+  shell was refused by the =clippy-workspace= pre-push hook
+  (=ERROR: cargo-clippy is not on PATH=), the same refusal as above. The
+  same push under =nix develop --command git push= passed every hook. The
+  host Python there has =tomllib=, so only the clippy hook failed. The
+  defect is not macOS-only: on any host, a push outside the dev shell cannot
+  pass the clippy hook.

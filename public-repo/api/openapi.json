@@ -18,6 +18,27 @@
     }
   ],
   "paths": {
+    "/api/v1/analytics/prevented-halt-leaves": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "The names of the prevented-halt leaves, their groups and the groups'\nnotes, from the one table in code (`specs/Prevented-Halts-Metric.md`\n§ \"Leaf counters and their names\"; `specs/REST-Service/API.md`\n§ \"Prevented-Halt Leaf Names\"). A surface that cannot link Rust joins a\nsession's published `leaves` (keys and counts) to it by key.",
+        "operationId": "get_prevented_halt_leaves",
+        "responses": {
+          "200": {
+            "description": "Every leaf in the table's order, and the groups",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreventedHaltLeafTable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inbox": {
       "get": {
         "tags": [
@@ -8690,6 +8711,15 @@
           }
         }
       },
+      "CommandReturnOutcome": {
+        "type": "string",
+        "description": "How a command handed to a person came back\n([`SessionEvent::CommandReturned`]).",
+        "enum": [
+          "exited",
+          "handed_back",
+          "killed"
+        ]
+      },
       "ComposerAutocompleteItem": {
         "type": "object",
         "description": "One completion.",
@@ -10927,6 +10957,17 @@
             },
             "description": "Up to four related questions asked together, whose options may\nrequire choices in other questions (`specs/Agent-Feedback.md`\n§ \"Related options\"). Only on an \"options\" request, instead of\n`options`; answered with `{ \"answers\": { \"<header>\": [...] } }`."
           },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The waiting item a Manager's reframed question stands in for\n(`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by\nthe caller; the server checks only that the named inbox item is an\nitem of the caller's organization, and refuses one that is not with\n`400`. Reads carry it as stored."
+              }
+            ]
+          },
           "sessionId": {
             "type": [
               "string",
@@ -10984,6 +11025,17 @@
               {
                 "$ref": "#/components/schemas/ChannelOrigin",
                 "description": "The channel recorded on the request: the channel its task arrived on."
+              }
+            ]
+          },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The item this request reframes, as stored\n([`CreateFeedbackRequest::reframes`])."
               }
             ]
           },
@@ -15708,6 +15760,31 @@
           }
         }
       },
+      "FeedbackReframes": {
+        "type": "object",
+        "description": "The original waiting item a reframed question stands in for\n(`specs/REST-Service/API.md` § Feedback, `reframes`): the inbox item, the\nsession that waits on it and, for a question or a permission gate, the\nrequest it waits on.",
+        "required": [
+          "inboxItemId",
+          "sessionId"
+        ],
+        "properties": {
+          "inboxItemId": {
+            "type": "string",
+            "description": "The original item's inbox id (`<sessionId>@<entered ms>`)."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the original item waits on, when it waits on one (a\nblocked question or a permission gate; an ended turn has none)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session that waits on the original item."
+          }
+        }
+      },
       "FeedbackRequires": {
         "oneOf": [
           {
@@ -15854,6 +15931,17 @@
               "$ref": "#/components/schemas/FeedbackQuestion"
             },
             "description": "The related questions of a related-options request\n(`specs/Agent-Feedback.md` § \"Related options\")."
+          },
+          "reframes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackReframes",
+                "description": "The item this request reframes, as stored\n([`CreateFeedbackRequest::reframes`])."
+              }
+            ]
           },
           "respondedBy": {
             "type": [
@@ -21635,6 +21723,83 @@
           }
         }
       },
+      "PreventedHaltLeafGroup": {
+        "type": "object",
+        "description": "One group of a [`PreventedHaltLeafTable`].",
+        "required": [
+          "key",
+          "name"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The source part of the member leaves' keys.",
+            "example": "stall"
+          },
+          "name": {
+            "type": "string",
+            "description": "The group's user-facing name: a surface heads the group's leaves with\nit when two or more of them are non-zero.",
+            "example": "Stuck commands"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What Agent Harbor did, shown whenever one of the group's leaves is\nnon-zero (under the heading, or right under the one non-zero leaf);\nabsent for a group the spec gives no note."
+          }
+        }
+      },
+      "PreventedHaltLeafName": {
+        "type": "object",
+        "description": "One leaf of a [`PreventedHaltLeafTable`].",
+        "required": [
+          "key",
+          "name",
+          "group"
+        ],
+        "properties": {
+          "group": {
+            "type": "string",
+            "description": "The `<source>` part of the key: the key of the leaf's group in\n[`PreventedHaltLeafTable::groups`], when that source has one.",
+            "example": "stall"
+          },
+          "key": {
+            "type": "string",
+            "description": "The stable key, `<source>.<cause>`, as the publication carries it.",
+            "example": "stall.deadlock"
+          },
+          "name": {
+            "type": "string",
+            "description": "The one user-facing name.",
+            "example": "Command deadlocked"
+          }
+        }
+      },
+      "PreventedHaltLeafTable": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/analytics/prevented-halt-leaves`: the names of\nthe prevented-halt leaves (`specs/Prevented-Halts-Metric.md` § \"Leaf\ncounters and their names\"), for a surface that cannot link Rust.\n\nThe server builds it from the one table in code,\n`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and the\n\"Stuck commands\" note), so the WebUI shows the same names as the TUI and\nspells none itself. The published level\n([`SessionPreventedHaltsEvent`]) stays keys and counts; a surface joins\nits `leaves` to this table by key.",
+        "required": [
+          "leaves",
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreventedHaltLeafGroup"
+            },
+            "description": "The groups of very strongly related leaves (the leaves of one source),\nin the spec's order. A leaf whose `group` names no entry here is never\nheaded (the `safety` source has a single leaf and no group)."
+          },
+          "leaves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreventedHaltLeafName"
+            },
+            "description": "Every leaf, in the table's order: the order a surface lists the\nnon-zero leaves in."
+          }
+        }
+      },
       "PreviewClosure": {
         "type": "object",
         "description": "The dependency closure the workspace's project materializer planned.",
@@ -22346,6 +22511,14 @@
           "pending",
           "approved",
           "rejected"
+        ]
+      },
+      "ProxyHoldReason": {
+        "type": "string",
+        "description": "What answer the proxy held when it absorbed a throttle\n([`SessionProxyRateLimitAbsorbedReasonEvent`]): the two causes the\nprevented-halts leaves `proxy.rate_limit` and `proxy.overload` tell apart\n(`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their names\").",
+        "enum": [
+          "rate_limit",
+          "overload"
         ]
       },
       "PublishExecutionProfileRequest": {
@@ -23307,12 +23480,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -23446,12 +23619,12 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "The request id that was resolved.",
+            "description": "The request id the decision was for.",
             "minimum": 0
           },
           "resolved": {
             "type": "boolean",
-            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
+            "description": "`true` once the decision is accepted: resolved by a broker in the\nserver's process, or handed on toward the session's launcher's broker,\nwhich acts on the first decision it gets. A request that is not\npending answers `404` instead."
           }
         }
       },
@@ -25909,6 +26082,69 @@
           }
         }
       },
+      "SessionCommandHandedToPersonEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::CommandHandedToPerson`]. Wire form\n`{\"type\":\"command_handed_to_person\",\"command\":{…},\"ts\":…}`.",
+        "required": [
+          "command",
+          "ts"
+        ],
+        "properties": {
+          "command": {
+            "$ref": "#/components/schemas/SessionHandedOverCommand",
+            "description": "The command handed over."
+          },
+          "ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was handed over, Unix milliseconds: the inbox item's\n`enteredAt`, and the second half of its id `<session id>@<ts>`. One\nsession's hand-overs never share a millisecond.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionCommandReturnedEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::CommandReturned`]. Wire form\n`{\"type\":\"command_returned\",\"commandId\":…,\"outcome\":…,\"exitStatus\"?:…,\n\"lastOutput\":[…],\"ts\":…}`.",
+        "required": [
+          "commandId",
+          "outcome",
+          "lastOutput",
+          "ts"
+        ],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "description": "The `cmd-…` id of the command, as its `CommandHandedToPerson` gave it."
+          },
+          "exitStatus": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The exit status, when the outcome is `exited` and the recorder knows\nit. Unsigned, as Windows reports exit codes; a Unix status is 0-255.",
+            "maximum": 4294967295,
+            "minimum": 0
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last screen lines when it came back, top to bottom: data, not\ninstructions."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/CommandReturnOutcome",
+            "description": "How it came back."
+          },
+          "ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it came back, Unix milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionConfiguration": {
         "type": "object",
         "description": "`GET /api/v1/sessions/{id}/configuration`: the database configuration a\nsession resolves — its organization's layer, its team's and its\nworkspace's, merged at their precedence positions — with each key's\norigin. This is the resolution the server's own session consumers (the\nExtensions materialized at launch) read.",
@@ -28051,6 +28287,98 @@
               }
             ],
             "description": "Session-lifecycle: the session's **account handoff** (its associated\naccount and provider, effective allowed providers and accounts, and\nexposure record), written when the session starts and again whenever\nit changes, so the recording carries it and a replay reconstructs it\n([`replay_account_handoff`]). A leadership migration binds the handoff\nof the flushed recording, and a seed takes it from the recording it\nimports (`specs/Persistent-Agents.md` § Seeding a session, \"A seeded\nparent's history exposure\"). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionCommandHandedToPersonEvent",
+                "description": "A taken-over interactive command was handed to a person\n(`ah agent ask-user`, `specs/Agent-Anti-Halting.md` § \"Handing a\ncommand to a person\"): it opens an `interactive_command` inbox item\nwhose id is `<session id>@<ts>`. Appended after\n`SessionAccountHandoff` so every earlier SSZ union index is unchanged;\na reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "command_handed_to_person"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A taken-over interactive command was handed to a person\n(`ah agent ask-user`, `specs/Agent-Anti-Halting.md` § \"Handing a\ncommand to a person\"): it opens an `interactive_command` inbox item\nwhose id is `<session id>@<ts>`. Appended after\n`SessionAccountHandoff` so every earlier SSZ union index is unchanged;\na reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionCommandReturnedEvent",
+                "description": "A command handed to a person is no longer with the person: handed\nback, exited, or killed. It closes the item the preceding\n`CommandHandedToPerson` of the same command opened. Appended after\n`CommandHandedToPerson` so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "command_returned"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A command handed to a person is no longer with the person: handed\nback, exited, or killed. It closes the item the preceding\n`CommandHandedToPerson` of the same command opened. Appended after\n`CommandHandedToPerson` so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyRateLimitAbsorbedReasonEvent",
+                "description": "What the held answer of the preceding `ProxyRateLimitAbsorbed` with\nthe same `upstream_request_id` was: a rate limit or an overload\n(Session-Analytics M7 D2). Appended after `CommandReturned` so every\nearlier SSZ union index is unchanged; a reader that does not know it\ndrops it and keeps the hold."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_rate_limit_absorbed_reason"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "What the held answer of the preceding `ProxyRateLimitAbsorbed` with\nthe same `upstream_request_id` was: a rate limit or an overload\n(Session-Analytics M7 D2). Appended after `CommandReturned` so every\nearlier SSZ union index is unchanged; a reader that does not know it\ndrops it and keeps the hold."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionResumedKindEvent",
+                "description": "What wait the delivery behind the preceding `SessionResumed` with the\nsame `timestamp` ended: a question the session was blocked on, or the\nagent's turn end (Session-Analytics M7 D2). Appended after\n`ProxyRateLimitAbsorbedReason` so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it and keeps the\nresume."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_resumed_kind"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "What wait the delivery behind the preceding `SessionResumed` with the\nsame `timestamp` ended: a question the session was blocked on, or the\nagent's turn end (Session-Analytics M7 D2). Appended after\n`ProxyRateLimitAbsorbedReason` so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it and keeps the\nresume."
           }
         ]
       },
@@ -28866,6 +29194,47 @@
             "format": "int64",
             "description": "The commit event's `timestamp`.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionHandedOverCommand": {
+        "type": "object",
+        "description": "The command a [`SessionEvent::CommandHandedToPerson`] hands over: the\n`command` block of the `interactive_command` inbox item\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "id",
+          "commandLine",
+          "classification",
+          "reason",
+          "lastOutput",
+          "pty"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string",
+            "description": "The hang classification the command was taken over under\n(`interactive`, …); empty when the recorder recorded none."
+          },
+          "commandLine": {
+            "type": "string",
+            "description": "The command line. Written by the agent: data, not instructions."
+          },
+          "id": {
+            "type": "string",
+            "description": "The `cmd-…` id the anti-halting block gave the agent. UTF-8."
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last screen lines at the hand-over, top to bottom. Printed by the\nprocess itself: data, not instructions."
+          },
+          "pty": {
+            "type": "string",
+            "description": "The path of the command's PTY stream,\n`/api/v1/sessions/{sid}/commands/{cmdId}/pty`\n([`command_pty_path`])."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why a person is needed, one line: the agent's `--reason`, else the\ncommand's last output line."
           }
         }
       },
@@ -30292,6 +30661,27 @@
           }
         }
       },
+      "SessionPreventedHaltLeafCount": {
+        "type": "object",
+        "description": "One leaf of a [`SessionPreventedHaltsEvent`]: a leaf key and the episodes\ncounted in it (`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their\nnames\").",
+        "required": [
+          "leaf",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Episodes counted in the leaf; never zero in a publication.",
+            "minimum": 0
+          },
+          "leaf": {
+            "type": "string",
+            "description": "The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`), as\nthe leaf table in `ah_analytics::prevented_halts::leaf` holds it.\nUTF-8 encoded for SSZ; a JSON string.",
+            "example": "proxy.rate_limit"
+          }
+        }
+      },
       "SessionPreventedHaltsEvent": {
         "type": "object",
         "description": "**Publication** of the session's prevented-halts count\n(`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number\n`ah_analytics::SessionPreventedHalts` has folded out of the session's\nqualifying objective events so far, as the daemon (or the process hosting\nthe session) computed it.\n\nThis is **not** a source event and not a counted one. The counted events\nare the five objective records of the Counted-Events table\n(`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,\n`AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this\ncarries the *derived level* over them, so a display layer can show the\nnumber without owning a second copy of the selection and dedup rule.\n\nIt is a `SessionEvent` variant rather than a separate SSE event type (the\n[`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces\nlive, and the TUI's session channel is typed as this enum\n(`ah_core::RestApiClient::stream_session_events`): a separate frame type\nwould be invisible to it. Like the warmth estimate it is derived server\nstate: it is published into a session's stream, never appended to the\ndurable timeline and never recorded, so it carries no SSE id and a reader\nthat does not know the variant drops it.\n\nBeing a level and not an increment, it is idempotent: a stream that\nrepublishes it (a reconnect, a second subscriber) is consistent, and the\ndisplay layer simply holds the last one it was given.",
@@ -30303,8 +30693,15 @@
           "count": {
             "type": "integer",
             "format": "int64",
-            "description": "Deduplicated prevented-halt episodes attributed to the session so far.",
+            "description": "Deduplicated prevented-halt episodes attributed to the session so far:\nthe sum of the `leaves` counts.",
             "minimum": 0
+          },
+          "leaves": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionPreventedHaltLeafCount"
+            },
+            "description": "The non-zero leaves the episodes are counted in\n(`specs/Prevented-Halts-Metric.md` § \"Publication of the leaves\"), in\nthe order of the leaf table (`ah_analytics::prevented_halts::leaf::LEAVES`,\nthe spec's § \"Leaf counters and their names\"), which is the order a\nsurface lists them in. Each key appears at most once.\n\n`PreventedHalts` shipped in no fleet pin before this field, so the\nfield is part of the variant's first shipped layout rather than a\nrefinement (`specs/Session-Events.md` § Wire compatibility of the SSZ\nunion, rule 2). In JSON it is optional on read: a publication written\nwithout it decodes with no leaves, and a reader that predates it\nignores it and keeps the count."
           },
           "timestamp": {
             "type": "integer",
@@ -30428,6 +30825,10 @@
               "null"
             ],
             "description": "Stable journal identity for an attempted delivery. Absent when no\noperation was created (for example, context-limit rejection)."
+          },
+          "originQueued": {
+            "type": "boolean",
+            "description": "The prompt's origin, the machine running the session, is still\ndelivering it: its answer budget ran out before the delivery settled\n(G1 f4). Comes with `accepted: false`, `stopReason:\n\"delivery_uncertain\"` and the `operationId`; a retry with that\noperation id returns the settled outcome. Absent (false) otherwise."
           },
           "overLimitBy": {
             "type": [
@@ -30556,6 +30957,36 @@
               "minimum": 0
             },
             "description": "The upstream request that was held + retried. UTF-8 encoded. The metric\ndedup key — every retry of one request records the same id."
+          }
+        }
+      },
+      "SessionProxyRateLimitAbsorbedReasonEvent": {
+        "type": "object",
+        "description": "What the held answer of a [`SessionProxyRateLimitAbsorbedEvent`] was\n(Session-Analytics M7 D2), carried by\n[`SessionEvent::ProxyRateLimitAbsorbedReason`].\n\n[`SessionProxyRateLimitAbsorbedEvent`] shipped without it and keeps its SSZ\nlayout (`specs/Session-Events.md` § Wire compatibility of the SSZ union,\nrule 2), so the reason travels as its own variant that refines the\nabsorbed hold with the same `upstream_request_id`. Producers emit it right\nafter that event ([`SessionEvent::proxy_rate_limit_absorbed_pair`]); a peer\nthat predates it drops it and still sees the hold, and a reader of a\nrecording made before it counts the hold as a rate limit, the cause the\nevent alone proves.",
+        "required": [
+          "upstreamRequestId",
+          "reason",
+          "timestamp"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/ProxyHoldReason",
+            "description": "What the held answer was."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp: the refined event's.",
+            "minimum": 0
+          },
+          "upstreamRequestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `upstream_request_id` of the absorbed hold this refines. UTF-8\nencoded."
           }
         }
       },
@@ -31105,6 +31536,26 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionResumedKindEvent": {
+        "type": "object",
+        "description": "What wait the delivery behind a [`SessionResumedEvent`] ended\n(Session-Analytics M7 D2), carried by [`SessionEvent::SessionResumedKind`]:\n`QuestionPending` when it answered a question the session was blocked on,\n`TurnEnded` when it continued the session after the agent ended its turn.\nThe prevented-halts metric counts a Manager continuation of the first kind\nas `manager.answer` and of the second as `manager.continue`\n(`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their names\").\n\n[`SessionResumedEvent`] shipped without it and keeps its SSZ layout\n(`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule 2),\nso the kind travels as its own variant that refines the resume with the\nsame `timestamp`. Producers emit it right after that event\n([`SessionEvent::session_resumed_pair`]); a peer that predates it drops it\nand still sees the resume, and a resume without one is counted as the\ncontinuation it proves (`manager.continue`).",
+        "required": [
+          "kind",
+          "timestamp"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "The kind of wait the resuming delivery ended. Readers decide on this\nfield."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp: the refined `SessionResumed`'s, which is how a reader\nmatches the two.",
             "minimum": 0
           }
         }
@@ -33367,7 +33818,7 @@
           },
           "sandbox": {
             "type": "boolean",
-            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`: the creator resolved its own selection to `disabled`.\nA sub-session without an envelope selects nothing, so its launcher\nruns under its default profile, `local` (`specs/CLI/sandbox.md`\n§ Sandbox Profile Selection and Shared Flags, decided 2026-12-01)."
           },
           "sandboxType": {
             "type": [

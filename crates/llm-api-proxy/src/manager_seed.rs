@@ -13,8 +13,10 @@
 //!   k+1, or the hand-off turn after the last step. Any of step k's results
 //!   that is an error or missing fails the seed;
 //! - it holds no seed results and the seed has not started: the first
-//!   main-loop turn (it offers tools) gets step 1, and a side request (a
-//!   quota probe, a title request: no tools) gets the fixed reply;
+//!   main-loop turn (it offers tools, or holds [`SEED_START_PROMPT`] as a
+//!   text block of its own) gets step 1, failing as `ToolNotOffered` when it
+//!   offers none of the step's tools; any other request (a quota probe, a
+//!   title request: no tools) gets the fixed reply;
 //! - the seed was handed off, and the request is not a retry of the request
 //!   the hand-off answered: the fixed feed reply, as for any baseline. The
 //!   baseline is never forwarded; its forks are (`FM-AREQ36`).
@@ -30,13 +32,15 @@
 //! baseline in the spec's `state_dir`, so a proxy restarted mid-session keeps
 //! answering (or refusing) as before.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use ah_domain_types::manager_seed::{SEED_TOOL_USE_ID_PREFIX, SeedScript, seed_tool_use_id};
+use ah_domain_types::manager_seed::{
+    SEED_START_PROMPT, SEED_TOOL_USE_ID_PREFIX, SeedScript, seed_tool_use_id,
+};
+pub use ah_domain_types::manager_seed::{SeedState, read_state, state_path};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::Digest as _;
 
 use crate::manager_feed::conversation_messages;
 use crate::monitor_bootstrap::SyntheticResponse;
@@ -128,16 +132,6 @@ impl SeedFailureReason {
     }
 }
 
-/// Whether a baseline's seed was handed off or failed, as kept in its state
-/// file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeedState {
-    /// The hand-off turn was answered.
-    pub handed_off: bool,
-    /// The seed failed.
-    pub failed: bool,
-}
-
 /// What a seeded baseline's request gets ([`SeedDecision`]), from the
 /// script, the request and the baseline's [`SeedState`]. Pure.
 pub fn decide(script: &SeedScript, state: SeedState, payload: &Value) -> SeedDecision {
@@ -166,12 +160,36 @@ pub fn decide(script: &SeedScript, state: SeedState, payload: &Value) -> SeedDec
             excerpt: None,
         });
     }
-    match offered_tools(payload) {
-        // A side request (no tools): the fixed reply, as for any feed turn.
-        None => SeedDecision::FixedReply,
-        Some(_) if script.steps.is_empty() => SeedDecision::Handoff,
-        Some(tools) => play(script, &tools, 0),
+    let tools = offered_tools(payload);
+    if tools.is_none() && !holds_start_prompt(messages) {
+        // A side request (no tools, and not S's first main-loop turn): the
+        // fixed reply, as for any feed turn.
+        return SeedDecision::FixedReply;
     }
+    if script.steps.is_empty() {
+        return SeedDecision::Handoff;
+    }
+    // S's first main-loop turn. One that offers no tools fails step 1 as
+    // `ToolNotOffered`, so a misread of its tools is a recorded failure,
+    // never a baseline that ends without a hand-off.
+    play(script, payload, &tools.unwrap_or_default(), 0)
+}
+
+/// Whether a user message holds the launcher's start prompt
+/// ([`SEED_START_PROMPT`]) as a text block (or string content) of its own.
+/// A title request quotes the prompt inside its own text, so it does not.
+fn holds_start_prompt(messages: &[Value]) -> bool {
+    messages.iter().filter(|message| role(message) == Some("user")).any(|message| {
+        match message.get("content") {
+            Some(Value::String(text)) => text.trim() == SEED_START_PROMPT,
+            Some(Value::Array(blocks)) => blocks.iter().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").and_then(Value::as_str).map(str::trim)
+                        == Some(SEED_START_PROMPT)
+            }),
+            _ => false,
+        }
+    })
 }
 
 /// The request answers `step`'s calls with `results`: check them, then the
@@ -216,11 +234,12 @@ fn after_step(
         return SeedDecision::Handoff;
     }
     let tools = offered_tools(payload).unwrap_or_default();
-    play(script, &tools, step + 1)
+    play(script, payload, &tools, step + 1)
 }
 
-/// Step `step`, unless the agent does not offer one of its tools.
-fn play(script: &SeedScript, tools: &[String], step: usize) -> SeedDecision {
+/// Step `step`, unless the agent's request `payload` does not offer one of
+/// its tools (`tools`, as [`offered_tools`] read them).
+fn play(script: &SeedScript, payload: &Value, tools: &[String], step: usize) -> SeedDecision {
     let missing = script.steps[step]
         .calls
         .iter()
@@ -232,15 +251,105 @@ fn play(script: &SeedScript, tools: &[String], step: usize) -> SeedDecision {
             Some(index),
             Some(call.name.clone()),
             SeedFailureReason::ToolNotOffered,
-            // What the request did offer, so a failure explains itself.
+            // What the request did offer, so a failure explains itself; when
+            // it offered nothing the stage reads, its structure, so a form of
+            // offering tools the stage does not read shows in the record.
             Some(if tools.is_empty() {
-                "The request offered no tools.".to_string()
+                truncate(
+                    &format!("The request offered no tools. {}", request_shape(payload)),
+                    MAX_ERROR_EXCERPT_BYTES,
+                )
             } else {
                 format!("The request offered: {}.", tools.join(", "))
             }),
         ),
         None => SeedDecision::Step(step),
     }
+}
+
+/// The structure of a request: its top-level keys, how `tools` is set, and
+/// each message's role with its block types (a block naming a `tool` also
+/// gives that tool's `type` and keys; any other block of an unknown type gives
+/// its keys). Names only, never text or values, so it may go in a ledger
+/// record. Runs of one block type are counted (`text×3`).
+fn request_shape(payload: &Value) -> String {
+    fn keys(value: &Value) -> String {
+        value
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    }
+    fn kind(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+    fn block(value: &Value) -> String {
+        let name = value.get("type").and_then(Value::as_str).unwrap_or("?");
+        match value.get("tool") {
+            Some(tool) => format!(
+                "{name}(tool {}{{{}}})",
+                tool.get("type").and_then(Value::as_str).unwrap_or("?"),
+                keys(tool)
+            ),
+            None if matches!(
+                name,
+                "text" | "tool_use" | "tool_result" | "thinking" | "image"
+            ) =>
+            {
+                name.to_string()
+            }
+            None => format!("{name}{{{}}}", keys(value)),
+        }
+    }
+    let tools = match payload.get("tools") {
+        None => "absent".to_string(),
+        Some(Value::Array(tools)) => tools.len().to_string(),
+        Some(other) => kind(other).to_string(),
+    };
+    let messages: Vec<String> = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|message| {
+            let blocks = match message.get("content") {
+                Some(Value::Array(blocks)) => {
+                    let mut runs: Vec<(String, usize)> = Vec::new();
+                    for name in blocks.iter().map(block) {
+                        match runs.last_mut() {
+                            Some((last, count)) if *last == name => *count += 1,
+                            _ => runs.push((name, 1)),
+                        }
+                    }
+                    runs.into_iter()
+                        .map(|(name, count)| {
+                            if count == 1 {
+                                name
+                            } else {
+                                format!("{name}×{count}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+                Some(other) => kind(other).to_string(),
+                None => "none".to_string(),
+            };
+            format!("{}[{blocks}]", role(message).unwrap_or("?"))
+        })
+        .collect();
+    format!(
+        "Request keys: {}; tools: {tools}; system: {}; messages: {}.",
+        keys(payload),
+        payload.get("system").map_or("absent", kind),
+        messages.join(" ")
+    )
 }
 
 fn fail(
@@ -508,31 +617,6 @@ pub fn synthesize_turn(
         message,
         body,
         marker: SYNTHESIZED_MANAGER_SEED,
-    }
-}
-
-/// `<state_dir>/<sha256(conversation)>.seed.json`: the baseline's
-/// [`SeedState`], its name derived so that no header value names a path.
-pub fn state_path(state_dir: &Path, conversation: &str) -> PathBuf {
-    let digest = sha2::Sha256::digest(conversation.as_bytes());
-    state_dir.join(format!("{}.seed.json", hex::encode(digest)))
-}
-
-/// The baseline's kept [`SeedState`]. A missing file is a seed not yet
-/// handed off; one that cannot be read or parsed is taken as failed, since
-/// whether the seed completed is then unknown and a turn must not reach the
-/// model on a guess.
-pub fn read_state(state_dir: &Path, conversation: &str) -> SeedState {
-    match std::fs::read(state_path(state_dir, conversation)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(SeedState {
-            handed_off: false,
-            failed: true,
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SeedState::default(),
-        Err(_) => SeedState {
-            handed_off: false,
-            failed: true,
-        },
     }
 }
 

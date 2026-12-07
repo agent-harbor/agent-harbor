@@ -154,6 +154,20 @@ pub enum SessionOp {
     TryRegisterLaunch {
         descriptor: LaunchWire,
     },
+    /// [`crate::run_sessions::RunSessions::try_register_launch_in_catalog_workspace`]:
+    /// the session a connector launch with no session id registers, in the
+    /// catalog workspace that enrolled its checkout
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", "The workspace whose policy the registered session reads").
+    ///
+    /// An operation of its own, not a field of [`Self::TryRegisterLaunch`]: a
+    /// daemon that predates it cannot decode it and answers `Unsupported`, so
+    /// the launch refuses rather than run in a session registered without the
+    /// match (one a defaulted field would have registered in no workspace,
+    /// reading the tenant default).
+    TryRegisterLaunchInCatalogWorkspace {
+        descriptor: LaunchWire,
+    },
     RegisterReviewers {
         reviewers: Vec<String>,
         workspace: PathBuf,
@@ -180,6 +194,14 @@ pub enum SessionOp {
         outcome: WireOutcome,
         children_released: bool,
         pending_phases: Vec<String>,
+    },
+    /// [`crate::run_sessions::RunSessions::record_catalog_workspace`]: record
+    /// on the run's existing row the catalog workspace that enrolled the
+    /// checkout `workspace_path` is in (a connector launch whose session its
+    /// launcher registered). A daemon that predates it cannot decode it and
+    /// answers `Unsupported`.
+    RecordCatalogWorkspace {
+        workspace_path: PathBuf,
     },
     /// `finish_run` and `stop_run` end in these two, so they have none of their
     /// own.
@@ -239,6 +261,7 @@ impl SessionOp {
         match self {
             Self::RegisterRun { .. }
             | Self::TryRegisterLaunch { .. }
+            | Self::TryRegisterLaunchInCatalogWorkspace { .. }
             | Self::FinishRun { .. }
             | Self::EndRunDormant { .. }
             | Self::FinishLaunchBaseline { .. } => None,
@@ -337,6 +360,12 @@ impl SessionWriteRoute {
             database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
             pid_file,
         }
+    }
+
+    /// The database this route writes through the daemon.
+    #[must_use]
+    pub fn database(&self) -> &Path {
+        &self.database
     }
 
     /// The control socket of the daemon the pid file names, when it is alive.

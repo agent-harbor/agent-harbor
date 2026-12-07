@@ -6,10 +6,10 @@
 //! it (`specs/Configuration.md` § "`[badges]` Section"; badge milestone M6,
 //! operator decision D7 of 2026-11-24).
 //!
-//! The section is machine-wide, read as `[repository-fetcher]` is
-//! ([`crate::host_section_config`]): from the system, managed and user files
-//! of the host configuration only; any other layer's value is ignored with a
-//! warning naming its scope. A malformed or out-of-range value, or one of
+//! The section is `host` scope, read as `[repository-fetcher]` is
+//! ([`crate::host_section_config`]): the loader takes it from the system,
+//! managed and user files only and warns, once, about a value any other
+//! layer set (`specs/Configuration.md` § "Key scopes"). A malformed or out-of-range value, or one of
 //! those files not loading at all, turns the **detector** off (logged with
 //! the key or the file) and nothing else: running it on the defaults would
 //! watch requests the user chose not to, or pass at a cadence they turned
@@ -22,13 +22,12 @@ use crate::config::ConfigResult;
 
 /// The detector's settings under `config`: the built-in defaults with the
 /// section laid over them, or `None` (the detector off) when the section is
-/// refused. An ignored value is logged.
+/// refused.
 pub fn detector_settings(config: &ConfigResult) -> Option<DetectorSettings> {
     let resolved = match crate::host_section_config::resolve::<BadgesConfig>(config) {
         Ok(resolved) => resolved,
         Err(error) => return refused(&error),
     };
-    crate::host_section_config::log_ignored::<BadgesConfig>(&resolved.ignored);
     Some(DetectorSettings::default().with_badges_settings(&resolved.settings))
 }
 

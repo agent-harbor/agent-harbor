@@ -17,6 +17,7 @@ pub mod gateway_policy;
 pub mod grants;
 pub mod options;
 pub mod site_pack;
+pub mod wrapped_mcp;
 
 pub use commands::{ExtensionsArgs, ExtensionsCommands};
 pub use options::{OptionsArgs, OptionsScopeArg};
