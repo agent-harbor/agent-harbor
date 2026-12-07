@@ -178,6 +178,7 @@ fn sandbox_command_child() {
         // The daemon directory a launcher names because its environment no
         // longer does (`ah agent start` after its scrub, a sandbox job).
         agent_harbor_daemon_dir: daemon_dir.as_deref(),
+        allow_nested_sandbox: false,
     })
     .unwrap()
     .with_process_config(ProcessConfig {
@@ -1024,6 +1025,17 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             .prefix("w6f-ah-home-")
             .tempdir_in(fixture_dir())
             .unwrap();
+        // The ZFS sandbox records its workspace in the ledger in `ah_home`
+        // and removes it itself; the guard deletes whatever that removal
+        // left. Declared after `ah_home`, it is dropped before that ledger.
+        let branches = allocates_zfs.then(|| {
+            zfs_branches(
+                "whole_workspace_is_writable",
+                &log_path,
+                ah_home.path(),
+                private_ledger_command,
+            )
+        });
         let identity = ah_cli::branch_context::directory_identity(&ws).unwrap();
         let daemon_socket = daemon_socket();
         let mut env = vec![
@@ -1055,6 +1067,9 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         }
         let output = run_sandboxed(&cwd, &env);
         writeln!(log, "sandbox: {output:?}").unwrap();
+        if let Some(branches) = &branches {
+            register_ledger_branches(branches, ah_home.path(), private_ledger_command);
+        }
         if let Some(host_snapshots) = &host_snapshots {
             host_snapshots.assert_none_new(&log_path.display().to_string());
         }
@@ -1138,6 +1153,12 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     fs::create_dir_all(&cwd).unwrap();
     let home = fixture.path().join("ah-home");
     fs::create_dir_all(&home).unwrap();
+    let branches = zfs_branches(
+        "member_created_branch_static_workspace_commits",
+        &log_path,
+        &home,
+        branch_command,
+    );
     let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
     let command = || branch_command(&home);
     let mut script = format!(
@@ -1181,6 +1202,13 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
             .unwrap();
         writeln!(log, "create: {created:?}").unwrap();
         assert!(created.status.success(), "create: {}", log_path.display());
+        let created: serde_json::Value = serde_json::from_slice(&created.stdout)
+            .unwrap_or_else(|error| panic!("create --json ({error}): {}", log_path.display()));
+        branches.register_branch(
+            created["branch_id"].as_str().unwrap_or_else(|| {
+                panic!("create --json has no branch_id: {}", log_path.display())
+            }),
+        );
         launch.args(["branch", "exec", &name, "--"]);
     }
     let output = launch
@@ -1189,6 +1217,13 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
         .reliable_output()
         .unwrap();
     writeln!(log, "exec: {output:?}").unwrap();
+    // `--exec` prints the command's output, not the branch: its id is looked
+    // up by the name, once the launch has returned.
+    if create_exec {
+        if let Some(id) = branch_id_named(&home, &name) {
+            branches.register_branch(&id);
+        }
+    }
     let deleted = command().args(["branch", "delete", &name]).reliable_output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
     host_snapshots.assert_none_new(&log_path.display().to_string());
@@ -1262,6 +1297,12 @@ fn w6h_saved_branch_survives_source_changes() {
     fs::create_dir_all(&cwd).unwrap();
     let home = fixture.path().join("home");
     fs::create_dir_all(&home).unwrap();
+    let branches = zfs_branches(
+        "w6h_saved_branch_survives_source_changes",
+        &path,
+        &home,
+        branch_command,
+    );
     let name = format!("w6h-{}", uuid::Uuid::new_v4());
     let created = branch_command(&home)
         .current_dir(&cwd)
@@ -1279,6 +1320,13 @@ fn w6h_saved_branch_survives_source_changes() {
         .unwrap();
     writeln!(log, "create: {created:?}").unwrap();
     assert!(created.status.success(), "{}", path.display());
+    let id = branch_id_named(&home, &name).unwrap_or_else(|| {
+        panic!(
+            "the created branch {name} is not listed: {}",
+            path.display()
+        )
+    });
+    branches.register_branch(&id);
     fs::write(ws.join("x/.repro-workspace.toml"), "").unwrap();
     let script = format!(
         "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; printf recovered",
@@ -1321,6 +1369,115 @@ fn w6h_saved_branch_survives_source_changes() {
 /// This checkout's snapshot daemon socket; the machine-wide one is refused.
 fn daemon_socket() -> String {
     host_zfs_isolation::isolated_snapshots_socket()
+}
+
+/// [`branch_command`] on the ledger a [`run_sandboxed`] run keeps in its
+/// `AH_HOME`: the run drops `AH_DAEMON_DB_PATH` ([`scratch_user_env`]), so
+/// the guard must too, or it would read (and delete from) another ledger.
+fn private_ledger_command(ah_home: &Path) -> Command {
+    let mut cmd = branch_command(ah_home);
+    cmd.env_remove("AH_DAEMON_DB_PATH");
+    cmd
+}
+
+/// The ZFS teardown guard of a test whose branches live in the ledger
+/// `ah(ah_home)` reaches: each registered branch is deleted with `ah branch
+/// delete`, so a test that fails half-way still leaves nothing on the shared
+/// test dataset
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+/// Declare it after whatever holds `ah_home`, so it is dropped first.
+///
+/// The tests delete their branches themselves, because the delete is part of
+/// what they check; the guard then finds them gone. `ah branch delete`
+/// refuses a branch it already deleted ("was already deleted at") or has no
+/// row for ("no branch '<id>' in the local resource-intent ledger"): both
+/// mean there is nothing left to delete. Whether the datasets really went is
+/// the guard's own re-listing, not this exit status.
+fn zfs_branches(
+    label: &str,
+    log_path: &Path,
+    ah_home: &Path,
+    ah: fn(&Path) -> Command,
+) -> host_zfs_isolation::ZfsTestBranches {
+    let guard = host_zfs_isolation::ZfsTestBranches::capture(label);
+    guard.set_hint(format!("see {}", log_path.display()));
+    let ah_home = ah_home.to_path_buf();
+    guard.set_deleter(move |branch| {
+        let out = ah(&ah_home)
+            .args(["branch", "delete", branch])
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {branch}`: {error}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success()
+            || stderr.contains("was already deleted at")
+            || stderr.contains(&format!(
+                "no branch '{branch}' in the local resource-intent ledger"
+            ))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "`ah branch delete {branch}` failed ({}):\nstdout:\n{}\nstderr:\n{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        ))
+    });
+    guard
+}
+
+/// Register with `branches` every branch the ledger `ah(ah_home)` reaches
+/// still holds resources for (`ah branch resources`, which leaves reaped
+/// branches out). A sandbox run prints no branch id: it records its ZFS
+/// workspace in that ledger under a fresh `branch-<uuid>`
+/// (`prepare_durable_zfs_workspace`) and removes it when it ends, so a
+/// branch still listed there is one that removal left behind.
+fn register_ledger_branches(
+    branches: &host_zfs_isolation::ZfsTestBranches,
+    ah_home: &Path,
+    ah: fn(&Path) -> Command,
+) {
+    let out = ah(ah_home).args(["branch", "resources", "--json"]).reliable_output().unwrap();
+    assert!(
+        out.status.success(),
+        "`ah branch resources --json` failed, so the run's leftovers cannot be found: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah branch resources --json` is not JSON ({error}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    for row in listing["branches"].as_array().into_iter().flatten() {
+        if let Some(id) = row["branch_id"].as_str() {
+            branches.register_branch(id);
+        }
+    }
+}
+
+/// The id of the branch created with `--name name` in the ledger in `home`.
+fn branch_id_named(home: &Path, name: &str) -> Option<String> {
+    let out = branch_command(home)
+        .args(["branch", "list", "--json"])
+        .reliable_output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`ah branch list --json` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah branch list --json` is not JSON ({error}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    listing["branches"]
+        .as_array()?
+        .iter()
+        .find(|row| row["name"] == name)
+        .and_then(|row| row["branch_id"].as_str())
+        .map(str::to_string)
 }
 
 /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the
@@ -2588,6 +2745,7 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

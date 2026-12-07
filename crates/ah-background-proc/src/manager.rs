@@ -1084,8 +1084,10 @@ impl BackgroundProcessManager {
     /// and its auto-termination deadline is **suspended** until it is handed
     /// back ([`Self::hand_back`]) or ends. It returns at once; nothing waits
     /// for the person. `session_id` is the session the manager belongs to,
-    /// which names the item ([`HandoverItem::item_id`]); `reason` is the
-    /// agent's `--reason` ([`HandoverItem::reason`] for the default).
+    /// which, with the command id and [`HandoverItem::handed_over_at_ms`],
+    /// names the hand-over (never an inbox item id, which the inbox
+    /// assigns); `reason` is the agent's `--reason` ([`HandoverItem::reason`]
+    /// for the default).
     ///
     /// Only a command on a **pseudo-terminal** can be handed over. A
     /// pipe-backed one ([`TerminalSession::from_pipes`]) is refused like one
@@ -1125,7 +1127,8 @@ impl BackgroundProcessManager {
         if let Some(open) = &entry.with_person {
             return Err(HandoverError::AlreadyWithPerson {
                 id: command_id,
-                item_id: open.item_id.clone(),
+                session_id: open.session_id.clone(),
+                handed_over_at_ms: open.handed_over_at_ms,
             });
         }
         let last_output = entry.last_output(LAST_OUTPUT_LINES);
@@ -1138,7 +1141,6 @@ impl BackgroundProcessManager {
             .map(|process| (process.name.clone(), process.classification.clone()))
             .unwrap_or_default();
         let item = HandoverItem {
-            item_id: crate::handover::item_id(session_id, handed_over_at_ms),
             session_id: session_id.to_string(),
             command_id,
             command_line,
@@ -1159,7 +1161,9 @@ impl BackgroundProcessManager {
             component = "ah-background-proc",
             operation = "ask_user",
             background_id = %key,
-            item_id = %item.item_id,
+            session_id = %item.session_id,
+            command_id = %item.command_id,
+            handed_over_at_ms = item.handed_over_at_ms,
             "a taken-over command was handed to a person; its auto-termination is suspended"
         );
         self.notify(HandoverTransition::HandedOver { item: item.clone() });
@@ -1204,7 +1208,9 @@ impl BackgroundProcessManager {
             component = "ah-background-proc",
             operation = "hand_back",
             background_id = %key,
-            item_id = %item.item_id,
+            session_id = %item.session_id,
+            command_id = %item.command_id,
+            handed_over_at_ms = item.handed_over_at_ms,
             "a command with a person was handed back to the agent; its auto-termination timer \
              restarted"
         );
@@ -1216,7 +1222,7 @@ impl BackgroundProcessManager {
         Ok((item, remaining))
     }
 
-    /// The open inbox item of `id`, while it is with a person.
+    /// The hand-over of `id`, while it is with a person.
     #[cfg(unix)]
     #[must_use]
     pub fn with_person(&self, id: Uuid) -> Option<&HandoverItem> {
@@ -1396,7 +1402,8 @@ impl BackgroundProcessManager {
             ControlOp::HandBack { id } => match self.hand_back(&id) {
                 Ok((item, remaining)) => ControlAnswer::HandedBack {
                     id: item.command_id,
-                    item_id: item.item_id,
+                    session_id: item.session_id,
+                    handed_over_at_ms: item.handed_over_at_ms,
                     auto_terminate_in_secs: remaining.as_secs(),
                 },
                 Err(error) => ControlAnswer::HandoverRefused {
@@ -1427,9 +1434,9 @@ impl BackgroundProcessManager {
                         has_terminal: taken.is_some_and(|entry| entry.terminal.is_some()),
                         age_secs: process.age().as_secs(),
                         auto_terminate_in_secs: process.time_remaining().as_secs(),
-                        with_person: taken
+                        with_person_since_ms: taken
                             .and_then(|entry| entry.with_person.as_ref())
-                            .map(|item| item.item_id.clone()),
+                            .map(|item| item.handed_over_at_ms),
                         status: match &process.status {
                             ProcessStatus::Running => "running".to_string(),
                             ProcessStatus::WaitingForInput => "waiting-for-input".to_string(),
@@ -4062,6 +4069,44 @@ sleep 100000;
     /// as `GOT:<line>` and exits.
     const PROMPT_SCRIPT: &str = "printf 'Password: '; IFS= read -r line; echo \"GOT:$line\"";
 
+    /// Nothing the manager says about a hand-over quotes an inbox item id:
+    /// the inbox may give the item another millisecond than the hand-over's
+    /// (`specs/Agent-Anti-Halting.md` § "Handing a command to a person"), so
+    /// `value` — an item, a list entry, an answer — serializes with no
+    /// `item_id` key anywhere in it.
+    fn assert_quotes_no_item_id(value: &impl serde::Serialize, log: &TestLog) {
+        fn has_item_id(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.contains_key("item_id") || map.values().any(has_item_id)
+                }
+                serde_json::Value::Array(values) => values.iter().any(has_item_id),
+                _ => false,
+            }
+        }
+        let wire = serde_json::to_value(value).unwrap_or_default();
+        assert!(
+            !has_item_id(&wire),
+            "no inbox item id is quoted: {wire} {log}"
+        );
+    }
+
+    /// `answer` (a `handed_back`) names the hand-over that closed by its
+    /// command, session and millisecond, on the wire the CLI reads.
+    fn assert_names_the_hand_over(
+        answer: &crate::ControlAnswer,
+        command_id: &str,
+        session_id: &str,
+        handed_over_at_ms: u64,
+        log: &TestLog,
+    ) {
+        let wire = serde_json::to_value(answer).unwrap_or_default();
+        assert_eq!(wire["id"], command_id, "{wire} {log}");
+        assert_eq!(wire["session_id"], session_id, "{wire} {log}");
+        assert_eq!(wire["handed_over_at_ms"], handed_over_at_ms, "{wire} {log}");
+        assert_quotes_no_item_id(answer, log);
+    }
+
     /// Spawn [`PROMPT_SCRIPT`] on a fresh pseudo-terminal whose master the
     /// returned [`TerminalSession`] owns (as the recorder owns a taken-over
     /// command's), and wait until its prompt is on the screen.
@@ -4162,12 +4207,13 @@ sleep 100000;
         // The agent hands it to a person: one call, answered at once.
         let item = manager.ask_user("cmd-person", "ses_ask", None).expect("hand it over");
         log.line(format!("item: {item:?}"));
-        assert_eq!(
-            item.item_id,
-            format!("ses_ask@{}", item.handed_over_at_ms),
-            "{log}"
-        );
+        // The hand-over names its session, command and millisecond, and no
+        // inbox item id: the inbox may give the item another millisecond
+        // than this one (`specs/Agent-Anti-Halting.md` § "Handing a command
+        // to a person").
+        assert_eq!(item.session_id, "ses_ask", "{log}");
         assert_eq!(item.command_id, "cmd-person", "{log}");
+        assert_quotes_no_item_id(&item, &log);
         assert_eq!(item.command_line, "sudo apt install hello", "{log}");
         assert_eq!(item.classification.as_deref(), Some("interactive"), "{log}");
         assert_eq!(
@@ -4184,14 +4230,21 @@ sleep 100000;
             "the recorder learns of the hand-over: {log}"
         );
         let entries = manager.background_entries();
-        let entry = |id: &str| entries.iter().find(|entry| entry.id == id).cloned();
+        let entry = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| serde_json::to_value(entry).ok())
+                .unwrap_or_default()
+        };
         assert_eq!(
-            entry("cmd-person").and_then(|entry| entry.with_person),
-            Some(item.item_id.clone()),
-            "{log}"
+            entry("cmd-person").get("with_person_since_ms"),
+            Some(&serde_json::json!(item.handed_over_at_ms)),
+            "the list says since when it is with a person: {log}"
         );
+        assert_quotes_no_item_id(&entry("cmd-person"), &log);
         assert_eq!(
-            entry("cmd-control").and_then(|entry| entry.with_person),
+            entry("cmd-control").get("with_person_since_ms"),
             None,
             "{log}"
         );
@@ -4372,10 +4425,8 @@ sleep 100000;
             ControlAnswer::HandedToPerson { id, item } => {
                 assert_eq!(id, "cmd-a-person", "{log}");
                 assert_eq!(item.reason, "the user's password", "{log}");
-                assert!(
-                    item.item_id == format!("ses_refusals@{}", item.handed_over_at_ms),
-                    "{log}"
-                );
+                assert_eq!(item.session_id, "ses_refusals", "{log}");
+                assert_quotes_no_item_id(&item, &log);
                 item
             }
             other => panic!("the first ask-user is answered with the item: {other:?} {log}"),
@@ -4384,7 +4435,16 @@ sleep 100000;
             ControlAnswer::HandoverRefused {
                 refusal: HandoverRefusal::AlreadyWithPerson,
                 message,
-            } => assert!(message.contains(&first.item_id), "{message} {log}"),
+            } => assert!(
+                // It names the command, its session and since when it is
+                // with a person; never an inbox item id.
+                message.contains("cmd-a-person")
+                    && message.contains("ses_refusals")
+                    && message.contains(&first.handed_over_at_ms.to_string())
+                    && !message.contains("inbox item")
+                    && !message.contains("ses_refusals@"),
+                "{message} {log}"
+            ),
             other => panic!("a second ask-user must be refused: {other:?} {log}"),
         }
         assert!(
@@ -4397,8 +4457,8 @@ sleep 100000;
         assert!(transitions.try_recv().is_err(), "one item, not two: {log}");
 
         // Two commands of the session handed over back to back — in the same
-        // millisecond more often than not — get distinct ids, both of the
-        // `<session>@<ms>` form.
+        // millisecond more often than not — are recorded at distinct
+        // milliseconds.
         let (pid_b, terminal_b) = spawn_prompt_on_pty(&mut tree, &mut log);
         manager
             .take_over_as(
@@ -4420,20 +4480,18 @@ sleep 100000;
         let second = manager.ask_user("cmd-b-person", "ses_refusals", None).expect("hand over");
         let third = manager.ask_user("cmd-c-person", "ses_refusals", None).expect("hand over");
         log.line(format!(
-            "ids {} {} {}",
-            first.item_id, second.item_id, third.item_id
+            "hand-overs at {} {} {}",
+            first.handed_over_at_ms, second.handed_over_at_ms, third.handed_over_at_ms
         ));
         assert!(
             first.handed_over_at_ms < second.handed_over_at_ms
                 && second.handed_over_at_ms < third.handed_over_at_ms,
             "{log}"
         );
-        for item in [&second, &third] {
-            assert_eq!(
-                item.item_id,
-                format!("ses_refusals@{}", item.handed_over_at_ms),
-                "{log}"
-            );
+        for (item, command) in [(&second, "cmd-b-person"), (&third, "cmd-c-person")] {
+            assert_eq!(item.session_id, "ses_refusals", "{log}");
+            assert_eq!(item.command_id, command, "{log}");
+            assert_quotes_no_item_id(item, &log);
         }
         let _ = transitions.try_iter().count();
 
@@ -4491,10 +4549,17 @@ sleep 100000;
         assert!(
             matches!(
                 &answer,
-                ControlAnswer::HandedBack { item_id, auto_terminate_in_secs, .. }
-                    if *item_id == first.item_id && *auto_terminate_in_secs >= 299
+                ControlAnswer::HandedBack { auto_terminate_in_secs, .. }
+                    if *auto_terminate_in_secs >= 299
             ),
             "{answer:?} {log}"
+        );
+        assert_names_the_hand_over(
+            &answer,
+            "cmd-a-person",
+            "ses_refusals",
+            first.handed_over_at_ms,
+            &log,
         );
         let _ = manager.terminate_all();
     }
@@ -4634,18 +4699,16 @@ sleep 100000;
         .expect("the recorder answers");
         let took = asked.elapsed();
         log.line(format!("{answer:?} in {took:?}"));
-        let item_id = match answer {
+        let handed_over_at_ms = match answer {
             ControlAnswer::HandedToPerson { id, item } => {
                 assert_eq!(id, "cmd-socket", "the prefix resolves: {log}");
                 assert_eq!(item.reason, "npm asks for the package name", "{log}");
-                item.item_id
+                assert_eq!(item.session_id, "ses_socket", "{log}");
+                assert_quotes_no_item_id(&item, &log);
+                item.handed_over_at_ms
             }
             other => panic!("ask-user is answered with the item: {other:?} {log}"),
         };
-        assert!(
-            item_id.strip_prefix("ses_socket@").is_some_and(|ms| ms.parse::<u64>().is_ok()),
-            "{item_id} {log}"
-        );
         assert!(
             took < Duration::from_secs(2),
             "answered at once, not after {took:?}: {log}"
@@ -4653,15 +4716,13 @@ sleep 100000;
 
         let listed = crate::control::request(&socket, ControlOp::ListBackground {})
             .expect("the recorder answers");
-        assert!(
-            matches!(
-                &listed,
-                ControlAnswer::Background { processes, .. }
-                    if processes.first().and_then(|p| p.with_person.as_deref())
-                        == Some(item_id.as_str())
-            ),
+        let listed_wire = serde_json::to_value(&listed).unwrap_or_default();
+        assert_eq!(
+            listed_wire["processes"][0].get("with_person_since_ms"),
+            Some(&serde_json::json!(handed_over_at_ms)),
             "{listed:?} {log}"
         );
+        assert_quotes_no_item_id(&listed_wire, &log);
 
         let answer = crate::control::request(
             &socket,
@@ -4671,9 +4732,10 @@ sleep 100000;
         )
         .expect("the recorder answers");
         assert!(
-            matches!(&answer, ControlAnswer::HandedBack { item_id: closed, .. } if *closed == item_id),
+            matches!(&answer, ControlAnswer::HandedBack { .. }),
             "{answer:?} {log}"
         );
+        assert_names_the_hand_over(&answer, "cmd-socket", "ses_socket", handed_over_at_ms, &log);
         drop(endpoint);
         let _ = handler
             .0

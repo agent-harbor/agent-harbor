@@ -350,17 +350,23 @@ impl AgentAskUserArgs {
             reason,
         })?;
         match answer {
+            // The hand-over is named by its session, command and millisecond,
+            // never by an inbox item id: the inbox assigns that id, and it is
+            // not always `<session>@<handed_over_at_ms>`
+            // (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+            // person").
             ControlAnswer::HandedToPerson { id, item } => {
                 if json {
                     print_json(&serde_json::json!({
                         "session_id": target.session,
                         "id": id,
-                        "item_id": item.item_id,
+                        "handed_over_at_ms": item.handed_over_at_ms,
                     }))
                 } else {
                     println!(
-                        "handed {id} in session {} to a person: inbox item {}",
-                        target.session, item.item_id
+                        "handed {id} in session {} to a person at {}",
+                        target.session,
+                        utc_time(item.handed_over_at_ms)
                     );
                     println!(
                         "It waits for a person and is not auto-terminated meanwhile. `ah agent \
@@ -383,9 +389,9 @@ impl AgentAskUserArgs {
 
 /// The error `ah agent ask-user` exits with when the recorder refused the
 /// hand-over: the recorder's own reason (which names the resolved command,
-/// and the open item when there is one), followed by what to do instead,
-/// different for every refusal (`specs/CLI/server.md` → `ah agent
-/// ask-user`, EXIT STATUS).
+/// and its session and time of hand-over when it is already with a person),
+/// followed by what to do instead, different for every refusal
+/// (`specs/CLI/server.md` → `ah agent ask-user`, EXIT STATUS).
 fn handover_refusal(
     session: &str,
     id: &str,
@@ -580,8 +586,11 @@ fn ambient_session() -> Option<String> {
 fn describe(session_id: &str, process: &BackgroundEntry) -> String {
     // A command with a person has no running deadline: it is never
     // auto-terminated until it is handed back.
-    let deadline = match &process.with_person {
-        Some(item) => format!("with a person (item {item}), no auto-termination"),
+    let deadline = match process.with_person_since_ms {
+        Some(since_ms) => format!(
+            "with a person since {}, no auto-termination",
+            utc_time(since_ms)
+        ),
         None => format!("auto-terminated in {}s", process.auto_terminate_in_secs),
     };
     format!(
@@ -599,6 +608,20 @@ fn describe(session_id: &str, process: &BackgroundEntry) -> String {
         // The command line came from the agent, not from Agent Harbor.
         command = crate::session_report::inert_text(&process.command),
     )
+}
+
+/// `at_ms` (milliseconds since the Unix epoch) as an RFC 3339 UTC time to the
+/// millisecond (`2023-11-14T22:13:20.123Z`): what a person reads, and what a
+/// script parses back to the same millisecond. A time chrono cannot represent
+/// is printed as the raw milliseconds rather than dropped.
+fn utc_time(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || format!("{at_ms} ms since the Unix epoch"),
+            |at| at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        )
 }
 
 /// Turn a refusal into this command's failure, so a script (and the agent's
@@ -735,32 +758,40 @@ mod tests {
         assert_eq!(messages.len(), 5, "{messages:?}");
     }
 
-    fn entry(with_person: Option<&str>) -> BackgroundEntry {
-        BackgroundEntry {
-            id: "cmd-1".to_string(),
-            command: "sudo apt upgrade".to_string(),
-            pid: 4242,
-            taken_over: true,
-            has_terminal: true,
-            age_secs: 12,
-            auto_terminate_in_secs: 300,
-            status: "running".to_string(),
-            with_person: with_person.map(str::to_string),
+    /// A list entry as the recorder sends it: decoded from the wire, so the
+    /// line is checked against the keys the recorder really writes.
+    fn entry(with_person_since_ms: Option<u64>) -> BackgroundEntry {
+        let mut wire = serde_json::json!({
+            "id": "cmd-1",
+            "command": "sudo apt upgrade",
+            "pid": 4242,
+            "taken_over": true,
+            "has_terminal": true,
+            "age_secs": 12,
+            "auto_terminate_in_secs": 300,
+            "status": "running",
+        });
+        if let Some(ms) = with_person_since_ms {
+            wire["with_person_since_ms"] = ms.into();
         }
+        serde_json::from_value(wire).expect("a list entry")
     }
 
     /// A command with a person is never auto-terminated while it is with
-    /// them, so its line says whose it is and names the item, rather than a
-    /// deadline that is not running.
+    /// them, so its line says whose it is and since when, rather than a
+    /// deadline that is not running. It quotes no inbox item id: the inbox
+    /// may give the item another millisecond than the hand-over's.
     #[test]
     #[serial_test::parallel(env)]
     fn a_command_with_a_person_is_listed_as_such() {
-        let with_person = describe("ses_a", &entry(Some("ses_a@1700000000000")));
+        let with_person = describe("ses_a", &entry(Some(1_700_000_000_123)));
         assert!(
-            with_person.contains("with a person (item ses_a@1700000000000), no auto-termination"),
+            with_person
+                .contains("with a person since 2023-11-14T22:13:20.123Z, no auto-termination"),
             "{with_person}"
         );
         assert!(!with_person.contains("auto-terminated in"), "{with_person}");
+        assert!(!with_person.contains("item"), "{with_person}");
 
         let agents = describe("ses_a", &entry(None));
         assert!(agents.contains("auto-terminated in 300s"), "{agents}");

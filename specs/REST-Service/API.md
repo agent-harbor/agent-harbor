@@ -1266,6 +1266,8 @@ Notes:
 
 - `allowedTools` (optional): the **per-task tool allow-list**. See [Per-task tool allow-list](#per-task-tool-allow-list) below.
 
+- `completionCriteria` (optional): the files that must exist and the validator command that must pass for the task's sessions to complete. Evaluated at every turn end and every exit with status 0, against the workspace as the agent left it; a met verdict publishes `completed` (for a supervised session, through the authorized terminal action `complete`), and a not-met one is sent to the agent as a `completion.unmet` notification and the agent continues. A required path is relative to the workspace or absolute inside one of the task's `sandbox.rw-paths`. Invalid criteria, criteria for a session this server's executor does not run, and on a multi-tenant deployment any criteria with a `validator`, are refused with `400`. `POST /api/v1/sessions` takes the same field. See [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
+
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
   - `patterns`: Enable the detect-secrets-style backstop for undeclared secrets.
@@ -3092,7 +3094,9 @@ and `project_id` query filters.
     where `enteredAt` is that event's `ts`, so the id carries no command id
     (when the session's own wait, or another of its items, already holds
     that millisecond, the item takes the next free one, as every side item
-    does). It
+    does). The recorder, its control socket and `ah agent ask-user` quote no
+    item id: they name a hand-over by its session id, command id and `ts`,
+    and a client takes the item's id from the inbox. It
     leaves on the command's `command_returned`, whatever the `outcome`, or
     when the execution whose terminal holds the command ends (the session
     stops, is interrupted or ends, or a later execution starts; a pause and

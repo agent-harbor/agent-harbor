@@ -594,6 +594,7 @@ digest, credential, device id or capture session id is exported.
 | `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                                | gauge          | serve-remote |
 | `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                          | gauge          | serve-remote |
 | `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                             | gauge          | serve-remote |
+| `account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4; `idle` is `lt_5m`, `lt_30m`, `lt_3h`, CUMULATIVE: see below)                                                                                                                                   | gauge          | serve-remote |
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
@@ -616,6 +617,23 @@ digest, credential, device id or capture session id is exported.
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+`account_live_sessions{agent,account}` counts the open capture sessions bound
+to the account that are live load (Credentials-Management.md `MAS-AREQ10`):
+the last answered inference is less than 3 hours old, or, with none yet, the
+session was issued less than 30 minutes ago.
+`account_live_sessions_by_idle{agent,account,idle}` splits them by the time
+since the last answered inference, in **cumulative** buckets: `lt_5m` (less
+than 5 minutes), `lt_30m` (less than 30 minutes) and `lt_3h` (less than 3
+hours), so `lt_5m <= lt_30m <= lt_3h` and the buckets are never summed. A
+session live only by the 30-minute grace (no inference yet) is in no bucket,
+so `account_live_sessions - lt_3h` is the sessions live by the grace. The
+three values are the only `idle` values; the labels are `agent` and the raw
+`account` label of the other `account_*` families, never a session, request
+or device id. A pair is written exactly when `account_live_sessions` writes
+it, with all three buckets (zeros included): at most 3 series per live
+(agent, account), 105 for 35 accounts (observability-mgr's bound,
+2026-12-07).
 
 #### Request accounting
 

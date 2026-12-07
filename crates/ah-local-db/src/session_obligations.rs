@@ -2219,6 +2219,40 @@ impl SessionObligationStore {
                 "launch-fence absence proof targets a different execution epoch",
             ));
         }
+        self.resolve_fence_absent(&admission.session_id, Some((admission, fence)), proof)
+            .await?
+            .ok_or_else(|| Error::generic("launch fence no longer accepts this absence proof"))
+    }
+
+    /// Resolve the session's own outstanding launch fence as absent, for a
+    /// caller that observed the fenced execution end but does not hold the
+    /// launch's admission record: the REST executor, which reaped the launcher
+    /// it spawned under that fence (Task-Completion-Criteria.md TCC-AREQ6).
+    /// The proof must name the fence's execution epoch. Returns `None` when
+    /// the obligation has no outstanding fence (nothing to resolve).
+    ///
+    /// On hosts where the launch publishes no live identity (macOS and
+    /// Windows until milestones M4m and M4w) a consumed fence stays
+    /// outstanding for the whole execution, and `commit_terminal` refuses
+    /// every terminal record while it does; this is how such an execution's
+    /// observed end clears it.
+    pub async fn resolve_current_launch_fence_absent(
+        &self,
+        session_id: &str,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
+        self.resolve_fence_absent(session_id, None, proof).await
+    }
+
+    /// The shared body of the two fence resolutions: `expected` is the
+    /// admission and fence the caller holds, or `None` to resolve whatever
+    /// fence the row records. `Ok(None)` when no outstanding fence matches.
+    async fn resolve_fence_absent(
+        &self,
+        session_id: &str,
+        expected: Option<(&NewSessionObligation, &LaunchFence)>,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
         require_non_empty("launch-fence absence evidence kind", &proof.evidence_kind)?;
         require_non_empty(
             "launch-fence absence evidence identity",
@@ -2226,33 +2260,49 @@ impl SessionObligationStore {
         )?;
         let (org_id, mut tx) = self
             .begin_lifecycle_operation(
-                &admission.session_id,
+                session_id,
                 SessionObligationLifecycleOperation::AuthorizeStart,
             )
             .await?;
         self.lock_payload_lifecycle(
             &org_id,
             &mut tx,
-            &admission.session_id,
+            session_id,
             SessionObligationLifecycleOperation::AuthorizeStart,
         )
         .await?;
-        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id)
             .await?
             .ok_or_else(|| Error::generic("managed launch obligation does not exist"))?;
-        ensure_admission_matches(admission, &current)?;
-        let persisted = current
-            .launch_fence
-            .as_ref()
-            .ok_or_else(|| Error::generic("managed launch has no durable launch fence"))?;
+        if let Some((admission, _)) = expected {
+            ensure_admission_matches(admission, &current)?;
+        }
+        let Some(persisted) = current.launch_fence.clone() else {
+            return match expected {
+                Some(_) => Err(Error::generic("managed launch has no durable launch fence")),
+                None => Ok(None),
+            };
+        };
+        let fence = match expected {
+            Some((_, fence)) => fence.clone(),
+            None => persisted.clone(),
+        };
         if current.start_phase != StartPhase::Launching
             || persisted.nonce != fence.nonce
             || persisted.execution_epoch != fence.execution_epoch
             || persisted.spawn_effect_id != fence.spawn_effect_id
             || !persisted.is_outstanding()
         {
+            return match expected {
+                Some(_) => Err(Error::generic(
+                    "launch fence no longer accepts this absence proof",
+                )),
+                None => Ok(None),
+            };
+        }
+        if proof.execution_epoch != fence.execution_epoch {
             return Err(Error::generic(
-                "launch fence no longer accepts this absence proof",
+                "launch-fence absence proof targets a different execution epoch",
             ));
         }
 
@@ -2290,7 +2340,7 @@ impl SessionObligationStore {
             .await?
             .ok_or_else(|| Error::generic("obligation vanished after launch-fence resolution"))?;
         tx.commit().await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Run a third-party spawn only after a one-shot launch fence is durably

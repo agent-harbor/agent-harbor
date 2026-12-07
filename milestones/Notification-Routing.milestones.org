@@ -819,7 +819,7 @@
 ** A.12: OS lock and idle from ah-background
    :PROPERTIES:
    :status: in_progress
-   :next_steps: the tracker rule is done (2026-12-01). ah-background's reporting and the ah-os-attention crate wait for the ah-background owner's agreement (BPP); a Wayland report must send an old last_input_at when idle is unknown, so it never counts as input.
+   :next_steps: the tracker rule (2026-12-01), the ah-os-attention crate with its logind back-end, and the hub's acceptance of last_input_at null (2026-12-06) are on agents; the ah-background owner (BPP) adopts the crate for the reporting deliverable. The macOS, Windows and org.freedesktop.ScreenSaver back-ends remain; the ScreenSaver mapping awaits notif-routing question 11.
    :depends_on: A.10a
    :external_prereqs: the ah-background owner's agreement (Slint Tray and Launcher plan; Auto-Daemonization.md § Tier 1), sought by voice-mgr
    :complexity: medium
@@ -844,7 +844,7 @@
     - test_name: logind_locked_hint_is_reported
       file: crates/ah-os-attention/tests/logind.rs
       description: Against a private dbus-daemon session bus with a test login1 service (CI cannot lock a real logind session), LockedHint and IdleSinceHint changes produce reports within 1 s, and a Wayland session's idle is reported as unknown.
-      status: pending
+      status: passing
     - test_name: macos_and_windows_backends_read_real_os_state
       file: crates/ah-os-attention/tests/platform.rs
       description: On macOS and Windows executors, idle seconds advance without input and an unlocked session reads locked=false.
