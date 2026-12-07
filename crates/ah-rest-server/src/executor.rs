@@ -14034,6 +14034,7 @@ fn starting_point_filesystem_snapshot_reference(
     }
 }
 
+mod adopted_runner;
 mod managed_launch;
 
 #[cfg(test)]
