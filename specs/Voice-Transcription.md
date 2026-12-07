@@ -201,9 +201,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   only, and strategy 4's late corrections are logged as rejected (`late`).
 
 _Approved 2026-12-07 by ZK (VUC correction: all live, logged). The model path (the first two
-items), from the operator's decision of 2026-12-07 that strategy 4 runs "in the same way agent
-harbor runs any LLM - though an automatically chosen account/subscription": ☐ Proposed, its text
-pending his review._
+items): approved 2026-12-07 by ZK (VUC strategy 4 via the AH LLM path)._
 
 **The correction log.** Every correction a strategy makes, applied or not, is logged with its
 strategy, its original span and text, its corrected text, whether it was applied or rejected and why
