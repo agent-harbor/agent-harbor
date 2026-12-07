@@ -659,6 +659,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         // and the TUI holds no counting rule of its own.
         ah_rest_api_contract::SessionEvent::PreventedHalts(event) => SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         },
         ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {
@@ -872,6 +873,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: format!("proxy rate-limit absorbed, reason: {:?}", event.reason),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionResumedKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session resumed after wait kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Badge attribution facts (Public-Telemetry-Badges) feed analytics,
         // not the timeline; they are logged at debug level.
         ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)
@@ -919,6 +934,18 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         ah_rest_api_contract::SessionEvent::LlmUsageTiming(_) => SessionEvent::Log {
             level: LogLevel::Debug,
             message: "a usage record's first-usage time".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A supervision record (Agent Session Supervision §10.1): a view
+        // notes its phase.
+        ah_rest_api_contract::SessionEvent::SessionSupervision(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "supervision: {} ({})",
+                String::from_utf8_lossy(&event.phase),
+                String::from_utf8_lossy(&event.subject)
+            ),
             tool_execution_id: None,
             ts: datetime_ts,
         },

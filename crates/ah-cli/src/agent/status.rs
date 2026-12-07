@@ -668,6 +668,17 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::ProxyRateLimitAbsorbedReason(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY RATE-LIMIT ABSORBED REASON: {:?}",
+                    timestamp, e.reason
+                );
+            }
+            SessionEvent::SessionResumedKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION RESUMED KIND: {:?}", timestamp, e.kind);
+            }
             SessionEvent::SessionActivityObservation(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -769,6 +780,16 @@ impl AgentStatusArgs {
                     format_timestamp(e.ts),
                     String::from_utf8_lossy(&e.command.id),
                     String::from_utf8_lossy(&e.command.reason)
+                );
+            }
+            // A supervision record (Agent Session Supervision §10.1); its
+            // timestamp is in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::SessionSupervision(e) => {
+                println!(
+                    "[{}] SUPERVISION {} {}",
+                    format_timestamp(e.timestamp),
+                    String::from_utf8_lossy(&e.phase),
+                    String::from_utf8_lossy(&e.subject)
                 );
             }
             SessionEvent::CommandReturned(e) => {

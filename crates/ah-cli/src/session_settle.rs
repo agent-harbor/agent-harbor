@@ -672,20 +672,39 @@ pub(crate) fn sandbox_workload_observer(
 /// A preflight failure is a substrate fact, not an inference from agent text.
 /// Disarm when handing execution to a substrate that may run the agent. A
 /// successful exec replaces the image and does not drop this guard.
-pub(crate) struct LaunchPreparation(Option<(PathBuf, String)>);
+pub(crate) struct LaunchPreparation {
+    report: Option<(PathBuf, String)>,
+    /// Raised at the handoff, for whoever settles the launch's session from
+    /// its result (`crate::agent::connector_session::RunSettlement`).
+    started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
 
 impl LaunchPreparation {
     pub(crate) fn new(dir: Option<PathBuf>, session_id: Option<String>) -> Self {
-        Self(dir.zip(session_id))
+        Self {
+            report: dir.zip(session_id),
+            started: None,
+        }
+    }
+    /// Also raise `started` at the handoff.
+    pub(crate) fn raising_at_handoff(
+        mut self,
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.started = Some(started);
+        self
     }
     pub(crate) fn handoff(&mut self) {
-        self.0 = None;
+        self.report = None;
+        if let Some(started) = &self.started {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
 impl Drop for LaunchPreparation {
     fn drop(&mut self) {
-        if let Some((dir, id)) = &self.0 {
+        if let Some((dir, id)) = &self.report {
             observe_agent_not_started(dir, id);
         }
     }

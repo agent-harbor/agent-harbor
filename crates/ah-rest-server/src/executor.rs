@@ -1157,6 +1157,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1174,6 +1176,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -2690,6 +2693,12 @@ pub struct TaskExecutor {
     /// ([`Self::with_runner_units`]); an executor built for anything else
     /// (a test, the standalone REST server) keeps its runners its children.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, whose path does not
+    /// depend on the daemon's process id: the address a supervised runner
+    /// reconnects to (Agent Session Supervision §4, operator decision
+    /// 2026-12-06, requirement 2). Set by the per-user daemon
+    /// ([`Self::with_daemon_task_manager_socket`]); `None` elsewhere.
+    daemon_task_manager_socket: Option<PathBuf>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -3310,6 +3319,7 @@ impl TaskExecutor {
             socket_dir: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3388,6 +3398,15 @@ impl TaskExecutor {
     /// daemon sets it.
     pub fn with_runner_units(mut self, enabled: bool) -> Self {
         self.runner_units = enabled;
+        self
+    }
+
+    /// Give the supervised runners this executor launches `socket`, the
+    /// daemon's stable task-manager socket, to reconnect to (Agent Session
+    /// Supervision §4, operator decision 2026-12-06, requirement 2). The
+    /// per-user daemon sets it; `None` passes no address.
+    pub fn with_daemon_task_manager_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.daemon_task_manager_socket = socket;
         self
     }
 
@@ -3767,6 +3786,7 @@ impl TaskExecutor {
             socket_dir: self.socket_dir.clone(),
             runner_supervision: self.runner_supervision.clone(),
             runner_units: self.runner_units,
+            daemon_task_manager_socket: self.daemon_task_manager_socket.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
@@ -10682,6 +10702,9 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            // Folded into the episode it precedes by the
+                            // client; never returned (Session-Analytics M7 D2).
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -11775,6 +11798,28 @@ async fn serve_registered_prompt_subscriber(
     Ok(())
 }
 
+/// Store a runner report carried on an attested recorder control connection
+/// of `session_id` (Agent Session Supervision §3.3), logging what became of
+/// it: never an error of the connection.
+async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json: &[u8]) {
+    use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
+    match store_carried_report(pool, session_id, report_json).await {
+        Ok(CarriedReport::Recorded(outcome)) => {
+            debug!(session = %session_id, ?outcome, "runner report");
+        }
+        Ok(CarriedReport::Malformed(error)) => {
+            warn!(session = %session_id, %error, "dropping a malformed runner report");
+        }
+        Ok(CarriedReport::OtherSession(reported)) => {
+            warn!(session = %session_id, %reported, "dropping a runner report that names another session");
+        }
+        Ok(CarriedReport::NoSessionRow) => {
+            debug!(session = %session_id, "no session row; the runner report is not stored");
+        }
+        Err(error) => warn!(session = %session_id, %error, "could not store the runner report"),
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -12241,8 +12286,21 @@ async fn handle_recorder_connection(
             Ok(TaskManagerMessage::SessionEventSeq(payload))
                 if payload.is_usage_timing_carrier() =>
             {
-                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
-                    let _ = usage_timing.fold(carrier);
+                match payload.decode_event() {
+                    Ok(carrier @ SessionEvent::LlmUsageTiming(_)) => {
+                        let _ = usage_timing.fold(carrier);
+                    }
+                    // A runner's report (Agent Session Supervision §3.3):
+                    // stored from the attested recorder control connection
+                    // only, as the daemon's aggregator stores it; the runner
+                    // this executor launched reports here until its daemon
+                    // goes, and to the daemon's stable socket after.
+                    Ok(SessionEvent::RunnerReport(report)) if accepts_recorder_control => {
+                        if let Some(pool) = append_pool.as_ref() {
+                            store_runner_report(pool, &session_id, &report.report_json).await;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
