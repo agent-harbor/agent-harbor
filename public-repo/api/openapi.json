@@ -17222,6 +17222,30 @@
           }
         }
       },
+      "InboxCallVerdict": {
+        "type": "object",
+        "description": "The call a [`InboxItemKind::CallVerdict`] item's verdict is of\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "callId",
+          "n",
+          "title"
+        ],
+        "properties": {
+          "callId": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The verdict's number: 1 for a call's one verdict, the item's for an\ninbox voice mode call.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "The call's title."
+          }
+        }
+      },
       "InboxCursorAhead": {
         "type": "object",
         "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
@@ -17464,6 +17488,17 @@
               }
             ]
           },
+          "call": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCallVerdict",
+                "description": "The call of a [`InboxItemKind::CallVerdict`] item."
+              }
+            ]
+          },
           "command": {
             "oneOf": [
               {
@@ -17602,7 +17637,8 @@
           "budget_approval_required",
           "security_approval",
           "areq_approval",
-          "interactive_command"
+          "interactive_command",
+          "call_verdict"
         ]
       },
       "InboxManagerComposing": {
