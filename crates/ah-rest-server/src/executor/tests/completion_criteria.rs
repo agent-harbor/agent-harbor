@@ -562,6 +562,12 @@ async fn test_tcc_the_validator_gets_the_documented_environment() -> anyhow::Res
     expect("AH_COMPLETION_MAX_ATTEMPTS", "4");
     expect("AH_COMPLETION_REQUIRED_PATHS", "[\"sub/marker\"]");
     expect("CHECK_SCHEMA", "v1");
+    // The command-trace shim's leave marker, so a server running under the
+    // shim does not put it back into the validator, and no preload at all.
+    expect("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1");
+    for preload in ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+        assert!(!env.contains_key(preload), "{preload} in {env:?}");
+    }
     assert!(
         env.get("AH_AGENT").is_some_and(|agent| !agent.is_empty()),
         "{env:?}"
@@ -1240,6 +1246,93 @@ async fn test_tcc_on_exhausted_fail_ends_the_session_failed() -> anyhow::Result<
         errors(&fixture.events().await?)
             .iter()
             .any(|error| error.starts_with("the follow-up turn could not be delivered:")),
+    );
+    Ok(())
+}
+
+/// TCC-AREQ9 on `POST /api/v1/sessions`: a request that carries an SDK token
+/// acts for the program the token was issued to, and may not name a
+/// validator, though it may declare required paths. The SDK allow-list keeps
+/// such a request off this route today; the handler refuses it as well, so a
+/// future delegated path to the route cannot name one. The server's user (no
+/// SDK token) gets past the check.
+///
+/// Not real, and why: the handler is called directly with an SDK caller
+/// extension, because no HTTP request carrying an SDK token reaches it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_tcc_create_session_refuses_a_validator_from_a_delegated_caller() -> anyhow::Result<()>
+{
+    use axum::{Extension, Json, extract::State};
+    let recordings = tempfile::tempdir()?;
+    let state = crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        deployment_mode: crate::config::DeploymentMode::SingleUser,
+        ..Default::default()
+    })
+    .await
+    .expect("mock dependencies")
+    .into_state();
+    let request = |criteria: serde_json::Value| -> ah_rest_api_contract::CreateSessionRequest {
+        serde_json::from_value(serde_json::json!({
+            "prompt": "write the report",
+            "completionCriteria": criteria,
+        }))
+        .expect("a create-session request")
+    };
+    let with_validator =
+        serde_json::json!({ "requiredPaths": ["out.txt"], "validator": { "argv": ["true"] } });
+    let sdk = || {
+        Some(Extension(crate::sdk_auth::SdkAuthContext {
+            task_id: "t-1".to_string(),
+            org_id: None,
+            active_team_id: None,
+            subject: "manager".to_string(),
+            role: "manager".to_string(),
+            origin: None,
+            session_id: None,
+        }))
+    };
+    let call = |sdk_caller, body| {
+        crate::handlers::sessions::create_session(
+            Extension(TenantContext::default()),
+            Extension(ah_local_db::TeamContext::new(
+                TenantContext::default(),
+                None,
+            )),
+            None,
+            sdk_caller,
+            State(state.clone()),
+            Json(body),
+        )
+    };
+    let refusal = |result: Result<_, crate::error::ServerError>| match result {
+        Err(crate::error::ServerError::BadRequest(message))
+            if message.contains("only from the server's user") =>
+        {
+            Some(message)
+        }
+        _ => None,
+    };
+
+    let delegated = call(sdk(), request(with_validator.clone())).await;
+    assert!(
+        refusal(delegated).is_some(),
+        "a delegated caller's validator is refused"
+    );
+    let paths_only = call(
+        sdk(),
+        request(serde_json::json!({ "requiredPaths": ["out.txt"] })),
+    )
+    .await;
+    assert!(
+        refusal(paths_only).is_none(),
+        "required paths alone are accepted from a delegated caller"
+    );
+    let owner = call(None, request(with_validator)).await;
+    assert!(
+        refusal(owner).is_none(),
+        "the server's user may name a validator"
     );
     Ok(())
 }

@@ -5093,6 +5093,7 @@ pub async fn create_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    sdk_caller: Option<Extension<crate::sdk_auth::SdkAuthContext>>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -5136,6 +5137,13 @@ pub async fn create_session(
         request.task_executor.as_ref().is_none_or(|executor| {
             executor.engine == ah_rest_api_contract::TaskExecutorEngineConfig::Native
         }),
+    )?;
+    // Only the server's user may name a validator (TCC-AREQ9). The SDK
+    // allow-list keeps an SDK token off this route today; the check keeps
+    // any future delegated path to it from naming one.
+    crate::completion_criteria::admit_validator_caller(
+        request.completion_criteria.as_ref(),
+        crate::completion_criteria::CriteriaCaller::of_request(sdk_caller.is_some()),
     )?;
 
     // The front-end the session records as its origin (FES-AREQ10).

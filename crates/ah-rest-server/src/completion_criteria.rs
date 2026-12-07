@@ -57,6 +57,17 @@ pub const RECORD_REPORT_CHARS: usize = 8000;
 /// whatever still holds them open is abandoned.
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+/// The command-trace shim's leave marker
+/// (`specs/Command-Execution-Tracing.md` § "A child can leave the session by
+/// saying so"). The validator's environment is built from nothing, but a
+/// server that itself runs under the shim (one auto-started from inside a
+/// traced session) would still put the shim back into the validator: its
+/// exec hooks add the shim to a child's preload list when the child's
+/// environment has none. A child whose environment carries this marker is
+/// started without the shim instead. Validation refuses an `AH_` name in
+/// `validator.env`, so a creator cannot remove it.
+const LEAVE_TRACE_SESSION_MARKER: &str = "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION";
+
 /// What made Agent Harbor evaluate the criteria (TCC-AREQ3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -351,6 +362,7 @@ fn validator_environment(
         ),
         ("AH_COMPLETION_REQUIRED_PATHS", required),
         ("AH_COMPLETION_TRANSCRIPT_FILE", path(transcript)),
+        (LEAVE_TRACE_SESSION_MARKER, "1".to_string()),
     ] {
         env.insert(name.to_string(), value);
     }
@@ -859,6 +871,16 @@ pub enum CriteriaCaller {
 }
 
 impl CriteriaCaller {
+    /// The caller of a direct request: one carrying an SDK token acts for the
+    /// program (an agent, a Manager, a workflow) the token was issued to.
+    pub fn of_request(carries_sdk_token: bool) -> Self {
+        if carries_sdk_token {
+            Self::Delegated
+        } else {
+            Self::Owner
+        }
+    }
+
     /// The caller of a task launched with `origin`.
     pub fn of_launch(kind: ah_rest_api_contract::LaunchCallerKind) -> Self {
         use ah_rest_api_contract::LaunchCallerKind as Kind;
