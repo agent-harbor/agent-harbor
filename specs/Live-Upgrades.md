@@ -527,12 +527,26 @@ longer active. A unit of that name that already exists is never adopted or
 stopped: the launch fails (approved by the operator on 2026-12-03: until a daemon adopts
 a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
 session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
-cannot be part of a unit's name, the runner stays the daemon's child in the
+cannot be part of a unit's name, or where the user manager does not see the
+daemon's files, the runner stays the daemon's child in the
 daemon's unit (the shape
 [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
 "Implementation" describes for a daemon-forked runner, not yet the double fork
 of rule 3), and the daemon logs why. _Amendment (Agent Session Supervision M4,
-2026-12-03)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
+2026-12-03)._ The user manager starts a unit in its own mount namespace. A
+daemon hosted in a sandboxed system service (`PrivateTmp=`,
+`ProtectHome=tmpfs`, as a CI runner's service is) sees another filesystem, so
+a unit started from it would not find the runners directory its output goes
+to, or the `ah` it executes, and would fail before it runs
+(`status=209/STDOUT`). Before it chooses a unit the daemon therefore asks the
+user manager to start a probe service whose working directory is the socket
+directory the runners directory is in and which tests that the daemon's own
+executable exists; when the probe fails, the runner is the daemon's child.
+The probe is bounded: its unit carries `RuntimeMaxSec=`, the daemon kills
+`systemd-run` and stops the probe unit when its own wait runs out, and the
+launch waits no longer than a fixed bound above that. A probe that does not
+answer in time counts as a failed one.
+_Amendment (proposed, pending review)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts

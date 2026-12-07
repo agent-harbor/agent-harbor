@@ -1255,6 +1255,7 @@ async fn seed_event_backed_session(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             },
             Some(task_id.to_string()),
             None,

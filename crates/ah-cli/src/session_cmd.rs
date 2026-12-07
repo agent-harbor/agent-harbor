@@ -9783,6 +9783,7 @@ mod approve_budget_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10405,6 +10406,7 @@ mod attach_version_sources_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

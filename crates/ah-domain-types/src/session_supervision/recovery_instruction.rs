@@ -377,6 +377,30 @@ impl RecoveryInstruction {
     }
 }
 
+/// Why a required recovery instruction was not sent (§5 SS-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionDropReason {
+    /// The capability declares no prompt transport, so the instruction has
+    /// no way to reach the agent (SS-10 "No prompt transport", operator
+    /// decision 2026-12-05).
+    NoPromptTransport,
+}
+
+/// A required recovery instruction the supervisor did not send, and why
+/// (§5 SS-10 "No prompt transport"). The session is resumed without it, and
+/// this record (the instruction that would have been selected: its template,
+/// cause and capture summary, and the reason) is recorded as evidence of the
+/// session before the resume (§5 "Persistence"), so the missing instruction
+/// stays visible. Its instruction is validated when built and when read, as
+/// every instruction is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedRecoveryInstruction {
+    pub instruction: RecoveryInstruction,
+    pub reason: InstructionDropReason,
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{

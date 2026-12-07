@@ -15,9 +15,9 @@
 #![allow(dead_code)]
 
 use crate::{
-    CreateTaskRequest, CreateTaskResponse, InboxResponse, ProblemDetails, RespondToFeedbackRequest,
-    RespondToFeedbackResponse, Session, SessionEvent, SessionLifecycleEvent, SessionListResponse,
-    SessionPromptRequest, SessionPromptResponse,
+    CreateTaskRequest, CreateTaskResponse, InboxResponse, PreventedHaltLeafTable, ProblemDetails,
+    RespondToFeedbackRequest, RespondToFeedbackResponse, Session, SessionEvent,
+    SessionLifecycleEvent, SessionListResponse, SessionPromptRequest, SessionPromptResponse,
 };
 
 /// Create a task: one session per agent the request names.
@@ -178,3 +178,18 @@ pub fn stream_session_lifecycle() {}
     )
 )]
 pub fn get_inbox() {}
+
+/// The names of the prevented-halt leaves, their groups and the groups'
+/// notes, from the one table in code (`specs/Prevented-Halts-Metric.md`
+/// § "Leaf counters and their names"; `specs/REST-Service/API.md`
+/// § "Prevented-Halt Leaf Names"). A surface that cannot link Rust joins a
+/// session's published `leaves` (keys and counts) to it by key.
+#[utoipa::path(
+    get,
+    path = "/api/v1/analytics/prevented-halt-leaves",
+    tag = "analytics",
+    responses(
+        (status = 200, description = "Every leaf in the table's order, and the groups", body = PreventedHaltLeafTable)
+    )
+)]
+pub fn get_prevented_halt_leaves() {}

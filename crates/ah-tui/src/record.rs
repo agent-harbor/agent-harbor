@@ -505,13 +505,20 @@ fn traffic_source_event_from_wire(
 /// An older nested recorder reading a newer enclosing recorder's socket would
 /// still be sent the frame, which it cannot decode; that pairing is not
 /// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+///
+/// The same endpoints are declared, the same way, for the capture's
+/// `RateLimitAbsorbedReason` frames
+/// ([`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`]):
+/// `ExpectedEventsClient` folds the reason into the absorbed episode it
+/// precedes, which this recorder writes as the hold and its reason
+/// (Session-Analytics M7 D2).
 fn usage_timing_declaration(
     socket: Option<&str>,
     sink: Option<&Path>,
     nested: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if nested {
-        return None;
+        return Vec::new();
     }
     let endpoints: Vec<PathBuf> = socket
         .map(PathBuf::from)
@@ -519,13 +526,19 @@ fn usage_timing_declaration(
         .chain(sink.map(Path::to_path_buf))
         .collect();
     if endpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let declared = env::join_paths(&endpoints).ok()?;
-    Some((
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-        declared.to_string_lossy().into_owned(),
-    ))
+    let Ok(declared) = env::join_paths(&endpoints) else {
+        return Vec::new();
+    };
+    let declared = declared.to_string_lossy().into_owned();
+    [
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
+        ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), declared.clone()))
+    .collect()
 }
 
 /// What the recorder declares to the capture it records
@@ -536,7 +549,18 @@ mod usage_timing_declaration_tests {
 
     #[test]
     fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
+        let declared = |value: &str| {
+            vec![
+                (
+                    ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+                    value.to_string(),
+                ),
+                (
+                    ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
+                    value.to_string(),
+                ),
+            ]
+        };
         let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
             .expect("a path list")
             .to_string_lossy()
@@ -547,18 +571,18 @@ mod usage_timing_declaration_tests {
                 Some(Path::new("/run/notify/sink.sock")),
                 false,
             ),
-            Some((name.clone(), both))
+            declared(&both)
         );
         assert_eq!(
             usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            Some((name, "/run/notify/sink.sock".to_string()))
+            declared("/run/notify/sink.sock")
         );
-        assert_eq!(usage_timing_declaration(None, None, false), None);
+        assert_eq!(usage_timing_declaration(None, None, false), Vec::new());
         // A recorder nested in an enclosing capture reads that capture's
         // socket, which the enclosing recorder declared or not.
         assert_eq!(
             usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
-            None
+            Vec::new()
         );
     }
 }
@@ -926,10 +950,19 @@ async fn forward_captured_request(
         // An overload the capture absorbed: the prevented halt the foreground
         // recorder records too (`specs/Prevented-Halts-Metric.md`), counted
         // in `ah.anti_halting.recoveries`.
-        Ok(Request::RateLimitAbsorbed(data)) => (
-            session_event_from_rate_limit_absorbed(&data),
-            "an absorbed provider overload",
-        ),
+        Ok(Request::RateLimitAbsorbed(data)) => {
+            // The hold, then its reason when the capture sent one
+            // (Session-Analytics M7 D2).
+            for event in session_events_from_rate_limit_absorbed(&data) {
+                let tag = ah_recorder::format::session_event_kind_tag(&event);
+                if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await
+                {
+                    warn!(%error, "Failed to record an absorbed provider overload");
+                    return ControlFlow::Break(());
+                }
+            }
+            return ControlFlow::Continue(());
+        }
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
         Ok(_) => return ControlFlow::Continue(()),
@@ -3094,19 +3127,40 @@ fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCall
     at_ns / 1_000_000_000
 }
 
-/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
-/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
-/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
-/// "Rate-limit absorbed").
-fn session_event_from_rate_limit_absorbed(
+/// The AHR events of one request whose provider overload the proxy absorbed
+/// (`specs/Halt-Discovery.md` § "Provider overload absorption";
+/// `specs/Prevented-Halts-Metric.md`, "Rate-limit absorbed"): the
+/// `ProxyRateLimitAbsorbed` prevented-halt event, then the
+/// `ProxyRateLimitAbsorbedReason` that says whether the held answer was a
+/// rate limit or an overload (Session-Analytics M7 D2). The reason is left
+/// out when the capture did not send one (an older proxy, or an unknown
+/// code): the metric then counts the hold as the rate limit it proves.
+fn session_events_from_rate_limit_absorbed(
     data: &ah_core::expected_events_client::RateLimitAbsorbedData,
-) -> SessionEvent {
-    SessionEvent::proxy_rate_limit_absorbed(
-        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
-        data.attempts,
-        data.cumulative_wait_ms,
-        data.received_at_ns / 1_000_000_000,
-    )
+) -> Vec<SessionEvent> {
+    use ah_core::expected_events_client::hold_reasons;
+    let upstream_request_id = String::from_utf8_lossy(&data.upstream_request_id).into_owned();
+    let timestamp = data.received_at_ns / 1_000_000_000;
+    let reason = match data.reason {
+        hold_reasons::RATE_LIMIT => Some(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+        hold_reasons::OVERLOAD => Some(ah_rest_api_contract::ProxyHoldReason::Overload),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => SessionEvent::proxy_rate_limit_absorbed_pair(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            reason,
+            timestamp,
+        ),
+        None => vec![SessionEvent::proxy_rate_limit_absorbed(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            timestamp,
+        )],
+    }
 }
 
 /// The AHR spend event of one spend signal
@@ -3991,6 +4045,9 @@ fn transcript_usage_record(
 
 #[cfg(test)]
 mod request_capture_record_tests;
+
+#[cfg(test)]
+mod prevented_halts_leaves_tests;
 
 #[cfg(test)]
 mod state_feed_withdraw_tests;
@@ -5860,6 +5917,20 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         .ok()
         .and_then(|raw| raw.parse::<u16>().ok())
         .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
+    // The boot the pid and start time count in: a supervisor reading this
+    // manifest after a host restart knows the process is gone.
+    #[cfg(target_os = "linux")]
+    let host_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let host_boot_id: Option<String> = None;
+    // Every field below is identity, path or version, never a secret (Agent
+    // Session Supervision M4 deliverable 4, `specs/Daemon-Hot-Upgrades.md`
+    // § Session Runner Manifest): the agent's arguments are redacted as a
+    // launch capsule's are, so an inline key or token on the command line is
+    // absent, and no environment value is written.
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
@@ -5867,14 +5938,29 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         // time), so a reused pid is not mistaken for the runner.
         "process_start_ticks": ah_server::session_adoption::RecorderProcess::of(std::process::id())
             .start_ticks,
+        "host_boot_id": host_boot_id,
         "session_id": args.session_id,
+        // The supervised execution this runner serves, as the daemon's launch
+        // handed it: written before the agent starts, so a daemon that lost
+        // its memory validates a reconnecting runner against the obligation's
+        // current epoch and published execution (§4 step 3).
+        "execution_epoch": args.supervision.execution_epoch,
+        "execution_id": args.supervision.execution_id,
+        // A runner is a local process: it has no native or remote substrate
+        // identity (a VM, container or provider job) of its own.
+        "substrate": { "kind": "local_process" },
         "payload_version": runtime_version,
         "payload_root": runtime_root,
         "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
-        "args": args.args,
+        "args": ah_local_db::redact_launch_arguments(&args.args),
         "task_manager_socket": args.task_manager_socket,
+        // The daemon's stable task-manager socket, the address the control
+        // link reconnects to once `task_manager_socket` no longer answers
+        // (Agent Session Supervision §4, operator decision 2026-12-06,
+        // requirement 2); absent when the launch passed none.
+        "daemon_socket": args.supervision.daemon_socket,
         "session_socket": args.session_socket,
         // The runner's generation, and whether it is still writing: a
         // replacement starts only once this one's manifest says `final`
@@ -6392,7 +6478,16 @@ mod prevented_halts_publication_tests {
         let first = rx.try_recv().expect("the source event");
         assert!(matches!(first, SessionEvent::AntiHaltingResumeConfirmed(_)));
         let second = rx.try_recv().expect("its publication");
-        assert_eq!(second, SessionEvent::prevented_halts(1, 10));
+        assert_eq!(
+            second,
+            SessionEvent::prevented_halts(
+                vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                    "stall.interactive",
+                    1
+                )],
+                10
+            )
+        );
     }
 }
 
@@ -9385,6 +9480,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     &supervision,
                     args.runner_manifest.as_deref(),
                     session_id,
+                    args.supervision.daemon_sockets(),
                 ),
                 questions: None,
             })
@@ -11739,7 +11835,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 use crate::recorder_control_link as link;
                 let manifest = args.runner_manifest.as_deref();
                 let spool = runner_supervision::report_spool(&supervision, manifest, session_id);
-                Some(link::RecorderControlLink::spawn_reporting(
+                Some(link::RecorderControlLink::spawn_supervised(
                     link::LinkConfig {
                         socket: PathBuf::from(task_manager_socket),
                         session_id: session_id.clone(),
@@ -11757,6 +11853,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
+                    args.supervision.daemon_sockets(),
                 ))
             }
             (Some(_), None) => {
@@ -12135,8 +12232,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             let _ = llm_request_event_tx.send(usage);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
-                            let _ = llm_request_event_tx
-                                .send(session_event_from_rate_limit_absorbed(&data));
+                            for event in session_events_from_rate_limit_absorbed(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)

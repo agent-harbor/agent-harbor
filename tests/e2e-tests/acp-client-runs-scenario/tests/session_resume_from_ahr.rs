@@ -497,6 +497,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -918,6 +919,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await?;

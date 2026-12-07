@@ -41,7 +41,7 @@ fn digest(hex: char) -> String {
 
 /// A managed, open obligation for `session_id` under the production
 /// registry's native Claude capability.
-fn managed_obligation(session_id: &str) -> NewSessionObligation {
+pub(super) fn managed_obligation(session_id: &str) -> NewSessionObligation {
     let revision = ah_recovery_capability::registry()
         .classification(
             AgentSoftware::Claude,

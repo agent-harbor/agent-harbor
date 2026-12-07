@@ -563,12 +563,6 @@ impl GrokAgent {
         })
     }
 
-    /// Whether the launch's own environment sets `GROK_MEMORY` (which
-    /// `--no-memory` would override).
-    fn launch_sets_memory(config: &AgentLaunchConfig) -> bool {
-        config.env_vars.iter().any(|(name, _)| name == "GROK_MEMORY")
-    }
-
     fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
         config.acp_stdio_command.is_some()
             || config
@@ -754,14 +748,13 @@ impl AgentExecutor for GrokAgent {
 
             cmd.arg("-p").arg(prompt);
             cmd.arg("--cwd").arg(&config.working_dir);
-            // Headless runs keep cross-session memory off for determinism,
-            // unless the launch sets `GROK_MEMORY` itself (Shared Agent
-            // Configuration's `auto-memory`, delivered as that variable):
-            // `--no-memory` would override it.
-            if !Self::launch_sets_memory(&config) {
-                cmd.arg("--no-memory");
-            }
-            cmd.arg("--no-subagents");
+            // The launch mode never changes a setting's value
+            // (specs/Shared-Agent-Configuration/Session-Settings.md
+            // § Delivery of session settings): memory follows
+            // `agent-config.auto-memory` alone (delivered as `GROK_MEMORY`)
+            // and subagents follow `subagent-delegation` alone, so a headless
+            // launch passes neither `--no-memory` nor `--no-subagents` of its
+            // own; unset, Grok keeps its default.
             cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
             cmd.arg("--output-format")
                 .arg(Self::output_format_arg(config.output_config.output_format));
@@ -1379,8 +1372,11 @@ exit 0
 
         assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
         assert!(args.contains(&"--always-approve".to_string()));
-        assert!(args.contains(&"--no-memory".to_string()));
-        assert!(args.contains(&"--no-subagents".to_string()));
+        // The headless mode forces no memory or subagent setting: those
+        // follow `auto-memory` and `subagent-delegation` alone.
+        assert!(!args.contains(&"--no-memory".to_string()), "{args:?}");
+        assert!(!args.contains(&"--no-subagents".to_string()), "{args:?}");
+        assert!(!envs.contains_key("GROK_MEMORY"), "{envs:?}");
         assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
         assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
         assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
@@ -1398,25 +1394,6 @@ exit 0
         let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
         assert!(config_content.contains("permission_mode = \"always-approve\""));
         assert!(config_content.contains("project_picker_disabled = true"));
-    }
-
-    /// SAC-M7: a headless launch whose agent-config delivers
-    /// `auto-memory = true` (`GROK_MEMORY=1`) does not pass `--no-memory`,
-    /// which would override it; the variable reaches the agent.
-    #[tokio::test]
-    #[serial_test::parallel(env)]
-    async fn test_grok_headless_keeps_memory_the_launch_turns_on() {
-        let home = TempDir::new().unwrap();
-        let work = TempDir::new().unwrap();
-        let agent = GrokAgent::new();
-        let mut config = test_config(home.path(), work.path());
-        config.env_vars.push(("GROK_MEMORY".to_string(), "1".to_string()));
-
-        let cmd = agent.prepare_launch(config).await.unwrap();
-        let args = command_args(&cmd);
-        let envs = command_envs(&cmd);
-        assert!(!args.contains(&"--no-memory".to_string()), "{args:?}");
-        assert_eq!(envs.get("GROK_MEMORY").map(String::as_str), Some("1"));
     }
 
     /// SAC-M7: an ACP launch passes the agent-config arguments to

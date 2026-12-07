@@ -2975,7 +2975,7 @@ async fn parse_acp_agent_cmd_flag() {
 /// and the main inference request.
 #[tokio::test]
 #[serial_test::serial(env)]
-async fn direct_grok_launcher_prepares_no_memory_headless_command() {
+async fn direct_grok_launcher_prepares_headless_command_without_mode_forced_settings() {
     let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -3035,13 +3035,17 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
         "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
          {args:?}"
     );
+    // The launch mode never changes a setting's value (Session-Settings.md
+    // § Delivery of session settings): memory and subagents follow
+    // `agent-config.auto-memory` and `subagent-delegation` alone, and this
+    // launch sets neither, so Grok keeps its own defaults.
     assert!(
-        args.iter().any(|arg| arg == "--no-memory"),
-        "direct Grok launcher must disable Grok memory before MITM wrapping: {args:?}"
+        !args.iter().any(|arg| arg == "--no-memory"),
+        "a headless launch forces no memory setting: {args:?}"
     );
     assert!(
-        args.iter().any(|arg| arg == "--no-subagents"),
-        "direct Grok launcher should keep deterministic headless execution: {args:?}"
+        !args.iter().any(|arg| arg == "--no-subagents"),
+        "a headless launch forces no subagent setting: {args:?}"
     );
 }
 

@@ -465,6 +465,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -767,6 +768,7 @@ async fn insert_poisoned_task_session_with_branch(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             },
             Some(task_id.to_string()),
             None,

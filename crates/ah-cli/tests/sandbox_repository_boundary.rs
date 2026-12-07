@@ -178,6 +178,7 @@ fn sandbox_command_child() {
         // The daemon directory a launcher names because its environment no
         // longer does (`ah agent start` after its scrub, a sandbox job).
         agent_harbor_daemon_dir: daemon_dir.as_deref(),
+        allow_nested_sandbox: false,
     })
     .unwrap()
     .with_process_config(ProcessConfig {
@@ -2588,6 +2589,7 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
