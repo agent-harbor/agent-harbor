@@ -1551,7 +1551,7 @@
 
 ** M3: Completion Proof, Recovery Cause, and Continuation Policy
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1 M2
    :complexity: large
    :END:
