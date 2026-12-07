@@ -358,6 +358,9 @@ pub async fn apply_to_launch(
             facts.target.agent,
             config,
         )),
+        // The variables the launch adds for the agent, over the inherited
+        // environment: where the agent reads its own configuration from.
+        env: config.env_vars.clone(),
     };
     let mut planned = plan_launch(
         facts.layers,

@@ -331,6 +331,14 @@ pub struct LaunchFacts {
     /// default `ah <agent>` launch ([`permissions::default_launcher_approval`]),
     /// as `ah agent-config preview` plans.
     pub launcher_approval: Option<permissions::LauncherApproval>,
+    /// The variables the launch sets for the agent over the environment it
+    /// inherits from `ah` (`AgentLaunchConfig::env_vars`), the later of two
+    /// entries for one name winning. Permission rules read the agent's own
+    /// configuration locations from them (`OPENCODE_CONFIG`,
+    /// `GEMINI_CLI_HOME`, …; [`permissions::launch_var`]), so the report can
+    /// say when a native rule outside the launch outranks a delivered one
+    /// (SAC-M6).
+    pub env: Vec<(String, String)>,
 }
 
 impl LaunchFacts {

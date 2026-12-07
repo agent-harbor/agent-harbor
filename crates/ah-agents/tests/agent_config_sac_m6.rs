@@ -697,14 +697,19 @@ fn sac_m6_approval_mode_composes_with_the_unattended_flag() {
         &TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into())),
     );
     log.record("gemini auto", &gemini.report);
-    let mode = &gemini.report.lines[0];
+    // The mode's line by name: other emitters' lines (SAC-M3's default
+    // `instructions.agents-md`) come first.
+    let mode = permission_line(&gemini, "approval-mode auto");
     assert_eq!(mode.result, ReportResult::Unsupported, "{mode:?}");
     assert!(
         mode.detail.contains("`--approval-mode yolo` stays in effect"),
         "{mode:?}"
     );
+    // Nothing replaces yolo (the plan may still carry SAC-M3's default
+    // `agents-md` workspace settings, which do not touch the mode).
     assert!(
-        !gemini.delivery.affects_launch(),
+        !gemini.launch_args().iter().any(|arg| arg == "--approval-mode")
+            && gemini.permissions().is_none_or(|p| !p.replaces_unattended_flag),
         "nothing replaces yolo: {:?}",
         gemini.delivery
     );
@@ -926,5 +931,536 @@ fn sac_m6_acp_launch_refuses_flags_its_command_lacks() {
     assert_eq!(
         planned.permissions().and_then(|p| p.setting("permission")),
         Some(r#"{"bash":{"git push*":"deny"}}"#)
+    );
+}
+
+/// Variables that keep a plan from reading the host's own Gemini CLI and
+/// OpenCode configuration outside the launch's temporary home and
+/// workspace: the system settings files and OpenCode's managed directory
+/// moved under the launch's root, and every other location variable
+/// masked (an empty value reads as unset, `permissions::launch_var`).
+/// Gemini CLI's system policies directory has no variable; the tests that
+/// depend on it check that the host has none.
+fn hermetic_env(launch: &Launch) -> Vec<(String, String)> {
+    let root = launch.root.path();
+    let moved = |name: &str, path: PathBuf| (name.to_string(), path.display().to_string());
+    let mut env = vec![
+        moved(
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+            root.join("system/settings.json"),
+        ),
+        moved(
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+            root.join("system/system-defaults.json"),
+        ),
+        moved("OPENCODE_TEST_MANAGED_CONFIG_DIR", root.join("managed")),
+    ];
+    for name in [
+        "GEMINI_CLI_HOME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_PERMISSION",
+        "OPENCODE_AUTH_CONTENT",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
+        "OPENCODE_TEST_HOME",
+    ] {
+        env.push((name.to_string(), String::new()));
+    }
+    env
+}
+
+/// The values of a plan's `--policy` arguments, in order.
+fn policy_args(plan: &AgentConfigPlan) -> Vec<String> {
+    plan.launch_args()
+        .windows(2)
+        .filter(|pair| pair[0] == "--policy")
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+/// A permission line of `plan` by its name.
+fn permission_line<'a>(
+    plan: &'a AgentConfigPlan,
+    name: &str,
+) -> &'a ah_agents::agent_config::report::ReportLine {
+    plan.report
+        .lines
+        .iter()
+        .find(|line| line.kind == KIND && line.name == name)
+        .unwrap_or_else(|| panic!("no line `{name}`: {:#?}", plan.report.lines))
+}
+
+/// Gemini CLI ranks every `--policy` rule in the user tier by `4 +
+/// priority/1000` and breaks a tie by load order (0.68.0
+/// `policy/config.ts`, `policy/toml-loader.ts`, `policy/policy-engine.ts`),
+/// so a user's own `allow` at priority 999 would beat a session `deny` at
+/// 300 (measured; the plan's SAC-M6 Implementation Details). The session's
+/// `deny` and `ask` rules take priority 999, `deny` first, in a file named
+/// before the user's own policies; its `allow` rules take priority 0 in a
+/// file named after them, so a user's own `deny` or `ask` beats them. Only
+/// the admin tier outranks the session's `deny` and `ask` (a settings
+/// `adminPolicyPaths` here: a weakening, so `strict` fails), and a project
+/// policy with a `deny` ranks below a session `allow` (the allow is
+/// refused).
+#[test]
+fn sac_m6_gemini_rules_outrank_the_users_own_policies() {
+    let mut log = TestLog::new("sac_m6_gemini_rules_outrank_the_users_own_policies");
+    // The host's own system policies would rank above every launch (admin
+    // tier) and have no variable to move them; this host has none.
+    let system_policies =
+        Path::new(ah_agents::agent_config::permissions::GEMINI_SYSTEM_CONFIG_DIR).join("policies");
+    assert!(
+        !system_policies.exists(),
+        "the host has Gemini CLI system policies at {}; this test needs a host without them",
+        system_policies.display()
+    );
+    const RULES: &str = "[agent-config.permissions]\n\
+        allow = [\"shell(git status)\"]\n\
+        ask = [\"shell(rm *)\"]\n\
+        deny = [\"shell(git push*)\"]\n";
+    let rules = resolve_user(RULES);
+    let strict = resolve_user(&format!("{RULES}strict = true\n"));
+    let target = TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into()));
+
+    let launch = Launch::new();
+    let home = launch.root.path().join("home");
+    let user_policies = home.join(".gemini/policies");
+    fs::create_dir_all(&user_policies).unwrap();
+    // The user's own allow, at the highest priority a policy file may give.
+    fs::write(
+        user_policies.join("mine.toml"),
+        "[[rule]]\ntoolName = \"run_shell_command\"\ncommandRegex = \"git push\"\n\
+         decision = \"allow\"\npriority = 999\n",
+    )
+    .unwrap();
+    let facts = LaunchFacts {
+        env: hermetic_env(&launch),
+        ..LaunchFacts::default()
+    };
+    let planned = launch.plan_with(&rules, &target, &facts);
+    log.record("plan", launch.render(&planned));
+
+    let session = launch.root.path().join("session");
+    assert_eq!(
+        policy_args(&planned),
+        vec![
+            session.join("gemini-policies").display().to_string(),
+            user_policies.display().to_string(),
+            session.join("gemini-allow-policies").display().to_string(),
+        ],
+        "the session's deny and ask file loads first, its allow file last"
+    );
+    let file = |plan: &AgentConfigPlan, dir: &str| {
+        let path = session.join(dir).join("agent-harbor.toml");
+        plan.delivery
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| String::from_utf8_lossy(&file.contents).into_owned())
+    };
+    let narrowing = file(&planned, "gemini-policies").expect("the deny and ask file");
+    let deny = narrowing
+        .find("commandRegex = \"git push\"\ndecision = \"deny\"\npriority = 999\n")
+        .unwrap_or_else(|| panic!("the deny at 999:\n{narrowing}"));
+    let ask = narrowing
+        .find("decision = \"ask_user\"\npriority = 999\n")
+        .unwrap_or_else(|| panic!("the ask at 999:\n{narrowing}"));
+    assert!(deny < ask, "deny wins the tie:\n{narrowing}");
+    assert!(!narrowing.contains("\"allow\""), "{narrowing}");
+    let allow = file(&planned, "gemini-allow-policies").expect("the allow file");
+    assert!(
+        allow.contains("decision = \"allow\"\npriority = 0\n"),
+        "{allow}"
+    );
+    for name in [
+        "deny shell(git push*)",
+        "ask shell(rm *)",
+        "allow shell(git status)",
+    ] {
+        let line = permission_line(&planned, name);
+        assert!(line.result.reached_agent(), "{line:?}");
+        assert!(!line.detail.starts_with(WEAKENING), "{line:?}");
+    }
+
+    // A settings `adminPolicyPaths` (admin tier) can outrank the deny and
+    // the ask whatever their priority: each is a weakening, and `strict`
+    // fails the launch.
+    fs::write(
+        home.join(".gemini/settings.json"),
+        r#"{"adminPolicyPaths": ["~/admin-policies"]}"#,
+    )
+    .unwrap();
+    let admin = launch.plan_with(&rules, &target, &facts);
+    log.record("admin", launch.render(&admin));
+    for name in ["deny shell(git push*)", "ask shell(rm *)"] {
+        let line = permission_line(&admin, name);
+        assert_eq!(line.result, ReportResult::Partial, "{line:?}");
+        assert!(
+            line.detail.starts_with(WEAKENING) && line.detail.contains("adminPolicyPaths"),
+            "{line:?}"
+        );
+    }
+    assert!(permission_line(&admin, "allow shell(git status)").result.reached_agent());
+    let strict_admin = launch.plan_with(&strict, &target, &facts);
+    assert!(
+        permission_line(&strict_admin, "deny shell(git push*)").fails_launch(),
+        "{:#?}",
+        strict_admin.report.lines
+    );
+    fs::remove_file(home.join(".gemini/settings.json")).unwrap();
+
+    // A project policy with a deny ranks below a session allow (workspace
+    // tier): the allow is refused and no allow file is named.
+    let project = launch.root.path().join("workspace/.gemini/policies");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("project.toml"),
+        "[[rule]]\ntoolName = \"run_shell_command\"\ncommandRegex = \"git\"\n\
+         decision = \"deny\"\npriority = 500\n",
+    )
+    .unwrap();
+    let projected = launch.plan_with(&rules, &target, &facts);
+    log.record("project", launch.render(&projected));
+    let line = permission_line(&projected, "allow shell(git status)");
+    assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+    assert!(line.detail.contains("never wider"), "{line:?}");
+    assert!(file(&projected, "gemini-allow-policies").is_none());
+    assert_eq!(
+        policy_args(&projected).len(),
+        2,
+        "{:?}",
+        projected.launch_args()
+    );
+    assert!(permission_line(&projected, "deny shell(git push*)").result.reached_agent());
+    // The session ask at 999 would also turn the project deny into a
+    // question: it is refused, a weakening, and left out of the file.
+    let ask = permission_line(&projected, "ask shell(rm *)");
+    assert_eq!(ask.result, ReportResult::Unsupported, "{ask:?}");
+    assert!(
+        ask.detail.starts_with(WEAKENING) && ask.detail.contains("never wider"),
+        "{ask:?}"
+    );
+    let narrowing = file(&projected, "gemini-policies").expect("the deny file");
+    assert!(!narrowing.contains("ask_user"), "{narrowing}");
+}
+
+/// A delivered `ask` must not turn a native `deny` into a question
+/// (`Permissions.md` § Translation, "Native rules outside the launch": deny,
+/// then ask, then allow, whichever layer a rule comes from). Gemini CLI
+/// ranks the session's `ask_user` at the top of the user tier, above the
+/// user's own `deny` (a policy file's at any priority, or a settings
+/// `tools.exclude` at 4.4); OpenCode lets a later layer's key override an
+/// earlier one. In both the ask is refused, a weakening (`strict` fails),
+/// while the deny is still delivered.
+#[test]
+fn sac_m6_ask_never_turns_a_native_deny_into_a_question() {
+    let mut log = TestLog::new("sac_m6_ask_never_turns_a_native_deny_into_a_question");
+    let system_policies =
+        Path::new(ah_agents::agent_config::permissions::GEMINI_SYSTEM_CONFIG_DIR).join("policies");
+    assert!(
+        !system_policies.exists(),
+        "the host has Gemini CLI system policies at {}; this test needs a host without them",
+        system_policies.display()
+    );
+    const RULES: &str = "[agent-config.permissions]\n\
+        ask = [\"shell(rm *)\"]\n\
+        deny = [\"shell(git push*)\"]\n";
+    let rules = resolve_user(RULES);
+    let strict = resolve_user(&format!("{RULES}strict = true\n"));
+    let gemini = TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into()));
+    let opencode = TargetAgent::new(AgentSoftware::Opencode, Some("1.19.5".into()));
+    let refused = |plan: &AgentConfigPlan, what: &str| {
+        let ask = permission_line(plan, "ask shell(rm *)");
+        assert_eq!(ask.result, ReportResult::Unsupported, "{what}: {ask:?}");
+        assert!(
+            ask.detail.starts_with(WEAKENING) && ask.detail.contains("never wider"),
+            "{what}: {ask:?}"
+        );
+        assert!(
+            permission_line(plan, "deny shell(git push*)").result.reached_agent(),
+            "{what}"
+        );
+    };
+
+    let launch = Launch::new();
+    let home = launch.root.path().join("home");
+    let facts = LaunchFacts {
+        env: hermetic_env(&launch),
+        ..LaunchFacts::default()
+    };
+    // Without native rules both are delivered.
+    for target in [&gemini, &opencode] {
+        let clean = launch.plan_with(&rules, target, &facts);
+        log.record("clean", launch.render(&clean));
+        let ask = permission_line(&clean, "ask shell(rm *)");
+        assert_eq!(ask.result, ReportResult::Delivered, "{ask:?}");
+    }
+
+    // Gemini CLI: the user's own deny at priority 0.
+    let user_policies = home.join(".gemini/policies");
+    fs::create_dir_all(&user_policies).unwrap();
+    fs::write(
+        user_policies.join("mine.toml"),
+        "[[rule]]\ntoolName = \"run_shell_command\"\ncommandRegex = \"rm \"\n\
+         decision = \"deny\"\npriority = 0\n",
+    )
+    .unwrap();
+    let user_deny = launch.plan_with(&rules, &gemini, &facts);
+    log.record("gemini user deny", launch.render(&user_deny));
+    refused(&user_deny, "gemini user deny");
+    let ask_file = launch.root.path().join("session/gemini-policies/agent-harbor.toml");
+    let narrowing = user_deny
+        .delivery
+        .files
+        .iter()
+        .find(|file| file.path == ask_file)
+        .map(|file| String::from_utf8_lossy(&file.contents).into_owned())
+        .expect("the deny file");
+    assert!(
+        narrowing.contains("decision = \"deny\"") && !narrowing.contains("ask_user"),
+        "{narrowing}"
+    );
+    let strict_user = launch.plan_with(&strict, &gemini, &facts);
+    assert!(
+        permission_line(&strict_user, "ask shell(rm *)").fails_launch(),
+        "{:#?}",
+        strict_user.report.lines
+    );
+    fs::remove_file(user_policies.join("mine.toml")).unwrap();
+
+    // Gemini CLI: a settings `tools.exclude` (a deny at 4.4).
+    fs::write(
+        home.join(".gemini/settings.json"),
+        r#"{"tools": {"exclude": ["run_shell_command"]}}"#,
+    )
+    .unwrap();
+    let excluded = launch.plan_with(&rules, &gemini, &facts);
+    log.record("gemini tools.exclude", launch.render(&excluded));
+    refused(&excluded, "gemini tools.exclude");
+    fs::remove_file(home.join(".gemini/settings.json")).unwrap();
+
+    // OpenCode: the user's own deny in the global configuration.
+    let config = home.join(".config/opencode/opencode.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, r#"{"permission": {"bash": {"rm *": "deny"}}}"#).unwrap();
+    let native = launch.plan_with(&rules, &opencode, &facts);
+    log.record("opencode native deny", launch.render(&native));
+    refused(&native, "opencode native deny");
+    assert_eq!(
+        native.permissions().and_then(|p| p.setting("permission")),
+        Some(r#"{"bash":{"git push*":"deny"}}"#),
+        "the refused ask is not delivered"
+    );
+}
+
+/// OpenCode 1.19.5 deep-merges each configuration layer's `permission` (a
+/// key keeps its first layer's place) and the last matching rule decides,
+/// so an `allow` in `OPENCODE_CONFIG_CONTENT` overrode the user's own
+/// `deny`, even re-emitted after it, and a native `"*": "allow"` after the
+/// user's `bash` overrode a delivered `deny` (measured; the plan's SAC-M6
+/// Implementation Details). With a native `permission` in the launch's
+/// OpenCode configuration (here the managed home's global
+/// `opencode.json`), the `allow` is refused and not delivered, and the
+/// `deny` is delivered as a weakening (`strict` fails); without one both
+/// are delivered, the allow before the deny. An inherited
+/// `OPENCODE_CONFIG_CONTENT` with a `permission` of its own is never
+/// replaced: no rule is delivered.
+#[test]
+fn sac_m6_opencode_native_deny_beats_our_allow() {
+    let mut log = TestLog::new("sac_m6_opencode_native_deny_beats_our_allow");
+    const RULES: &str = "[agent-config.permissions]\n\
+        allow = [\"shell(echo*)\"]\n\
+        deny = [\"shell(git push*)\"]\n";
+    let rules = resolve_user(RULES);
+    let strict = resolve_user(&format!("{RULES}strict = true\n"));
+    let target = TargetAgent::new(AgentSoftware::Opencode, Some("1.19.5".into()));
+    let setting = |plan: &AgentConfigPlan| {
+        plan.permissions().and_then(|p| p.setting("permission")).map(str::to_string)
+    };
+
+    // No native permission: both delivered, the allow placed before the
+    // deny.
+    let launch = Launch::new();
+    let facts = LaunchFacts {
+        env: hermetic_env(&launch),
+        ..LaunchFacts::default()
+    };
+    let clean = launch.plan_with(&rules, &target, &facts);
+    log.record("clean", launch.render(&clean));
+    assert_eq!(
+        setting(&clean).as_deref(),
+        Some(r#"{"bash":{"echo*":"allow","git push*":"deny"}}"#)
+    );
+    assert_eq!(
+        permission_line(&clean, "allow shell(echo*)").result,
+        ReportResult::Delivered
+    );
+
+    // The user's own deny in the global configuration of the launch's home.
+    let config = launch.root.path().join("home/.config/opencode/opencode.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        r#"{"permission": {"bash": {"echo marker*": "deny"}}}"#,
+    )
+    .unwrap();
+    let native = launch.plan_with(&rules, &target, &facts);
+    log.record("native", launch.render(&native));
+    let allow = permission_line(&native, "allow shell(echo*)");
+    assert_eq!(allow.result, ReportResult::Unsupported, "{allow:?}");
+    assert!(
+        allow.detail.contains("never wider")
+            && allow.detail.contains(&*config.display().to_string()),
+        "{allow:?}"
+    );
+    assert!(!allow.detail.starts_with(WEAKENING), "{allow:?}");
+    assert_eq!(
+        setting(&native).as_deref(),
+        Some(r#"{"bash":{"git push*":"deny"}}"#),
+        "the refused allow is not delivered"
+    );
+    let deny = permission_line(&native, "deny shell(git push*)");
+    assert_eq!(deny.result, ReportResult::Partial, "{deny:?}");
+    assert!(deny.detail.starts_with(WEAKENING), "{deny:?}");
+    let strict_native = launch.plan_with(&strict, &target, &facts);
+    log.record("strict native", launch.render(&strict_native));
+    assert!(
+        permission_line(&strict_native, "deny shell(git push*)").fails_launch(),
+        "{:#?}",
+        strict_native.report.lines
+    );
+    assert_eq!(setting(&strict_native), None, "nothing is delivered");
+    fs::remove_file(&config).unwrap();
+
+    // An inherited inline configuration with its own `permission`.
+    let mut env = hermetic_env(&launch);
+    env.push((
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        r#"{"permission":{"bash":{"rm*":"deny"}}}"#.to_string(),
+    ));
+    let inherited = launch.plan_with(
+        &rules,
+        &target,
+        &LaunchFacts {
+            env,
+            ..LaunchFacts::default()
+        },
+    );
+    log.record("inherited", launch.render(&inherited));
+    assert_eq!(setting(&inherited), None);
+    for name in ["allow shell(echo*)", "deny shell(git push*)"] {
+        let line = permission_line(&inherited, name);
+        assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+        assert!(line.detail.contains("OPENCODE_CONFIG_CONTENT"), "{line:?}");
+    }
+    assert!(
+        permission_line(&inherited, "deny shell(git push*)")
+            .detail
+            .starts_with(WEAKENING)
+    );
+}
+
+/// `--policy` replaces Gemini CLI's settings `policyPaths` (0.68.0
+/// `config/config.ts`: `argv.policy ?? settings.policyPaths`), so a launch
+/// with rules dropped a user's own `deny` kept there and ran what it denies
+/// (measured; the plan's SAC-M6 Implementation Details). The user's own
+/// settings' `policyPaths` are named again, resolved as Gemini resolves them
+/// (`~` is the launch's home), between the session's `deny` file and its
+/// `allow` file, and, as in Gemini, they hide `~/.gemini/policies`. A
+/// workspace `.gemini/settings.json` with `policyPaths` applies only in a
+/// trusted folder, which the planner cannot know: each `deny` is then a
+/// weakening (`strict` fails) and each `allow` refused.
+#[test]
+fn sac_m6_gemini_keeps_the_users_policy_paths() {
+    let mut log = TestLog::new("sac_m6_gemini_keeps_the_users_policy_paths");
+    let system_policies =
+        Path::new(ah_agents::agent_config::permissions::GEMINI_SYSTEM_CONFIG_DIR).join("policies");
+    assert!(
+        !system_policies.exists(),
+        "the host has Gemini CLI system policies at {}; this test needs a host without them",
+        system_policies.display()
+    );
+    const RULES: &str = "[agent-config.permissions]\n\
+        allow = [\"shell(git status)\"]\n\
+        deny = [\"shell(git push*)\"]\n";
+    let rules = resolve_user(RULES);
+    let strict = resolve_user(&format!("{RULES}strict = true\n"));
+    let target = TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into()));
+
+    let launch = Launch::new();
+    let root = launch.root.path();
+    let home = root.join("home");
+    // `~/.gemini/policies` exists but is hidden by the settings' list.
+    fs::create_dir_all(home.join(".gemini/policies")).unwrap();
+    let kept = root.join("kept-policies");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(
+        kept.join("mine.toml"),
+        "[[rule]]\ntoolName = \"run_shell_command\"\ncommandRegex = \"echo marker\"\n\
+         decision = \"deny\"\npriority = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join(".gemini/settings.json"),
+        format!(
+            "// the user's own\n{{\"policyPaths\": [{}, \"~/second\"]}}\n",
+            serde_json::to_string(&kept.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    let facts = LaunchFacts {
+        env: hermetic_env(&launch),
+        ..LaunchFacts::default()
+    };
+    let planned = launch.plan_with(&rules, &target, &facts);
+    log.record("plan", launch.render(&planned));
+    let session = root.join("session");
+    assert_eq!(
+        policy_args(&planned),
+        vec![
+            session.join("gemini-policies").display().to_string(),
+            kept.display().to_string(),
+            format!("{}/second", home.display()),
+            session.join("gemini-allow-policies").display().to_string(),
+        ],
+        "the user's own policyPaths are named again, in order, between the session's files"
+    );
+    for name in ["deny shell(git push*)", "allow shell(git status)"] {
+        let line = permission_line(&planned, name);
+        assert!(line.result.reached_agent(), "{line:?}");
+        assert!(!line.detail.starts_with(WEAKENING), "{line:?}");
+    }
+
+    // A workspace settings `policyPaths`: whether Gemini reads it depends on
+    // folder trust, so it cannot be named again.
+    let workspace_settings = root.join("workspace/.gemini/settings.json");
+    fs::create_dir_all(workspace_settings.parent().unwrap()).unwrap();
+    fs::write(
+        &workspace_settings,
+        r#"{"policyPaths": ["project-policies"]}"#,
+    )
+    .unwrap();
+    let trusted = launch.plan_with(&rules, &target, &facts);
+    log.record("workspace policyPaths", launch.render(&trusted));
+    let deny = permission_line(&trusted, "deny shell(git push*)");
+    assert_eq!(deny.result, ReportResult::Partial, "{deny:?}");
+    assert!(
+        deny.detail.starts_with(WEAKENING) && deny.detail.contains("policyPaths"),
+        "{deny:?}"
+    );
+    let allow = permission_line(&trusted, "allow shell(git status)");
+    assert_eq!(allow.result, ReportResult::Unsupported, "{allow:?}");
+    assert!(allow.detail.contains("never wider"), "{allow:?}");
+    assert!(
+        !policy_args(&trusted).iter().any(|path| path.ends_with("gemini-allow-policies")),
+        "{:?}",
+        trusted.launch_args()
+    );
+    let strict_trusted = launch.plan_with(&strict, &target, &facts);
+    assert!(
+        permission_line(&strict_trusted, "deny shell(git push*)").fails_launch(),
+        "{:#?}",
+        strict_trusted.report.lines
     );
 }

@@ -13,6 +13,15 @@ strict: unsupported fails the launch
 line deny shell(git push*) | delivered | toolName=run_shell_command commandRegex=git push | required=false
 arg --policy
 arg <root>/session/gemini-policies
+file <root>/workspace/.gemini/settings.json
+{
+  "context": {
+    "fileName": [
+      "GEMINI.md",
+      "AGENTS.md"
+    ]
+  }
+}
 file <root>/session/gemini-policies/agent-harbor.toml
 # Agent Harbor agent-config permission rules for this session (specs/Shared-Agent-Configuration/Permissions.md).
 
@@ -20,7 +29,7 @@ file <root>/session/gemini-policies/agent-harbor.toml
 toolName = "run_shell_command"
 commandRegex = "git push"
 decision = "deny"
-priority = 300
+priority = 999
 strict: delivered launches
 == qwen -
 line deny shell(git push*) | unsupported | weakening: unverified: not measured: the agent is not installed on the measuring host | required=false
