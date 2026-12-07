@@ -601,13 +601,34 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Investigate the old HMS chat store (key-storage failure through Secret
   Service): recover it, or record why it cannot be and re-import instead.
+  Operator decisions 2026-12-07: specs/Hub-Synced-Session-Search.md
+  HSS-AREQ3. Findings (2026-12-07), all read only:
+  - high-mem-server's own =daemon.sqlite= holds no chat rows. There is no
+    =history.sqlite= and no chat backup. The Secret Service keyring cannot
+    prompt, and there is no key file.
+  - The staging copy of the production hub (=~/ah-hub-staging-25.3=),
+    counted on a copy: 0 web chats. Its =history.sqlite= has 10,093 coding
+    sessions and its =daemon.sqlite= 7,648. All chat-account, sync and
+    =conversations= tables are empty. Nothing there is missing from the
+    hub or the bundles.
+  - Bundles on nixos-ci-bare-001 (=~/history-export=): hbr6 holds 1846
+    sessions (ChatGPT 1346, Claude 30, Gemini 66, Grok 404). hbr5 p1 holds
+    1507, the same chats minus about 339 Grok.
+  - The live hub was not counted: no light read-only path exists without
+    a data credential.
+  - Blocker: all three bundles are format version 1, and import refuses
+    version 1 (=unsupported-version=; Encrypted-Chat-History-Database.md
+    "Format version 2"). The re-import needs a new export after the source
+    store's account-key migration (Chat-History-Account-Key-Migration.md
+    §3 step 11). That is HBR8's outstanding operator step in
+    milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
 - [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
   operation that imports exported or scraped chats into the hub index, safe
   to re-run (no duplicates).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
-- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+- [X] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
   nixos-ci-bare-003). Today =PgContentStore=
   (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
   bundle import (=import_target=, =upsert_imported_session=,
@@ -615,6 +636,11 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   =apply_envelope_page=, =store_sync_read=); add them there, with the same
   tests as the SQLite store. The hourly =ah session import --upload= is not
   affected: it goes through the session index, which PostgreSQL serves.
+  Governed by specs/Encrypted-Chat-History-Database.md, "A single-owner hub
+  on PostgreSQL serves them" (single-owner only; a multi-tenant server keeps
+  answering InvalidArgument). Landed 2026-12-07: =cc1b4f3bffa7= (merged as
+  =0a5285f8368b=); tests =backfill_sync_state_and_bundle_import_conform_on_both_backends=
+  and =a_multi_tenant_postgres_store_still_refuses_import_and_sync_state=.
 - [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
   the hits and their order agree across the two stores but the bm25 scores
   differ; the HSS3 JSON output must not promise a score that is comparable
