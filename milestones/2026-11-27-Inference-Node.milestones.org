@@ -143,7 +143,8 @@
           Voice-Backend-System.md § Self-Hosted Server Backends, with the
           discovery of IN-AREQ5.
     - [ ] =llm-api-proxy= reads =/v1/node= (optional; Inference-Node.md
-          § External inference stacks).
+          § External inference stacks). Open: deferred on 2026-12-07 by
+          voice-mgr, since nothing needs it yet.
 
 *** Verification
     - Tests against the node of IN1 and against a server with no discovery
