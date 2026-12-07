@@ -35,10 +35,15 @@
 //! - **The page** (M7): a window found tripped pages the workspace's
 //!   `spend.approve` escalation chain once per recorded trip
 //!   ([`crate::workspace_breaker_escalation`]).
+//! - **The org chart** (M8): `GET /api/v1/workspaces/{id}/org-chart` draws
+//!   the breaker through the same [`measure`], so reading the chart records
+//!   and pages exactly as a dispatch does, and adds each role's month
+//!   ([`role_month_spend`]).
 //!
 //! Everything fails closed: a workspace that cannot be found, a configuration
 //! that does not resolve and a ledger that cannot be read refuse the dispatch
-//! rather than reading as `unlimited`.
+//! rather than reading as `unlimited`. (The org chart, which admits nothing,
+//! draws such a breaker as unread instead.)
 
 use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
@@ -425,6 +430,39 @@ async fn window_ledger(
         top_ups_microdollars: top_ups,
         window_start_ms: key.window_start_ms,
     })
+}
+
+/// Each of `role_ids`' committed spend in the calendar month (UTC) of
+/// `now_ms`, microdollars: the `role` scope's `monthly` rollup, read through
+/// the ledger's own [`SpendLedgerStore::rollup`]. A role with no row spent
+/// nothing and is reported as zero, because the ledger was read. What the
+/// Org-Chart projection reports as `roles[].periodSpend`
+/// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker"
+/// item 12).
+pub(crate) async fn role_month_spend(
+    state: &AppState,
+    org_id: &str,
+    role_ids: &[String],
+    now_ms: i64,
+) -> ServerResult<std::collections::BTreeMap<String, u64>> {
+    let ledger = SpendLedgerStore::new(state.db.pool());
+    let mut spent = std::collections::BTreeMap::new();
+    for role in role_ids {
+        let key = SpendRollupKey {
+            scope_kind: SpendScopeKind::Role,
+            scope_id: role.clone(),
+            window_kind: SpendWindowKind::Monthly,
+            window_id: String::new(),
+            window_start_ms: SpendWindowKind::Monthly.window_start_ms(now_ms),
+        };
+        let total = ledger
+            .rollup(org_id, &key)
+            .await
+            .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?
+            .map_or(0, |rollup| rollup.spent_microdollars);
+        spent.insert(role.clone(), total);
+    }
+    Ok(spent)
 }
 
 /// [`measure`], built and boxed by this synchronous call, so the measurement's
