@@ -24,9 +24,8 @@
 //! # Adding a concept
 //!
 //! Each concept lives in its own module (`commands.rs`, `instructions.rs`
-//! with `rules.rs`, `subagents.rs`, `permissions.rs` and
-//! `session_settings.rs` here; SAC-M5 adds `hooks.rs`) implementing
-//! [`ConceptEmitter`], and is listed once in
+//! with `rules.rs`, `subagents.rs`, `permissions.rs`, `session_settings.rs`
+//! and `hooks/` here) implementing [`ConceptEmitter`], and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -39,6 +38,7 @@
 
 pub mod commands;
 pub mod delivery;
+pub mod hooks;
 pub mod instructions;
 pub mod keyed_files;
 pub mod model_tiers;
@@ -83,6 +83,9 @@ pub struct AgentConfigInputs<'a> {
     /// The consent answers, for values classified only when a file is read at
     /// launch (a `prompt-file` template using `!{…}`, `README.md` § Security).
     pub consent: &'a dyn ConsentLookup,
+    /// The `ah` a hook registration runs and the command execution shell
+    /// (`hooks::HookRuntime`), fixed at launch.
+    pub hook_runtime: hooks::HookRuntime,
 }
 
 /// The launched agent, and the configuration facet its support is read from.
@@ -278,7 +281,7 @@ pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
     &instructions::InstructionsAndRules,
     &subagents::Subagents,
-    &pending::HOOKS,
+    &hooks::Hooks,
     &pending::SKILLS_AND_MCP,
     &permissions::Permissions,
     &session_settings::SessionSettings,

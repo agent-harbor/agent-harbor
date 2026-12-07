@@ -483,6 +483,7 @@ impl Launch {
             resolution,
             extensions: Vec::new(),
             consent: &ah_config_types::agent_config::NoConsent,
+            hook_runtime: Default::default(),
         };
         plan_for_launch(&inputs, target, &self.context(), facts)
     }

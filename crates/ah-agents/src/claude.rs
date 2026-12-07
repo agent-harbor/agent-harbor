@@ -1227,6 +1227,22 @@ impl AgentExecutor for ClaudeAgent {
                 permissions,
             );
         }
+        // Shared Agent Configuration hooks (`specs/Shared-Agent-Configuration/
+        // Hooks.md`): the shim entries go into this process's settings, after
+        // Agent Harbor's own hooks where those are here too (a host-home or
+        // tool allow-list launch); an isolated launch's own hooks are in the
+        // session home's settings.json, which Claude Code merges with these.
+        // Claude Code runs the matching hooks of one event in parallel, so
+        // every hook of Agent Harbor's runs whatever a user hook decides.
+        if let Some(hooks) = config.agent_config_hooks.as_ref().filter(|hooks| {
+            hooks.registration
+                == ah_scenario_format::agent_question::config_facet::HookRegistration::ClaudeSettingsFlag
+        }) {
+            crate::agent_config::hooks::registration::merge_claude_settings(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                hooks,
+            );
+        }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
@@ -2952,6 +2968,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3025,6 +3042,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3288,6 +3306,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3342,6 +3361,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
                 agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3575,6 +3595,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3651,6 +3672,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
                 agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3983,6 +4005,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4065,6 +4088,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4180,6 +4204,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4232,6 +4257,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5417,6 +5443,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5506,6 +5533,7 @@ mod tests {
             passthrough_args: vec!["--strict-mcp-config".to_string()],
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5592,6 +5620,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5667,6 +5696,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5751,6 +5781,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5852,6 +5883,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5917,6 +5949,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -6104,6 +6137,7 @@ mod tests {
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
                 agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,

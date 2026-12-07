@@ -2100,7 +2100,17 @@ impl AgentExecutor for CodexAgent {
         // (`crate::codex_hook_trust`). A host-home launch on the caller's own
         // `CODEX_HOME` carries nothing: an entry already keyed by the home
         // Codex runs with is never re-keyed.
-        let notification_hooks = codex_notification_hook_entries(&config);
+        // Shared Agent Configuration hooks (`specs/Shared-Agent-Configuration/
+        // Hooks.md`) join the same override after Agent Harbor's own, each
+        // with its timeout and the trust hash of exactly that handler: only
+        // hooks the launch's consent gate admitted reach this list.
+        let mut notification_hooks = codex_notification_hook_entries(&config);
+        if let Some(hooks) = config.agent_config_hooks.as_ref().filter(|hooks| {
+            hooks.registration
+                == ah_scenario_format::agent_question::config_facet::HookRegistration::CodexConfigFlag
+        }) {
+            notification_hooks.extend(hooks.codex_entries());
+        }
         let carried_trust = crate::codex_hook_trust::relocated_hook_states(
             &codex_home,
             &user_hook_trust_origins(&config),
@@ -3599,6 +3609,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3668,6 +3679,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5507,6 +5519,7 @@ exit 17
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
