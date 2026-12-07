@@ -143,6 +143,7 @@ impl Launch {
             resolution,
             extensions: Vec::new(),
             consent: &consent,
+            hook_runtime: Default::default(),
         };
         let target = TargetAgent::new(agent, Some(version.to_string()));
         plan(&inputs, &target, &self.context())

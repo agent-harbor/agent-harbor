@@ -21,6 +21,7 @@ pub mod acp;
 pub mod agent;
 pub mod agent_config_consent;
 pub mod agent_config_launch;
+pub mod agent_hook;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
 pub mod approvals_cmd;
@@ -586,6 +587,10 @@ pub enum Commands {
     /// Shared Agent Configuration: what the `[agent-config]` section delivers
     /// to an agent (`specs/CLI/agent-config.md`).
     AgentConfig(agent_config_launch::AgentConfigArgs),
+    /// The hook shim agents run for Shared Agent Configuration hooks
+    /// (`ah agent-hook run`, `specs/CLI/agent-config.md`).
+    #[command(name = "agent-hook")]
+    AgentHook(agent_hook::AgentHookArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -1191,6 +1196,7 @@ impl Cli {
             Some(Commands::Policy(_)) => {}
             Some(Commands::Extensions(_)) => {}
             Some(Commands::AgentConfig(_)) => {}
+            Some(Commands::AgentHook(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}

@@ -1,0 +1,32 @@
+=== <ROOT>/home/.config/opencode/plugins/agent-harbor-hooks-5e55a1d2.ts
+// Agent Harbor: this session's [agent-config] hooks, run through `ah agent-hook run`.
+// Generated for one session and removed when it ends; edits have no effect on what runs.
+import { spawn } from 'node:child_process';
+
+const SHIM: string[] = ["/opt/agent-harbor/bin/ah", "agent-hook", "run", "--session", "<ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json", "--digest", "sha256:<HASH>"];
+
+// Run one hook through `ah agent-hook run`; resolves to its exit status and stderr.
+const run = (hookId: string, payload: unknown): Promise<{ status: number | null; reason: string }> =>
+  new Promise((resolve) => {
+    const child = spawn(SHIM[0], [...SHIM.slice(1), hookId], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let reason = '';
+    child.stderr.on('data', (chunk) => {
+      reason += String(chunk);
+    });
+    child.on('error', (error) => resolve({ status: null, reason: String(error) }));
+    child.on('close', (status) => resolve({ status, reason: reason.trim() }));
+    child.stdin.end(JSON.stringify(payload));
+  });
+
+const deny = (hookId: string, reason: string): never => {
+  throw new Error(reason || `denied by Agent Harbor hook ${hookId}`);
+};
+
+export const AgentHarborHooks = async () => ({
+  "tool.execute.before": async (input: unknown, output: unknown) => {
+    {
+      const r = await run("guard", { hook: "tool.execute.before", input, output });
+      if (r.status === 2) deny("guard", r.reason);
+    }
+  },
+});

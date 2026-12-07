@@ -72,6 +72,11 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah implement (milestone execution)",
         argv: &["implement"],
     },
+    // SAC-M5: the hook shim agents run (`specs/CLI/agent-config.md`).
+    DocumentedCommand {
+        heading: "ah agent-hook run",
+        argv: &["agent-hook", "run"],
+    },
     DocumentedCommand {
         heading: "ah review milestone",
         argv: &["review", "milestone"],

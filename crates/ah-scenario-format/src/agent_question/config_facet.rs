@@ -43,7 +43,7 @@
 //! `agent-config` schema; every launcher agent has a record for every key
 //! (SAC-M10). The `commands` records (SAC-M2) and the `subagents` records
 //! (SAC-M4) are below; every other key's are in
-//! [`super::config_facet_records`]. [`config_facet_diff`] is the upkeep
+//! [`super::config_facet_records`], the `hooks` records SAC-M5's. [`config_facet_diff`] is the upkeep
 //! workflow's configuration-facet check (ACM-AREQ1 step (b)): it compares
 //! what a release was observed to do with the record.
 //!
@@ -54,6 +54,7 @@
 //! the translator renders; they replace the seeded records of those pairs, so
 //! the table still holds one record per agent and key.
 
+pub mod promoted;
 pub mod session_settings;
 
 use ah_domain_types::AgentSoftware;
@@ -223,15 +224,164 @@ pub enum NativeForm {
         /// Where the rules go and how a rule is spelled.
         file: PermissionRuleFile,
     },
+    /// Hook-shim registrations (`specs/Shared-Agent-Configuration/Hooks.md`
+    /// § Native registration).
+    Hooks {
+        /// Where the agent reads the registration, as the agent spells it.
+        at: &'static str,
+        /// The registration the translator renders.
+        registration: HookRegistration,
+        /// The payload and answer spelling the shim translates.
+        dialect: HookDialect,
+        /// The agent's own upper bound on a hook's timeout, per neutral event,
+        /// in seconds (`Hooks.md` § Timeouts). An event not listed has no cap.
+        timeout_caps: &'static [(&'static str, u32)],
+    },
+    /// A shape of the keys SAC-M11 promoted that a [`NativeForm::Session`]
+    /// form cannot state: a number and its conversion, a string, a list, a
+    /// tool removal, the tool environment, a key table, the agent's own
+    /// sandbox, language servers, output-style files
+    /// ([`promoted::PromotedForm`]).
+    Promoted(promoted::PromotedForm),
+}
+
+/// Where an agent reads the hook shim's registration
+/// (`specs/Shared-Agent-Configuration/Hooks.md` § Native registration). The
+/// translator renders each form and owns its location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookRegistration {
+    /// Claude Code: `hooks` of the process settings the launch passes with
+    /// `--settings`, after Agent Harbor's own.
+    ClaudeSettingsFlag,
+    /// Codex CLI: the one `-c hooks={…}` override of the launch (its
+    /// session-flags configuration layer), after Agent Harbor's own entries,
+    /// each with its `hooks.state` trust hash.
+    CodexConfigFlag,
+    /// Muse Code: `-c hooks.<Event>=[…]` overrides of the launch.
+    MuseConfigFlag,
+    /// Gemini CLI: a session-private extension,
+    /// `$GEMINI_CLI_HOME/.gemini/extensions/<name>/` with
+    /// `gemini-extension.json` and `hooks/hooks.json`.
+    GeminiExtension,
+    /// Qwen Code: a session-private extension, `~/.qwen/extensions/<name>/`
+    /// with `qwen-extension.json` and `hooks/hooks.json`.
+    QwenExtension,
+    /// Grok Build: `$GROK_HOME/hooks/<name>.json` (Claude Code's shape).
+    GrokHooksFile,
+    /// Copilot CLI: `$COPILOT_HOME/hooks/<name>.json` (`version: 1`).
+    CopilotHooksFile,
+    /// Cursor CLI: the workspace's project `.cursor/hooks.json`, untracked
+    /// and absent before the launch (delivery rule 3).
+    CursorProjectHooks,
+    /// Goose: a session-private Open Plugins plugin,
+    /// `~/.agents/plugins/<name>/hooks/hooks.json`.
+    GoosePlugin,
+    /// Antigravity CLI: a session-private plugin,
+    /// `~/.gemini/config/plugins/<name>/` with `plugin.json` and `hooks.json`.
+    AntigravityPlugin,
+    /// OpenCode: a generated plugin, `$XDG_CONFIG_HOME/opencode/plugins/<name>.ts`.
+    OpenCodePlugin,
+    /// Amp: a generated plugin, `$XDG_CONFIG_HOME/amp/plugins/<name>.ts`.
+    AmpPlugin,
+    /// ZCode: `hooks` (`enabled`, `events`) of `~/.zcode/cli/config.json`.
+    /// Rendered only: it has no session-private location.
+    ZcodeConfig,
+}
+
+/// How the shim reads an agent's hook payload and spells its answer
+/// (`Hooks.md` § Shim translation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookDialect {
+    /// Claude Code's payload (`hook_event_name`, `tool_name`, `tool_input`,
+    /// `tool_use_id`); exit 2 denies with standard error as the reason. Qwen
+    /// Code and ZCode send the same members.
+    Claude,
+    /// Codex CLI: Claude's spelling; `exec_command` is reported as `Bash`,
+    /// `tool_response` is a string.
+    Codex,
+    /// Gemini CLI: Claude's field names with Gemini's event and tool names
+    /// (`BeforeTool`, `run_shell_command`), no call id.
+    Gemini,
+    /// Grok Build: camelCase fields (`toolName`, `toolInput`, `sessionId`)
+    /// beside Claude's snake_case aliases, Grok's tool names.
+    Grok,
+    /// Muse Code: Claude's spelling with lowercase tool names; a
+    /// `tool_response` serialized into a string.
+    Muse,
+    /// Kimi Code: Claude's spelling with `tool_call_id`, `tool_output` and a
+    /// `prompt` of content parts.
+    Kimi,
+    /// OpenCode: the generated plugin's `{"hook", "input", "output"}`; the
+    /// plugin throws on a deny.
+    OpenCode,
+    /// Amp: the generated plugin's `{"name", "event"}`; the plugin returns a
+    /// rejection on a deny.
+    Amp,
+    /// Cursor CLI: Claude's tool members, `conversation_id`,
+    /// `workspace_roots`, Cursor's camelCase events; a JSON
+    /// `{"permission": "deny"}` beside exit 2.
+    Cursor,
+    /// Copilot CLI: camelCase (`toolName`, `toolArgs` as a JSON string),
+    /// Copilot's events; a JSON `{"permissionDecision": "deny"}` beside a
+    /// non-zero exit.
+    Copilot,
+    /// Goose: Claude's tool members, the event as `event`, the directory as
+    /// `working_dir`, the prompt as `message`; exit 2 denies.
+    Goose,
+    /// Antigravity CLI: camelCase (`hookEventName`, `conversationId`,
+    /// `toolCall {id, name, args}`); answers are JSON only.
+    Antigravity,
+}
+
+impl HookDialect {
+    /// The spelling recorded in a session's hook snapshot.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Grok => "grok",
+            Self::Muse => "muse",
+            Self::Kimi => "kimi",
+            Self::OpenCode => "opencode",
+            Self::Amp => "amp",
+            Self::Cursor => "cursor",
+            Self::Copilot => "copilot",
+            Self::Goose => "goose",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Every dialect.
+    pub const ALL: [HookDialect; 12] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Gemini,
+        Self::Grok,
+        Self::Muse,
+        Self::Kimi,
+        Self::OpenCode,
+        Self::Amp,
+        Self::Cursor,
+        Self::Copilot,
+        Self::Goose,
+        Self::Antigravity,
+    ];
+
+    /// The dialect [`Self::id`] spells.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|dialect| dialect.id() == id)
+    }
 }
 
 impl NativeForm {
-    /// Where a `Native` form is delivered, as the agent spells it; `None`
-    /// for a command or subagent form (its file kind says it).
+    /// Where a `Native` or `Hooks` form is delivered, as the agent spells
+    /// it; `None` for a command or subagent form (its file kind says it).
     pub fn at(self) -> Option<&'static str> {
         match self {
-            NativeForm::Native { at, .. } => Some(at),
+            NativeForm::Native { at, .. } | NativeForm::Hooks { at, .. } => Some(at),
             NativeForm::Session(form) => Some(form.at()),
+            NativeForm::Promoted(form) => Some(form.at()),
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }
@@ -1927,6 +2077,8 @@ pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
     PERMISSION_RECORDS,
     session_settings::SESSION_SETTINGS_FACETS,
     session_settings::LAUNCHER_FACETS,
+    promoted::PROMOTED_FACETS,
+    promoted::UNMEASURED_FACETS,
     super::config_facet_records::RECORDS,
 ]);
 
@@ -2016,9 +2168,10 @@ macro_rules! key {
 /// or a key a launcher agent has no record for, fails
 /// `sac_m10_facet_entry_for_every_agent_and_concept`.
 ///
-/// ☐ The keys SAC-M11 promotes (`agent-sandbox`, `checkpointing`, `lsp`, …)
-/// and SAC-M12's agent-specific keys, `native` and `native-files.<id>` join
-/// this list with their schema keys.
+/// The keys SAC-M11 promoted (`agent-sandbox`, `checkpointing`, `lsp.*`, …)
+/// are listed with their records in [`promoted`]. ☐ SAC-M12's
+/// agent-specific keys, `native` and `native-files.<id>` join this list with
+/// their schema keys.
 pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!(COMMANDS),
     ConfigKey {
@@ -2060,6 +2213,59 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!("ui.theme"),
     key!("ui.notifications"),
     key!("ui.status-line"),
+    // SAC-M11: the keys promoted from the agent-specific survey
+    // ([`promoted`]).
+    key!(promoted::CHECKPOINTING),
+    key!(promoted::COMPACTION_AUTO),
+    key!(promoted::COMPACTION_THRESHOLD),
+    key!(promoted::CONTEXT_WINDOW),
+    key!(promoted::MAX_TURNS),
+    key!(promoted::HEADLESS_TIMEOUT),
+    key!(promoted::SESSION_RETENTION_DAYS),
+    key!(promoted::PROMPT_HISTORY),
+    key!(promoted::SESSION_TITLES),
+    key!(promoted::ASK_USER),
+    key!(promoted::OUTPUT_STYLE),
+    key!(promoted::OUTPUT_STYLES),
+    key!(promoted::READ_OTHER_AGENTS),
+    key!(promoted::DISABLED_TOOLS),
+    key!(promoted::SUBAGENT_DELEGATION),
+    key!(promoted::WEB_SEARCH),
+    key!(promoted::WEB_FETCH),
+    key!(promoted::SHELL),
+    key!(promoted::SHELL_TIMEOUT_SECS),
+    ConfigKey {
+        key: promoted::TOOL_ENVIRONMENT,
+        covers: &["tool-environment.inherit", "tool-environment.exclude"],
+    },
+    key!(promoted::ADDITIONAL_DIRECTORIES),
+    key!(promoted::DANGEROUS_COMMAND_GUARD),
+    ConfigKey {
+        key: promoted::AGENT_SANDBOX,
+        covers: &[
+            "agent-sandbox.enabled",
+            "agent-sandbox.filesystem",
+            "agent-sandbox.writable-paths",
+            "agent-sandbox.denied-paths",
+            "agent-sandbox.network",
+            "agent-sandbox.allowed-domains",
+            "agent-sandbox.denied-domains",
+            "agent-sandbox.auto-allow-shell",
+            "agent-sandbox.strict",
+        ],
+    },
+    key!(promoted::LSP_ENABLED),
+    key!(promoted::LSP_SERVERS),
+    key!(promoted::UI_VIM_MODE),
+    key!(promoted::UI_EDITOR),
+    key!(promoted::UI_SCREEN),
+    key!(promoted::UI_SHOW_THINKING),
+    key!(promoted::UI_TRANSCRIPT_DETAIL),
+    key!(promoted::UI_SHOW_COSTS),
+    key!(promoted::UI_TIPS),
+    key!("agents.<agent>.fallback-models"),
+    key!("agents.<agent>.secondary-model"),
+    key!("agents.<agent>.keymap"),
 ];
 
 /// What the upkeep check observed for one key of a release
@@ -2332,6 +2538,8 @@ mod tests {
         let measured: Vec<&ConfigFacetEntry> = session_settings::SESSION_SETTINGS_FACETS
             .iter()
             .chain(session_settings::LAUNCHER_FACETS)
+            .chain(promoted::PROMOTED_FACETS)
+            .chain(promoted::UNMEASURED_FACETS)
             .collect();
         assert!(!measured.is_empty());
         for entry in &measured {
@@ -2408,11 +2616,11 @@ mod tests {
     #[test]
     fn a_key_without_a_record_is_unverified_in_every_agent() {
         for &agent in AgentSoftware::all() {
-            // Keys no schema declares yet (SAC-M11 and SAC-M12 add them).
+            // Keys no schema declares yet (SAC-M12 adds them).
             for key in [
                 "no-such-key",
-                "agent-sandbox",
                 "agents.codex.model-verbosity",
+                "agents.claude.native",
             ] {
                 let facet = config_facet(agent, Some("99.0.0"), key);
                 assert!(!facet.support.delivers(), "{agent:?} {key}: {facet:?}");
@@ -2645,5 +2853,125 @@ mod tests {
             )
         );
         assert!(matches!(cursor.feature("tools"), ConfigSupport::Partial(_)));
+    }
+
+    /// The `hooks` records (SAC-M5): the delivering ones are the measured
+    /// agents and the documented rows, each with its `Hooks` form; a measured
+    /// row starts at its measured version and has `deny` measured; the
+    /// unverified and unsupported rows say why.
+    #[test]
+    fn the_delivering_hook_records_are_the_measured_and_documented_rows() {
+        use super::super::config_facet_records::HOOKS;
+        const EVENTS: [&str; 12] = [
+            "session-start",
+            "session-end",
+            "user-prompt-submit",
+            "pre-tool-use",
+            "post-tool-use",
+            "post-tool-use-failure",
+            "permission-request",
+            "stop",
+            "subagent-start",
+            "subagent-stop",
+            "pre-compact",
+            "notification",
+        ];
+        let mut measured: Vec<&str> = Vec::new();
+        let mut documented: Vec<&str> = Vec::new();
+        for entry in CONFIG_FACETS.entries().filter(|entry| entry.key == HOOKS) {
+            for (name, _) in entry.features {
+                assert!(
+                    EVENTS.contains(name) || ["deny", "ask", "additional-context"].contains(name),
+                    "{entry:?}: unknown feature {name}"
+                );
+            }
+            if !entry.support.delivers() {
+                continue;
+            }
+            assert!(
+                matches!(entry.native_form, Some(NativeForm::Hooks { .. })),
+                "{entry:?}"
+            );
+            match entry.basis {
+                Basis::Measured { version, .. } => {
+                    let VersionScope::From(anchor) = entry.versions else {
+                        panic!("a measured hook record starts at its version: {entry:?}");
+                    };
+                    assert_eq!(normalize_agent_version(version), Some(anchor), "{entry:?}");
+                    assert_eq!(
+                        entry.features.iter().find(|(name, _)| *name == "deny").map(|f| f.1),
+                        Some(ConfigSupport::Supported),
+                        "a measured delivering record's deny is measured: {entry:?}"
+                    );
+                    for feature in ["ask", "additional-context"] {
+                        assert!(
+                            entry.features.iter().any(|(name, _)| *name == feature),
+                            "{entry:?} lists {feature}"
+                        );
+                    }
+                    measured.push(entry.agent.cli_arg());
+                }
+                Basis::Documented { .. } => documented.push(entry.agent.cli_arg()),
+            }
+        }
+        measured.sort_unstable();
+        documented.sort_unstable();
+        assert_eq!(
+            measured,
+            ["claude", "codex", "gemini", "grok", "muse", "opencode"]
+        );
+        assert_eq!(documented, ["copilot", "cursor-cli", "goose", "qwen"]);
+        // Measured not to block (Amp, Antigravity CLI, MiniMax Code) and no
+        // session-private location (ZCode): nothing is delivered.
+        for (agent, version) in [
+            (AgentSoftware::Amp, "0.0.1794369644"),
+            (AgentSoftware::AntiGravity, "1.5.5"),
+            (AgentSoftware::MinimaxCode, "0.7.6"),
+            (AgentSoftware::Zcode, "99.0.0"),
+        ] {
+            let facet = config_facet(agent, Some(version), HOOKS);
+            assert!(!facet.support.delivers(), "{agent:?}: {facet:?}");
+        }
+        let zcode = config_facet(AgentSoftware::Zcode, None, HOOKS);
+        assert!(
+            matches!(zcode.support, ConfigSupport::Unsupported(reason)
+                if reason.starts_with("no-session-private-location")),
+            "{zcode:?}"
+        );
+    }
+
+    #[test]
+    fn codex_caps_session_end_and_cannot_ask() {
+        use super::super::config_facet_records::HOOKS;
+        let facet = config_facet(AgentSoftware::Codex, Some("codex-cli 0.167.1"), HOOKS);
+        let Some(NativeForm::Hooks {
+            timeout_caps,
+            dialect,
+            ..
+        }) = facet.native_form
+        else {
+            panic!("{facet:?}");
+        };
+        assert_eq!(dialect, HookDialect::Codex);
+        assert_eq!(timeout_caps, &[("session-end", 3)]);
+        assert!(matches!(
+            facet.feature("ask"),
+            ConfigSupport::Unsupported(_)
+        ));
+        assert!(matches!(
+            facet.feature("notification"),
+            ConfigSupport::Unsupported(_)
+        ));
+        assert!(facet.native_form.and_then(NativeForm::at).is_some());
+        let older = config_facet(AgentSoftware::Codex, Some("0.166.0"), HOOKS);
+        assert!(!older.support.delivers(), "{older:?}");
+    }
+
+    #[test]
+    fn hook_dialects_round_trip_their_ids() {
+        for dialect in HookDialect::ALL {
+            assert_eq!(HookDialect::from_id(dialect.id()), Some(dialect));
+        }
+        assert_eq!(HookDialect::from_id("nope"), None);
     }
 }
