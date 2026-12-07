@@ -86,7 +86,13 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// (`gates`, 2026-12-05): no recorder emitted an `approval_required` of
 /// category `sudo` or `egress` before, so no stored row holds one as the
 /// session's own wait, and a row gains `gates` at the session's next park.
-pub const WAIT_FOLD_VERSION: i64 = 2;
+///
+/// Raised to 3 when the fold began keeping the commands an agent hands to
+/// a person (`commands`, 2026-12-06) and began applying a later execution's
+/// start live (it cleared a launcher's gates only on a refold before): a row
+/// folded before missed a command still with a person, and could keep the
+/// gates of an execution that ended.
+pub const WAIT_FOLD_VERSION: i64 = 3;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +192,10 @@ impl WaitStateRow {
             gates: {
                 let gates = self.fold.gates().collect::<Vec<_>>();
                 (!gates.is_empty()).then(|| serde_json::to_string(&gates)).transpose()?
+            },
+            commands: {
+                let commands = self.fold.commands().collect::<Vec<_>>();
+                (!commands.is_empty()).then(|| serde_json::to_string(&commands)).transpose()?
             },
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
@@ -612,7 +622,8 @@ pub async fn advance_recording_reporting_in_tx(
 
 /// Whether going from `before` to `after` changes what the session waits on
 /// as the inbox lists it: whether it needs input, the item's kind, or the
-/// start of its wait (and so the item's id), or the gates its broker parked
+/// start of its wait (and so the item's id), the commands its agent handed
+/// to a person (each an `interactive_command` item), or the gates its broker parked
 /// (each a `security_approval` item).
 pub fn wait_changed(
     before: Option<&SessionWaitStateRecord>,
@@ -624,7 +635,11 @@ pub fn wait_changed(
             .map(|record| (record.kind.clone(), record.entered_at.clone()))
     };
     let gates = |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.gates.clone());
-    key(before) != key(after) || gates(before) != gates(after)
+    let commands =
+        |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.commands.clone());
+    key(before) != key(after)
+        || gates(before) != gates(after)
+        || commands(before) != commands(after)
 }
 
 /// Whether `session_id` has events in `session_events`.

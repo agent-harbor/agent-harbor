@@ -283,7 +283,8 @@ fn sac_m2_command_golden_per_agent() {
         };
         let translated = translate_template(template, &command.arguments, dialect)
             .unwrap_or_else(|missing| panic!("{agent:?}: {missing:?}"));
-        let native = render(file, &command, &translated, carries_model(&facet));
+        let model = command.model.as_deref().filter(|_| carries_model(&facet));
+        let native = render(file, &command, &translated, model, None);
         assert_eq!(native.relative, Path::new(relative), "{agent:?}");
         assert_eq!(native.native_name, native_name, "{agent:?}");
         check_golden(golden, &native.contents, &mut log);
@@ -303,7 +304,7 @@ fn sac_m2_command_golden_per_agent() {
             home: AgentHome::Managed(home),
             workspace,
         };
-        let target = TargetAgent { agent, version };
+        let target = TargetAgent::new(agent, version);
         let launch = plan(&inputs, &target, &context);
         log.record(&format!("{agent:?} report"), &launch.report);
         let line = launch
@@ -357,10 +358,7 @@ fn sac_m2_command_golden_per_agent() {
         };
         let launch = plan(
             &inputs,
-            &TargetAgent {
-                agent,
-                version: measured_version(agent),
-            },
+            &TargetAgent::new(agent, measured_version(agent)),
             &context,
         );
         log.record(&format!("{agent:?} report"), &launch.report);
@@ -415,10 +413,7 @@ prompt = "Summarise $ARGUMENTS."
     };
     let launch = plan(
         &inputs,
-        &TargetAgent {
-            agent: AgentSoftware::Gemini,
-            version: Some("0.68.0".into()),
-        },
+        &TargetAgent::new(AgentSoftware::Gemini, Some("0.68.0".into())),
         &context,
     );
     log.record("report", &launch.report);
@@ -494,10 +489,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
     };
     let launch = plan(
         &inputs,
-        &TargetAgent {
-            agent: AgentSoftware::Claude,
-            version: Some("2.1.322".into()),
-        },
+        &TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into())),
         &context,
     );
     log.record("report", &launch.report);
@@ -574,10 +566,7 @@ required = true
         };
         let launch = plan(
             &inputs,
-            &TargetAgent {
-                agent,
-                version: measured_version(agent),
-            },
+            &TargetAgent::new(agent, measured_version(agent)),
             &context,
         );
         log.record(&format!("{agent:?} report"), &launch.report);

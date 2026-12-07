@@ -155,6 +155,15 @@ pub enum SessionAction {
     Unchanged,
     /// `--dry-run`: it would be uploaded.
     WouldUpload,
+    /// `--dry-run` only: the per-file state records the session's finalize
+    /// as deferred, so the server holds every frame the import uploaded and
+    /// its recording is not finalized. The result's `detail` says what a real
+    /// run would do: nothing (no detail), upload new frames (`changed`), or
+    /// finalize it (`finalize`). A real run reports it `appended` or
+    /// `unchanged` with `finalize_deferred`. It is the dry-run counterpart of
+    /// `--count`'s `growing`, so a census never takes it for missing from the
+    /// hub (Fleet-Session-Archive.md §3, "Bulk import").
+    Growing,
     /// Left out by an exclusion of §3.
     Excluded,
     /// The converter refused it: no conversation and records the agent is
@@ -849,7 +858,9 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
             && prior.converter_version == CONVERTER_VERSION
             && prior.fingerprint.as_ref() == Some(fingerprint)
         {
-            let mut result = job.result(SessionAction::Unchanged, None);
+            // Settled and unfinalized means deferred: a dry run reports it
+            // `growing`, held as it is and not yet quiet (nothing to do).
+            let mut result = job.result(held_action(context, prior), None);
             result.native_session_id = Some(prior.native_session_id.clone());
             result.session_id = Some(prior.session_id.clone());
             result.finalize_deferred = !prior.finalized;
@@ -961,7 +972,16 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         Err(error) if error.downcast_ref::<EmptySession>().is_some() => {
             return excluded("empty".to_string(), None).await;
         }
+        // Test pollution is excluded whether or not it converts (§3
+        // "Exclusions"): an early scenario-mock rollout, say, converts to no
+        // conversation event, and is still a mock's. Its facts come from the
+        // native records, since there is no conversion to read them from.
         Err(error) => {
+            if let Some(pollution) =
+                context.roots.classify(&unconverted_pollution_facts(&job).await)
+            {
+                return excluded(format!("test-pollution:{}", pollution.as_str()), None).await;
+            }
             return job.result(SessionAction::Unconvertible, Some(first_line(&error)));
         }
     };
@@ -999,7 +1019,7 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
             updated.updated_at = Utc::now();
             let _ = context.state.lock().await.put(key, updated);
         }
-        let mut result = with_id(job.result(SessionAction::Unchanged, None));
+        let mut result = with_id(job.result(held_action(context, prior), None));
         result.session_id = Some(prior.session_id.clone());
         result.finalize_deferred = !prior.finalized;
         return result;
@@ -1012,7 +1032,15 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
             Some(prior) if holds_as_is && prior.deferred_at().is_some() => "finalize",
             Some(_) => "changed",
         };
-        return with_id(job.result(SessionAction::WouldUpload, Some(detail.to_string())));
+        // The server holds every frame of a session whose finalize was
+        // deferred: never `would-upload`, whatever the run would do next.
+        let action = match &prior {
+            Some(prior) if prior.deferred_at().is_some() => SessionAction::Growing,
+            _ => SessionAction::WouldUpload,
+        };
+        let mut result = with_id(job.result(action, Some(detail.to_string())));
+        result.finalize_deferred = action == SessionAction::Growing;
+        return result;
     }
     // The finalize of a growth waits while the file is not quiet; a session
     // the state does not know, or whose first upload was never finalized,
@@ -1128,6 +1156,17 @@ fn file_is_quiet(fingerprint: Option<&Fingerprint>, now: DateTime<Utc>) -> bool 
     fingerprint
         .and_then(Fingerprint::modified)
         .is_none_or(|modified| now - modified >= period)
+}
+
+/// What a run reports for a session the server holds as it is: `unchanged`,
+/// or `growing` in a dry run when its finalize was deferred
+/// ([`SessionAction::Growing`]).
+fn held_action(context: &RunContext, prior: &FileState) -> SessionAction {
+    if context.dry_run && prior.deferred_at().is_some() {
+        SessionAction::Growing
+    } else {
+        SessionAction::Unchanged
+    }
 }
 
 /// Whether the server's copy of the session `prior` describes needs nothing
@@ -1283,7 +1322,38 @@ fn kill_self() -> ! {
 /// conversion or the store row found.
 fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
     let mut facts = PollutionFacts::default();
-    for line in converted.covered.as_bytes().split(|byte| *byte == b'\n') {
+    observe_record_lines(&mut facts, converted.covered.as_bytes());
+    if let Some(cwd) = &converted.provenance.cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// The test-pollution facts of a session whose conversion failed, read from
+/// its native records: the lines of a file read as JSONL, and the working
+/// directory a store's session row gave discovery. A store or a file read
+/// whole is not split into lines; only its row's directory counts. An
+/// unreadable file has no facts (the session stays `unconvertible`).
+async fn unconverted_pollution_facts(job: &Job) -> PollutionFacts {
+    let mut facts = PollutionFacts::default();
+    if !job.in_store() && crate::session_file_cmd::reads_jsonl(job.agent, &job.path) {
+        if let Ok(bytes) = tokio::fs::read(&job.path).await {
+            observe_record_lines(&mut facts, &bytes);
+        }
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// Observe each JSON record line of `bytes` for test pollution
+/// ([`PollutionFacts::observe_record`]).
+fn observe_record_lines(facts: &mut PollutionFacts, bytes: &[u8]) {
+    for line in bytes.split(|byte| *byte == b'\n') {
         // Only the first working directory counts, and originators are rare:
         // parse a line only while it can still tell something.
         if facts.cwd.is_some() && !contains(line, b"originator") {
@@ -1293,13 +1363,6 @@ fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
             facts.observe_record(&record);
         }
     }
-    if let Some(cwd) = &converted.provenance.cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    if let Some(cwd) = &job.store_cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    facts
 }
 
 /// The session a Claude Code transcript was continued in (its last

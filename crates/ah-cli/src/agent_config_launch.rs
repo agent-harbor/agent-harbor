@@ -78,6 +78,7 @@ pub async fn plan_launch(
     context: &DeliveryContext,
     session: SessionPolicy,
     db: Option<&ah_local_db::Database>,
+    launch: &ah_agents::agent_config::LaunchFacts,
 ) -> PlannedLaunch {
     let resolution = crate::agent_config_consent::resolve_with_store(layers, session, db).await;
     let extension_inputs: Vec<ExtensionInput<'_>> = extensions
@@ -89,7 +90,7 @@ pub async fn plan_launch(
         })
         .collect();
     let first_consent = RecordingConsent::default();
-    let first = ah_agents::agent_config::plan(
+    let first = ah_agents::agent_config::plan_for_launch(
         &AgentConfigInputs {
             resolution: &resolution,
             extensions: extension_inputs.clone(),
@@ -97,6 +98,7 @@ pub async fn plan_launch(
         },
         target,
         context,
+        launch,
     );
     let mut pending: Vec<ConsentQuery> = resolution.pending_consent().cloned().collect();
     let asked = first_consent.asked.take();
@@ -110,7 +112,7 @@ pub async fn plan_launch(
     pending.extend(asked.into_iter().filter(|query| !answers.contains(query)));
     pending.sort();
     pending.dedup();
-    let plan = ah_agents::agent_config::plan(
+    let plan = ah_agents::agent_config::plan_for_launch(
         &AgentConfigInputs {
             resolution: &resolution,
             extensions: extension_inputs,
@@ -118,6 +120,7 @@ pub async fn plan_launch(
         },
         target,
         context,
+        launch,
     );
     PlannedLaunch {
         plan,
@@ -317,8 +320,8 @@ pub struct LaunchFacts<'a> {
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
-/// with an undeliverable required item, deliver, and add rule 1's arguments to
-/// `config`. Returns the guard that tears delivery down when the session ends.
+/// with an undeliverable required item, deliver, and add rule 1's arguments,
+/// variables and default model to `config`. Returns the guard that tears delivery down when the session ends.
 pub async fn apply_to_launch(
     facts: LaunchFacts<'_>,
     config: &mut AgentLaunchConfig,
@@ -338,6 +341,15 @@ pub async fn apply_to_launch(
     };
     let db = open_consent_store_if_needed(facts.layers).await;
     let session = SessionPolicy::from_env();
+    // What the launch tells the emitters: the model it names itself
+    // (`--model`, a `default-agents` entry's `model`), so a configured default
+    // model stays unused and the effort is clamped to it; and whether it
+    // drives the agent over ACP on stdio, whose command takes fewer flags
+    // (Session-Settings.md).
+    let launch = ah_agents::agent_config::LaunchFacts {
+        model: config.model.clone().filter(|model| !model.trim().is_empty()),
+        acp_stdio: config.acp_stdio_command.is_some() || config.acp_binary.is_some(),
+    };
     let mut planned = plan_launch(
         facts.layers,
         facts.extensions,
@@ -345,6 +357,7 @@ pub async fn apply_to_launch(
         &context,
         session,
         db.as_ref(),
+        &launch,
     )
     .await;
     // Consent at launch (README § Security): an interactive launch asks about
@@ -359,6 +372,7 @@ pub async fn apply_to_launch(
                 &context,
                 session,
                 Some(db),
+                &launch,
             )
             .await;
         }
@@ -387,11 +401,19 @@ pub async fn apply_to_launch(
     if let Some(error) = required_failure(&report) {
         return Err(error);
     }
-    if facts.remote || plan.delivery.is_empty() {
+    if facts.remote || !plan.delivery.affects_launch() {
         return Ok(None);
     }
     let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
+    // Session settings (SAC-M7): variables of the agent process, and the
+    // configured default model when the launch names none.
+    config.env_vars.extend(plan.delivery.env.iter().cloned());
+    if config.model.as_deref().is_none_or(|model| model.trim().is_empty()) {
+        if let Some(model) = &plan.delivery.model {
+            config.model = Some(model.clone());
+        }
+    }
     Ok(Some(AgentConfigSessionGuard { delivered }))
 }
 
@@ -485,10 +507,7 @@ impl start::AgentStartArgs {
         };
         apply_to_launch(
             LaunchFacts {
-                target: TargetAgent {
-                    agent: agent_software,
-                    version,
-                },
+                target: TargetAgent::new(agent_software, version),
                 managed_home: self.home_isolation.enabled(),
                 state_root: start::ah_managed_state_root()?,
                 session_id: self.session_id.as_deref(),
@@ -645,10 +664,12 @@ impl PreviewArgs {
         let plan = plan_launch(
             config.effective.layers(),
             &extensions,
-            &TargetAgent { agent, version },
+            &TargetAgent::new(agent, version),
             &context,
             SessionPolicy::from_env(),
             db.as_ref(),
+            // A preview names no model and is not an ACP launch.
+            &ah_agents::agent_config::LaunchFacts::default(),
         )
         .await
         .plan;

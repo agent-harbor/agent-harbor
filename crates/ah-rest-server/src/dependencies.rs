@@ -112,6 +112,9 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
 /// back by the dispatch of a session placed on an organization's executor,
 /// signed for the session's organization: SELECT and INSERT only, no
+/// sequence. The Manager sessions' installers (FM23 step 5) are recorded once
+/// when a Manager session is launched and read back whenever its credential
+/// is minted, signed for its organization: SELECT and INSERT only, no
 /// sequence. The session index's entries are the tenant's rows of
 /// `conversations` (below; Fleet-Session-Archive.md §4). The chat-platform
 /// installs are created by the install callbacks, read by the install routes
@@ -133,7 +136,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -170,6 +173,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
         "",
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
+    ("manager_session_installers", "INSERT,SELECT", ""),
     ("org_executor_policies", "SELECT", ""),
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -778,6 +782,23 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// (a sudo or egress gate) to the session's recorder, which passes it to
+    /// the launcher's broker (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport). Only over the recorder's attested control link. A
+    /// successful return means the recorder was handed it, not that the
+    /// broker resolved the request.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        _decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
     /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
     /// interrupt" in the agent's own terminal does
     /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
@@ -1073,6 +1094,14 @@ impl TaskController for TaskExecutor {
 
     async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_gate_decision(self, session_id, decision).await
     }
 
     async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {
@@ -5788,7 +5817,9 @@ impl DefaultServerDependencies {
                 // FM23 (B38): a Manager session also gets a Bearer JWT of its
                 // installer and the server's URL, minted here (the executor
                 // holds no `jwt_secret`), living as long as the session's
-                // capability token.
+                // capability token (FM23 step 5, Q4: a local launch keeps the
+                // session token's lifetime; a placed session's credential
+                // expires at its placement deadline).
                 .with_manager_credentials(
                     crate::manager_consent::ManagerCredentials::for_session_tokens(
                         &config,

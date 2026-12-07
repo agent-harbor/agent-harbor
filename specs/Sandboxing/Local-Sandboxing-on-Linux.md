@@ -1,4 +1,4 @@
-<!-- cspell:ignore RMODE -->
+<!-- cspell:ignore RMODE autofs cifs configfs devtmpfs efivarfs fusectl glusterfs mqueue nsfs pstore securityfs unbranchable -->
 <!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost RUNQUOTA -->
 
 # Local Sandboxing on Linux
@@ -255,6 +255,178 @@ whose directory check reads `RUNQUOTA_ENDPOINT_OWNER_UID` and
 `RUNQUOTA_ENDPOINT_GROUP`.
 
 ---
+
+### 5.5 Discard branches: writes the host would allow `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes
+> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved)
+> on Linux.
+
+Every posture applies it: static mode, dynamic mode and the REST
+`local-sandbox` jobs. §5.4.1's writable list and its default‑deny stay, but
+"read‑only" in them changes meaning for user‑writable paths, as listed under
+"What changes in this document" below.
+
+**Discovery.** Before it builds the mount namespace, the launcher, running as
+the launching user, reads its own `/proc/self/mountinfo` and keeps each mount
+that is:
+
+- mounted read‑write (no `ro` in the mount or superblock options);
+- not under a path the sandbox already handles: the workspace, a designated
+  writable host directory, `/tmp`, `/dev/shm`, a hidden path (§5.2, §5.4.1)
+  or an Agent Harbor endpoint directory;
+- of a local, disk‑backed filesystem type. Excluded: `proc`, `sysfs`,
+  `cgroup2`, `devtmpfs`, `devpts`, `mqueue`, `tracefs`, `debugfs`,
+  `securityfs`, `bpf`, `pstore`, `efivarfs`, `fusectl`, `configfs`,
+  `binfmt_misc`, `autofs`, `tmpfs` and `ramfs` (a host tmpfs other than
+  those the sandbox replaces is covered by an overlay on a private tmpfs,
+  below, not branched), `overlay` (already a copy‑on‑write view, covered by
+  an overlay), `nsfs`, and the network filesystems (`nfs`, `nfs4`, `cifs`,
+  `smb3`, `9p`, `ceph`, `glusterfs`, `fuse.sshfs`, `afs`), whose writes the
+  sandbox cannot branch and which get the overlay fallback;
+- **writable by the launching user**: the user can write the mount's root,
+  or the user owns it, or a bounded probe finds a directory in it that the
+  user can write. The probe is `faccessat(…, W_OK, AT_EACCESS)` as the
+  launching user on the mount root, on the user's own directories that lie
+  in the mount (`$HOME`, the XDG base directories, `$TMPDIR`), and on each
+  directory down to a fixed depth below the mount root (default 2), stopping
+  at mount boundaries. The first writable directory found is the mount's
+  **witness**. A mount with no witness is left as the host has it: the user
+  cannot write its top levels on the host either.
+
+The probe's depth is configuration (`sandbox.discard.probe-depth`). A
+user‑writable directory deeper than the probe in a mount with no witness
+higher up is the residue: it stays read‑only, and the launch log names the
+mount so the operator can raise the depth or designate the directory.
+
+**Branching.** For each discovered mount, the launcher picks the first
+mechanism that applies:
+
+1. **ZFS**, when the ZFS snapshot provider is in use and the mount is a ZFS
+   dataset: the privileged daemon snapshots the dataset and clones it as a
+   discard branch, for this sandbox, after checking that the launching user
+   may branch it (Privileged Daemon, "Discard branches of writable
+   datasets"). All of a launch's datasets are snapshotted in one atomic
+   `zfs snapshot` so they share one point in time.
+2. **Btrfs**, when the Btrfs provider is in use and the mount is a Btrfs
+   subvolume: a writable snapshot of the subvolume, through the same daemon
+   and the same check.
+3. **Overlay** for every other discovered mount: an overlayfs whose lower
+   layer is the host mount and whose upper and work directories are in the
+   sandbox's private state (a tmpfs capped at `--tmpfs-size` for small
+   mounts, or the session state directory on disk when
+   `sandbox.discard.overlay-upper = "disk"`). This generalizes the default
+   tool‑cache overlays of §5.4.1, which become this rule's instances.
+4. **AgentHarborFS** where overlayfs cannot stack on the lower filesystem.
+5. **None**: the mount stays read‑only, and the launch reports it
+   (Strategies §3.1).
+
+The branch (or overlay) is bound over the original mount point in the
+sandbox's mount namespace, before sealing, with `nosuid` and `nodev`, so
+paths stay where the developer expects them. Mounts nested inside a branched
+mount are re‑attached on top of it, each with its own treatment. Hidden paths
+and sealed endpoint directories are applied after the branches, so a branch
+never re‑exposes them, as §5.4.1 already requires for overlays.
+
+**Bounds.** `sandbox.discard.max-branched-datasets` caps the datasets and
+subvolumes one launch branches (default 16). Branching time and teardown grow
+linearly with the count; on a file‑backed test pool each clone and its
+teardown take a large fraction of a second. Past the cap, the remaining
+discovered mounts get the overlay. The daemon applies its own per‑principal
+cap on live discard branches (Privileged Daemon). A mount that holds many
+child datasets is branched per mounted child, never with `zfs snapshot -r`
+over children that are not mounted in the sandbox's view.
+
+**Space.** A clone costs nothing until written. Its snapshot pins the blocks
+that the host later frees on the source dataset while the sandbox lives, so
+a long session on a busy dataset holds space. The status of a sandbox shows
+the space each discard branch's snapshot holds (`used` of the snapshot plus
+the clone's `written`).
+
+**Teardown.** The sandbox's teardown destroys each clone, then its snapshot,
+through the daemon, after the mount namespace is gone. Destroy failures are
+retried by the orphan reclaim, never left to accumulate silently.
+
+**What changes in this document.** These earlier statements are superseded as follows:
+
+- §5.1 "Flip the majority of the tree to read‑only": the tree is sealed
+  read‑only, and every discovered user‑writable mount is then re‑opened
+  writable on its discard branch. Paths the user cannot write stay
+  read‑only.
+- §5.1 "Optionally use overlayfs…": overlays become one realization of
+  discard branches, not an option.
+- §5.4 "Provide a read‑only view…": a copy‑on‑write view of what the user can
+  write, and a read‑only view of the rest.
+- §5.4.1 "default‑deny for writes… nothing else is writable, including
+  `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`,
+  `/var/tmp`": default‑deny now means nothing else **reaches the host**.
+  Those paths, where the user can write them on the host, are writable on a
+  discard branch. `/nix/var` is not user‑writable on a multi‑user Nix
+  install, so it stays read‑only there.
+- §5.4.1's writable‑areas table gains a row: "Any other path the launching
+  user can write — no, discard branch (§5.5) — always".
+- §5.4.1 "Default tool‑cache overlays": kept as the overlay rule's
+  instances; a tool cache on a branched dataset is covered by the branch.
+- §5.4.1 "A path that cannot be overlaid … stays read‑only: failure is in the
+  safe direction": unchanged in effect, but reported (§5.5, case 5).
+- §5.4.1 "Host session IPC is hidden": unchanged, except that the private
+  tmpfs over the runtime directory is writable in static mode too.
+- §5.4.1 "Root‑run daemons are hidden", "The daemon's own endpoints are
+  hidden", "Agent Harbor endpoint directories are read‑only", the blacklist,
+  read‑only binds and sealing: unchanged; they are the security floor of
+  Strategies §3.1.
+- §5.2 Agent Harbor's protected configuration: unchanged, read‑only.
+- §29 session sandboxes: their read view (`DEFAULT_SESSION_READABLE_PATHS`)
+  shows only system paths that a user cannot write, so nothing in it is
+  branched. Their boundary is a hidden read view, not a writable illusion, and
+  that stays.
+- Dynamic mode (§5.4.1, last paragraph): it already leaves user‑writable host
+  paths writable **on the host**. Under §5.5 those writes go to discard
+  branches instead, except under the workspace and designated directories.
+  This changes what an interactive agent session keeps: its own state under
+  `$HOME` no longer persists unless that directory is designated, so Agent
+  Harbor designates the directories its agents need to keep (open question).
+
+**Open questions.**
+
+- **Decision needed (operator).** Dynamic mode today writes `$HOME` on the
+  host. Under §5.5: (a) Agent Harbor designates each agent's own state
+  directories (for example its configuration and session history under
+  `$HOME`) as writable host directories, and everything else is discarded
+  [recommended]; (b) dynamic mode keeps writing the host, and §5.5 applies to
+  static mode only.
+- **Decision needed (developer).** The probe depth default (2) and the
+  branch cap default (16): confirm, or set them from measurements on the
+  target hosts.
+
+**Tests that gate it.** Each fails on the current tree, where the write
+fails with `EROFS`, and passes after.
+
+- `t_static_sandbox_write_to_user_writable_home_lands_in_discard_branch`
+  (`crates/ah-cli/tests/`): a static sandbox writes a new file in `$HOME`
+  outside every designated directory. The write succeeds and the file is
+  readable inside. After exit the host has no such file. Negative controls:
+  a write to the workspace persists; a write to `/etc`, which the user
+  cannot write on the host, fails as on the host; `~/.ssh` stays hidden;
+  Agent Harbor's protected configuration stays read‑only.
+- `t_zfs_writable_dataset_is_branched_at_startup_and_destroyed_at_exit`, on
+  the ZFS test dataset only: the test creates a child dataset owned by the
+  user and mounts it, launches the sandbox, and writes in it. Inside, the
+  write succeeds. On the host, the dataset is unchanged and one clone and
+  one snapshot of it exist while the sandbox lives. After exit, neither
+  exists. Negative control: a sibling child dataset owned by an unused uid
+  with mode `0700` is not branched, and a write to it fails as on the host.
+- `t_branch_cap_falls_back_to_overlay`: with
+  `sandbox.discard.max-branched-datasets = 1` and two writable child
+  datasets, one is branched and the other overlaid; both accept writes and
+  neither reaches the host.
+- `t_rest_job_discard_branches_destroyed_on_delete`: a `local-sandbox` job
+  writes under `/var/tmp`, and after `DELETE` no branch or overlay state of
+  the job remains.
+- `t_unbranchable_user_writable_path_is_reported`: a user‑writable mount on a
+  filesystem no mechanism can cover stays read‑only, and the launch log and
+  the sandbox status name it.
 
 ## 6) Process & debugging requirements
 

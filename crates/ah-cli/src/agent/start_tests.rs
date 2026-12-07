@@ -7227,6 +7227,71 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
     );
 }
 
+/// `ah agent start --agent acp --acp-agent-cmd "agy acp" --account <agy
+/// account>` (the agy Manager's launch, with `manager.account`) selects the
+/// account of the bridged agent, agy, and projects its login into the ACP
+/// agent's isolated home where agy reads it: both token files, owner-only,
+/// with agy kept off the OS keyring, as a native `ah agy --account` does.
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn an_acp_launch_of_agy_projects_its_account_into_the_isolated_home() {
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let _env = crate::test_env::EnvSnapshot::take();
+    let log = create_test_log("agy-acp-account-projection");
+    let _failure_log = FailureLog(log.clone());
+    let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
+    let fx = AgyAccountLaunchFixture::new(&stored).await;
+    let _bridge = EnvVarGuard::remove("AH_ACP_AGENT_CMD");
+    let args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--acp-agent-cmd",
+        "/opt/agy/bin/agy acp",
+        "--account",
+        "work",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    assert_eq!(args.credential_agent(), AgentSoftware::AntiGravity);
+    let resolved = ResolvedCredentials::Account(Box::new(fx.account.clone()));
+    let (config, projected) = args
+        .build_agent_config_projecting(AgentSoftware::Acp, &resolved)
+        .await
+        .expect("the agy account is projected for the ACP launch");
+    assert_eq!(projected.as_deref(), Some("work"));
+    let home = config.home_dir.clone();
+    append_test_log(&log, &format!("managed home: {}", home.display()));
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/antigravity-cli/antigravity-oauth-token")),
+        stored,
+        "agy's CLI stack reads its login here"
+    );
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/jetski-standalone-oauth-token")),
+        stored,
+        "agy's login stack reads its login here"
+    );
+    assert!(
+        !home.join(".credentials/acp.json").exists(),
+        "the generic fallback path is never read by agy"
+    );
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home) {
+        assert!(
+            marker.exists(),
+            "{} keeps agy off the OS keyring",
+            marker.display()
+        );
+    }
+}
+
 /// A token agy rotated during a session is re-imported at the next launch
 /// whichever of its two stacks wrote it, and is then projected into both.
 #[tokio::test]

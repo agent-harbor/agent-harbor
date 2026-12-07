@@ -178,6 +178,10 @@ pub struct DeliveryPlanner<'a> {
     context: &'a DeliveryContext,
     files: Vec<PlannedFile>,
     launch_args: Vec<String>,
+    env: Vec<(String, String)>,
+    model: Option<String>,
+    launch: super::LaunchFacts,
+    keyed_files: Vec<super::keyed_files::KeyedFile>,
     named_launch_dirs: BTreeSet<&'static str>,
     exclude_entries: BTreeSet<String>,
     git: Option<GitWorkspace>,
@@ -191,6 +195,10 @@ impl<'a> DeliveryPlanner<'a> {
             context,
             files: Vec::new(),
             launch_args: Vec::new(),
+            env: Vec::new(),
+            model: None,
+            launch: super::LaunchFacts::default(),
+            keyed_files: Vec::new(),
             named_launch_dirs: BTreeSet::new(),
             exclude_entries: BTreeSet::new(),
             git: None,
@@ -201,6 +209,69 @@ impl<'a> DeliveryPlanner<'a> {
     /// The launch context.
     pub fn context(&self) -> &DeliveryContext {
         self.context
+    }
+
+    /// What the launch tells the emitters beyond where it runs: its own model,
+    /// whether it is an ACP stdio launch, the model-tier defaults.
+    pub fn launch(&self) -> &super::LaunchFacts {
+        &self.launch
+    }
+
+    /// The model the launch itself names (`--model`, a `default-agents`
+    /// entry's `model`), which a configured default model does not replace.
+    pub fn launch_model(&self) -> Option<&str> {
+        self.launch.model.as_deref()
+    }
+
+    /// Record what the launch tells the emitters (see [`Self::launch`]).
+    pub fn set_launch(&mut self, launch: super::LaunchFacts) {
+        self.launch = launch;
+    }
+
+    /// Rule 2 for a settings file Agent Harbor does not own alone: merge the
+    /// session's values into `file` inside the managed home `home` (key by
+    /// key, removed again at teardown; [`super::keyed_files`]). Refused when
+    /// `home` is not this launch's managed home, when the path leaves the
+    /// home (lexically, `..` included), when `file` names another home, or
+    /// when it passes through a symbolic link.
+    pub fn merge_into_managed_file(
+        &mut self,
+        home: &Path,
+        file: super::keyed_files::KeyedFile,
+    ) -> Result<(), NotPlaced> {
+        // Only the launch's own managed home is ever merged into; the user's
+        // home (a host-home launch) never is.
+        if !matches!(&self.context.home, AgentHome::Managed(managed) if managed == home) {
+            return Err(NotPlaced::NoSessionPrivateLocation);
+        }
+        if file.home != home {
+            return Err(NotPlaced::Unsafe(file.path.clone()));
+        }
+        if let Some(at) = super::keyed_files::unsafe_location(home, &file.path) {
+            return Err(NotPlaced::Unsafe(at));
+        }
+        self.keyed_files.push(file);
+        Ok(())
+    }
+
+    /// Rule 1 with no file: launch arguments the agent reads a setting from
+    /// (`--effort max`, `-c key=value`), appended in order.
+    pub fn add_launch_args<I: IntoIterator<Item = String>>(&mut self, args: I) {
+        self.launch_args.extend(args);
+    }
+
+    /// Rule 1 with no file: a variable of the agent process's environment.
+    /// A later value of the same name replaces an earlier one.
+    pub fn set_env(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        self.env.retain(|(existing, _)| *existing != name);
+        self.env.push((name, value.into()));
+    }
+
+    /// The model the agent is launched with when the launch names none
+    /// (`agent-config.agents.<agent>.model`).
+    pub fn set_default_model(&mut self, model: impl Into<String>) {
+        self.model = Some(model.into());
     }
 
     /// Place `contents` at `relative` under the first location `sites` offers
@@ -287,6 +358,14 @@ impl<'a> DeliveryPlanner<'a> {
         ))
     }
 
+    /// Pass `args` to the agent's launch (rule 1 for a value the launch
+    /// carries inline, such as Claude Code's `--agents '<json>'`): nothing is
+    /// written.
+    pub fn pass_arguments(&mut self, args: impl IntoIterator<Item = String>) -> DeliveryRule {
+        self.launch_args.extend(args);
+        DeliveryRule::LaunchArgument
+    }
+
     fn claimed(&self, path: &Path) -> bool {
         self.files.iter().any(|file| file.path == path)
     }
@@ -319,6 +398,9 @@ impl<'a> DeliveryPlanner<'a> {
             session_dir: self.context.session_dir.clone(),
             files: self.files,
             launch_args: self.launch_args,
+            env: self.env,
+            model: self.model,
+            keyed_files: self.keyed_files,
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
         }
@@ -334,6 +416,12 @@ pub struct DeliveryPlan {
     pub files: Vec<PlannedFile>,
     /// Arguments the agent's launch gets (rule 1).
     pub launch_args: Vec<String>,
+    /// Variables the agent process's environment gets (rule 1).
+    pub env: Vec<(String, String)>,
+    /// The model the agent is launched with when the launch names none.
+    pub model: Option<String>,
+    /// Session values merged into settings files of the managed home.
+    pub keyed_files: Vec<super::keyed_files::KeyedFile>,
     /// The repository's `info/exclude` file, when rule 3 placed anything.
     pub exclude_file: Option<PathBuf>,
     /// The workspace paths excluded for the session (`/`-rooted gitignore
@@ -342,9 +430,19 @@ pub struct DeliveryPlan {
 }
 
 impl DeliveryPlan {
-    /// Whether nothing is to be written.
+    /// Whether nothing is to be written or passed to the launch.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.launch_args.is_empty()
+    }
+
+    /// Whether the plan changes the launch at all: a file, a launch argument,
+    /// a variable or a default model.
+    pub fn affects_launch(&self) -> bool {
+        !self.files.is_empty()
+            || !self.launch_args.is_empty()
+            || !self.env.is_empty()
+            || self.model.is_some()
+            || !self.keyed_files.is_empty()
     }
 }
 
@@ -376,6 +474,7 @@ pub struct DeliveredAgentConfig {
     files: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
     exclude: Option<ExcludeBlock>,
+    keyed: Vec<super::keyed_files::KeyedRestore>,
     torn_down: bool,
 }
 
@@ -403,6 +502,10 @@ fn deliver_into(
     plan: &DeliveryPlan,
     delivered: &mut DeliveredAgentConfig,
 ) -> Result<(), DeliveryError> {
+    for file in &plan.keyed_files {
+        let restore = file.deliver(&mut delivered.created_dirs)?;
+        delivered.keyed.push(restore);
+    }
     if plan.is_empty() {
         return Ok(());
     }
@@ -469,6 +572,16 @@ impl DeliveredAgentConfig {
             return;
         }
         self.torn_down = true;
+        for keyed in &self.keyed {
+            if let Err(error) = keyed.restore() {
+                tracing::warn!(
+                    target: "ah::agent::agent_config",
+                    path = %keyed.path().display(),
+                    %error,
+                    "agent-config teardown could not remove the session's values from a settings file"
+                );
+            }
+        }
         for file in &self.files {
             if let Err(error) = std::fs::remove_file(file) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -740,6 +853,42 @@ mod tests {
             !home.join(".agent").exists(),
             "created directories are removed too"
         );
+    }
+
+    /// `merge_into_managed_file` takes only a file inside this launch's
+    /// managed home: a `..` escape, a host home and another directory are
+    /// refused, and nothing is planned for them.
+    #[test]
+    fn merge_into_managed_file_refuses_escapes_and_the_users_home() {
+        use super::super::keyed_files::{KeyedFile, KeyedFormat};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let keyed = |home: &Path, relative: &str| KeyedFile {
+            home: home.to_path_buf(),
+            path: home.join(relative),
+            format: KeyedFormat::Json,
+            values: serde_json::json!({"a": 1}),
+            write: true,
+        };
+        let ctx = context(root.path(), AgentHome::Managed(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert!(matches!(
+            planner.merge_into_managed_file(&home, keyed(&home, "../escape.json")),
+            Err(NotPlaced::Unsafe(_))
+        ));
+        let other = root.path().join("other");
+        assert!(planner.merge_into_managed_file(&other, keyed(&other, "x.json")).is_err());
+        assert!(planner.merge_into_managed_file(&home, keyed(&home, ".x/ok.json")).is_ok());
+        assert_eq!(planner.finish().keyed_files.len(), 1);
+
+        let ctx = context(root.path(), AgentHome::Host(home.clone()));
+        let mut planner = DeliveryPlanner::new(&ctx);
+        assert_eq!(
+            planner.merge_into_managed_file(&home, keyed(&home, ".x/ok.json")),
+            Err(NotPlaced::NoSessionPrivateLocation)
+        );
+        assert!(planner.finish().keyed_files.is_empty());
     }
 
     #[test]

@@ -264,11 +264,10 @@ fn tools_offered_mid_conversation_count() {
     }
 }
 
-/// The seeded start's first main-loop turn under a subscription login (m4's
-/// step 0 in local mode, 2026-12-05): the request carries no `tools` of its
-/// own, or an empty array, and offers every tool by a `tool_addition` in a
-/// system-role message. It is the main loop, so it gets step 1, not the fixed
-/// reply a side request gets.
+/// A seeded start's first main-loop turn that carries no `tools` of its own,
+/// or an empty array, and offers every tool by a `tool_addition` in a
+/// system-role message (Claude Code's `inline-tools` shape). It is the main
+/// loop, so it gets step 1, not the fixed reply a side request gets.
 #[test]
 fn a_first_turn_offering_its_tools_only_inline_gets_step_one() {
     let mut inline = request(vec![
@@ -406,6 +405,63 @@ fn a_script_without_steps_hands_off_at_once() {
     );
     assert_eq!(
         decide(&empty, HANDED_OFF, &request(vec![prompt()])),
+        SeedDecision::FixedReply
+    );
+}
+
+/// FM20 follow-up 4 (approved 2026-12-05): S's first main-loop request is
+/// known by its start prompt, so one that offers no tools fails the seed
+/// visibly instead of getting the fixed reply. Found by the m4 smoke of
+/// 2026-12-05, where a build that read only the top-level `tools` saw the
+/// first turn as a side request and S ended without a hand-off.
+#[test]
+fn a_tool_less_request_carrying_the_start_prompt_fails_the_seed() {
+    use ah_domain_types::manager_seed::SEED_START_PROMPT;
+    let first_turn = |content: Value| {
+        let mut payload = request(vec![json!({"role": "user", "content": content})]);
+        payload.as_object_mut().unwrap().remove("tools");
+        payload
+    };
+    let not_offered = SeedDecision::Fail(SeedFailure {
+        step: 0,
+        call: Some(0),
+        tool: Some("Read".into()),
+        reason: SeedFailureReason::ToolNotOffered,
+        excerpt: Some("The request offered no tools.".into()),
+    });
+    // The prompt as its own text block after Claude Code's reminders, with
+    // `tools` absent or empty, or as a string content.
+    let blocks = json!([
+        {"type": "text", "text": "<system-reminder>\nToday's date is 2026-12-05.\n</system-reminder>"},
+        {"type": "text", "text": SEED_START_PROMPT}
+    ]);
+    let mut payload = first_turn(blocks.clone());
+    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
+    payload["tools"] = json!([]);
+    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
+    assert_eq!(
+        decide(&script(), FRESH, &first_turn(json!(SEED_START_PROMPT))),
+        not_offered
+    );
+    // A script with no steps needs no tool: the hand-off.
+    let mut empty = script();
+    empty.steps.clear();
+    assert_eq!(
+        decide(&empty, FRESH, &first_turn(blocks)),
+        SeedDecision::Handoff
+    );
+    // Side requests that quote the prompt stay side requests: Claude Code
+    // 2.1.322's title request wraps it (crates/ah-llm-cost/tests/fixtures/
+    // side-calls/claude-code/2.1.322/title.json), and a quota probe.
+    let title = format!(
+        "<session>\n{SEED_START_PROMPT}\n</session>\n\nWrite the title in the predominant \
+         language of the session."
+    );
+    let mut side = first_turn(json!([{"type": "text", "text": title}]));
+    side["tools"] = json!([]);
+    assert_eq!(decide(&script(), FRESH, &side), SeedDecision::FixedReply);
+    assert_eq!(
+        decide(&script(), FRESH, &first_turn(json!("quota"))),
         SeedDecision::FixedReply
     );
 }

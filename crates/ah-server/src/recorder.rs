@@ -2441,6 +2441,7 @@ impl RecordingAggregator {
             | TaskManagerMessage::NativeFilesChanged(_)
             | TaskManagerMessage::InterruptTurn(_)
             | TaskManagerMessage::RegisterTurnControl(_)
+            | TaskManagerMessage::GateDecision(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -3211,6 +3212,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
     }
 }
 
@@ -3319,18 +3321,20 @@ where
 /// answers at once and then acknowledges every number it has written to the
 /// session's `events.ahr`; a written frame is kept (`unacked`) until its
 /// acknowledgement and sent again after a reconnect, so a daemon that dies
-/// with frames unwritten loses none of them. A daemon that predates
-/// acknowledgements never answers: after [`ACKNOWLEDGEMENT_PROBE_WINDOW`] the
-/// connection falls back to "bytes flushed = delivered", the only model
-/// before.
+/// with frames unwritten loses none of them. Nothing counts as delivered
+/// without an acknowledgement: a daemon busy for seconds cannot be told from
+/// one that predates acknowledgements and never answers, and taking a flushed
+/// frame for a delivered one lost what a busy daemon read and never wrote.
+/// Against a silent daemon the kept frames are given up only past
+/// [`MAX_UNACKED_BYTES`], and counted.
 pub struct DaemonSessionClient {
     session_id: String,
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_policy: SpawnPolicy,
     next_seq: u64,
-    /// The number the next registration claims: the last acknowledged (or,
-    /// against a daemon without acknowledgements, the last flushed) event.
+    /// The number the next registration claims: the last acknowledged event,
+    /// or the last given up past [`MAX_UNACKED_BYTES`] when that is later.
     confirmed_seq: u64,
     /// Numbered but not yet written, oldest first, each kept as the bytes it
     /// is written as ([`encode_event_frames`]): encoded once, and smaller
@@ -3344,8 +3348,12 @@ pub struct DaemonSessionClient {
     /// The bytes `unacked` holds. With `pending_bytes`, bounded by
     /// [`MAX_UNACKED_BYTES`].
     unacked_bytes: usize,
-    /// Frames given up past that bound, over the client's life.
+    /// Frames given up past that bound, over the client's life: events that
+    /// may be missing from the recording.
     unacked_given_up: u64,
+    /// Of those, the ones that had been written to a daemon that never
+    /// acknowledged them (the rest were never written).
+    given_up_written: u64,
     /// [`MAX_UNACKED_BYTES`], lowered by tests.
     unacked_limit: usize,
     stream: Option<ProducerConnection>,
@@ -3399,6 +3407,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3446,6 +3455,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3471,6 +3481,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3514,6 +3525,11 @@ impl DaemonSessionClient {
         self.next_seq
     }
 
+    /// The session this client produces events for.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     /// Continue the numbering of a runner this one replaces: the next event
     /// takes `last_emitted + 1`, and everything up to `last_emitted` counts as
     /// delivered. The daemon drops a sequence it has already seen, so a new
@@ -3527,6 +3543,26 @@ impl DaemonSessionClient {
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
         self.enqueue(event);
+        self.flush_pending().await
+    }
+
+    /// [`Self::send`] with the session's account handoff numbered before or
+    /// after `event` when `event` is a refresh point and the handoff changed
+    /// ([`crate::producer_account_handoff`]).
+    pub async fn send_with_account_handoff(
+        &mut self,
+        account_handoff: &mut crate::producer_account_handoff::ProducerAccountHandoff,
+        event: SessionEvent,
+    ) -> Result<()> {
+        let pending = account_handoff.refresh(&event).await;
+        for (event, handoff) in
+            crate::producer_account_handoff::PendingHandoff::in_order(pending, event)
+        {
+            self.enqueue(event);
+            if let Some(handoff) = handoff {
+                account_handoff.numbered(handoff);
+            }
+        }
         self.flush_pending().await
     }
 
@@ -3598,14 +3634,11 @@ impl DaemonSessionClient {
                 break;
             };
             self.pending_bytes -= bytes.len();
-            match self.delivery_mode() {
-                DeliveryMode::Acknowledged | DeliveryMode::Probing => {
-                    self.keep_unacknowledged(seq, bytes);
-                }
-                // A daemon without acknowledgements: a successful write is
-                // all this client will ever know of the frame.
-                DeliveryMode::FlushIsDelivery => self.confirmed_seq = seq,
-            }
+            // Take in the latest acknowledgement first, so the bound counts
+            // only what is still unacknowledged. Whatever the daemon's mode,
+            // the frame is kept until an acknowledgement covers it.
+            let _ = self.delivery_mode();
+            self.keep_unacknowledged(seq, bytes);
         }
         if let Some(stream) = self.stream.as_mut() {
             let _ = stream.writer.flush().await;
@@ -3631,14 +3664,9 @@ impl DaemonSessionClient {
         if std::time::Instant::now() < connection.probe_deadline {
             return DeliveryMode::Probing;
         }
-        // The daemon never answered the request: it predates
-        // acknowledgements. What it was sent counts as delivered.
-        if let Some((seq, _)) = self.unacked.back() {
-            self.confirmed_seq = self.confirmed_seq.max(*seq);
-        }
-        self.unacked.clear();
-        self.unacked_bytes = 0;
-        DeliveryMode::FlushIsDelivery
+        // The daemon has not answered the request: it predates
+        // acknowledgements, or it is busy. The frames stay kept either way.
+        DeliveryMode::Silent
     }
 
     /// Keep a written frame until its acknowledgement, within the bound on
@@ -3660,6 +3688,7 @@ impl DaemonSessionClient {
         while self.unacked_bytes + self.pending_bytes > self.unacked_limit {
             let given_up = if let Some((seq, bytes)) = self.unacked.pop_front() {
                 self.unacked_bytes -= bytes.len();
+                self.given_up_written += 1;
                 seq
             } else if let Some((seq, bytes)) = self.pending.pop_front() {
                 self.pending_bytes -= bytes.len();
@@ -3675,8 +3704,9 @@ impl DaemonSessionClient {
                     session_id = %self.session_id,
                     seq = given_up,
                     given_up = self.unacked_given_up,
-                    "the daemon has not taken {MAX_UNACKED_BYTES} bytes of events; \
-                     the oldest are given up"
+                    given_up_written = self.given_up_written,
+                    "the daemon has not acknowledged {MAX_UNACKED_BYTES} bytes of events; \
+                     the oldest are given up and may be missing from the recording"
                 );
             }
         }
@@ -3889,7 +3919,19 @@ impl DaemonSessionClient {
         // written, so a short-lived producer ends with its events in the
         // file. What stays unacknowledged was still written to the daemon.
         while !self.unacked.is_empty() {
-            if self.delivery_mode() == DeliveryMode::FlushIsDelivery || self.unacked.is_empty() {
+            if self.delivery_mode() == DeliveryMode::Silent {
+                // A daemon that has not answered since it registered this
+                // connection (an old one, or a busy one) is not waited for:
+                // the frames were written, and a busy daemon still reads
+                // them after the close.
+                warn!(
+                    session_id = %self.session_id,
+                    unacknowledged = self.unacked.len(),
+                    "closing with events written to a daemon that never acknowledged them"
+                );
+                break;
+            }
+            if self.unacked.is_empty() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -3925,6 +3967,15 @@ impl DaemonSessionClient {
         }
         if let Some(mut connection) = self.stream.take() {
             let _ = connection.writer.shutdown().await;
+        }
+        if self.unacked_given_up > 0 {
+            warn!(
+                session_id = %self.session_id,
+                given_up = self.unacked_given_up,
+                given_up_written = self.given_up_written,
+                "events given up past the bound on unacknowledged events over this \
+                 producer's life; they may be missing from the recording"
+            );
         }
         if !self.pending.is_empty() {
             if let Some(err) = last_err {
@@ -4015,9 +4066,10 @@ fn encode_event_frames(seq: u64, event: &SessionEvent) -> Vec<u8> {
     bytes
 }
 
-/// How long a new connection waits for the daemon's first acknowledgement
-/// before taking it for a daemon without them. A daemon that serves them
-/// answers the request at once.
+/// How long a closing producer waits on a new connection for the daemon's
+/// first acknowledgement before it stops waiting for any: a daemon that
+/// serves them answers the request at once unless it is busy. Frames are kept
+/// past it all the same.
 pub const ACKNOWLEDGEMENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// The most encoded event bytes a producer keeps that the daemon has not
@@ -4032,8 +4084,10 @@ enum DeliveryMode {
     Acknowledged,
     /// No acknowledgement yet, inside [`ACKNOWLEDGEMENT_PROBE_WINDOW`].
     Probing,
-    /// The daemon never acknowledged: a write is delivery.
-    FlushIsDelivery,
+    /// No acknowledgement past that window: an old daemon or a busy one.
+    /// Written frames still wait for an acknowledgement; only a close does
+    /// not.
+    Silent,
 }
 
 /// One producer connection: its write half, and the daemon's latest
@@ -8118,11 +8172,13 @@ mod tests {
     }
 
     /// 4. Against a daemon that predates acknowledgements (it reads every
-    /// frame and never answers), the producer falls back to
-    /// flush-is-delivery after the probe window: it keeps nothing, and its
-    /// next registration claims everything it sent.
+    /// frame and never answers), the producer keeps what it wrote past the
+    /// probe window: it cannot tell such a daemon from a busy one, so nothing
+    /// counts as delivered without an acknowledgement, and its next
+    /// registration claims nothing it sent. Its close does not wait for
+    /// acknowledgements that never come.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn against_an_old_daemon_the_producer_falls_back_to_flush_is_delivery() {
+    async fn against_an_old_daemon_the_producer_keeps_what_it_wrote() {
         let mut log = TestLog::new("delivery-ack-old-daemon");
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("tm.sock");
@@ -8147,18 +8203,25 @@ mod tests {
         client.absorb_acknowledgements_for_tests();
         assert_eq!(client.unacknowledged_len(), 3, "kept while the probe lasts");
         tokio::time::sleep(ACKNOWLEDGEMENT_PROBE_WINDOW + Duration::from_millis(200)).await;
+        client.send(numbered(4)).await.unwrap();
         client.absorb_acknowledgements_for_tests();
         assert_eq!(
             client.unacknowledged_len(),
-            0,
-            "nothing kept once the probe ends"
+            4,
+            "still kept once the probe ends"
         );
         assert_eq!(
             client.confirmed_seq(),
-            3,
-            "what was sent counts as delivered"
+            0,
+            "nothing counts as delivered without an acknowledgement"
         );
+        assert_eq!(client.given_up_for_tests(), 0);
+        let closing = std::time::Instant::now();
         client.close().await.unwrap();
+        assert!(
+            closing.elapsed() < CLOSE_FLUSH_TIMEOUT,
+            "close waited for acknowledgements from a daemon that never answered"
+        );
         let numbers = old_daemon.await.unwrap();
         log.write(format!("the old daemon read {numbers:?}"));
         assert_eq!(
@@ -8167,9 +8230,92 @@ mod tests {
                 ah_core::task_manager_wire::DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ,
                 1,
                 2,
-                3
+                3,
+                4
             ],
             "the request reaches an old daemon as a frame numbered 0, which it drops"
+        );
+    }
+
+    /// 4b. A daemon too busy to answer within the probe window loses
+    /// nothing (hub-perf fanout, 2026-12-06: recorders claimed 58.3M events
+    /// whose recording held 19.1M). This one reads every frame, answers only
+    /// after 5 s, having written none of them, and dies. The producer kept
+    /// them all the while and sends them to the daemon that takes over,
+    /// which writes every one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_that_acknowledges_after_five_seconds_loses_nothing() {
+        let mut log = TestLog::new("delivery-ack-slow-daemon");
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let recordings = tmp.path().join("recordings");
+
+        let _ = std::fs::remove_file(&socket);
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let (read_all, frames_read) = tokio::sync::oneshot::channel::<Vec<u64>>();
+        let (answer, answer_now) = tokio::sync::oneshot::channel::<()>();
+        let slow = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_with_peer().await.unwrap();
+            let _registration = TaskManagerMessage::read_from(&mut stream).await.unwrap();
+            let mut read = Vec::new();
+            while read.len() < 3 {
+                if let TaskManagerMessage::SessionEventSeq(frame) =
+                    TaskManagerMessage::read_from(&mut stream).await.unwrap()
+                {
+                    if !frame.is_delivery_acknowledgements_request() {
+                        read.push(frame.seq);
+                    }
+                }
+            }
+            read_all.send(read).unwrap();
+            // Busy: the first answer, its cursor, leaves only after 5 s.
+            answer_now.await.unwrap();
+            TaskManagerMessage::EventsAcknowledged(EventsAcknowledgedPayload {
+                last_written_seq: 0,
+            })
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            // And it dies with none of them written.
+        });
+
+        let mut client =
+            DaemonSessionClient::connected_to_for_tests("sess-slow".to_string(), socket.clone());
+        for n in 1..=3 {
+            client.send(numbered(n)).await.unwrap();
+        }
+        let read = frames_read.await.unwrap();
+        assert_eq!(read, vec![1, 2, 3]);
+        // The producer goes on as a recorder does, taking in what the daemon
+        // says at every event, while the daemon stays silent for 5 s.
+        let silent_until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < silent_until {
+            client.flush_pending().await.unwrap();
+            client.absorb_acknowledgements_for_tests();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(client.confirmed_seq(), 0, "nothing was acknowledged");
+        assert_eq!(client.unacknowledged_len(), 3, "all three still kept");
+        answer.send(()).unwrap();
+        slow.await.unwrap();
+        log.write("the slow daemon answered 0 and died");
+
+        let aggregator = RecordingAggregator::new(recordings.clone());
+        let server = serve_once(&aggregator, &socket);
+        client.send(numbered(4)).await.unwrap();
+        client.flush_pending().await.unwrap();
+        wait_until_acknowledged(&mut client).await;
+        assert_eq!(client.confirmed_seq(), 4);
+        assert_eq!(client.given_up_for_tests(), 0, "nothing given up");
+        client.close().await.unwrap();
+        server.await.unwrap().unwrap();
+
+        let numbers = recorded_numbers(&recordings, "sess-slow");
+        log.write(format!("recorded {numbers:?}"));
+        assert_eq!(
+            numbers,
+            vec![1, 2, 3, 4],
+            "no event the slow daemon read is lost"
         );
     }
 

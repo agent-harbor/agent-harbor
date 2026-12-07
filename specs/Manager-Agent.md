@@ -1202,10 +1202,11 @@ variables so no override can substitute them. The executor never holds the signi
 else the first owner who talked to the tenant's Manager (recorded by the conversation routes before the
 Manager's session is launched; only a caller whose role is `owner` is recorded, because the token carries the
 owner role and a member must not obtain it by talking to the Manager), else, on a single-user server, its owner; a multi-tenant server with no
-recorded installer mints nothing. `org_id` is the Manager's tenant. The token lives exactly as long as the
-session's capability token (`AH_SESSION_TOKEN`), and every launch of the session, a relaunch after a park or a
-restart included, mints a fresh one: a running process's environment cannot change, so there is no live
-refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
+recorded installer mints nothing. `org_id` is the Manager's tenant. The installer is stored with the Manager session's durable record
+(`manager_session_installers`, below), so it is known after a restart. A local launch's token lives
+as long as the session's capability token, a placed session's until its placement deadline (below), and every launch of the session, a relaunch after a park or a restart included, mints a
+fresh one: a running process's environment cannot change, so there is no live refresh, and the launch is
+the renewal, as it is for the session's capability token. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
@@ -1227,16 +1228,62 @@ format changes. The token travels only in the dispatch: the placement's stored r
 single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
 §4), in which the token is sealed with the executor credential key no database holds until the executor
 redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
-fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
-credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
-talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
-continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+fresh one, for the installer stored with the session (below). Any other placed session gets neither
+variable. A dispatch that cannot carry one (no executor credential key, no signing key, no installer, a
+session whose lifetime has ended) goes without and logs why.
 
 `AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
 default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
-(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
-approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
-chosen how an executor reaches a self-hosted hub).
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it
+(FM23 step 5, Q1: executors reach the hub at `platform.canonical_origin`; approved 2026-11-29 by operator,
+relayed by fm-mgr).
+
+**The token's lifetime, its renewal, a restart and a resume** (FM23 step 5; Q2, Q3 and Q4 approved
+2026-11-29 by operator, relayed by fm-mgr).
+
+- _Lifetime._ The token lives the session's lifetime, which differs by where the session runs
+  (approved 2026-11-29 by operator, relayed by fm-mgr).
+  - A session placed on an executor (a dispatch, a dispatch recovered after a restart, a resume): the
+    token's `exp` is the placement's hard deadline, the placement time plus the deployment's maximum
+    session lifetime (`platform.max_session_lifetime_secs`, `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by
+    default; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), D5). It is the
+    deadline the `ExecuteAgent` carries as `session_deadline_unix` and past which the reaper ends the
+    session, so the session never outlives its token.
+  - A session the hub launches on its own executor: the token lives as long as the session's capability
+    token (`AH_SESSION_TOKEN`, 30 days by default), counted from each launch or relaunch, as before
+    step 5. Such a session has no placement deadline, and nothing ends it at the maximum session
+    lifetime (the reaper's deadline covers session-instance leases and placements only), so a token
+    bounded by that lifetime would expire under a Manager session that is still running.
+- _Renewal._ The token is minted again at the session's renewal points, the same ones as before: every
+  launch and relaunch of a local session, every dispatch of a placed session (a dispatch recovered after
+  a hub restart included), and every resume (below). There is no channel into a running process's
+  environment (`AH_SESSION_TOKEN` has none either), so nothing is pushed to a running session; a placed
+  session needs none, since its token expires with it. A live refresh into a running local Manager
+  process is a follow-up
+  ([issue](../issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org)).
+- _Restart._ The installer is stored with the Manager session's durable record: when the hub launches a
+  Manager session it writes the installer it resolved into `manager_session_installers` (one row per
+  session, first writer wins; on hosted PostgreSQL a request-signed tenant relation,
+  [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)), and whenever it mints the session's token it
+  reads the installer from there before the in-memory record, which stays as a cache (an installer found
+  only in memory is written back then). So a hub restarted with nothing in memory still mints the token
+  of a Manager session it recovers. Only an owner is ever recorded, as before: the row is written from
+  the installer the conversation routes recorded, never from a member.
+- _Resume._ The continuation of a Manager session (`POST /sessions/{id}/continuations/launch` of an
+  archived session whose execution contract was admitted for the launch caller `manager`) is sent a
+  fresh token in its `ResumeAgent` request, exactly as a dispatch is: the request's `credential_env`
+  holds `AH_JWT` and `AH_API_BASE_URL`, the durable command carries only the single-use
+  `credential_reference` of a sealed grant, the placement's stored request never holds them, and the
+  executor redeems the reference and gives the variables to the resumed agent. The token names the
+  resumed Manager session (the source), whose contract makes it a Manager's (the
+  continuation itself has no execution contract), its `sub` is that session's installer, and it expires
+  at the continuation's lifetime. _Approved 2026-12-01 by ZK (which session a resumed Manager's token
+  names)._ A continuation of any other session, and a native resume, gets none.
+  The two fields are a versioned addition to `ResumeAgent`: an executor redeems them from
+  `sessions.resume` version 1.1.0 on ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)), and the hub
+  sends them only to an executor that advertises `^1.1`; an executor that advertises 1.0.0 is sent the
+  request it always decoded, without them, and the resumed Manager session runs without a credential
+  (logged). An executor accepts a request without them from an older hub.
 
 **Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
 any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
@@ -2020,13 +2067,15 @@ request gets which step, failure, what the launcher reads): _Approved 2026-12-04
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
-first main-loop request (it offers tools, and its last user turn carries no seed
-tool result).
+first main-loop request (it offers tools or holds the start prompt as a text block of
+its own, and its last user turn carries no seed tool result); one that offers no
+tools fails the seed at step 1 (_Approved 2026-12-05 by ZK (FM20 follow-up 4: a
+tool-less first seed turn fails visibly)._).
 Step _k + 1_ answers the request whose last user turn carries the results of step
 _k_'s calls (by their ids). The hand-off turn answers the request carrying the last
 step's results; a script with no steps answers the first main-loop request with
 the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
-feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+feed stage's fixed reply. Before it plays a step, the proxy checks that
 every call's tool is in the request's `tools`.
 
 **Failure.** A step fails when any of its calls' results is `is_error: true` (Claude
@@ -2125,7 +2174,7 @@ remote-mode launch (decision Q93). The posture is part of the launch
 configuration (`launchConfig.sandbox`), so the forks the host starts match S:
 `"local"` makes their task request ask for the sandbox with `allow-network`, and
 `"none"` runs them unsandboxed. The launcher states the posture on every process
-it starts (`--sandbox-type local --allow-network true`, or `--no-sandbox`) rather
+it starts (`--sandbox-profile local --allow-network true`, or `--no-sandbox`) rather
 than leaving it to the launching user's defaults. The workspace may turn the
 sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
 --no-sandbox` does it for one launch: the operator's own launcher starts the
@@ -2252,7 +2301,10 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). The mode is `--acp-stdio`
+  so the account is pinned for its life). An agy Manager requires it: agy runs
+  in the ACP agent's own isolated home, which holds no login but the account's,
+  projected there as for `ah agy --account`; a Manager on agy without
+  `manager.account` is not installed, and the error names the key. The mode is `--acp-stdio`
   (`specs/CLI/server.md`, "ACP stdio"): the launch is
   `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
   which runs the agent through `ah tui acp-client --stdio-bridge`, so the
@@ -4483,11 +4535,15 @@ thinking assistants** for exploration, context gathering, and safe intervention
 planning.
 
 A call is always prepared: the Manager, or a session through it, writes a call
-brief, and the call is offered as a call request or, when the Manager judges a
-matter urgent, as an urgent call
+brief, names the conversation or session it raises the call for (its origin,
+where the user's confirmed verdict comes back as a Manager turn), and the call
+is offered as a call request or, when the Manager judges a matter urgent, as an
+urgent call
 ([Voice Channel → The Prepared Call](Voice-Channel.md#the-prepared-call),
 [→ Urgent Calls](Voice-Channel.md#urgent-calls)). Only the Manager decides an
-urgent call (approved 2026-11-21 by Zahary Karadjov).
+urgent call (approved 2026-11-21 by Zahary Karadjov). The origin, and the
+confirmed verdict coming back to it as a Manager turn: approved 2026-12-05 by ZK
+(call-surfaces q8).
 
 The live responder inherits the Manager Agent's workspace scope, memory model,
 communication-channel access, and orchestration boundaries, but its prompt is
