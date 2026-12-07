@@ -1,0 +1,36 @@
+#+TITLE: M3 deliverable 1's ah-rest-server changes were only clippy-checked, not tested
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agents e4262e12fd (M3 deliverable 1, commit 1448504f74)
+  :area: crates/ah-rest-server/tests/support/session_effect_namespaces.rs; crates/ah-rest-server/src/dependencies.rs (ledger boot posture check)
+  :blocking: no
+  :END:
+
+* Expected
+
+  Every changed test runs before landing, and the hosted boot posture check
+  covers each relation of =HOSTED_SESSION_SUPERVISION_LEDGER_TABLES=,
+  which gained =session_recovery_evidence=.
+
+* Observed
+
+  Commit 1448504f74 changed
+  =test_session_supervision_effect_namespaces_signed_request_role_pg= so
+  that it records the crash evidence before the instruction, because
+  =record_recovery_attempt= now refuses an instruction whose evidence is not
+  recorded. The boot posture check in =dependencies.rs= now also asserts the
+  new table's forced RLS and privileges. Neither the test nor the hosted
+  boot tests (=hosted_rls_boot=) were run for D1 or its review. The
+  =ah-rest-server= crate was checked only by =cargo clippy= (the commit
+  hooks and the review's per-crate clippy step). The package has
+  pre-existing failures in other binaries (see the M3 P2 record in the
+  plan), so a whole-package run alone would not show these two.
+
+* What would close it
+
+  A focused run of the changed test and the =hosted_rls_boot= posture tests
+  on a tree with migration =20261207000100= applied, with their results
+  recorded in M3 deliverable 1's status.
