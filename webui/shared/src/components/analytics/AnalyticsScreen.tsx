@@ -86,11 +86,11 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
             {props.view.preventedHalts.total}
           </p>
           <ul class="mt-2 space-y-1 text-xs text-secondary">
-            <For each={props.view.preventedHalts.byKind}>
-              {kind => (
+            <For each={props.view.preventedHalts.byLeaf}>
+              {leaf => (
                 <li class="flex justify-between">
-                  <span>{kind.label}</span>
-                  <span class="font-mono">{kind.value}</span>
+                  <span>{leaf.label}</span>
+                  <span class="font-mono">{leaf.value}</span>
                 </li>
               )}
             </For>

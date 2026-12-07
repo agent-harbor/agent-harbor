@@ -47,7 +47,9 @@ from a failing test. Such a record keeps its measurement under `* Evidence`, and
 This holds claim by claim: when some of the claims in `* Observed` were run and others were
 read, the record is `provisional` and says which is which.
 
-Only `open` and `in_progress` issues describe demonstrated defects. Other work may link to a
+Only `open` and `in_progress` issues describe demonstrated defects. An
+`open (awaiting decision)` record is counted with the questions instead
+(§ "Findings with no behaviour behind them"). Other work may link to a
 provisional issue. It must not treat one as established: no workaround is built around it, and
 it is not counted as a defect in a status report.
 
@@ -220,8 +222,9 @@ rule 6.
      make this decision.
    - **The expectation is a proposal** ("Not specified. Proposed:"). The test encodes the
      proposal and says so in its header. It shows what the software does today. Whether that
-     is a defect is still the owner's to say: the record's qualifier says that the expectation
-     is proposed, and the fix begins with the owner accepting it.
+     is a defect is still the owner's to say: once the test fails, the record is
+     `open (awaiting decision)`, `* Expected` keeps "Not specified. Proposed:", and the fix
+     begins with the owner accepting the expectation.
 7. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes: the second user, the crash between two writes, the planted link, the edit that
@@ -251,7 +254,8 @@ rule 6.
    the demonstrated part becomes `open`, and the rest stays provisional in a record of its own.
    Anything else you measured on the way that bears on the fix goes under `* Evidence`, dated.
    Then set
-   `:status:` to `open`, or to `in_progress` if you are going on to fix it. In an Agent Harbor
+   `:status:` to `open` (`open (awaiting decision)` when the expectation is a proposal,
+   step 6), or to `in_progress` if you are going on to fix it. In an Agent Harbor
    session, announce it as
    [Confirmed-Issues.md](../skills/agentic-development/Confirmed-Issues.md) describes.
 9. **If the behaviour turns out to be correct,** record what was tried, then close the issue as

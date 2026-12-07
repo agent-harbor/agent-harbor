@@ -253,6 +253,11 @@ pub struct ViewerContextBreakdown {
     /// viewer, the hubs asked when the popup opens, and the recording's
     /// agent.
     versions: crate::view_model::version_popup::VersionPopupModel,
+    /// The halts popup's `Open analytics` ran (SVSB-AREQ19) and the view
+    /// model it belongs to has not been told yet: the host that owns the
+    /// view model takes it ([`Self::take_analytics_request`]) and emits the
+    /// Session Analytics deep-link there.
+    analytics_requested: bool,
 }
 
 /// The one-row status bar of a standalone viewer whose session uses the
@@ -301,6 +306,7 @@ impl ViewerContextBreakdown {
             last_template: None,
             viewed_session: None,
             versions: Default::default(),
+            analytics_requested: false,
         }
     }
 
@@ -369,6 +375,18 @@ impl ViewerContextBreakdown {
     /// Whether the version popup is open.
     pub fn version_popup_open(&self) -> bool {
         self.popup_is(&crate::view::status_popup::StatusPopupKind::Version)
+    }
+
+    /// Whether the halts popup is open (SVSB-AREQ19).
+    pub fn halts_popup_open(&self) -> bool {
+        self.popup_is(&crate::view::status_popup::StatusPopupKind::Halts)
+    }
+
+    /// Whether the halts popup's `Open analytics` ran since the last call:
+    /// the host emits the Session Analytics deep-link on its view model
+    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    pub fn take_analytics_request(&mut self) -> bool {
+        std::mem::take(&mut self.analytics_requested)
     }
 
     /// Open the context breakdown popup: a click on `N% ctx`, or the leader
@@ -483,7 +501,10 @@ impl ViewerContextBreakdown {
                 anchor,
                 &self.usage,
                 &mut self.widgets,
-                Some(&self.versions),
+                crate::view::status_popup::PopupModels {
+                    versions: Some(&self.versions),
+                    halts_leaves: &view_model.halts_leaves,
+                },
                 theme,
             );
         }
@@ -509,17 +530,25 @@ impl ViewerContextBreakdown {
         match action {
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::RefreshContextBreakdown => {}
-            // The replay viewer opens no account popup (it has no hub) and
-            // has no inbox to list.
-            // The replay viewer has no hub, so no account popup to open.
+            // The replay viewer has no hub, so no account popup to open (nor
+            // one to replace the cost popup with), and has no inbox to list.
             PopupAction::SwitchAccount
             | PopupAction::OpenInboxItem(_)
-            | PopupAction::OpenAccountPopup => {}
+            | PopupAction::OpenAccountPopup
+            | PopupAction::ConfirmLink
+            | PopupAction::CancelLink => {}
+            // The halts popup's `Open analytics`: it closes, and the host
+            // emits the deep-link on the view model it owns.
+            PopupAction::OpenAnalytics => {
+                self.close_popup();
+                self.analytics_requested = true;
+            }
         }
     }
 
     /// A left click at (`column`, `row`): on `N% ctx` it opens the
     /// breakdown, on the cost or the spending rate the cost popup, on the
+    /// halts indicator the halts popup (SVSB-AREQ19), on the
     /// leader-mode row's version item the version popup (SVSB-AREQ12), on a
     /// contributed widget its action (SVSB-AREQ9); while a popup is open
     /// (SVSB-AREQ11), a click outside it closes it and does nothing else, and
@@ -566,6 +595,11 @@ impl ViewerContextBreakdown {
             }
             SessionViewerMouseAction::OpenVersionPopup => {
                 self.open_version_popup();
+                true
+            }
+            SessionViewerMouseAction::OpenHaltsPopup => {
+                self.close_popup();
+                self.popup = Some(crate::view::halts_popup::halts_popup());
                 true
             }
             _ => false,
@@ -864,6 +898,7 @@ impl ReplayViewer {
         }
         // The open popup takes every key (§ Popups).
         if self.context.handle_key(&key) {
+            self.follow_analytics_request();
             return ReplayKeyOutcome::Taken;
         }
         let keymap = self.settings.keymap();
@@ -882,6 +917,15 @@ impl ReplayViewer {
             return ReplayKeyOutcome::Taken;
         }
         self.handle_view_key(key)
+    }
+
+    /// The halts popup's `Open analytics` (SVSB-AREQ19): emit the Session
+    /// Analytics deep-link on the view model (nothing in the replay viewer
+    /// consumes it yet; see the SVSB Implementation notes).
+    fn follow_analytics_request(&mut self) {
+        if self.context.take_analytics_request() {
+            self.view_model.activate_analytics_deeplink();
+        }
     }
 
     /// The key after the leader (LRK-AREQ9).
@@ -1113,6 +1157,7 @@ impl ReplayViewer {
                     }
                 }
                 self.context.handle_click(mouse.column, mouse.row);
+                self.follow_analytics_request();
                 if self.context.any_popup_open() {
                     self.leader_pending = false;
                 }

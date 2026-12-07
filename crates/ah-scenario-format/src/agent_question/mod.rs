@@ -29,6 +29,8 @@
 
 mod answer;
 pub mod capabilities;
+pub mod config_facet;
+pub mod config_facet_records;
 mod launch;
 pub mod modes;
 pub mod screen_facts;
@@ -42,6 +44,13 @@ pub use capabilities::{
     QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity, REGISTRY, VersionScope,
     capability_for, classify, classify_native, classify_question, genuine_question_tool_names,
     resolve_mode_entry, resolve_version_scoped, version_at_or_above,
+};
+pub use config_facet::{
+    Basis, CONFIG_FACETS, CONFIG_KEYS, CheckExpectation, CommandFile, ConfigFacet, ConfigFacetDiff,
+    ConfigFacetDiffKind, ConfigFacetEntry, ConfigFacets, ConfigKey, ConfigObservation,
+    ConfigSupport, NativeForm, Observed, RuleFile, SubagentFile, TemplateDialect, ToolRestriction,
+    ValueMapping, Via, config_facet, config_facet_check_plan, config_facet_diff,
+    normalize_agent_version,
 };
 pub use launch::question_agent_from_software;
 pub use modes::{

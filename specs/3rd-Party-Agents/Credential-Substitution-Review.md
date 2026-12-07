@@ -122,7 +122,7 @@ disclaimer that CLIProxyAPI lacks.
 
 ## What ACS-M2 puts behind flags
 
-- `substitution`: rows 1, 7 and 8, allowed per agent and version range
+- `substitution`: rows 1, 7 and 8, and row 10's switch (below), allowed per agent and version range
   when its source study or blessing is recorded, and today's behaviour
   until then (Q4).
 - `borrowed_login`: row 3, OpenCode and Goose on a held Codex or grok

@@ -1,0 +1,45 @@
+#+TITLE: The sudo broker shows a multi-call tool's symlink target, so a person approves `coreutils -u` for `sudo id -u`
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor agents @ 423f155a05, the S2b end-to-end test (crates/ah-cli/tests/recorder_daemon_channel.rs, a_parked_sudo_request_is_listed_decided_on_the_route_and_runs) on NixOS
+  :area: specs/Sandboxing/Sudo-Broker.md (policy, canonical command); crates/ah-sudo-broker/src/policy.rs (canonicalize_program)
+  :END:
+
+* Observed
+
+  An agent on NixOS runs `sudo id -u`. The broker's request, the
+  `security_approval` item a person decides and the audit entry all read
+  =as root: /nix/store/…-coreutils-9.10/bin/coreutils -u=: the person is
+  asked to approve a command that is not the one the agent asked for.
+
+  What runs on approval is the agent's own argv (=sudo_command_args=,
+  =crates/ah-sudo-broker/src/arming.rs=, passes `id -u` to the real
+  `sudo`), and `sudo` makes its own PATH lookup (with its =secure_path=).
+  So the program a person approves (the broker's canonicalized path) and
+  the program that runs (whatever `sudo` resolves `id` to) can differ.
+
+* Cause
+
+  =canonicalize_program= (=crates/ah-sudo-broker/src/policy.rs=) resolves the
+  program with the broker's PATH lookup and then =std::fs::canonicalize=,
+  which follows symlinks. A multi-call binary (coreutils, busybox, toybox;
+  on NixOS every coreutils tool is a symlink to =coreutils=) picks the tool
+  by the name it is run as, so the resolved path drops the tool. The
+  canonical command (the approval's summary, the audit entry) names the
+  multi-call binary. An allowlist pattern by bare name still matches
+  (=basename_command=); one written with an absolute path to the tool does
+  not.
+
+* What must be built
+
+  1. One program for both: the broker runs exactly the program it showed
+     and a person approved (its resolved path, with the requested name as
+     =argv[0]= for a multi-call binary), rather than handing `sudo` the bare
+     name to resolve again; and the canonical command shows that program
+     under the name the agent used. Decide it in the spec, with the
+     allowlist's matching rule.
+  2. A test: `sudo id -u` through the broker on a system where `id` is a
+     symlink to a multi-call binary shows `id` and runs the program shown.

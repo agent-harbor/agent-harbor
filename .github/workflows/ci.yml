@@ -212,6 +212,9 @@ jobs:
       - name: Verify the Linux release CLI recipes build only the shipped binaries
         run: just test-release-cli-build-bins
 
+      - name: Verify a commit hash is never taken as a package version
+        run: just test-package-version-hash
+
       - name: Verify ah-cli gates its uses of Unix-only ah-server modules
         run: just test-ah-cli-unix-only-server-modules
 
@@ -321,6 +324,9 @@ jobs:
 
       - name: Verify Windows binaries are signed inside electron-builder
         run: just test-windows-signing
+
+      - name: Verify the Windows updater's publication and package guard
+        run: just test-windows-updates
 
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
@@ -2095,6 +2101,13 @@ jobs:
         shell: bash
         run: dev-exec just check-cli-windows-x64
 
+      # The update feed ah-update-helper.exe is built with: this run's
+      # _staging/<run id>/windows/, never the published windows/, which only
+      # a release tag's build gets (BPP-M2u; tests/windows_update_contract_test.py).
+      - name: Choose the Windows update feed
+        shell: bash
+        run: bash scripts/windows-update-feed.sh --github-env
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable
@@ -2102,6 +2115,18 @@ jobs:
       - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
+
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this run's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
 
       # The same collection as the release: the top-level MSIs only, never
       # the unpacked app's executables.

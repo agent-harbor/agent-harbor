@@ -745,6 +745,8 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
+            agent_config_permissions: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: stop_hook_block_cap_ends_the_turn
+agent: claude-code
+description: >-
+  A Stop hook (the /goal feature's check) blocks the turn from ending: each
+  block's "Stop hook feedback" line is written after the Stop hooks ran and
+  continues the turn. When the hook has blocked as many times as Claude
+  Code's cap allows, Claude Code overrides it and ends the turn ("Goal
+  paused"): it writes turn_duration and no further Stop hook runs. The turn
+  is over and the session waits on the operator, through an idle compaction
+  too. Measured on Claude Code 2.1.322 (NI-M6 After sample, 2026-12-04:
+  4d422e66 on nixos-ci-bare-002). A turn_duration after an ordinary Stop
+  changes nothing.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { assistantText: { text: 'BLOCKED: the push is held' } }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { metaPrompt: { text: 'Stop hook feedback: the goal is not met yet' } }
+    expect: { state: working, needsInput: false }
+  - transcript: { assistantText: { text: 'BLOCKED: the push is held' } }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  # The block the cap overrides: its feedback line is written, then the turn ends.
+  - transcript: { metaPrompt: { text: 'Stop hook feedback: the goal is not met yet' } }
+    expect: { state: working, needsInput: false }
+  - transcript: { turnDuration: {} }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - advance: 2h
+    expect: { state: waiting_on_operator, needsInput: true }
+  # Compacted while idle, before the prompt cache expired.
+  - transcript: { compactSummary: {} }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { assistantText: { text: 'done' } }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { turnDuration: {} }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { userPrompt: { origin: task-notification } }
+    expect: { state: working, needsInput: false }

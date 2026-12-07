@@ -28,6 +28,7 @@ const REQUIRED: &[&str] = &[
     "question_while_subagents_run",
     "queued_notifications",
     "scheduled_wakeup",
+    "stop_hook_block_cap_ends_the_turn",
     "stop_hook_feedback_continues_the_turn",
     "subagent_finishes_and_resumes",
     "subagent_revived_by_send_message",

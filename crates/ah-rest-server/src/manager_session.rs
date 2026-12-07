@@ -381,11 +381,16 @@ pub(crate) async fn turn_from(
                 | ah_inbox::InboxItemKind::PermissionGate
                 | ah_inbox::InboxItemKind::LoginRequest
                 | ah_inbox::InboxItemKind::ApprovalRequest
-                | ah_inbox::InboxItemKind::BudgetApprovalRequired) => {
+                | ah_inbox::InboxItemKind::BudgetApprovalRequired
+                | ah_inbox::InboxItemKind::SecurityApproval
+                | ah_inbox::InboxItemKind::InteractiveCommand) => {
                     return Ok(Turn::Asked(kind));
                 }
-                // Asking for feedback while it works.
-                ah_inbox::InboxItemKind::AsyncFeedback => {}
+                // Asking for feedback, or for an AREQ's approval, while it
+                // works; a call's verdict listed on it asks nothing of it.
+                ah_inbox::InboxItemKind::AsyncFeedback
+                | ah_inbox::InboxItemKind::AreqApproval
+                | ah_inbox::InboxItemKind::CallVerdict => {}
             }
         }
         let stored = host.status(session).await.ok().flatten();

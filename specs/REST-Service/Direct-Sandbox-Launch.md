@@ -1,10 +1,10 @@
 ---
 title: Direct (no-agent) Sandbox Launch — REST API
 status: Draft
-last_updated: 2026-10-14
+last_updated: 2026-12-01
 ---
 
-<!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost runquota -->
+<!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost runquota runquotad RUNQUOTA overcommitting -->
 <!-- cspell:ignore conmon -->
 <!-- JJZCI is not a word: it is a fragment the tokenizer finds inside the
      base64 `cleanupToken` example below, so it is ignored here rather than
@@ -509,6 +509,13 @@ Signing rules:
   (`--no-escape`); dynamic mode is rejected. `[status:approved]` It gains
   `dockerApi` (`--docker-api`), and an omitted `allowKvm` means `false` for a
   job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved)).
+  `[status:proposed]` `allowNestedSandbox` (`--allow-nested-sandbox`, default
+  `false`) lets the job's workload start its own `ah sandbox`: the job
+  delegates a cgroup subtree below its own limits, which a nested `ah` uses in
+  place of the user manager it cannot reach
+  ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)).
+  This is what a CI runner that is itself a job needs for CI jobs that use
+  Agent Harbor sandboxes.
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
   `local-sandbox` and rejected (`422`) when set for it.
 - `startingPoint` (optional) — start the job's workspace from an existing
@@ -564,7 +571,10 @@ or, resolved by the server at launch:
   execution environment the job runs in. Freshness is the server's
   [Tracked Branch Maintenance](../Session-Starting-Points.md#tracked-branch-maintenance)
   loop's job: a caller that wants `ref` kept warm configures it as a tracked
-  ref. A launch never builds a starting point inline. It either finds one or
+  ref. That loop does not yet build `local-sandbox` (host filesystem-snapshot)
+  starting points; doing so is planned in
+  [Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](../Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)
+  `[status:approved]`. A launch never builds a starting point inline. It either finds one or
   fails, so launch latency stays bounded.
   A starting point is "for" `ref` when it records `ref` as its source ref, or
   when `ref` is the commit it was made from; it must be stored by this server's
@@ -787,6 +797,78 @@ The tests:
 - `t_ah_sandbox_job_kvm_hidden_without_allow_kvm`: with `allowKvm` omitted and
   with `false`, `open("/dev/kvm")` fails in the job, and the same QEMU
   invocation exits non‑zero.
+
+### Host integrations in a sandbox job `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-01, for the deliverable that makes every
+> Linux and macOS CI runner a sandbox job; restated 2026-12-04 as a generic
+> mechanism.
+
+A CI host may run a service that its jobs' builds should use: a resource
+governor that keeps the host busy without overcommitting its memory, a build
+cache, a license server. A job reaches such a service only when the host
+configures a host integration for sandbox jobs
+(`[sandbox-jobs.integrations.<name>]`,
+[Configuration](../Configuration.md#sandbox-host-integrations)). None is
+configured by default, and a job without one runs as before. The carrying
+rules are those of every `ah sandbox` launch
+([Local-Sandboxing-on-Linux § 5.4.2](../Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusapproved)).
+
+**Which endpoint.** Only the host's configuration names an integration, never
+a request. A request whose `env` names a variable that a configured
+integration sets for the job is refused with `422 invalid-sandbox-option`,
+naming the variable. With the `runquota` preset these are `RUNQUOTA_SOCKET`,
+`RUNQUOTA_ENDPOINT_OWNER_UID`, `RUNQUOTA_ENDPOINT_GROUP`, `RUNQUOTA_CLASS`,
+`RUNQUOTA_CGROUP_ROOT` and `RUNQUOTA_AGENT_SESSION_SCOPE`; a variable no
+integration sets stays the job's to choose.
+
+**Size.** With an integration that delegates a cgroup subtree, a runner's
+size is whatever its service grants, not its vCPU count.
+
+- The request's `cpuMax` and `memoryMax` then bound only the job's processes
+  that the service's client has not placed in the delegated subtree
+  ([Local-Sandboxing-on-Linux § 21](../Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)).
+  Work placed there is held to the limits its client sets.
+- The whole job stays under `memory.max` = the
+  [host-relative](../Configuration.md#host-relative-resource-defaults)
+  `memory-max`.
+- Without such an integration, `cpuMax` and `memoryMax` keep their meaning as
+  the job's hard limits.
+
+**With the `runquota` preset.** A step asks RunQuota for `--width 1:<cores>`,
+where `<cores>` is the count the job sees: the host's cores, because a sandbox
+has no CPU affinity mask. It runs at the width it is granted. The class comes
+from the endpoint (a `class-ci.sock` endpoint grants class `ci`), or from the
+preset's `class` where the host serves no class sockets (macOS today). The
+preset sets no `RUNQUOTA_SESSION`: a runner exists before its job is
+assigned, so the job's first step names its session
+(`ci/<owner>/<repo>/<run>.<attempt>/<job>`; for example, metacraft-github-actions'
+`setup-dev-env` does this).
+
+**Tests.** These live in `crates/ah-cli/tests/sandbox_jobs_rest.rs` and
+`sandbox_integrations_linux.rs`, and each fails before the change. The generic
+ones use a socket server the test starts and owns, and need no RunQuota:
+
+- `t_ah_sandbox_job_reaches_its_integration_socket`: a job's step connects
+  to the test's server through the configured integration's `{socket}`.
+  Negative control, `t_ah_sandbox_job_without_integration_has_no_socket`.
+- `t_ah_sandbox_job_integration_socket_not_replaceable`: inside the job, the
+  socket cannot be unlinked, renamed or bound over.
+- `t_ah_rest_env_cannot_name_integration_variables`: a request that sets a
+  variable of the job's configured integration is refused with `422`; the
+  same request with no integration configured is accepted.
+- `t_ah_sandbox_job_cannot_raise_its_bounds`: writes to the `cpu.max` and
+  `memory.max` of the job's own cgroups fail inside the job.
+- Preset, against a test-owned `runquotad`:
+  - `t_ah_sandbox_runquota_preset_ci_step_holds_host_lease`: a job's step that
+    runs `runquota run -- sleep` shows its lease in the daemon's
+    `runquota leases --json`, with session `ci/...` and class `ci`. The session
+    is joined through `sessions --json` and `status --json`.
+  - `t_ah_sandbox_runquota_preset_leased_step_runs_at_granted_width`: for each
+    N in 1..cores, a step granted N CPUs consumes about N CPUs of CPU time per
+    second of wall time, even with `cpuMax` below N; a busy loop that holds no
+    lease is throttled to `cpuMax`.
 
 ### Get
 

@@ -221,14 +221,18 @@ before any side effect and refuses to start on an unknown name.
   name refuses the launch wherever it is found, and a hand-off that cannot
   deliver the selection refuses the task (Department SaaS Connectors M8). The
   local `ah <agent>` launch and a task the REST server launches itself (whose
-  launcher is handed the task's pattern-declaring connectors) do so. As of
-  2026-11-30 a task an image starting point hands off, a launch on a remote
+  launcher is handed the task's pattern-declaring connectors) do so, and so,
+  since 2026-12-04 (Department SaaS Connectors M7f slice S2), does a task an
+  image starting point hands to a remote REST access point, whose hand-off
+  delivers the selection to a server that launches it as its own. A task an
+  image starting point may run in a delegated cloud VM, a launch on a remote
   executor (`--sandbox-type devcontainer` or `vm`) and a role's Extension set
   still refuse such connectors before any side effect of the launch, because
-  their hand-off does not deliver the selection yet (`ah agent start
---executor` drops it, so none of its connectors runs); Department SaaS
-  Connectors M7f slices S2 and S3 lift those refusals once M8 delivers the
-  selection.
+  their hand-off does not deliver the selection yet. A hosted placement
+  (`ah agent start --executor` against a server) is not shielded either: it
+  does not deliver the selection to its executor, so none of its connectors
+  runs there. M7f slice S3 lifts those refusals, and shields the hosted
+  placement, once M8 delivers the selection.
 
 ## Tokenization engine
 

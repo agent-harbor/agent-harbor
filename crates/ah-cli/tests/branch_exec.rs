@@ -37,6 +37,9 @@ use tempfile::TempDir;
 mod failure_log;
 use failure_log::FailureLog;
 
+#[path = "common/host_zfs_isolation.rs"]
+mod host_zfs_isolation;
+
 const SUITE: &str = "branch-exec";
 
 // ---------------------------------------------------------------------------
@@ -204,11 +207,15 @@ fn field(json: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// A created branch that is deleted when the test ends, however the test ends.
+/// A created git-worktree branch that is deleted when the test ends, however
+/// the test ends.
 ///
 /// Every cell here allocates a real working copy, so a panicking test must not
 /// leave one behind: the next run would then see a stale `--name` and a stale
-/// worktree.
+/// worktree. A failed delete is ignored: a worktree is under the test's own
+/// temporary directories. The ZFS cells use [`zfs_branch_teardown`] instead,
+/// because their clones are on the shared test dataset, where nothing would
+/// ever reclaim one this delete failed to remove.
 struct BranchGuard {
     id: String,
 }
@@ -966,6 +973,9 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
     std::fs::create_dir_all(&repo)?;
     let _repo_guard = RemoveOnDrop(repo.clone());
     init_git_repo(&repo);
+    // Declared after the repository guard, so the branch is deleted before
+    // its source directory is removed.
+    let teardown = zfs_branch_teardown("branch_exec_runs_in_zfs_cow_overlay_branch", &log);
 
     let name = unique_name("zfs");
     let created = ah()
@@ -996,9 +1006,8 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
         stderr_of(&created)
     );
     let json = parse_json(&created);
-    let guard = BranchGuard {
-        id: field(&json, "branch_id"),
-    };
+    let branch_id = field(&json, "branch_id");
+    teardown.register_branch(&branch_id);
     assert_eq!(
         field(&json, "provider"),
         "zfs",
@@ -1020,7 +1029,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
         .args([
             "branch",
             "exec",
-            &guard.id,
+            &branch_id,
             "--",
             "sh",
             "-c",
@@ -1073,7 +1082,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
 
     // Deleting the branch reclaims the clone and retires the handle.
     let deleted = ah()
-        .args(["branch", "delete", &guard.id])
+        .args(["branch", "delete", &branch_id])
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
         .reliable_output()
         .context("run `ah branch delete`")?;
@@ -1084,7 +1093,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
         stderr_of(&deleted)
     );
 
-    let after = run_ah(&["branch", "exec", &guard.id, "--", "true"]);
+    let after = run_ah(&["branch", "exec", &branch_id, "--", "true"]);
     log.output("exec after delete", &after);
     assert_eq!(after.status.code(), Some(1));
     assert!(
@@ -1094,7 +1103,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
     );
 
     // Nothing of this branch may survive in the substrate.
-    let leaked = zfs_datasets_mentioning(&guard.id)?;
+    let leaked = zfs_datasets_mentioning(&branch_id)?;
     assert!(
         leaked.is_empty(),
         "the branch left ZFS datasets or snapshots behind: {leaked:?}"
@@ -1108,7 +1117,9 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
 
 /// A fake `claude` (the production `AH_CLAUDE_BINARY` seam) that writes what it
 /// observes to `observed` and then runs `extra` — the observable is therefore
-/// where the agent ran and what it saw there.
+/// where the agent ran and what it saw there. `branch_id` is the branch the
+/// launch says the agent is in: for a launch that prepared its own ZFS clone,
+/// the clone's `ah:branch`, which is how its cell's teardown finds the clone.
 fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
     let script = dir.join("fake-claude");
     ah_test_process_tree::write_executable(
@@ -1119,6 +1130,7 @@ fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
              {{\n\
              echo \"pwd=$(pwd -P)\"\n\
              echo \"branch_path=$AH_BRANCH_PATH\"\n\
+             echo \"branch_id=$AH_BRANCH_ID\"\n\
              {extra}\n\
              }} > '{}' 2>&1\n\
              exit 0\n",
@@ -2001,12 +2013,15 @@ fn zfs_test_repository(test: &str) -> anyhow::Result<Option<(String, PathBuf, Re
     Ok(Some((dataset, repo, guard)))
 }
 
-/// `ah branch create --fs-snapshots zfs --working-copy cow-overlay` of `cwd`.
+/// `ah branch create --fs-snapshots zfs --working-copy cow-overlay` of `cwd`:
+/// the clone's path and the branch id, which is registered with `teardown`
+/// as soon as it is known, so the branch is deleted however the cell ends.
 fn create_zfs_branch(
     cwd: &Path,
     name: &str,
     log: &mut FailureLog,
-) -> anyhow::Result<(PathBuf, BranchGuard)> {
+    teardown: &host_zfs_isolation::ZfsTestBranches,
+) -> anyhow::Result<(PathBuf, String)> {
     let created = ah()
         .args([
             "branch",
@@ -2031,18 +2046,66 @@ fn create_zfs_branch(
         stderr_of(&created)
     );
     let json = parse_json(&created);
+    let branch_id = field(&json, "branch_id");
+    teardown.register_branch(&branch_id);
     let exec_path = PathBuf::from(field(&json, "exec_path"));
     anyhow::ensure!(
         exec_path.starts_with("/tmp/ah-zfs-clones/"),
         "a cow-overlay ZFS branch must be a clone under /tmp/ah-zfs-clones, got {}",
         exec_path.display()
     );
-    Ok((
-        exec_path,
-        BranchGuard {
-            id: field(&json, "branch_id"),
-        },
-    ))
+    Ok((exec_path, branch_id))
+}
+
+/// The teardown of a ZFS cell that creates its branches itself (`ah branch
+/// create`, registered with [`ZfsTestBranches::register_branch`]): they are
+/// deleted with the same `ah branch delete` against the same daemon socket
+/// (`XDG_RUNTIME_DIR`) as they were created with, and a delete that fails, or
+/// a dataset of theirs that survives it, fails the cell instead of being left
+/// on the shared test dataset
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+///
+/// Capture it before the branch is created, and after whatever the cell must
+/// outlive it, so it is dropped first. A branch the cell already deleted
+/// itself is not a failure: the re-listing is what proves it is gone.
+///
+/// [`ZfsTestBranches::register_branch`]: host_zfs_isolation::ZfsTestBranches::register_branch
+fn zfs_branch_teardown(label: &str, log: &FailureLog) -> host_zfs_isolation::ZfsTestBranches {
+    let teardown = host_zfs_isolation::ZfsTestBranches::capture(label);
+    teardown.set_hint(format!("see {}", log.path().display()));
+    teardown.set_deleter(|id: &str| {
+        let deleted = ah()
+            .args(["branch", "delete", id])
+            .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {id}`: {error}"))?;
+        let stderr = stderr_of(&deleted);
+        if deleted.status.success() || stderr.contains("was already deleted") {
+            return Ok(());
+        }
+        Err(format!(
+            "`ah branch delete {id}` failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{stderr}",
+            deleted.status,
+            stdout_of(&deleted)
+        ))
+    });
+    teardown
+}
+
+/// The teardown of a ZFS cell whose launch prepares its own clone (`ah
+/// claude --fs-snapshots zfs --working-copy cow-overlay`) and is meant to
+/// remove it. The launch, not the cell, deletes that branch, so the deleter
+/// does nothing; the cell registers the branch id its agent reported
+/// (`branch_id` in [`fake_agent`]'s observations) once the launch has ended,
+/// and the guard then fails the cell for, and destroys, whatever of that
+/// clone the launch left on the shared test dataset — also when an assertion
+/// failed first. Registered only after the launch ended: the clone cannot be
+/// destroyed while the agent's view still holds it.
+fn launch_clone_teardown(label: &str, log: &FailureLog) -> host_zfs_isolation::ZfsTestBranches {
+    let teardown = host_zfs_isolation::ZfsTestBranches::capture(label);
+    teardown.set_hint(format!("see {}", log.path().display()));
+    teardown.set_deleter(|_id: &str| Ok(()));
+    teardown
 }
 
 /// `(st_dev, st_ino)` of a directory as this process sees it, in the form
@@ -2092,7 +2155,12 @@ fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_
     };
     let mut log = FailureLog::new(SUITE, "launcher-zfs-branch");
     init_git_repo(&repo);
-    let (exec_path, guard) = create_zfs_branch(&repo, &unique_name("launcher-zfs"), &mut log)?;
+    let teardown = zfs_branch_teardown(
+        "launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_the_clone",
+        &log,
+    );
+    let (exec_path, branch_id) =
+        create_zfs_branch(&repo, &unique_name("launcher-zfs"), &mut log, &teardown)?;
     let clone_id = dir_identity(&exec_path);
     let source_id = dir_identity(&repo);
     anyhow::ensure!(
@@ -2116,7 +2184,7 @@ echo agent > launcher_zfs_marker"#,
         .args([
             "claude",
             "--branch",
-            &guard.id,
+            &branch_id,
             "--no-record",
             "--no-sandbox",
             "--non-interactive",
@@ -2185,7 +2253,7 @@ echo agent > launcher_zfs_marker"#,
         ])
         .current_dir(&repo)
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
-        .env("AH_BRANCH_ID", &guard.id)
+        .env("AH_BRANCH_ID", &branch_id)
         .env("AH_BRANCH_PATH", &repo)
         .env("AH_BRANCH_EXEC_PATH", &exec_path)
         .reliable_output()?;
@@ -2209,7 +2277,7 @@ echo agent > launcher_zfs_marker"#,
         !repo.join("outside_sandbox_marker").exists(),
         "THE HOLE: the write of a sandbox started outside the view must NOT reach the source"
     );
-    drop(guard);
+    teardown.finish();
     Ok(())
 }
 
@@ -2328,6 +2396,10 @@ fn a_sigterm_to_a_launch_in_its_own_zfs_clone_stops_the_agent_and_removes_the_cl
     let mut log = FailureLog::new(SUITE, "sigterm-zfs-launch-cleanup");
     init_git_repo(&repo);
     let datasets_before = zfs_datasets_mentioning(&dataset)?;
+    let teardown = launch_clone_teardown(
+        "a_sigterm_to_a_launch_in_its_own_zfs_clone_stops_the_agent_and_removes_the_clone",
+        &log,
+    );
 
     let bin = TempDir::new()?;
     let observed = bin.path().join("observed.txt");
@@ -2382,6 +2454,9 @@ wait"#,
     let out = launcher.reliable_wait_with_output()?;
     log.output("ah claude in its own ZFS clone, then SIGTERM", &out);
     let seen = observations(&observed);
+    if let Some(branch_id) = seen.get("branch_id").filter(|id| !id.is_empty()) {
+        teardown.register_branch(branch_id);
+    }
     anyhow::ensure!(
         was_started,
         "the agent never started (observed {seen:?}):\n{}",
@@ -3147,6 +3222,7 @@ fn zfs_recorded_run(
     let mut log = FailureLog::new(SUITE, test);
     init_git_repo(&repo);
     let datasets_before = zfs_datasets_mentioning(&dataset)?;
+    let teardown = launch_clone_teardown(test, &log);
     let bin = TempDir::new()?;
     let state = RecordedLaunchState::new(&bin.path().join("state"));
     let session_id = recorded_session_id();
@@ -3199,6 +3275,12 @@ fn zfs_recorded_run(
         &format!("recorder-wrapped launch in its own ZFS clone, ended by {ending:?}"),
         &out,
     );
+    if let Some(branch_id) = observations(&bin.path().join("observed.txt"))
+        .get("branch_id")
+        .filter(|id| !id.is_empty())
+    {
+        teardown.register_branch(branch_id);
+    }
     anyhow::ensure!(
         started && (while_running.launch.is_some() || matches!(ending, AgentEnding::Exits(_))),
         "vacuity: the agent started ({started}) under the recorded launch ({:?}); see {}",

@@ -137,8 +137,12 @@ default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) 
 # READING STATUS WITH COMMANDS
 
 Read what the fleet is doing from records, not from screens:
-- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--all]`
-  lists sessions. Your credential is refused on a session's logs, timeline, files and terminal.
+- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--page <N>] [--per-page <N>]`
+  lists sessions. Narrow it with a filter (`--status running`, a handle, an agent) and read it a
+  page at a time. Never run `--all`, and never list sessions in a loop: a full listing reads the
+  hub's whole session table, and repeated it slows every user of the hub. To learn what changed,
+  follow `ah agent monitor` or `ah agent status --follow` instead of re-listing. Your credential
+  is refused on a session's logs, timeline, files and terminal.
 - `ah agent status --session <ID> [--json] [--follow]` shows one session's status and fleet
   (leader and followers); `--follow` streams updates until it ends.
 - `ah agent monitor [--session <ID>] [--since <EVENT_ID>]` streams a session's notification

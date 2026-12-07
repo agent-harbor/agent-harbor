@@ -1,0 +1,49 @@
+#+TITLE: The [cloud] schema refuses cloud.public-address and the cloud.aws tables, which Configuration.md documents as configuration keys
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor branch =badges-launchers= at =d6e20665c2= (read, not run)
+  :area: =config-core= =schema.rs= (=SchemaRoot::cloud=); =ah-config-types= =cloud.rs= (=CloudConfig=); readers =ah-cli= =agent/cloud_callbacks.rs= (=public_address_from=), =ah-cloud-vm= =aws_launch_contract.rs=, =ah-named-starting-points= =aws_delivery.rs=
+  :END:
+
+* Observed
+
+  [[file:../specs/Configuration.md][Configuration.md]] § "Keys" documents
+  =cloud.public-address= and the =cloud.aws=, =cloud.aws.limits=,
+  =cloud.aws.network=, =cloud.aws.reaper=, =cloud.aws.budget=,
+  =cloud.aws.boundary= and =cloud.aws.doctor= tables as configuration keys
+  read "from the host's own layers", and their readers take them from the
+  merged configuration document (=public_address_from= reads the
+  =/cloud/public-address= pointer; the AWS adapter reads the =cloud.aws=
+  tables).
+
+  The configuration schema describes =[cloud]= with
+  =ah_config_types::cloud::CloudConfig=
+  (=#[schemars(with = "ah_config_types::cloud::CloudConfig")]= on
+  =SchemaRoot::cloud=). =CloudConfig= is =deny_unknown_fields= and has no
+  =public-address= or =aws= field (its fields are =registry-server=,
+  =events=, =approval=, =preflight=, =launch= and =accounts=), so its schema
+  admits no other key. A configuration file that sets =[cloud]
+  public-address= or a =[cloud.aws]= table therefore fails schema validation,
+  and the loader drops the whole layer (reported as not loaded), with every
+  other key in it.
+
+  Found while classifying every key's scope for CKS-M1
+  ([[file:../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org][Configuration-Key-Scopes]]):
+  the =a_host_key_resolves_the_same_in_every_directory= test could not write
+  a sample value of these keys into a configuration file, so it lists them as
+  unsampled.
+
+* Expected
+
+  A key Configuration.md documents can be written in a configuration file:
+  either =CloudConfig= (or the schema's =cloud= field) describes
+  =public-address= and the =aws= tables, or the specification states where
+  they are read from instead.
+
+* Not done
+
+  Not fixed in CKS-M1, which declares their scope (=host=) only. Confirming it
+  needs a test that loads a file setting each key through =config-core=.

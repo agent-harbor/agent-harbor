@@ -1276,10 +1276,7 @@ async fn test_gc_dry_run_lru_local_vm_image_without_provider_backend_reports_jso
 
     let backend = ProductionImageGcBackend::new(
         LocalImageGcBackend::new(Vec::new()),
-        CloudImageGcBackend::new(
-            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
-            Vec::new(),
-        ),
+        CloudImageGcBackend::new(SqliteCloudImageIntentStore::new(&db, &tenant), Vec::new()),
     );
     let config = GcConfig {
         tombstone_retention_days: 30,
@@ -3187,7 +3184,7 @@ async fn test_cloud_image_gc_uses_configured_cloud_backend() {
     let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
     cloud_ops.seed_ref("ami-configured-cloud");
     let backend = CloudImageGcBackend::new(
-        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        SqliteCloudImageIntentStore::new(&db, &tenant),
         vec![cloud_ops.clone()],
     );
     let config = GcConfig {
@@ -3240,7 +3237,7 @@ async fn e2e_image_backed_starting_points_cloud_mock() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
-    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let intent_store = SqliteCloudImageIntentStore::new(&db, &tenant);
     let repo = "https://github.com/test/m66-cloud-mock.git";
 
     store
@@ -3388,7 +3385,7 @@ async fn test_cloud_image_gc_keeps_db_row_when_cloud_delete_fails() {
     cloud_ops.seed_ref("ami-delete-fails");
     cloud_ops.fail_delete("ami-delete-fails");
     let backend = CloudImageGcBackend::new(
-        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        SqliteCloudImageIntentStore::new(&db, &tenant),
         vec![cloud_ops.clone()],
     );
     let config = GcConfig {
@@ -3672,7 +3669,7 @@ async fn test_production_image_gc_backend_accepts_injected_live_cloud_operations
     let backend = ProductionImageGcBackend::new(
         LocalImageGcBackend::new(Vec::new()),
         CloudImageGcBackend::new(
-            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            SqliteCloudImageIntentStore::new(&db, &tenant),
             vec![cloud_ops],
         ),
     );
@@ -3788,7 +3785,7 @@ async fn test_live_cloud_operations_delete_removes_db_row_after_provider_delete(
     let backend = ProductionImageGcBackend::new(
         LocalImageGcBackend::new(Vec::new()),
         CloudImageGcBackend::new(
-            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            SqliteCloudImageIntentStore::new(&db, &tenant),
             vec![cloud_ops],
         ),
     );
@@ -3887,7 +3884,7 @@ async fn test_live_cloud_operations_delete_uses_replica_region_before_db_row_rem
             .expect("fake cloud orchestrator should produce live image operations"),
     );
     let backend = CloudImageGcBackend::new(
-        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        SqliteCloudImageIntentStore::new(&db, &tenant),
         vec![cloud_ops],
     );
     let config = GcConfig {
@@ -3977,7 +3974,7 @@ async fn test_live_cloud_operations_delete_failure_preserves_db_row() {
     let backend = ProductionImageGcBackend::new(
         LocalImageGcBackend::new(Vec::new()),
         CloudImageGcBackend::new(
-            SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+            SqliteCloudImageIntentStore::new(&db, &tenant),
             vec![cloud_ops],
         ),
     );
@@ -4081,10 +4078,8 @@ async fn test_cloud_image_gc_fails_closed_without_matching_cloud_operations() {
         .await
         .unwrap();
     backdate_created_at(&store, "sp-cloud-no-matching-ops", 90).await;
-    let backend = CloudImageGcBackend::new(
-        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
-        Vec::new(),
-    );
+    let backend =
+        CloudImageGcBackend::new(SqliteCloudImageIntentStore::new(&db, &tenant), Vec::new());
     let config = GcConfig {
         tombstone_retention_days: 30,
         max_age_days: 30,
@@ -4126,7 +4121,7 @@ async fn test_cloud_image_gc_fails_closed_without_matching_cloud_operations() {
 async fn test_cloud_image_reconcile_deletes_unfinished_intent_without_unrelated_images() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
-    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let intent_store = SqliteCloudImageIntentStore::new(&db, &tenant);
     let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
     let mut intent = CloudImageIntent::new(
         CloudImageCreateRequest {
@@ -4198,7 +4193,7 @@ async fn test_cloud_image_gc_reconcile_adopts_active_build_and_deletes_orphan_in
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
-    let intent_store = SqliteCloudImageIntentStore::new(db.pool(), &tenant);
+    let intent_store = SqliteCloudImageIntentStore::new(&db, &tenant);
     let cloud_ops = Arc::new(MockCloudImageOperations::new("aws-ec2"));
     let repo = "https://github.com/test/m66-cloud-crash-reconcile.git";
 
@@ -4434,7 +4429,7 @@ async fn test_cloud_image_gc_deletes_replica_refs_before_primary() {
     cloud_ops.seed_ref("ami-primary-with-replica");
     cloud_ops.seed_ref("ami-replica-us-west-2");
     let backend = CloudImageGcBackend::new(
-        SqliteCloudImageIntentStore::new(db.pool(), &tenant),
+        SqliteCloudImageIntentStore::new(&db, &tenant),
         vec![cloud_ops.clone()],
     );
     let config = GcConfig {

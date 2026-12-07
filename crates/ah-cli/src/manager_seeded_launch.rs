@@ -124,6 +124,7 @@ pub fn plan(
         env: env.clone(),
         append_system_prompt_file: Some(system_prompt_file.clone()),
         pinned_executor: None,
+        sandbox: seed.sandbox,
     };
     let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
@@ -140,6 +141,10 @@ pub fn plan(
             .map(String::from),
         );
         args.push(cwd.to_string_lossy().into_owned());
+        // The posture of the baseline and every fork (operator ruling
+        // 2026-12-04): stated, never left to the launching user's defaults,
+        // since remote mode refuses the sandbox without the network.
+        args.extend(seed.sandbox.launcher_args());
     };
 
     let baseline_launch = ManagerFeedLaunch {
@@ -258,6 +263,10 @@ pub fn seed_outcome(text: &str, conversation: &str) -> SeedOutcome {
     outcome
 }
 
+/// `ah` runs `launch`, and `AH_BIN` names that same `ah`: a recorded launch
+/// re-runs itself as `$AH_BIN`, so an `AH_BIN` inherited from the launching
+/// shell (a Home Manager generation naming an older package) would make S's
+/// inner launch an older build, one whose feed spec drops the seed script.
 fn command(ah: &Path, launch: &LaunchCommand) -> std::process::Command {
     let mut command = std::process::Command::new(ah);
     command.args(&launch.args);
@@ -265,7 +274,21 @@ fn command(ah: &Path, launch: &LaunchCommand) -> std::process::Command {
         command.env_remove(name);
     }
     command.envs(&launch.env_set);
+    command.env("AH_BIN", ah);
     command
+}
+
+/// This build's `ah`: the package's `ah` wrapper beside the running
+/// executable when there is one (the Nix packages run `.ah-wrapped` through
+/// it, and `AH_BIN` names the wrapper: `nix/lib/agent-harbor-wrapper.nix`),
+/// else the running executable.
+fn this_build_ah(running: &Path) -> std::path::PathBuf {
+    let wrapper = running.with_file_name(if cfg!(windows) { "ah.exe" } else { "ah" });
+    if wrapper.is_file() {
+        wrapper
+    } else {
+        running.to_path_buf()
+    }
 }
 
 /// The body that registers S with the local server, so its Manager forks S
@@ -344,7 +367,7 @@ pub async fn register_with_local_daemon(body: &serde_json::Value) -> Result<serd
 ///
 /// S could not start, or failed its seed.
 pub fn seed_baseline(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
-    let ah = std::env::current_exe().context("the path of this ah")?;
+    let ah = this_build_ah(&std::env::current_exe().context("the path of this ah")?);
     std::fs::create_dir_all(&launch.state_dir)
         .with_context(|| format!("creating {}", launch.state_dir.display()))?;
     std::fs::write(&launch.system_prompt_file, &seed.system_prompt)
@@ -378,7 +401,7 @@ pub fn seed_baseline(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
 ///
 /// The fork could not start.
 pub fn exec_operator_fork(launch: &SeededLaunch) -> Result<()> {
-    let ah = std::env::current_exe().context("the path of this ah")?;
+    let ah = this_build_ah(&std::env::current_exe().context("the path of this ah")?);
     eprintln!(
         "ah manager tui: seeded; opening the operator's conversation {}",
         launch.fork_conversation

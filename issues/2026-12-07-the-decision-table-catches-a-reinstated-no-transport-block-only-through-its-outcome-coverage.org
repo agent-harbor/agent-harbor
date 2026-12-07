@@ -1,0 +1,39 @@
+#+TITLE: The decision table catches a reinstated no-transport block only through its outcome coverage, not an invariant
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agents e4262e12fd (M3 deliverable 5 review)
+  :area: crates/ah-session-supervision/tests/session_supervision_decision_table.rs
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Agent-Session-Supervision.md §5 SS-10 "No prompt transport"
+  (operator decision of 2026-12-05): a required instruction whose
+  capability declares no prompt transport does not block the recovery; the
+  session resumes without it and the drop is recorded.
+
+* Observed
+
+  The table's SS-10 invariants ("a required instruction without a transport
+  is dropped and recorded", the drop's reason and contents) apply only when
+  =decision.resumes()= holds. If =select_instruction= blocked the recovery
+  again for =PromptTransport::Undeclared= (the removed
+  =InstructionUndeliverable= behaviour), the decision would not resume, so no
+  invariant would be checked. The table would still fail, but only because
+  its coverage count no longer reaches the =dropped_instruction= input. The
+  review's mutant on 2026-12-07 failed it that way ("the product selects
+  input dropped_instruction"). The selection tests
+  (=test_session_supervision_recovery_instruction_dropped_without_prompt_transport=)
+  do catch it directly. A change that kept one dropped case reachable while
+  blocking others would pass the table.
+
+* What would close it
+
+  An invariant, independent of =resumes()=: a case whose evidence proves a
+  resumable cause and whose capability declares no prompt transport is never
+  blocked for that reason. Plus a mutant run showing that the invariant,
+  not the coverage count, fails.

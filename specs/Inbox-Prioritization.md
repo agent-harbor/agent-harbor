@@ -89,13 +89,15 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
-| ☐ Security approval          | stopped on the gate        | yes           |
-| ☐ AREQ approval              | the Manager waits          | no            |
+| Security approval            | stopped on the gate        | yes           |
+| AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
+| Call verdict to confirm      | none (the call has ended)  | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
-kind but the async feedback request. The recency boost applies to the same kinds.
+kind but the async feedback request and the AREQ approval. The recency boost applies
+to the same kinds.
 
 A budget approval is a session (or every session of a campaign, or of a higher
 scope) that a hard spend circuit-breaker paused
@@ -115,7 +117,11 @@ pretty much everything will be questions and approvals"; not built): three more
 kinds, so that what a person must decide is in the inbox, not only on the
 session's page.
 
-- **Security approval** (`security_approval`): a sandbox privilege gate (sudo,
+- **Security approval** (`security_approval`; a launcher's broker parks the
+  request and it travels as an `approval_required` session event of category
+  `sudo` or `egress`, see
+  [Sandboxing/Sudo-Broker.md § Approval transport](Sandboxing/Sudo-Broker.md#approval-transport)
+  and [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): a sandbox privilege gate (sudo,
   [Sandboxing/Sudo-Broker.md](Sandboxing/Sudo-Broker.md)) or an egress gate
   (a domain, [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)) that
   stopped a command. Today these have their own routes
@@ -123,12 +129,14 @@ session's page.
   not inbox items, so a person sees them only on the session's page. The item
   carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
   through the gate's own decision route, as on the task page.
-- **AREQ approval** (`areq_approval`): an AREQ the Manager proposed that needs a
-  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)); today it
-  shows only under "Needs your approval" in the changes sidebar. The item carries
+- **AREQ approval** (`areq_approval`; listed since 2026-12-05, on the Manager
+  session behind the proposal, see
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): an AREQ the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)), also shown
+  under "Needs your approval" in the changes sidebar. The item carries
   `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
-  It is `normal`, `high` when the session that cites it is. The Manager's session
-  keeps running, so no cache ages.
+  It is `normal`, `high` when the session it is listed on is high or urgent. The
+  Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
   ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
@@ -136,9 +144,70 @@ session's page.
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
 
+  Agreed 2026-12-04 between the ask-user lane and the inbox lane
+  (tmux-ah-buttons): the item is folded from two session events (ICH1 D0).
+  - `command_handed_to_person {command, ts}`, with the `command` block
+    above, opens the item. Its id is
+    `<sessionId>@<enteredAtMs>`, the form of every inbox item id, with
+    `enteredAt` the event's `ts`. The id carries no command id, because the
+    inbox reads the session back by splitting at the last `@`. One session's
+    hand-overs never share a millisecond. When the session's own wait, or
+    another of its items, already holds that millisecond, the item takes the
+    next free one, so two items of a session never share an id. The
+    recorder, its control socket and `ah agent ask-user` quote no item id:
+    they name a hand-over by its session id, command id and `ts`, and a
+    client takes the item's id from the inbox.
+  - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
+    closes the item of that command, whatever the `outcome` (`exited`,
+    `handed_back` or `killed`). The end of the execution whose terminal
+    holds the command (a final status, or a later execution's start; not a
+    pause and its resume) closes it too.
+  - A command item sits beside the session's own wait. A session that has
+    stopped with a question and also has a command with a person has two
+    items.
+
+  The wire form is in
+  [REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events),
+  "Commands handed to a person".
+
 A plan approval has no flow of its own today (an agent's plan is shown, never
 approved), so it is not an inbox kind; a plan the agent asks to have approved
 reaches the inbox as its blocked question.
+
+A **call verdict to confirm** (`call_verdict`) is the verdict of a call that the
+user has not yet confirmed or discarded
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call),
+"How it ends"; [WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+
+- **It does not await input.** No agent waits on it, so it is not one of the
+  kinds that raise the desktop app's "needs input" notification
+  ([Agent-Harbor-GUI.md → DAPP-AREQ3](Agent-Harbor-GUI.md#dapp-areq3-the-app-shows-the-configured-hub-like-the-hubs-own-webui),
+  item 4), and it raises no `SessionCacheExpiring`.
+- **It is ranked by the existing rules** ([Order](#order)). Its level is the
+  priority of the session or conversation that raised the call, and `normal`
+  when nothing did. It gets no cache or recency boost: it saves no cache. It
+  sorts with the async feedback requests in rule 4, after the items whose
+  agent is stopped.
+- **Its identity is fixed at its origin**, as FM25's rule is for a wait (an
+  id fixed where the item begins and carried by every copy,
+  [A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon)).
+  It is `verdict:<callId>` for a call's one verdict, and `verdict:<callId>/<n>`
+  for item `n` of an inbox voice mode call. The server that held the call
+  assigns it once, and no copy derives it again. In a fleet's inbox, the pair
+  (`server`, `id`) identifies it, and a claim or a decision names one item on
+  every server.
+- **Only the user acts on it.** The user confirms, edits or discards it, on
+  any surface. The Manager's evaluation scheduler neither claims it nor
+  answers it; a verdict is a record of what the user said, and relaying it is
+  the Manager's only after the user confirms it. A decision the user has
+  delegated is recorded as made and never becomes an item.
+- **It leaves the inbox** when it is confirmed or discarded, on any surface.
+  A second confirm changes nothing.
+- **What it shows.** Its explanation is "Call verdict · <the call's title>"
+  and how long it has waited ("waiting 2 hours"). The item carries `call`
+  (`callId`, `n`, `title`) and, when a session raised the call, `session`.
+
+_Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
 ## Session Priority
 
@@ -696,9 +765,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable.
 
-☐ Proposed, approval pending (FM25, 2026-11-24;
+(_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
-"Sessions on other servers"). The merged inbox is also what the daemon's
+"Sessions on other servers".) The merged inbox is also what the daemon's
 evaluation scheduler reads, so that a Manager anywhere sees every fleet
 session's waits:
 
@@ -707,8 +776,8 @@ session's waits:
   - `server`, the item's owning server (above);
   - `requestId`, the request the agent parked under, when it has one;
   - `manager`, the session's `manager` block (`autoAnswer`,
-    `autoAnswerTiming`), when the session has one. ☐ Proposed, approval
-    pending (FM25, 2026-11-26): `manager` is optional and may be absent
+    `autoAnswerTiming`), when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+    `manager` is optional and may be absent
     although the session has a block, since a polled read does not read the
     sessions for it (Hub Hot-Path Performance HHP-M3). The scheduler reads the
     session's block from its owning server (`GET /api/v1/sessions/{id}`
@@ -718,10 +787,10 @@ session's waits:
   session the daemon registered with the hub is listed by the hub too, under
   the same item id (the id is the session and the start of its wait). The
   daemon lists it once, as its own item, and leaves out the hub's copy.
-  ☐ Proposed, approval pending (FM25, 2026-11-24): the start in the id (`<session id>@<ms>`) is the one the session's
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The start in the id (`<session id>@<ms>`) is the one the session's
   origin recorded, the timestamp of the event that began the wait. The hub,
-  which receives the event by upload, takes the start from the event and
-  never derives it again (not from when the upload arrived), so its copy and
+  which receives the event by upload, takes the start from the event, not
+  from when the upload arrived, so its copy and
   the origin's carry one id, and a claim or a decision names one item on
   both.
 - **The scheduler reads this inbox.** It evaluates the merged list, and not
@@ -729,7 +798,7 @@ session's waits:
 - **A degraded server's items keep their claims.** Items left out because
   their server could not be read have not left the inbox. The scheduler keeps
   their claims and evaluation records until the server is read again.
-  ☐ Proposed, approval pending (FM25, 2026-11-24): the scheduler keeps its own timer and record of each such item, does
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The scheduler keeps its own timer and record of each such item, does
   not release its claim on the server, and evaluates and delivers nothing
   for it. The claim on the server is still a lease with an `expiresAt`, and
   it lapses there on its own when the scheduler cannot renew it. When the
@@ -818,8 +887,9 @@ the operator is typing, never moves for a change the operator did not cause
 inbox.
 
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
-under the header while the operator arrived through Next, with the position
-("2 of 5").
+in the status bar
+([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
+while the operator arrived through Next, with the position ("2 of 5").
 
 ## CLI and Streaming
 
@@ -886,6 +956,46 @@ needs reminding.
 the item's question card shows it pre-selected or pre-filled with its rationale,
 confidence, and a **Send draft** button. The explanation line gains
 "draft ready". A draft does not change the item's place in the order.
+
+<a id="manager-composing"></a>
+
+## Manager Composing
+
+_Approved 2026-11-26 by ZK (B35)._ The user must see
+that a Manager is composing an answer for an item, without that blocking
+them from typing their own answer, and has a button to stop the Manager's
+activity. The user's send always claims the item at send time and wins,
+cancelling the Manager's evaluation of it
+([Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
+The inbox views show "Manager composing" on the item and offer the stop
+action.
+
+_Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
+
+- **What the server serves.** An item a Manager is composing an answer for
+  carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in
+  `GET /api/v1/inbox`: the live claim a Manager holds on it where the item's
+  claims are held
+  ([REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The inbox
+  stream lists the item under `claims` when a Manager starts or stops
+  composing it, so a view reads the inbox again then
+  ([REST-Service/API.md → The inbox stream](REST-Service/API.md#inbox-stream)).
+  On a daemon's merged inbox, a fleet item carries the value its owning
+  server serves. A direct session's item on the hub carries none: its
+  claims are held at its origin.
+- **The badge.** The item's card (WebUI inbox and session pages, TUI
+  dashboard card) shows "Manager composing" while `managerComposing` is
+  present, beside the explanation line, with how long it has composed
+  (from `since`). The composer stays enabled: typing and sending are never
+  disabled or delayed by it. Sending ends the badge (the server ends the
+  claim).
+- **The stop button.** Beside the badge, "Stop Manager" calls
+  `POST /api/v1/inbox/items/{itemId}/stop-manager`
+  ([REST-Service/API.md → Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+  The item stays in the inbox, with the operator, until its wait ends; the
+  Manager does not take it again.
+- The views are not built yet; the request to their owner is
+  `issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org`.
 
 ## WebUI Changes
 

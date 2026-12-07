@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration
 status: proposed
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -11,8 +11,10 @@ last_updated: 2026-12-04
 # Shared Agent Configuration
 
 > **Status:** ☐ Proposed, 2026-12-04. The configuration keys, their
-> validation, merge and consent gate are implemented (SAC-M1); nothing is
-> delivered to an agent yet (SAC-M2 onwards). The implementation plan is
+> validation, merge and consent gate are implemented (SAC-M1); the translator
+> framework, delivery, the launch report and commands are implemented
+> (SAC-M2); the other concepts are reported `unsupported` until their
+> milestones (SAC-M3 onwards). The implementation plan is
 > [2026-12-04-Shared-Agent-Configuration.milestones.org](../../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org).
 > The survey this design rests on is
 > [docs/research/Agent-Configuration-Survey-2026-12/](../../docs/research/Agent-Configuration-Survey-2026-12/README.md).
@@ -74,40 +76,80 @@ the value and the reason. Observed: the launch report of a session lists each
 value as delivered or unsupported, and a value reported delivered is in
 effect in the agent (checked per concept by the tests the milestones name).
 
+### SAC-AREQ4: Agent-specific configuration concepts have Agent Harbor configuration values too
+
+_Approved 2026-12-04 by ZK (SAC-AREQ4 and its design)._ Stated by the operator on 2026-12-04, reviewing SAC-M1: "My
+expectation was that the study will identify both the shared and the
+agent-specific concepts and will offer ways to configure both". The survey
+lists, for each supported agent, the configuration concepts only that agent
+(or too few agents to share a neutral form) has, and Agent Harbor offers a
+way to set each of them through its own configuration for the sessions it
+launches: named, typed keys under `agent-config.agents.<agent>` for the
+concepts the survey studied, and a native pass-through for the rest of the
+agent's settings. Why: the operator configures every agent in one place, and
+a concept with no neutral form must not be the one thing left to each agent's
+own files. Observed: each agent-specific concept in the survey's per-agent
+table has a key documented in [Agent-Specific.md](Agent-Specific.md) that `ah
+config set` validates; a value set there is in effect in a session of that
+agent launched by Agent Harbor and is listed in its launch report.
+
+### SAC-AREQ5: Which configuration values work in which agent version is recorded in the Agent Capability Model
+
+_Approved 2026-12-04 by ZK (SAC-AREQ5 and the configuration facet)._ Stated by the operator on 2026-12-04: "the information which
+settings works on which third-party agent version belongs in our agent
+capability model that we maintain (it carries this sort of per-version
+information)". Why: the capability model already tracks per-version agent
+behaviour, and its upkeep workflow re-checks every new release. Observed: for
+each (agent, version scope) the model has a configuration facet listing each
+Shared Agent Configuration concept and key, shared and agent-specific, as
+supported, partial (with what is lost), unsupported (with the reason) or
+unverified, with the native form it is delivered as; the translator and the
+launch report read support from that facet and from nothing else; a new agent
+release gets a facet-diff line from the upkeep check.
+
 ## Concept index
 
-| Concept                                        | Keys                                                                | Page                                                                  |
-| ---------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| User-defined slash commands (prompt templates) | `agent-config.commands.<name>`                                      | [Commands.md](Commands.md)                                            |
-| Instructions and scoped rules                  | `agent-config.instructions`, `agent-config.rules.<name>`            | [Instructions-and-Rules.md](Instructions-and-Rules.md)                |
-| Skills                                         | `agent-config.skills.<name>`                                        | [this page](#skills-and-mcp-servers)                                  |
-| MCP servers                                    | `agent-config.mcp-servers.<name>`                                   | [this page](#skills-and-mcp-servers)                                  |
-| Custom subagents                               | `agent-config.subagents.<name>`                                     | [Subagents.md](Subagents.md)                                          |
-| Lifecycle hooks                                | `[[agent-config.hooks]]`                                            | [Hooks.md](Hooks.md)                                                  |
-| Permission rules and approval mode             | `agent-config.permissions`                                          | [Permissions.md](Permissions.md)                                      |
-| Model and reasoning effort                     | `agent-config.effort`, `agent-config.agents.<agent>.{model,effort}` | [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort) |
-| Session environment                            | `agent-config.env`                                                  | [Session-Settings.md](Session-Settings.md#session-environment)        |
-| Context exclusion (ignore files)               | `agent-config.context.{ignore,respect-gitignore}`                   | [Session-Settings.md](Session-Settings.md#context-exclusion)          |
-| Telemetry, auto-memory, commit attribution     | `agent-config.{telemetry,auto-memory,commit-attribution}`           | [Session-Settings.md](Session-Settings.md#agent-behaviour-switches)   |
-| Theme, notifications, status line              | `agent-config.ui.*`                                                 | [Session-Settings.md](Session-Settings.md#terminal-presentation)      |
+| Concept                                                                                                                                                        | Keys                                                                                                                                                                                                                          | Page                                                                  |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| User-defined slash commands (prompt templates)                                                                                                                 | `agent-config.commands.<name>`                                                                                                                                                                                                | [Commands.md](Commands.md)                                            |
+| Instructions and scoped rules                                                                                                                                  | `agent-config.instructions`, `agent-config.rules.<name>`                                                                                                                                                                      | [Instructions-and-Rules.md](Instructions-and-Rules.md)                |
+| Skills                                                                                                                                                         | `agent-config.skills.<name>`                                                                                                                                                                                                  | [this page](#skills-and-mcp-servers)                                  |
+| MCP servers                                                                                                                                                    | `agent-config.mcp-servers.<name>`                                                                                                                                                                                             | [this page](#skills-and-mcp-servers)                                  |
+| Custom subagents                                                                                                                                               | `agent-config.subagents.<name>`                                                                                                                                                                                               | [Subagents.md](Subagents.md)                                          |
+| Lifecycle hooks                                                                                                                                                | `[[agent-config.hooks]]`                                                                                                                                                                                                      | [Hooks.md](Hooks.md)                                                  |
+| Permission rules and approval mode                                                                                                                             | `agent-config.permissions`                                                                                                                                                                                                    | [Permissions.md](Permissions.md)                                      |
+| Model and reasoning effort                                                                                                                                     | `agent-config.effort`, `agent-config.agents.<agent>.{model,effort}`                                                                                                                                                           | [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort) |
+| Session environment                                                                                                                                            | `agent-config.env`                                                                                                                                                                                                            | [Session-Settings.md](Session-Settings.md#session-environment)        |
+| Context exclusion (ignore files)                                                                                                                               | `agent-config.context.{ignore,respect-gitignore}`                                                                                                                                                                             | [Session-Settings.md](Session-Settings.md#context-exclusion)          |
+| Telemetry, auto-memory, commit attribution                                                                                                                     | `agent-config.{telemetry,auto-memory,commit-attribution}`                                                                                                                                                                     | [Session-Settings.md](Session-Settings.md#agent-behaviour-switches)   |
+| Checkpointing, compaction, turn and time limits, session retention, prompt history, session titles, asking the user, output style, reading other agents' files | `agent-config.{checkpointing,compaction,context-window,max-turns,headless-timeout,session-retention-days,prompt-history,session-titles,ask-user,output-style,output-styles.<name>}`, `agent-config.context.read-other-agents` | [Session-Settings.md](Session-Settings.md#session-behaviour)          |
+| Disabled tools, subagent delegation, web tools, shell, tool environment, additional directories, dangerous-command guard                                       | `agent-config.{disabled-tools,subagent-delegation,web-search,web-fetch,shell,shell-timeout-secs,tool-environment,additional-directories,dangerous-command-guard}`                                                             | [Session-Settings.md](Session-Settings.md#tools-and-shell)            |
+| Fallback and secondary models                                                                                                                                  | `agent-config.agents.<agent>.{fallback-models,secondary-model}`                                                                                                                                                               | [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort) |
+| Theme, notifications, status line, vim mode, editor, screen, thinking display, transcript detail, costs, tips, key bindings                                    | `agent-config.ui.*`, `agent-config.agents.<agent>.keymap`                                                                                                                                                                     | [Session-Settings.md](Session-Settings.md#terminal-presentation)      |
+| The agent's own sandbox                                                                                                                                        | `agent-config.agent-sandbox`                                                                                                                                                                                                  | [Agent-Sandbox.md](Agent-Sandbox.md)                                  |
+| Language servers                                                                                                                                               | `agent-config.lsp`                                                                                                                                                                                                            | [LSP.md](LSP.md)                                                      |
+| Single-agent concepts and the native pass-through                                                                                                              | `agent-config.agents.<agent>.<concept>`, `….native`                                                                                                                                                                           | [Agent-Specific.md](Agent-Specific.md)                                |
 
-Concepts the survey found and this design leaves to other subsystems, with the
-reason:
+A concept that exactly one supported agent has is set under that agent
+([Agent-Specific.md](Agent-Specific.md), SAC-AREQ4), and every other native
+setting through the agent's native pass-through. A concept stays out of
+`agent-config` only where Agent Harbor owns it, and then that key configures
+it ([Agent-Specific.md § Concepts Agent Harbor owns](Agent-Specific.md#concepts-agent-harbor-owns)):
 
-- **Plugins and marketplaces**: an Extension's `[[plugins]]` piece
-  ([Extensions.md](../Extensions.md#the-extension-model)) already carries them.
-- **Checkpointing and undo**: Agent Harbor's own snapshots and time travel
-  ([Agent-Time-Travel.md](../Agent-Time-Travel.md)) cover every agent.
-- **Folder trust**: the launcher decides it for the session it starts; it is
-  not a user preference.
-- **LSP servers and formatters**: three agents, with incompatible models
-  (OpenCode 2 accepts the key and does not run it). Revisit when more agents
-  have them.
-- **Output styles and personas**: Claude Code only; a subagent or an
-  instruction covers the same need portably.
-- **Named profiles** (Codex profile files, Muse model profiles): Agent Harbor's
-  own layers and [execution profiles](../Execution-Profiles.md) are the
-  profiles.
+- **Plugins and marketplaces**: an Extension's `[[plugins]]` and
+  `extensions.<name>.enabled`
+  ([Extensions.md](../Extensions.md#the-extension-model)).
+- **Folder trust**: the launcher, per session; `manager.auto-answer` decides
+  whether Agent Harbor answers an interactive trust prompt, and what a
+  repository adds is consented per value ([Security](#security)).
+- **Named settings profiles** (Codex `--profile`): Agent Harbor's own layers
+  (`--config <file>`) and [execution profiles](../Execution-Profiles.md).
+- **Self-update**: `[upgrades]` ([Live-Upgrades.md](../Live-Upgrades.md)).
+- **Credentials and provider endpoints**: `[credentials]` and `--llm-api`.
+
+The agents' own checkpointing (`agent-config.checkpointing`) is independent of
+Agent Harbor's snapshots and time travel
+([Agent-Time-Travel.md](../Agent-Time-Travel.md)), which do not depend on it.
 
 ## The model
 
@@ -150,6 +192,46 @@ text) are **file-reference values**
 inline text, a path relative to the layer's file, an `ah-lib://` asset or an
 admin-managed `ah-db://$org/<name>` virtual file.
 
+### Shared first
+
+A concept found in two or more supported agents gets a shared, agent-neutral
+key `agent-config.<concept>`, with a native-forms list on its page and
+`unsupported` facets for the agents that lack it. An agent-specific key
+(`agent-config.agents.<agent>.<concept>`, [Agent-Specific.md](Agent-Specific.md))
+exists only for a concept exactly one supported agent has. When a second
+agent gains such a concept, it is promoted to a shared key; the agent-specific
+key stays accepted for one release as an alias of the shared key's per-agent
+form, and each use of it is reported as deprecated by `ah config` and the
+launch report.
+
+### Per-agent forms and precedence
+
+Every shared key `agent-config.<key>` also has a **per-agent form**
+`agent-config.agents.<agent>.<key>`, with the same name, type and merge rule,
+which configures only that agent. `agent-config.agents.<agent>.effort` is the
+per-agent form of `agent-config.effort`. A shared concept may also be set in
+the agent's own vocabulary through the [native pass-through](Agent-Specific.md#the-native-pass-through),
+`agent-config.agents.<agent>.native.<native key>`, again for that agent only.
+Named items (`commands.<name>`, …) are restricted to agents by their `agents`
+field instead.
+
+For each agent and concept, the delivered value is chosen in two steps:
+
+1. **Layers per key.** Each of the shared key, the per-agent key and the
+   native leaf is resolved over the layers by the rules of this section.
+2. **Specificity.** The native leaf, if set, wins; else the per-agent key;
+   else the shared key. A more specific value set in any layer beats a less
+   specific one set in a higher layer: a user-level
+   `agents.codex.web-search = false` beats a repository's `web-search = true`
+   for Codex, and the repository value still reaches every other agent.
+
+The launch report names the form that supplied each delivered value, and
+`ah config <key> --explain` lists a shadowed shared value as shadowed for that
+agent. Security-critical keys keep their own rules in each form: a monotonic
+key is monotonic within each form, and the more specific form's value still
+needs consent when a repository or workspace layer sets it. This precedence is
+the manager's default, which the operator may revisit.
+
 ### One translator: configuration becomes an implicit Extension
 
 At launch, the resolved `agent-config` section is turned into one **implicit
@@ -176,7 +258,10 @@ Extension does not change the user's permission or model choices.
 
 When the implicit Extension and an enabled Extension contribute the same item
 name to one agent, the configuration wins and the launch report names the
-Extension whose item was shadowed.
+Extension whose item was shadowed: the Extension's item gets an `ignored`
+line, "shadowed by the command of the same name from the user layer". Between
+two Extensions, the one earlier in the task's resolution order wins, reported
+the same way.
 
 ## Delivery: where translated artifacts go
 
@@ -186,23 +271,43 @@ A translated artifact is delivered through the first of these an agent offers,
 in order:
 
 1. **A launch argument or a session-owned file the launch names**: Claude
-   Code's `--settings`, `--agents` and `--plugin-dir`, Codex's `-c` overrides,
-   Grok's and Muse's `--agents`, an agent home directory the launcher already
-   owns for the session (`CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME` and the
-   like, when the launcher sets them).
+   Code's `--settings`, `--agents`, `--add-dir` and `--plugin-dir`, Codex's
+   `-c` overrides, Grok's and Muse's `--agents`, an agent home directory the
+   launcher already owns for the session (`CODEX_HOME`, `GROK_HOME`,
+   `KIMI_CODE_HOME` and the like, when the launcher sets them). A file this
+   rule delivers lives in a directory of the session's own,
+   `$AH_HOME/agent-config/sessions/<unique>/`, which delivery creates and
+   teardown removes whole.
 2. **The agent's user-level location inside the session's own home**, when
    the session runs with an Agent Harbor-managed home or in a sandbox whose
-   home is the session's.
+   home is the session's. An Agent Harbor-managed home
+   (`$AH_HOME/agents/<agent>`) is shared by that agent's concurrent Agent
+   Harbor sessions, so a file already present there (another session's, or
+   one the agent wrote) is never replaced: delivery moves on to rule 3, and
+   reports `location-occupied` when no rule is left.
 3. **A project-level location in the workspace**, only when that path is
    neither tracked nor present before the launch, and is excluded from version
    control for the session through the repository's `.git/info/exclude`. It is
-   removed at teardown.
+   removed at teardown. The exclusion is a block of `/`-rooted patterns between
+   two marker comments that carry a per-session id; teardown removes exactly
+   that block, and deletes the exclude file only when delivery created it and
+   it is empty again. A workspace that is not a git repository offers no rule-3
+   location.
 
 Delivery never rewrites or deletes a file the repository tracks or the user
 created. This is the rule the Extensions translator already follows for
 Claude Code's MCP servers
 ([Extensions.md § Per-Agent Translation](../Extensions.md#per-agent-translation)),
-generalised to every piece.
+generalised to every piece. Every file is created exclusively (it must not
+exist), a path that passes through a symbolic link is refused
+(`location-unsafe`: a link could carry the write into the user's own
+configuration or out of the workspace), and teardown removes only the files
+delivery created and the directories it created that are empty again.
+
+A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
+report lists every item that would have been delivered as `unsupported`
+("delivery inside the executor is not implemented yet"), so a `required`
+item fails such a launch.
 
 When the only native location is the user's own home on a host where the
 session shares that home (an unsandboxed local launch), Agent Harbor does
@@ -211,24 +316,57 @@ session shares that home (an unsandboxed local launch), Agent Harbor does
 sessions that Agent Harbor did not launch.
 
 The per-agent choice of delivery is a property of the launcher
-(`ah-agents`), recorded beside the capability facets below.
+(`ah-agents`); whether a value is delivered at all is the capability facet's
+(below).
 
 ## Capability facets and the launch report
 
-Serves: SAC-AREQ3.
+Serves: SAC-AREQ3, SAC-AREQ5.
 
-Each launcher declares, per concept and per agent version, one of
-`supported`, `partial(<what is lost>)`, `unsupported` or `unverified`, as the
-Extensions translator's `ExtensionPieceSupport` facets do today. `unverified`
-is the honest default for a pair nobody has tested against the agent; it
-delivers nothing.
+Which value works in which agent version is the **configuration facet** of the
+[Agent Capability Model](../Agent-Capability-Model.md#configuration-facet),
+keyed by agent and version scope like its other facets. For each concept and
+key of this suite, shared and agent-specific, the facet records `supported`,
+`partial(<what is lost>)`, `unsupported(<reason>)` or `unverified`, and the
+native form the value is delivered as. The translator, the launch report and
+`ah agent-config preview` read support from the facet and from nothing else:
+no launcher keeps its own table. `unverified`, the default for a pair nobody
+has tested, delivers nothing. The capability model's upkeep workflow re-checks
+the facet on every new agent release and reports a facet-diff line.
+
+The native-forms tables on this suite's pages are the design and a dated
+snapshot of the facet: each names the date and the agent versions it was
+measured on, or says it is documentation only. The facet is the per-version
+record.
 
 Every launch produces a **launch report** of the implicit Extension: one line
-per item or setting with `delivered`, `partial` (with the loss), or
-`unsupported` (with the reason), and the native name a command or subagent got
-(for example `/prompts:review` in Codex). It is printed by `ah <agent>
---show-agent-config`, carried in the session's events, and shown by
+per item or setting with `delivered`, `partial` (with the loss),
+`unsupported` (with the reason), `withheld` (awaiting consent) or `ignored`
+(with the reason), the form that supplied it (shared, per-agent or native),
+and the native name a command or subagent got (for example `/git:summary` in
+Gemini CLI). It is printed by `ah <agent> --show-agent-config`, recorded with
+the session, carried in the session's events, and shown by
 `ah agent-config preview --agent <agent>` without launching anything.
+Recording means the report, as the `--json` object of
+[`ah agent-config preview`](../CLI/agent-config.md), is written to
+`agent-config-report.json` in the session's recording directory
+(`<recordings root>/<session id>/`, beside `recording.ahr` and the session's
+`artifacts/`) and logged by the launcher. A launch that has a session event
+channel (a task manager socket and a session id, as every task-manager-run
+session does) sends it as one `info` `log` event whose tool execution id is
+`ah-agent-config-report` and whose message is the report's text. That event
+is sent before the agent starts, also when a `required` item fails the
+launch. A direct launch with no such channel has the file and the log only. A
+launch with no `[agent-config]` section and no Extension piece produces no
+report.
+
+A line is `withheld` when it is a security-critical value waiting for consent
+or refused under a third-party grant ([below](#security)), and `ignored` when
+it is an item shadowed by one of the same name, an item whose `agents` list
+excludes the launched agent, a value the section's rules ignore, or a layer
+whose section did not validate. A concept whose emitter does not exist yet
+reports each of its values `unsupported`, naming the milestone that adds it;
+it is never silently dropped.
 
 A `partial` or `unsupported` result never fails the launch; a value the user
 marks `required = true` (any named item) fails it before the agent starts, with
@@ -246,6 +384,13 @@ These keys are **security-critical**:
 - `agent-config.env` (can redirect an agent's API endpoint or preload code),
 - `agent-config.mcp-servers.<name>.command` and `.url` (runs or reaches code),
 - a command template using shell expansion (`!{…}`).
+- `agent-config.agent-sandbox` (monotonic, [Agent-Sandbox.md](Agent-Sandbox.md)),
+  `agent-config.lsp.servers.<name>`, `agent-config.shell`,
+  `agent-config.tool-environment`, `agent-config.additional-directories`
+  and `agent-config.dangerous-command-guard` (monotonic),
+- the agent-specific keys [Agent-Specific.md](Agent-Specific.md) marks SC, and
+  every leaf of `agent-config.agents.<agent>.native`,
+- each of these in its per-agent form too.
 
 They are trust-tiered exactly as `branch.post-create` is: values from system,
 org, team and user scopes apply; values a repository or workspace layer
@@ -267,6 +412,7 @@ SHA-256 of its text, the introducing scope):
 | one `env` variable                          | `agent-config.env.<NAME>`                | `NAME=value`                      |
 | an MCP server with `command` or `url`       | `agent-config.mcp-servers.<name>`        | the definition, as canonical JSON |
 | a command whose inline `prompt` uses `!{…}` | `agent-config.commands.<name>.prompt`    | the template                      |
+| an agent-specific SC key or native leaf     | its dotted key                           | the value, as canonical JSON      |
 
 A command whose `prompt-file` template uses `!{…}` is classified when the file
 is read at launch, with the same key and the file's text. A value withheld for
@@ -276,6 +422,13 @@ that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
 turns on what that layer turned off, so it needs consent too, with the key and
 text of the definition it restores; until then the item stays removed. `deny` and `ask` rules, a stricter `approval-mode` and
 `strict = true` narrow, and apply from any layer without consent.
+
+Consent is asked at launch: a launch that is interactive and has a terminal on
+standard input shows each withheld value (its key, introducing scope and text)
+and records a yes in `HookConsentStore`, then translates again; a
+non-interactive launch proceeds without the withheld values and its launch
+report lists them `withheld`. `ah agent-config preview` asks nothing and
+records nothing.
 
 The classification is the closed security-critical key set
 (`SecurityCriticalKey`'s `agent-config.*` entries), so a repository layer cannot
@@ -370,20 +523,193 @@ SAC-M1 (the configuration schema) is implemented:
   `HookConsentStore`, and the `ah config --explain-security` block;
   `ah config <key> --explain` reports the resolver's text.
 
+SAC-M2 (translator framework, delivery, launch report, commands) is
+implemented:
+
+- `crates/ah-extensions/src/agent_config_pieces.rs`: the `[[commands]]`,
+  `[[instructions]]`, `[[subagents]]` and `[[hooks]]` manifest pieces, their
+  validation, and the reserved `agent-config` name;
+- `crates/ah-agents/src/agent_config/`: the translator. `mod.rs` holds the
+  inputs, item sources, shadowing, agent filters, file references, the
+  `ConceptEmitter` trait and its registry `EMITTERS`; `delivery.rs` the three
+  delivery rules, exclusive file creation, the `info/exclude` block and
+  teardown; `report.rs` the launch report; `commands.rs` the template
+  translator, the rendering of each native command form and its delivery
+  locations; `pending.rs` reports every concept whose emitter does not exist
+  yet. Each later concept
+  adds its own module and replaces its `pending` entry in `EMITTERS`;
+- `crates/ah-scenario-format/src/agent_question/config_facet.rs`: the
+  configuration facet (SAC-AREQ5) and its `commands` records, the only source
+  of support, native form and dialect the translator, the launch report and
+  `ah agent-config preview` read;
+- `crates/ah-cli/src/agent_config_launch.rs`: planning with the consent
+  store, consent at launch, `--show-agent-config`, the recorded report, the
+  `required` refusal, delivery and its teardown guard, and
+  `ah agent-config preview`; the launch calls it from
+  `crates/ah-cli/src/agent/start.rs` (`apply_agent_config`), and Claude Code's
+  adapter appends rule 1's `--add-dir` (`AgentLaunchConfig::agent_config_args`).
+
+SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
+
+- `crates/ah-agents/src/agent_config/tools.rs`: the neutral tool
+  vocabulary's one mapping per agent, shared by subagents, permission rules
+  and hook matchers: the native tool names of each neutral tool or why there
+  are none (`native_tool`), permission keys where they group tools
+  (`permission_keys`), MCP tool spellings, the native-to-neutral reverse
+  (`neutral_tool_for`), read-only switches, and a subagent's restriction under
+  the never-wider rule (`ToolRequest`, `restrict`). The neutral names and
+  their parser stay in `ah_config_types::agent_config::validate`, which the
+  configuration validator needs;
+- `crates/ah-agents/src/agent_config/subagents.rs`: the subagents emitter
+  (each recorded definition form, the delivery locations and Claude Code's
+  single `--agents` launch argument); `DeliveryPlanner::pass_arguments`
+  delivers a rule-1 value carried inline by the launch;
+- `crates/ah-agents/src/agent_config/model_tiers.rs`: the one model-tier
+  resolver commands and subagents share, and a report line per
+  `model-tiers` value after every emitter ran;
+- the shipped model-tier defaults, `ah-lib/agent-config/model-tiers.toml`,
+  checked by `ah_config_types::agent_config::defaults` and merged into the
+  built-in defaults layer by `crates/ah-cli/src/config.rs`;
+- the configuration facet's `subagents` records, their `Subagent` native form
+  (`SubagentFile` and `ToolRestriction`) and features, and the commands
+  records' `subagent` feature (a command run in its subagent), in
+  `SUBAGENT_RECORDS` beside `COMMAND_RECORDS`.
+
+SAC-M6 (permission rules and the approval mode) is implemented, awaiting
+approval:
+
+- `crates/ah-agents/src/agent_config/permissions.rs`: the permissions
+  emitter. It translates each `allow`, `ask` and `deny` rule into the form the
+  facet records (Claude Code's process `--settings`, a Codex `.rules` file in
+  the workspace, a Gemini CLI policy file named by `--policy`, OpenCode's
+  `permission` object, Grok Build's `--deny`), never wider, marks a `deny` or
+  `ask` that is enforced less than asked as a weakening (refused under
+  `strict`), renders a supported `approval-mode` as the agent's own mode, and
+  states the launcher's existing posture (`launcher_approval`, carried by
+  `LaunchFacts::launcher_approval`, and `unattended_flag`). In an ACP stdio
+  launch a form carried by a flag the agent's ACP command does not take is
+  refused, as SAC-M7 refuses its session flags. The adapter receives what it merges into its own
+  arguments and settings as `AgentLaunchConfig::agent_config_permissions`
+  (`NativePermissions`); with no `approval-mode` it changes no launch flag;
+- `tools.rs` gains `path_rule_key` (the key a path rule uses: Claude Code's
+  `Edit(<glob>)` also governs `Write`);
+- the configuration facet's `permissions.*` records, their
+  `PermissionRules` native form (`PermissionRuleFile`) and rule features, in
+  `PERMISSION_RECORDS` beside `SUBAGENT_RECORDS`.
+
+SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
+approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
+`config_facet_records.rs` beside it hold an entry for every launcher agent and
+every key of the schema (`CONFIG_KEYS`), the upkeep check
+(`config_facet_check_plan`, `config_facet_diff`) and its proposal; the
+translator reads the facet through its target (`TargetAgent::facet`), and the
+Extensions translator reads its skill and MCP facets from it
+(`extension_piece_support`).
+
+SAC-M7 (session settings) adds `crates/ah-agents/src/agent_config/session_settings.rs`
+(the emitter: model and effort, `env`, context exclusion, the behaviour
+switches and the user-scope `ui.theme`, `ui.notifications`,
+`ui.status-line`), its facet records in
+`crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs`
+(the Session form; they replace SAC-M10's seeded entries of those agent and
+key pairs, and the emitter reads them through `TargetAgent::facet`),
+the launcher-owned variable table in
+`crates/ah-config-types/src/agent_config/launcher_env.rs`, rule 1 without a
+file in `delivery.rs` (launch arguments, process variables, the default
+model), `keyed_files.rs` (session values merged key by key into a managed
+home's settings file and put back at teardown; Copilot, Grok and Qwen
+adapters merge them into their own rewrite of the file), and
+`agent_config_args` in the Codex, Copilot, Grok,
+Muse, Antigravity CLI and Amp adapters; the Claude adapter merges the
+session's `--settings` document into its own
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
+SAC-M3 (instructions and scoped rules) is implemented, awaiting approval:
+`crates/ah-agents/src/agent_config/instructions.rs` delivers the
+instructions through the fallback chain of
+[Instructions-and-Rules.md § Delivery](Instructions-and-Rules.md#delivery)
+(the native file, the `lite` system prompt, the first user turn) and
+translates `agents-md`; `rules.rs` beside it renders each rule form and folds
+`always` rules into the instructions. Both read support, form and `apply`
+values only from the configuration facet's `instructions`,
+`instructions.agents-md` and `rules` records. The delivery plan carries the
+system-prompt and first-turn text, which the launch hands to the agent
+(`crates/ah-cli/src/agent_config_launch.rs`).
+
 ☐ The rest extends:
 
-- the configuration schema and types: `crates/ah-config-types`, the schema
-  snapshot `specs/config.schema.expected.json`;
-- the Extension model: `crates/ah-extensions` (new piece kinds, the reserved
-  `agent-config` name);
-- the translator: `crates/ah-agents/src/extensions_translate.rs` (piece kinds,
-  per-agent emitters, `UnsupportedPiece`), and each launcher in
-  `crates/ah-agents/src/<agent>.rs` (facets and delivery);
-- launch integration: `crates/ah-cli/src/agent/extensions_launch.rs`.
+- the translator, with one module per concept (SAC-M5);
+- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
+- per-agent forms, agent-specific keys and the native pass-through: the
+  per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
+  specificity resolution in `agent_config::resolve`, and the native merge and
+  launcher-owned paths in `crates/ah-agents/src/agent_config/native.rs` and
+  each launcher.
 
 ## Key Integration Tests
 
 SAC-M1 (`crates/ah-config-types/tests/agent_config_sac_m1.rs`):
 `sac_m1_commands_merge_across_layers`,
 `sac_m1_repo_permission_allow_needs_consent`,
-`sac_m1_template_validation_errors`. The later milestones name theirs.
+`sac_m1_template_validation_errors`.
+
+SAC-M2: `sac_m2_command_golden_per_agent`,
+`sac_m2_unsupported_feature_reported_not_dropped` and
+`sac_m2_configuration_shadows_an_extension_command`
+(`crates/ah-agents/tests/agent_config_sac_m2.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/commands/`);
+`sac_m2_delivery_never_touches_tracked_files`,
+`sac_m2_unwrapped_launch_tears_down_its_delivery`,
+`sac_m2_required_command_fails_launch` and
+`sac_m2_preview_reports_without_writing`
+(`crates/ah-cli/tests/agent_config_sac_m2.rs`).
+
+SAC-M4: `sac_m4_tool_mapping_round_trip`,
+`sac_m4_subagent_never_wider_than_requested`,
+`sac_m4_model_tiers_resolve_per_agent`,
+`sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands`,
+`sac_m4_subagent_fields_follow_the_facet` and
+`sac_m4_subagent_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m4.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/subagents/`);
+`sac_m4_subagent_reaches_the_launched_agent` and
+`sac_m4_shipped_model_tiers_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m4.rs`);
+`shipped_model_tiers_are_the_lowest_layer`
+(`crates/config-core/tests/builtin_model_tiers.rs`).
+
+SAC-M6: `sac_m6_unattended_launch_unchanged_without_config` and
+`sac_m6_deny_rule_translated_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m6.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/permissions/`);
+`sac_m6_strict_weakening_fails_launch` and
+`sac_m6_rules_and_mode_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m6.rs`).
+
+SAC-M7: `sac_m7_effort_mapping_per_agent`,
+`sac_m7_env_refuses_launcher_owned_names`,
+`sac_m7_commit_attribution_none_for_claude` and
+`sac_m7_session_settings_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m7.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/session_settings/`), and the
+launch-level `sac_m7_commit_attribution_none_for_claude`,
+`sac_m7_gemini_session_settings_file_lives_with_the_session` and
+`sac_m7_launch_refuses_a_launcher_owned_variable`
+(`crates/ah-cli/tests/agent_config_sac_m7.rs`).
+
+SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
+`sac_m10_facet_entry_for_every_agent_and_concept`,
+`sac_m10_translator_refuses_what_facet_does_not_support`,
+`sac_m10_upkeep_facet_diff_for_synthetic_version` and
+`sac_m10_unknown_version_reads_unverified`.
+
+SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/rules/`):
+`sac_m3_rules_apply_mapping_per_agent`,
+`sac_m3_agents_md_read_by_gemini_and_claude`,
+`sac_m3_instructions_fall_back_to_the_first_turn` and
+`sac_m3_agents_md_report_agrees_with_the_facet`.
+
+The later milestones name theirs, including SAC-M11
+(promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
+native pass-through).

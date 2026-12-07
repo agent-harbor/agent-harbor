@@ -2694,6 +2694,12 @@ fn emit_overload_absorbed_event(
         attempts,
         cumulative_wait_ms: waited.as_millis() as u64,
         received_at_ns: now_unix_nanos(),
+        // The MITM absorbs only OpenAI's `server_is_overloaded` (the `503`
+        // and the `response.failed` event): an overload (Session-Analytics M7
+        // D2).
+        reason: crate::notification_socket::hold_reason_code(
+            ah_rest_api_contract::ProxyHoldReason::Overload,
+        ),
     };
     if let Err(error) = crate::notification_socket::send_rate_limit_absorbed_event(tx, event) {
         tracing::warn!(%error, "Could not publish the absorbed-overload notification");
@@ -7328,6 +7334,16 @@ async fn apply_manager_feed_stage(
     let path = upstream_url.path();
     if !crate::manager_feed::is_messages_inference(method, path) {
         return FeedStageOutcome::Forward(body);
+    }
+    // A fork of a baseline whose seed failed never reaches the model (FM20
+    // follow-up 3A).
+    if let Some(reason) = stage.fork_refusal() {
+        tracing::warn!(
+            component = "llm-api-proxy",
+            operation = "manager_feed",
+            "refusing a fork's turn: {reason}"
+        );
+        return FeedStageOutcome::Refuse(400, reason);
     }
     let feed_conversation = match stage.feed_conversation(method, path, headers) {
         Ok(conversation) => conversation,

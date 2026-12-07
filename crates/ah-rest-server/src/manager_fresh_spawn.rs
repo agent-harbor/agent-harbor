@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::agent_selection::ManagerAgentChoice;
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, AgentUiStyle};
 use ah_local_db::{TeamContext, TenantContext, TenantId};
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
@@ -71,14 +72,16 @@ pub struct ManagerSpawnConfig {
     pub feed_state: PathBuf,
 }
 
-/// The `git init` that makes a tenant's Manager journal. It inherits none of
-/// the server's secrets (`server_secrets::scrub_std`; security, 2026-12-02):
-/// `git` reads the environment (`GIT_*`, the global configuration and its
-/// templates), and nothing of the server's is meant for it. `PATH`, `HOME`
-/// and the rest of the environment pass through: `git` needs them to run and
-/// to find the operator's identity and configuration.
+/// The `git init` that makes a tenant's Manager journal. It gets only the
+/// allow-listed environment (`server_secrets::allow_list_std`, then the
+/// scrub; security, 2026-12-02 and its follow-up): `git` reads the
+/// environment (`GIT_*`, the global configuration and its templates) and runs
+/// its templates' hooks, and nothing of the server's is meant for it. `PATH`,
+/// `HOME`, the locale and Git's identity pass: `git` needs them to run and to
+/// find the operator's identity and configuration.
 fn journal_init_command(journal: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
+    ah_core::server_secrets::allow_list_std(&mut command);
     ah_core::server_secrets::scrub_std(&mut command);
     command.arg("-C").arg(journal).args(["init", "-q", "-b", "latest"]);
     command
@@ -541,6 +544,12 @@ pub fn manager_task_request(
     // says this host is the one place it can run (`run_in_fixed_dir`: the
     // single-user server's own Manager with no `manager.executor`); on a
     // hub the path would pin it to the hub and defeat placement.
+    // A baseline launched from the command line (its launch configuration)
+    // is sandboxed as that configuration says, every fork of it included:
+    // the local sandbox with the network allowed unless it turns the
+    // sandbox off (operator ruling 2026-12-04). A task without `sandbox` runs
+    // unsandboxed, which is what the host's own Manager keeps doing.
+    let sandbox = feed_launch(&settings).and_then(|launch| launch.sandbox());
     let workdir = if feed_launch(&settings).is_some() {
         Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
     } else if run_in_fixed_dir && executor.is_none() {
@@ -566,6 +575,9 @@ pub fn manager_task_request(
         // (`specs/Session-Lifecycle.md` FES-AREQ10).
         "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
+    if sandbox == Some(ManagerSandbox::LocalWithNetwork) {
+        request["sandbox"] = serde_json::json!({ "allow-network": true });
+    }
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();
         request["working_copy_mode"] = "in_place".into();
@@ -934,6 +946,23 @@ fn default_acp_command(agent: AgentSoftware) -> Option<String> {
         .map(|command| command.to_command_string())
 }
 
+/// Refuse an agy Manager that names no `manager.account`: agy runs in the
+/// ACP agent's own isolated home, which holds no login but the account the
+/// launch projects into it (`specs/Manager-Agent.md` § The long-lived ACP
+/// agent host, "Start").
+fn agy_manager_account_check(
+    kind: ManagerAcpAgentKind,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    if kind == ManagerAcpAgentKind::Agy && account.is_none_or(|name| name.trim().is_empty()) {
+        anyhow::bail!(
+            "a Manager on agy needs `manager.account`, an agy account to log in with: agy runs \
+             in the ACP agent's own home, which holds no other login"
+        );
+    }
+    Ok(())
+}
+
 /// The long-lived ACP host for the Manager running `command`: started with
 /// `ah agent start --acp-stdio` (this server's own `ah`), recorded in the
 /// session store, its feeds checked in the ACP launch's capture directory,
@@ -947,6 +976,7 @@ fn acp_host(
 ) -> anyhow::Result<crate::manager_acp_host::LongLivedAcpHost> {
     use crate::manager_acp_host::LongLivedAcpHost;
     use crate::manager_acp_launch::{AhAgentStartStarter, StateDirRegistry};
+    agy_manager_account_check(kind, state.config.manager_account.as_deref())?;
     // The fresh-spawn host's checks of the directory (absolute, outside any
     // repository, allowed) were made above; this is the same directory.
     let workdir = dunce::canonicalize(&spawn.workdir).map_err(|error| {
@@ -961,6 +991,9 @@ fn acp_host(
         crate::manager_acp_recorder::StoreRecorder::acp_agent(command, choice.model.clone())?,
     ));
     let feed_state_root = spawn.feed_state.join("acp-host");
+    // No process of this host runs yet: what is under the root was left by a
+    // previous run (`specs/Manager-Agent.md` § The long-lived ACP agent host).
+    crate::manager_acp_launch::sweep_feed_state_root(&feed_state_root);
     // The `ah` the executor launches tasks with: `AH_BIN`, else this process
     // when it is `ah`, else the workspace's `ah` beside it. The server is not
     // always `ah` itself (a separate server binary, or a test running it in
@@ -1013,6 +1046,67 @@ mod tests {
         let command = journal_init_command(std::path::Path::new("/srv/feed/tenant-b/journal"));
         assert!(ah_core::server_secrets::command_is_scrubbed(&command));
         assert_eq!(command.get_program(), "git");
+    }
+
+    /// The `git init` of a Manager journal gets only the allow-listed
+    /// environment (the follow-up to the 2026-12-02 security issue): a `git`
+    /// earlier on `PATH` that records its environment sees `PATH` and an
+    /// ordinary `AH_*` setting, but not a host variable outside the list nor
+    /// an `AH_*` name that only looks like a secret's. Revert check: without
+    /// the allow-list it fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_manager_journals_git_init_gets_only_the_allow_listed_environment() {
+        use ah_process_output::ReliableOutput as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("environment");
+        let git = dir.path().join("git");
+        std::fs::write(&git, format!("#!/bin/sh\nenv > '{}'\n", seen.display())).expect("fake git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut on_path = std::ffi::OsString::from(dir.path());
+        on_path.push(":");
+        on_path.push(&path);
+        let planted: [(&str, std::ffi::OsString); 4] = [
+            ("AH_FUTURE_SECRET_TOKEN", "planted-future-token-9b1d".into()),
+            ("HUB_HOST_ONLY_SETTING", "planted-host-setting-9b1d".into()),
+            ("AH_JOURNAL_PLAIN_SETTING", "plain-9b1d".into()),
+            ("PATH", on_path),
+        ];
+        let previous: Vec<_> =
+            planted.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect();
+        for (name, value) in &planted {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let run = journal_init_command(&dir.path().join("journal")).reliable_output();
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        run.expect("run the fake git");
+        let environment =
+            std::fs::read_to_string(&seen).expect("the fake git recorded its environment");
+        let has =
+            |name: &str| environment.lines().any(|line| line.starts_with(&format!("{name}=")));
+        for name in ["AH_FUTURE_SECRET_TOKEN", "HUB_HOST_ONLY_SETTING"] {
+            assert!(
+                !has(name),
+                "the child gets only the allow-listed environment, not {name}: {environment}"
+            );
+        }
+        assert!(has("PATH"), "PATH reaches git: {environment}");
+        assert!(
+            environment.lines().any(|line| line == "AH_JOURNAL_PLAIN_SETTING=plain-9b1d"),
+            "an ordinary AH_* setting reaches git: {environment}"
+        );
     }
 
     use crate::manager_acp_launch::ManagerAcpAgentKind;
@@ -1128,6 +1222,22 @@ mod tests {
         assert_eq!(acp_agent_kind("opencode acp"), None);
         assert_eq!(acp_agent_kind("  "), None);
     }
+
+    /// An agy Manager needs `manager.account`, since its isolated home holds
+    /// no other login; claude-code-acp does not (its credential reaches it by
+    /// other routes).
+    #[test]
+    fn an_agy_manager_needs_an_account() {
+        let error =
+            agy_manager_account_check(ManagerAcpAgentKind::Agy, None).expect_err("no account");
+        assert!(
+            format!("{error:#}").contains("manager.account"),
+            "{error:#}"
+        );
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::Agy, Some("  ")).is_err());
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::Agy, Some("work")).is_ok());
+        assert!(agy_manager_account_check(ManagerAcpAgentKind::ClaudeCodeAcp, None).is_ok());
+    }
     use super::*;
 
     fn git_dir(root: &Path) {
@@ -1208,5 +1318,54 @@ mod tests {
             None
         );
         assert_eq!(launch_workdir(&serde_json::Map::new()), None);
+    }
+
+    /// A fork of a baseline launched from the command line is sandboxed as
+    /// its launch configuration says: by default the local sandbox with the
+    /// network allowed (operator ruling 2026-12-04), none when it says
+    /// `"none"`. A launch without a launch configuration (the host's own
+    /// Manager) asks for no sandbox, as before.
+    #[test]
+    fn a_launch_configuration_chooses_the_sandbox() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        };
+        let request = |launch_config: Option<serde_json::Value>| {
+            let mut feed = serde_json::json!({
+                "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                "launch": "fork",
+                "stateDir": "/state",
+            });
+            if let Some(config) = launch_config {
+                feed["launchConfig"] = config;
+            }
+            let mut settings = serde_json::Map::new();
+            settings.insert("managerFeed".to_string(), feed);
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        assert_eq!(
+            request(Some(serde_json::json!({ "workdir": "/home/op/dotfiles" })))["sandbox"],
+            serde_json::json!({ "allow-network": true })
+        );
+        assert!(
+            request(Some(
+                serde_json::json!({ "workdir": "/w", "sandbox": "none" })
+            ))
+            .get("sandbox")
+            .is_none()
+        );
+        assert!(request(None).get("sandbox").is_none());
     }
 }

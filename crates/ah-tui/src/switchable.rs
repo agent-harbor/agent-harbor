@@ -588,6 +588,13 @@ pub struct SwitchableSession {
     /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
     /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The timing of the confirmation a popup link from the operating system
+    /// shows (M9i, `specs/Intents.md` § Deciding, "Asking"): the 500 ms
+    /// arming, the 60 s timeout and one confirmation at a time.
+    link_gate: ah_intents::confirm::OsConfirmationGate,
+    /// The instant the viewer reads instead of the clock, for tests of the
+    /// confirmation's timing ([`Self::pin_instant`]).
+    pinned_instant: Option<std::time::Instant>,
     /// The account picker the account popup's **Switch Account** button
     /// opened (SVSB-AREQ7), a dialog over the popup: while it is open it
     /// takes every key and click, and the popup stays open under it.
@@ -679,6 +686,8 @@ struct StatusPopupSources<'a> {
     usage: &'a crate::view_model::context_breakdown::SessionUsage,
     widgets: &'a mut crate::status_widgets::StatusWidgetHost,
     versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The published prevented-halt leaves the halts popup lists.
+    halts_leaves: &'a [ah_domain_types::PreventedHaltLeafCount],
     /// The inbox list's rows while it is open.
     inbox: Option<&'a [crate::live_keys::InboxListItem]>,
 }
@@ -705,7 +714,10 @@ fn draw_status_popup(
                 anchor,
                 sources.usage,
                 sources.widgets,
-                sources.versions,
+                crate::view::status_popup::PopupModels {
+                    versions: sources.versions,
+                    halts_leaves: sources.halts_leaves,
+                },
                 theme,
             );
         }
@@ -843,6 +855,8 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            link_gate: ah_intents::confirm::OsConfirmationGate::new(),
+            pinned_instant: None,
             account_switch: None,
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
@@ -939,6 +953,68 @@ impl SwitchableSession {
     /// Whether a status-row popup of `kind` is open.
     fn status_popup_is(&self, kind: &StatusPopupKind) -> bool {
         self.status_popup.as_ref().is_some_and(|popup| popup.kind() == kind)
+    }
+
+    /// The viewer's clock: the pinned instant in a test, else now.
+    fn now(&self) -> std::time::Instant {
+        self.pinned_instant.unwrap_or_else(std::time::Instant::now)
+    }
+
+    /// Read `at` instead of the clock (`None`: the clock again). For tests of
+    /// the link confirmation's timing.
+    #[doc(hidden)]
+    pub fn pin_instant(&mut self, at: Option<std::time::Instant>) {
+        self.pinned_instant = at;
+    }
+
+    /// Whether the confirmation of a popup link from the operating system is
+    /// open (M9i).
+    pub fn link_confirmation_open(&self) -> bool {
+        matches!(
+            self.status_popup.as_ref().map(StatusPopup::kind),
+            Some(StatusPopupKind::LinkConfirmation { .. })
+        )
+    }
+
+    /// The viewer's clock ticked: cancel a link confirmation left unanswered
+    /// for 60 s. Returns whether the screen changed.
+    pub fn tick_link_confirmation(&mut self) -> bool {
+        if !self.link_confirmation_open() {
+            return false;
+        }
+        let now = self.now();
+        if self.link_gate.timed_out(now) {
+            tracing::info!("link confirmation: not answered in 60 s, cancelled");
+            self.status_popup = None;
+            return true;
+        }
+        false
+    }
+
+    /// The link confirmation was answered: open its popup when `confirmed`
+    /// after the arming delay; cancel otherwise.
+    fn answer_link_confirmation(&mut self, confirmed: bool) {
+        use ah_intents::confirm::Answer;
+        let Some(StatusPopupKind::LinkConfirmation { popup }) =
+            self.status_popup.as_ref().map(|p| p.kind().clone())
+        else {
+            return;
+        };
+        let answer = if confirmed {
+            self.link_gate.confirm(self.now())
+        } else {
+            self.link_gate.cancel()
+        };
+        tracing::info!(?answer, ?popup, "link confirmation answered");
+        match answer {
+            // Too early: a key or a click meant for something else.
+            Answer::Ignored => {}
+            Answer::Confirmed => {
+                self.status_popup = None;
+                self.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::Popup { popup });
+            }
+            Answer::Cancelled | Answer::TimedOut => self.status_popup = None,
+        }
     }
 
     /// Whether the context breakdown popup is open
@@ -1102,6 +1178,10 @@ impl SwitchableSession {
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
+        // Closing the link confirmation (`Esc`, an outside click) cancels it.
+        if self.link_confirmation_open() {
+            self.link_gate.cancel();
+        }
         self.status_popup = None;
         self.account_switch = None;
         self.account_switch_layout = None;
@@ -1124,7 +1204,27 @@ impl SwitchableSession {
                 self.close_status_popup();
                 self.open_account_popup();
             }
+            PopupAction::ConfirmLink => self.answer_link_confirmation(true),
+            PopupAction::CancelLink => self.answer_link_confirmation(false),
+            PopupAction::OpenAnalytics => {
+                self.close_status_popup();
+                self.native.activate_analytics_deeplink();
+            }
         }
+    }
+
+    /// Whether the halts popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Halts popup).
+    pub fn halts_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Halts)
+    }
+
+    /// Open the halts popup over either view (SVSB-AREQ19): a click on the
+    /// halts indicator. Its `Open analytics` row, and its `Enter`, close it
+    /// and emit the Session Analytics deep-link
+    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    pub fn open_halts_popup(&mut self) {
+        self.status_popup = Some(crate::view::halts_popup::halts_popup());
     }
 
     /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
@@ -1316,7 +1416,29 @@ impl SwitchableSession {
     /// preselected.
     pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
         use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        // While a link confirmation is open, a further delivered intent is
+        // refused, so a page cannot stack dialogs or replace the one asking
+        // (`specs/Intents.md` § Deciding, "Asking").
+        if self.link_confirmation_open() {
+            let now = self.now();
+            if self.link_gate.is_open(now) {
+                tracing::info!(?intent, "a link confirmation is open: intent refused");
+                return;
+            }
+            // Its 60 s have passed and no tick has closed it yet.
+            self.link_gate.timed_out(now);
+            self.status_popup = None;
+        }
         match intent {
+            ViewerIntent::AskFirst { popup } => {
+                // A confirmation the viewer no longer shows (another popup
+                // replaced it) does not hold the gate.
+                self.link_gate.cancel();
+                if self.link_gate.open(self.now()).is_ok() {
+                    self.status_popup =
+                        Some(crate::view::link_confirmation::link_confirmation(popup));
+                }
+            }
             ViewerIntent::Popup { popup } => match popup {
                 ViewerPopup::Cost => self.open_cost_popup(),
                 ViewerPopup::Context => self.open_context_popup(),
@@ -1967,8 +2089,9 @@ impl SwitchableSession {
         // the Activity model adopted it above, and the native viewer — which
         // consumes no session events of its own, only PTY bytes and setters —
         // is told here. Neither counts anything (PHM-AREQ1).
-        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+        if let ah_core::SessionEvent::PreventedHalts { count, leaves, .. } = event {
             self.native.set_halts_prevented(*count as usize);
+            self.native.set_halts_leaves(leaves.clone());
         }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.
@@ -2176,6 +2299,14 @@ impl SwitchableSession {
         let account_switch_layout = &mut self.account_switch_layout;
         let usage = self.activity.session_usage();
         let versions = Some(&self.versions);
+        // The halts popup lists the published leaves the active view's
+        // halts indicator counts (both views hold the same publication,
+        // [`Self::feed_session_event`]); copied before the Native branch
+        // borrows that view mutably (at most one entry per leaf).
+        let halts_leaves = match active {
+            ActiveUi::Activity => self.activity.footer_indicators().halts_leaves,
+            ActiveUi::Native => self.native.halts_leaves.clone(),
+        };
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -2221,6 +2352,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2271,6 +2403,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2797,6 +2930,10 @@ impl SwitchableSession {
                         self.open_account_popup();
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenHaltsPopup {
+                        self.open_halts_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
@@ -2908,6 +3045,12 @@ impl SwitchableSession {
                         // (SVSB-AREQ7).
                         SessionViewerMouseAction::OpenAccountPopup => {
                             self.open_account_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The halts indicator opens the halts popup
+                        // (SVSB-AREQ19).
+                        SessionViewerMouseAction::OpenHaltsPopup => {
+                            self.open_halts_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // The leader-mode row's version item ends leader

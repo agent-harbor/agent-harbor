@@ -536,7 +536,7 @@ test('Gemini quality mode', async () => {
 **Acceptance Criteria**:
 
 - [ ] Opens mode picker
-- [ ] Selects quality mode
+- [ ] Selects quality mode, and resolves only once the picker shows that row checked
 
 ---
 
@@ -597,8 +597,18 @@ test('Gemini gems', async () => {
   const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
 
   const gemini = adapter as GeminiService;
+
+  // The test account holds a Gem named `ah-test-gem`
   const gems = await gemini.listGems(webview);
-  console.log(`Available gems: ${JSON.stringify(gems)}`);
+  const gem = gems.find(g => g.name === 'ah-test-gem');
+  expect(gem, "the test account's Gem is listed").toBeDefined();
+
+  await gemini.selectGem(webview, gem!.id);
+  await expect(webview.getByText(gem!.name)).toBeVisible();
+
+  await expect(gemini.selectGem(webview, 'no-such-gem')).rejects.toMatchObject({
+    code: 'ElementNotFound',
+  });
 
   await playwrightManager.shutdown();
 });
@@ -606,8 +616,8 @@ test('Gemini gems', async () => {
 
 **Acceptance Criteria**:
 
-- [ ] Lists available Gems
-- [ ] Can select a Gem
+- [ ] Lists the account's Gems
+- [ ] Selects a listed Gem, and refuses an unknown one with `ElementNotFound`
 
 ---
 
@@ -634,9 +644,15 @@ test.skip('Gemini workspace integration (requires Advanced)', async () => {
 **Acceptance Criteria**:
 
 - [ ] Opens workspace settings
-- [ ] Connects services
+- [ ] Connects services, and resolves only once the settings show each one connected
 
 ## Gemini-Specific Service Interface
+
+Each operation does what
+[Gemini-Adapter.md § Gemini-Specific Interface](../../../../../../crates/cloud-providers/docs/Gemini-Adapter.md#gemini-specific-interface)
+specifies for its Rust counterpart, and fails with the `ChatError` code of the
+same name: no operation resolves without having acted, and an empty list means
+the page shows none.
 
 ```typescript
 export type GeminiMode = 'fast' | 'quality' | 'creative';

@@ -3,22 +3,22 @@
 
 //! The daemon's reading of a machine-wide section of the user's own
 //! configuration ([`ah_config_types::host_section`]): the shared steps of
-//! `[repository-fetcher]` ([`crate::repository_fetcher_config`]) and
-//! `[badges]` ([`crate::badges_config`]).
+//! `[repository-fetcher]` ([`crate::repository_fetcher_config`]),
+//! `[badges]` ([`crate::badges_config`]) and `[vcs-activity-metrics]`
+//! ([`crate::vcs_activity_config`]).
 //!
 //! The configuration is the host's ([`crate::config::load_host_config`]: no
-//! workspace or repository is detected from the working directory). A
-//! system, managed or user file that does not load at all is an error, not
-//! an absence: `config-core` drops such a layer whole, and running on what
-//! is left would ignore what the user wrote there. A value another layer set
-//! is ignored and logged with its scope, never its value.
-
-use std::collections::BTreeSet;
+//! workspace or repository is detected from the working directory), and the
+//! sections' keys are `host` scope, so the loader has already removed (and
+//! warned about) a value any layer but the system, managed and user files
+//! set. A system, managed or user file that does not load at all is an
+//! error, not an absence: `config-core` drops such a layer whole, and running
+//! on what is left would ignore what the user wrote there.
 
 use ah_config_types::host_section::{
-    DAEMON_SCOPE_TAGS, HostSection, HostSectionLayer, IgnoredHostKey, ResolvedHostSection,
-    resolve_host_section,
+    HostSection, HostSectionLayer, ResolvedHostSection, resolve_host_section,
 };
+use ah_config_types::key_scopes::LayerClass;
 use anyhow::Context;
 
 use crate::config::ConfigResult;
@@ -32,7 +32,7 @@ pub fn resolve<T: HostSection>(
     if let Some(error) = config
         .layer_errors
         .iter()
-        .find(|error| DAEMON_SCOPE_TAGS.contains(&error.scope.policy_tag()))
+        .find(|error| error.scope.layer_class() == LayerClass::Host)
     {
         // `LayerLoadError`'s `Display` names the file and the fault's key or
         // position, never a value from it.
@@ -49,24 +49,4 @@ pub fn resolve<T: HostSection>(
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("reading the [{}] configuration", T::SECTION))?;
     resolve_host_section(&layers).map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// Log every ignored value of section `T`, one warning per scope naming the
-/// keys (never a value).
-pub fn log_ignored<T: HostSection>(ignored: &[IgnoredHostKey]) {
-    let scopes: BTreeSet<&str> = ignored.iter().map(|ignored| ignored.scope.as_str()).collect();
-    for scope in scopes {
-        let keys: Vec<&str> = ignored
-            .iter()
-            .filter(|ignored| ignored.scope == scope)
-            .map(|ignored| ignored.key)
-            .collect();
-        tracing::warn!(
-            scope,
-            keys = ?keys,
-            "ignoring [{}] values from a layer the daemon does not take them from (only the \
-             system, managed and user configuration files)",
-            T::SECTION
-        );
-    }
 }

@@ -216,3 +216,72 @@ fn effective_config_names_files_and_the_environment_layer() {
     let normalized: Value = serde_json::from_str(&ci.canonical_json).expect("JSON");
     assert_eq!(normalized["kind"], "vm");
 }
+
+/// `AH_SANDBOX_PROFILE` selects a profile through the launching commands'
+/// request, never as the environment layer's flat `sandbox-profile` key, which
+/// is the legacy `[[sandbox-profile]]` list: set beside a user file's list, the
+/// list's profile still resolves, and the merged document carries no string
+/// in its place (`specs/Sandboxing/Sandbox-Profile-Catalog.md` § Configuration
+/// representation).
+///
+/// Negative control: without the variable the same file resolves the same
+/// legacy profile, so the assertion is about the variable and not the file.
+#[test]
+#[serial_test::serial(env)]
+fn test_ah_sandbox_profile_env_leaves_the_legacy_profile_list_intact() {
+    const VARIABLE: &str = "AH_SANDBOX_PROFILE";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user = tmp.path().join("user.toml");
+    std::fs::write(
+        &user,
+        "[[sandbox-profile]]\nname = \"legacy-vm\"\ntype = \"vm\"\n",
+    )
+    .expect("user file");
+    let paths = Paths {
+        system: tmp.path().join("nonexistent-system.toml"),
+        user,
+        repo: None,
+        repo_user: None,
+        cli_config: None,
+    };
+    let legacy_resolves = |resolved: &config_core::Resolved| {
+        let catalog = SandboxProfileCatalog::from_config(&resolved.sandbox_effective_config());
+        catalog.normalize("legacy-vm").map(|profile| profile.kind().as_str())
+    };
+
+    let control = config_core::load_all(&paths, None).expect("resolve");
+    assert_eq!(
+        legacy_resolves(&control).expect("the legacy profile resolves"),
+        "vm"
+    );
+
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            // SAFETY: serial with every other test that touches the environment.
+            unsafe { std::env::remove_var(VARIABLE) };
+        }
+    }
+    let _unset = Unset;
+    // SAFETY: serial with every other test that touches the environment.
+    unsafe { std::env::set_var(VARIABLE, "legacy-vm") };
+    let with_variable = config_core::load_all(&paths, None).expect("resolve");
+    assert!(
+        with_variable.json["sandbox-profile"].is_array(),
+        "the environment replaced the legacy list: {}",
+        with_variable.json["sandbox-profile"]
+    );
+    assert_eq!(
+        legacy_resolves(&with_variable).expect("the legacy profile still resolves"),
+        "vm"
+    );
+    assert!(
+        with_variable
+            .sandbox_effective_config()
+            .layers()
+            .iter()
+            .filter(|layer| layer.scope.tag == ENVIRONMENT_SCOPE_TAG)
+            .all(|layer| layer.document.get("sandbox-profile").is_none()),
+        "the environment layer carries no sandbox-profile key"
+    );
+}

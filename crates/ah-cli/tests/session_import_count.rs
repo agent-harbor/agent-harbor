@@ -20,10 +20,17 @@
 //!   bounded missing sample, the JSON shape, the table, and the same answer in
 //!   one request or in batches of two; the counts leave the import state and
 //!   the native store as they were;
+//! * a session that grew after its upload and whose finalize the import
+//!   deferred (its file changed within six hours) counts as growing, not as
+//!   held or unfinished; a killed first upload still counts as unfinished;
 //! * a host with no sessions (one empty lookup, all zero);
 //! * a host whose sessions are all held, and one whose sessions none are;
 //! * a server that cannot be reached: a non-zero exit, a message that says
-//!   so, and no report on stdout.
+//!   so, and no report on stdout;
+//! * a server whose held-lookup limit is lower than the lookups the count
+//!   needs: the count waits out the `429` answers, logging each wait, and
+//!   reports the same complete answer (§3 "Request limits of the import
+//!   routes").
 //!
 //! # Mocks and fault injection
 //!
@@ -32,7 +39,10 @@
 //! ends the run with `SIGKILL` once one append was acknowledged), leaves a
 //! registration whose upload never finished, at a deterministic point. The
 //! refused upload is a real refusal: a working directory longer than the
-//! registration accepts (`400`). All transcripts are synthetic.
+//! registration accepts (`400`). The pacing test lowers the server's import
+//! limits to a 2-second window (`ServerConfig::session_import_rate_limit`) so
+//! it does not wait minutes; the limiter itself is the production code. All
+//! transcripts are synthetic.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -48,7 +58,8 @@ use std::time::{Duration, SystemTime};
 use ah_local_db::{ChatHistoryKeySource, ChatHistoryResult, SymmetricKey};
 use ah_process_output::ReliableOutput;
 use ah_rest_server::{
-    DeploymentMode, Server, ServerConfig, dependencies::DefaultServerDependencies,
+    DeploymentMode, Server, ServerConfig, config::SessionImportRateLimitConfig,
+    dependencies::DefaultServerDependencies,
 };
 use failure_log::FailureLog;
 use reqwest::Client;
@@ -90,6 +101,12 @@ impl TestServer {
     /// A real single-user server on a SQLite file and a recordings directory,
     /// authenticated with [`OWNER_KEY`].
     async fn start() -> Self {
+        Self::start_with(SessionImportRateLimitConfig::default()).await
+    }
+
+    /// [`Self::start`] with the import routes' per-credential limits `limits`
+    /// (the pacing test lowers them to a short window).
+    async fn start_with(limits: SessionImportRateLimitConfig) -> Self {
         let tmp = TempDir::new().expect("server dir");
         let recordings_dir = tmp.path().join("recordings");
         std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -102,6 +119,7 @@ impl TestServer {
             deployment_mode: DeploymentMode::SingleUser,
             api_key: Some(OWNER_KEY.to_string()),
             api_keys: Some(HashMap::new()),
+            session_import_rate_limit: limits,
             ..Default::default()
         };
         let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -451,6 +469,10 @@ async fn the_count_sorts_every_session_into_its_category() {
     );
     assert_eq!(counts(&report, "/totals"), (5, 1, 1, 1, 2), "{report:#}");
     assert_eq!(
+        report["totals"]["growing"], 0,
+        "no finalize is deferred here: {report:#}"
+    );
+    assert_eq!(
         counts(&report, "/agents/claude-code"),
         (5, 1, 1, 1, 2),
         "{report:#}"
@@ -507,7 +529,7 @@ async fn the_count_sorts_every_session_into_its_category() {
     assert!(
         text.lines().any(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            fields == ["total", "5", "1", "1", "1", "2"]
+            fields == ["total", "5", "1", "1", "0", "1", "2"]
         }),
         "{text}"
     );
@@ -520,6 +542,79 @@ async fn the_count_sorts_every_session_into_its_category() {
         host.import_files() == files_before,
         "a count wrote to the import state or the native store; log {}",
         log.path().display()
+    );
+}
+
+/// A session that grew after its upload, whose new frames the import
+/// uploaded without a finalize because its file changed within six hours
+/// (Fleet-Session-Archive.md §3 "Bulk import" step 5), is counted as growing
+/// (finalize deferred): the server acknowledges every frame the import
+/// uploaded, so its upload is not unfinished, and it is not counted held.
+/// A first upload a killed run left unfinished still counts as unfinished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grown_session_whose_finalize_waits_counts_as_growing() {
+    let mut log = FailureLog::new(SUITE, "growing");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url);
+    host.claude(CURRENT, CWD, 2);
+    let appended = host.claude(APPENDED, CWD, 2);
+    host.upload(&mut log).await;
+
+    // A minute and a half ago: past the 60-second quiet period, after the
+    // first run's cutoff.
+    append_lines(&appended, &claude_lines(APPENDED, CWD, 2, 2));
+    let file = std::fs::OpenOptions::new().write(true).open(&appended).expect("open");
+    file.set_modified(SystemTime::now() - Duration::from_secs(90))
+        .expect("set mtime");
+    drop(file);
+    host.upload(&mut log).await;
+
+    // A first upload killed after one append (more than 256 frames).
+    host.claude(UNFINISHED, CWD, 200);
+    let killed = host
+        .run(
+            &mut log,
+            &[
+                "session", "import", "--upload", "--server", "test", "--json", "--all",
+            ],
+            &[("AH_SESSION_IMPORT_FAULT", "abort-after-appends:1")],
+        )
+        .await;
+    assert!(!killed.status.success(), "the run was aborted");
+
+    let report = host.count(&mut log, &[]).await;
+    log.note(&format!("count: {report:#}"));
+    let growing = |pointer: &str| {
+        report
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{pointer} in {report:#}"))
+    };
+    assert_eq!(growing("/totals/growing"), 1, "{report:#}");
+    assert_eq!(growing("/agents/claude-code/growing"), 1, "{report:#}");
+    assert_eq!(
+        counts(&report, "/totals"),
+        (3, 1, 0, 1, 0),
+        "the grown session is neither held nor unfinished: {report:#}"
+    );
+
+    let table = host
+        .run(
+            &mut log,
+            &["session", "import", "--count", "--server", "test"],
+            &[],
+        )
+        .await;
+    assert!(table.status.success());
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("growing"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields == ["total", "3", "1", "0", "1", "1", "0"]
+        }),
+        "{text}"
     );
 }
 
@@ -594,5 +689,64 @@ async fn an_unreachable_server_fails_the_count_without_a_report() {
     assert!(
         stderr.contains("the server did not answer the held lookup"),
         "{stderr}"
+    );
+}
+
+/// The server admits two held lookups per 2-second window here; a count of
+/// five sessions in batches of one needs five, so it waits out the `429`
+/// answers, logs each wait, and still reports every session held.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_count_paces_its_lookups_to_the_servers_limit() {
+    let mut log = FailureLog::new(SUITE, "paced_lookups");
+    let server = TestServer::start_with(SessionImportRateLimitConfig {
+        held_per_window: 2,
+        register_per_window: 120,
+        window: Duration::from_secs(2),
+        ..SessionImportRateLimitConfig::default()
+    })
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url);
+    for id in [CURRENT, APPENDED, UNFINISHED, REFUSED, NEVER] {
+        host.claude(id, CWD, 1);
+    }
+    host.upload(&mut log).await;
+
+    let started = std::time::Instant::now();
+    let output = host
+        .run(
+            &mut log,
+            &[
+                "session",
+                "import",
+                "--count",
+                "--server",
+                "test",
+                "--format",
+                "json",
+                "--batch-size",
+                "1",
+            ],
+            &[("RUST_LOG", "info")],
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "a paced count succeeds; log {}",
+        log.path().display()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("paced count ({elapsed:?}): {report:#}"));
+    assert_eq!(report["requests"], 5, "{report:#}");
+    assert_eq!(counts(&report, "/totals"), (5, 5, 0, 0, 0), "{report:#}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the server limits the held lookup; waiting"),
+        "every wait is logged: {stderr}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "five lookups at two per two seconds were paced: {elapsed:?}"
     );
 }

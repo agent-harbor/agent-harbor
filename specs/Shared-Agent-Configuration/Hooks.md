@@ -72,6 +72,10 @@ decision it can (`deny`) and the launch report says so.
 
 ## Native registration
 
+This table is the design and a dated snapshot of the
+[configuration facet](README.md#capability-facets-and-the-launch-report) of
+the Agent Capability Model, which holds the per-version record.
+
 The cells marked _measured_ were observed against the installed agent binary
 at the version named; the payloads, registration files and per-agent notes
 are in

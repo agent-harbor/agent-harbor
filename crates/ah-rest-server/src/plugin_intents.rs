@@ -150,8 +150,29 @@ pub enum IntentLine {
         intent: ViewerIntent,
         result: Box<IntentResultParams>,
     },
+    /// A granted account switch: the core switches the session's account at
+    /// once, with no confirmation, and is never delivered to a viewer (whose
+    /// Switch Account would ask; `specs/Intents.md` § Switch a session's
+    /// account, "From `extension` with the grant"). The caller runs it
+    /// through [`answer_switch`]: `result` (`ok`) when the session's proxy
+    /// switched it, `unavailable` with the reason otherwise.
+    SwitchAccount {
+        tenant: String,
+        session_id: String,
+        /// The account to move to, as the proxy names it (the intent's
+        /// `<agent>:<name>` without its agent); `None` for the picker's
+        /// choice.
+        account: Option<String>,
+        result: Box<IntentResultParams>,
+    },
     /// Nothing can be answered: the line names no request id.
     Drop,
+}
+
+/// The account an intent's `to` names, as the proxy resolves it: the name
+/// after the agent of an agent-qualified id (`claude:work` is `work`).
+pub fn switch_target(to: &str) -> &str {
+    to.rsplit_once(':').map_or(to, |(_, name)| name)
 }
 
 /// The session an intent names, for the forms whose grant is per session.
@@ -295,6 +316,31 @@ pub fn decide(
         ah_intents::decide(&intent, &origin, grant, &LinkPolicy::default()),
         held,
     ) {
+        (Decision::Run, _) if intent.form() == Form::AccountSwitch => {
+            // Granted: switched at once, in the core, never through a viewer.
+            let Intent::AccountSwitch { session, to } = &intent else {
+                unreachable!("the form is the account switch");
+            };
+            info!(
+                plugin,
+                tenant,
+                extension = %linked.extension,
+                capability,
+                "intent origin=extension decision=run: granted, switched at once"
+            );
+            IntentLine::SwitchAccount {
+                tenant: tenant.to_string(),
+                session_id: session.as_str().to_string(),
+                account: to.as_ref().map(|to| switch_target(to.as_str()).to_string()),
+                result: Box::new(IntentResultParams {
+                    request_id: request_id.to_string(),
+                    plugin: plugin.to_string(),
+                    ok: true,
+                    error: None,
+                    extra: serde_json::Map::new(),
+                }),
+            }
+        }
         (Decision::Run, _) => {
             // The `viewed` path: the grant covers the session the widget's
             // viewer shows, so the intent is about that viewer's own session
@@ -404,6 +450,35 @@ pub async fn answer_session(
     session_result(answer, result)
 }
 
+/// Run a granted account switch of `session_id` for `tenant`'s Extension
+/// ([`IntentLine::SwitchAccount`]) and give its requester the answer:
+/// `result` when the session's proxy switched it, `unavailable` with the
+/// reason when it could not (no proxy serves the session, the proxy refused,
+/// no answer in time).
+pub async fn answer_switch(
+    tenant: &str,
+    session_id: &str,
+    account: Option<String>,
+    result: IntentResultParams,
+) -> IntentResultParams {
+    let outcome = match INTENT_STATE.get() {
+        None => Err("the server holds no state to switch the session with".to_string()),
+        Some(state) => {
+            let org = crate::plugin_sessions::org_of_tenant(tenant);
+            crate::handlers::account_switch::switch_granted(state, org, session_id, account).await
+        }
+    };
+    match outcome {
+        Ok(()) => result,
+        Err(why) => IntentResultParams::refused(
+            &result.request_id,
+            &result.plugin,
+            INTENT_ERROR_UNAVAILABLE,
+            why,
+        ),
+    }
+}
+
 /// The origin daemon's answer to a `viewerIntent` for `session_id`: the request
 /// goes to the origin the session is registered with, as a prompt does. A
 /// session this server runs itself has no origin daemon to route through.
@@ -507,7 +582,9 @@ mod tests {
                 assert!(!result.ok, "nothing is delivered before M9e");
                 result.error.as_ref().map(|e| e.code.as_str())
             }
-            IntentLine::Deliver { .. } | IntentLine::DeliverSession { .. } => {
+            IntentLine::Deliver { .. }
+            | IntentLine::DeliverSession { .. }
+            | IntentLine::SwitchAccount { .. } => {
                 panic!("an unlinked plugin delivers nothing")
             }
             IntentLine::Drop => None,
@@ -600,23 +677,58 @@ mod tests {
             }
             IntentLine::Deliver { .. } => "deliver".to_string(),
             IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
+            IntentLine::SwitchAccount { account, .. } => {
+                format!("switch:{}", account.as_deref().unwrap_or("(picked)"))
+            }
             IntentLine::Drop => "drop".to_string(),
         }
     }
 
+    /// M9i: a granted account switch switches at once, with no confirmation
+    /// (`specs/Intents.md` § Switch a session's account, "From `extension`
+    /// with the grant"): the core runs it, it is never delivered to a viewer
+    /// (whose Switch Account would ask). The account is the bare name the
+    /// proxy resolves; with no `to`, the picker's choice. Both reaches.
+    #[test]
+    fn m9i_a_granted_account_switch_runs_at_once_and_reaches_no_viewer() {
+        let switch = |sessions| Linked {
+            granted: vec![
+                CapabilityAccess::new(
+                    CapabilityName::IntentAccountSwitch,
+                    CapabilityScope::IntentSessions { sessions },
+                )
+                .unwrap(),
+            ],
+        };
+        let own = format!("agent-harbor://account/switch?session={VIEWED}&to=claude:work");
+        assert_eq!(
+            outcome(&switch(IntentSessionReach::Viewed), &own, Some(VIEWER)),
+            "switch:work",
+            "the viewer's own session: switched, not delivered to the viewer"
+        );
+        let other = "agent-harbor://account/switch?session=01JDX7Q3OTHERS";
+        assert_eq!(
+            outcome(&switch(IntentSessionReach::Any), other, None),
+            "switch:(picked)",
+            "another session: switched, not delivered to its viewers"
+        );
+        assert_eq!(
+            outcome(&switch(IntentSessionReach::Viewed), other, Some(VIEWER)),
+            INTENT_ERROR_NOT_GRANTED,
+            "a viewed grant still covers only the viewer's session"
+        );
+    }
+
     /// A `viewed` grant covers the session the named viewer shows, and only
-    /// it; a granted intent has no delivery path yet (M9e), so it is
-    /// `unavailable` rather than `not-granted`.
+    /// it: a granted popup of that session is delivered down the viewer's
+    /// stream (M9e); one about another session is `not-granted`.
     #[test]
     fn a_viewed_grant_covers_only_the_session_its_viewer_shows() {
         let viewed = Linked {
             granted: vec![popup(IntentSessionReach::Viewed)],
         };
         let other = "agent-harbor://session/01JDX7Q3OTHERS/popup/cost";
-        assert_eq!(
-            outcome(&viewed, POPUP, Some(VIEWER)),
-            INTENT_ERROR_UNAVAILABLE
-        );
+        assert_eq!(outcome(&viewed, POPUP, Some(VIEWER)), "deliver");
         assert_eq!(
             outcome(&viewed, other, Some(VIEWER)),
             INTENT_ERROR_NOT_GRANTED
@@ -631,7 +743,9 @@ mod tests {
         let any = Linked {
             granted: vec![popup(IntentSessionReach::Any)],
         };
-        assert_eq!(outcome(&any, POPUP, Some(VIEWER)), "deliver-session");
+        // With `any`, the viewer's own session still goes down its stream
+        // (the `viewed` path); another session goes to its origin daemon.
+        assert_eq!(outcome(&any, POPUP, Some(VIEWER)), "deliver");
         assert_eq!(outcome(&any, other, None), "deliver-session");
     }
 
@@ -665,7 +779,7 @@ mod tests {
                 "agent-harbor://account/switch?session=01JDX7Q3ABCDEF&to=claude:work",
                 None
             ),
-            INTENT_ERROR_UNAVAILABLE
+            "switch:work"
         );
         let line = decide(
             Some("tenant"),

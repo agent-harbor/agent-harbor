@@ -1616,6 +1616,11 @@ fn run_agent_activity_loop_sync(
                 if session.pump_and_reap_editors() {
                     needs_redraw = true;
                 }
+                // A link confirmation left unanswered for 60 s is cancelled
+                // (M9i, `specs/Intents.md` § Deciding, "Asking").
+                if session.tick_link_confirmation() {
+                    needs_redraw = true;
+                }
             }
         }
     }

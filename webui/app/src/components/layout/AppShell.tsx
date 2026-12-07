@@ -58,6 +58,7 @@ import { treeSearchBoxSources } from '../sidebar/tree-search';
 import { apiClient } from '../../lib/api';
 import { readExecutorSummary, type ExecutorSummaryService } from '../../services/executor-summary';
 import { RingToast } from '../calls/RingToast';
+import { microphoneHelpUrl } from '../../lib/voice/calls/microphone-help';
 import { ActiveCall } from '../calls/ActiveCall';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
@@ -145,7 +146,13 @@ function ShellRings(props: {
   );
   return (
     <>
-      <RingToast vm={vm} />
+      <RingToast
+        vm={vm}
+        // A blocked microphone's notice links to this browser's help (WCALL-AREQ3).
+        microphoneHelpUrl={microphoneHelpUrl(
+          typeof navigator === 'undefined' ? '' : navigator.userAgent,
+        )}
+      />
       <Show when={props.answeredCalls && active()} keyed>
         {call => (
           <ActiveCall
