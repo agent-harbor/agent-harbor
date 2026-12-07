@@ -29,7 +29,8 @@
 # - while the hook runs, the router does not route to the node; once it
 #   succeeds, it does, and the hook saw the restore id and the horizon;
 # - the hook is the product's `ah server restore-barrier raise`: it applies the
-#   hub's migrations to a backup taken before the hub ever ran, and every
+#   hub's migrations to a backup taken before the hub ever ran (once in an
+#   attempt that then fails and is discarded, and again in the retry), and every
 #   object it creates is owned by the hub's role, not by the superuser the
 #   hook connects as (Durable-HA M20; the module's AH_HUB_POSTGRES_URL sets the
 #   role);
@@ -151,6 +152,13 @@ let
     fi
     touch $d/started
     ${ahPkg}/bin/ah server restore-barrier raise "$@"
+    # Once, on request: fail after the real raise, so the attempt has applied
+    # the migrations and written its row before Patroni discards it.
+    if [ -e $d/fail-after-raise ]; then
+      rm -f $d/fail-after-raise
+      echo "test-restore-barrier: failing once after the raise" >&2
+      exit 1
+    fi
     # Long enough for the test to observe that the router keeps away.
     sleep 20
     touch $d/done
@@ -162,9 +170,15 @@ let
     + "?sslmode=verify-full&sslrootcert=${common.secretsDir}/ca.crt";
   hubState = "/var/lib/test-ah-hub";
 
-  # Objects in the hub's schemas that the hub's role does not own: tables,
-  # sequences, views and indexes (pg_class), types (pg_type) and functions
-  # (pg_proc). Exempt, and nothing else: the objects pg_depend records as
+  # Objects in the hub's schemas that the hub's role does not own, of every
+  # owned kind: tables, sequences, views and indexes (pg_class), types
+  # (pg_type), functions (pg_proc), text search dictionaries (pg_ts_dict) and
+  # configurations (pg_ts_config), which the history-index migration creates,
+  # collations (pg_collation), operators (pg_operator), and the schemas
+  # themselves (pg_namespace). A schema, and only a schema, may also be owned
+  # by pg_database_owner, which stands for the database's owner (PostgreSQL 15
+  # and later give `public` to it); `assert_hub_owns_everything` checks that the
+  # database's owner is the hub's role, so that allowance hides no other owner. Exempt, and nothing else: the objects pg_depend records as
   # extension members (deptype 'e'), and the array types of member types
   # (matched through typelem). A trusted extension's script runs as the
   # bootstrap superuser, which owns what it creates
@@ -178,11 +192,27 @@ let
                    CASE WHEN typcategory = 'A' THEN typelem ELSE 0::oid END FROM pg_type
             UNION ALL
             SELECT 'function', 'pg_proc'::regclass, oid, pronamespace, proname::text, proowner,
-                   0::oid FROM pg_proc) o
+                   0::oid FROM pg_proc
+            UNION ALL
+            SELECT 'text search dictionary', 'pg_ts_dict'::regclass, oid, dictnamespace,
+                   dictname::text, dictowner, 0::oid FROM pg_ts_dict
+            UNION ALL
+            SELECT 'text search configuration', 'pg_ts_config'::regclass, oid, cfgnamespace,
+                   cfgname::text, cfgowner, 0::oid FROM pg_ts_config
+            UNION ALL
+            SELECT 'collation', 'pg_collation'::regclass, oid, collnamespace, collname::text,
+                   collowner, 0::oid FROM pg_collation
+            UNION ALL
+            SELECT 'operator', 'pg_operator'::regclass, oid, oprnamespace, oprname::text,
+                   oprowner, 0::oid FROM pg_operator
+            UNION ALL
+            SELECT 'schema', 'pg_namespace'::regclass, oid, oid, nspname::text, nspowner,
+                   0::oid FROM pg_namespace) o
       JOIN pg_namespace n ON n.oid = o.ns
      WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
        AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
        AND o.owner <> 'agent_harbor'::regrole
+       AND NOT (o.kind = 'schema' AND o.owner = 'pg_database_owner'::regrole)
        AND NOT EXISTS (SELECT 1 FROM pg_depend d
                         WHERE d.classid = o.cls AND d.objid = o.oid AND d.deptype = 'e')
        AND NOT EXISTS (SELECT 1 FROM pg_depend d
@@ -400,6 +430,10 @@ pkgs.testers.runNixOSTest {
     FOREIGN_OWNED = """${foreignOwnedSql}"""
 
     def assert_hub_owns_everything(node):
+        # The premise of the one allowance (a schema owned by
+        # pg_database_owner): the database itself is the hub's role's.
+        dba = pg(node, "SELECT datdba::regrole FROM pg_database WHERE datname = current_database()")
+        assert dba == "agent_harbor", f"the hub's database is owned by {dba!r}, not the hub's role"
         foreign = pg(node, FOREIGN_OWNED)
         assert foreign == "", f"objects in the hub's schemas the hub's role does not own:\n{foreign}"
         # Not vacuous: the hook's migrations ran, and created the barrier table.
@@ -503,7 +537,11 @@ pkgs.testers.runNixOSTest {
         restored.succeed("test ! -e ${barrierDir}/started")
 
     with subtest("the router routes to the node only after the hook has succeeded"):
-        restored.succeed("touch ${barrierDir}/allow")
+        # The first allowed attempt fails after its raise (migrations applied,
+        # row written); Patroni discards that cluster and restores again, and
+        # the next attempt raises on the fresh restore.
+        runs_before = int(restored.succeed("wc -l < ${barrierDir}/runs").strip())
+        restored.succeed("touch ${barrierDir}/fail-after-raise ${barrierDir}/allow")
         allowed_at = time.monotonic()
         restored.wait_until_succeeds("test -e ${barrierDir}/started", timeout=600)
         # Bounded: a hook that fails after `started` (the real command
@@ -523,9 +561,23 @@ pkgs.testers.runNixOSTest {
         last = runs.strip().splitlines()[-1]
         assert f"--horizon {target}" in last and f"horizon={target}" in last, last
         assert "--restore-id " in last, last
+        # The attempt that failed after its raise was retried: two allowed
+        # attempts, each with its own restore id (the hook mints one per
+        # attempt), and the failure was used up.
+        restored.succeed("test ! -e ${barrierDir}/fail-after-raise")
+        allowed = runs.strip().splitlines()[runs_before:]
+        matches = [re.search(r"--restore-id (\S+)", line) for line in allowed]
+        ids = [m.group(1) for m in matches if m is not None]
+        assert len(allowed) >= 2 and len(ids) == len(allowed), allowed
+        assert ids[-1] != ids[-2], allowed
+        # Patroni discarded the failed attempt's cluster, its row with it: the
+        # restored database holds exactly one row, the successful attempt's.
+        rows = pg(restored, "SELECT restore_id FROM restore_barriers")
+        assert rows == ids[-1], f"restore_barriers rows: {rows!r}, attempts: {allowed}"
         # The backup predates the hub (db1 held only the ledger), so the
-        # hook's `raise` applied every hub migration; a retry is where a
-        # half-applied migration would show.
+        # successful attempt's `raise` applied every hub migration, after an
+        # attempt that had applied them and failed; every object is still the
+        # hub's.
         assert_hub_owns_everything(restored)
 
     with subtest("the restore stopped at the point in time"):

@@ -13,6 +13,10 @@
 # Usage: run-hub-pg-backup-restore-test.sh
 #   AH_NIXOS_HUB_PG_BACKUP_RESTORE_AH_BIN overrides the binary
 #   (default: $CARGO_TARGET_DIR/debug/ah, or target/debug/ah).
+# Evidence (the nix-build log and the result link) always goes under
+# $REPO_ROOT/target/test-logs/nix-nixos-hub-pg-backup-restore/, whatever
+# CARGO_TARGET_DIR says: it belongs to the checkout, not to a shared cargo
+# target, as with the fleet-hub runner.
 
 set -euo pipefail
 
