@@ -300,7 +300,7 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 /// The list is shared with the real-hosted `ah-rest-server` boot posture check
 /// (`crates/ah-rest-server/src/dependencies.rs`), which refuses startup when
 /// any of these relations drifts from the posture converged here.
-const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
+const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
     ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES;
 
 /// Product genesis tenant relations absent from the pinned platform registry

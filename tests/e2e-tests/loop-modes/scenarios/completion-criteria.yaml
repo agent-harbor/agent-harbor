@@ -1,0 +1,81 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Task completion criteria end to end (`tests/completion_criteria.rs`;
+# `specs/Task-Completion-Criteria.md`): a REST task whose real agent writes a
+# report that the task's validator checks. Each session's task text carries a
+# bracketed marker, so one role definition serves every session of a cell:
+#
+# - `TCC-PASS[<id>]` — write the finished report at once;
+# - `TCC-FIX[<id>]` — write a draft first; the validator refuses it, Agent
+#   Harbor continues the session with a follow-up turn quoting the
+#   validator's report (`completion criteria are not met yet`), and the turn
+#   that follows writes the finished report.
+
+name: completion-criteria
+description: a REST task's agent writes the report its completion criteria check
+
+server:
+  mode: mock
+  roles:
+    pass:
+      promptContains: 'TCC-PASS[${match:task}]'
+    fix:
+      promptContains: 'TCC-FIX[${match:task}]'
+
+timeline:
+  - role: pass
+    userInputs:
+      - relativeTime: 0
+        input: 'TCC-PASS['
+  - role: pass
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: tcc-pass-write
+      args:
+        command: printf 'DONE\n' > report.md && echo written
+        description: 'Write the report'
+      result: 'written'
+      status: ok
+  - role: pass
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The report is written.'
+
+  - role: fix
+    userInputs:
+      - relativeTime: 0
+        input: 'TCC-FIX['
+  - role: fix
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: tcc-fix-draft
+      args:
+        command: printf 'DRAFT\n' > report.md && echo drafted
+        description: 'Write a draft report'
+      result: 'drafted'
+      status: ok
+  - role: fix
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The draft is written.'
+  - role: fix
+    userInputs:
+      - relativeTime: 0
+        input: 'completion criteria are not met yet'
+  - role: fix
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: tcc-fix-final
+      args:
+        command: printf 'DONE\n' > report.md && echo finished
+        description: 'Finish the report'
+      result: 'finished'
+      status: ok
+  - role: fix
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The report is finished.'

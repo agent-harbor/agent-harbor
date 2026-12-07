@@ -66,7 +66,8 @@ use crate::snapshot::PtySnapshot;
 use crate::containment::TreeContainment;
 #[cfg(unix)]
 use crate::handover::{
-    HandoverError, HandoverItem, HandoverObserver, HandoverTransition, LAST_OUTPUT_LINES,
+    FALLBACK_REASON, HandoverError, HandoverItem, HandoverObserver, HandoverTransition,
+    LAST_OUTPUT_LINES,
 };
 #[cfg(unix)]
 use crate::keys::KeySequence;
@@ -241,6 +242,11 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     last_handover_ms: Option<u64>,
 
+    /// The session this manager belongs to ([`Self::with_session_id`]), which
+    /// an item the watchdog opens itself names (the fallback routing).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    session_id: String,
+
     /// Manager configuration.
     config: ManagerConfig,
 }
@@ -395,8 +401,20 @@ impl BackgroundProcessManager {
             handover_observer: ObserverSlot::default(),
             #[cfg(unix)]
             last_handover_ms: None,
+            session_id: String::new(),
             config,
         }
+    }
+
+    /// Name the session this manager belongs to. An item the watchdog opens
+    /// itself, when the agent did not hand a command over (the fallback
+    /// routing, `specs/Agent-Anti-Halting.md` § "Handing a command to a
+    /// person"), carries it as [`HandoverItem::session_id`]; an item the
+    /// agent opens carries the session [`Self::ask_user`] is given.
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: &str) -> Self {
+        self.session_id = session_id.trim().to_string();
+        self
     }
 
     /// Record this manager's taken-over trees in `lease`, the session's
@@ -619,6 +637,11 @@ impl BackgroundProcessManager {
     /// If `auto_remove_terminated` is enabled in the configuration, terminated
     /// processes are also removed.
     ///
+    /// A taken-over command on a pseudo-terminal that a person could answer
+    /// is handed to a person instead of being removed (the fallback routing,
+    /// reported to the observer, not in the returned list): one showing a
+    /// secret prompt, and one whose deadline came with no agent action.
+    ///
     /// This method should be called periodically (e.g., on a timer or before
     /// listing processes) to prevent unbounded memory growth.
     ///
@@ -636,6 +659,11 @@ impl BackgroundProcessManager {
         // returned list, which is what the deadline removed.
         #[cfg(unix)]
         self.close_ended_with_person();
+        // A command a person could answer is handed to them instead of being
+        // terminated below: one showing a secret prompt, and one the agent
+        // never acted on whose deadline has come (the fallback routing).
+        #[cfg(unix)]
+        self.route_to_a_person();
         let expired_ids: Vec<Uuid> = self
             .processes
             .iter()
@@ -978,22 +1006,25 @@ impl BackgroundProcessManager {
     /// Send keystrokes to a taken-over process's terminal, resetting its
     /// auto-termination timer.
     ///
+    /// Keys sent while the command is the agent's are the agent acting on
+    /// it: at its deadline it is then terminated rather than handed to a
+    /// person (the fallback routing). Keys sent while it is with a person are
+    /// the person's.
+    ///
     /// # Errors
     ///
     /// [`InteractError::NotFound`] / [`InteractError::NoTerminal`] /
     /// [`InteractError::Io`].
     #[cfg(unix)]
     pub fn send_keys(&mut self, id: Uuid, keys: &KeySequence) -> Result<(), InteractError> {
-        let terminal = self
-            .taken_over
-            .get(&id)
-            .ok_or(InteractError::NotFound(id))?
-            .terminal
-            .as_ref()
-            .ok_or(InteractError::NoTerminal(id))?;
+        let entry = self.taken_over.get_mut(&id).ok_or(InteractError::NotFound(id))?;
+        let terminal = entry.terminal.as_ref().ok_or(InteractError::NoTerminal(id))?;
         // A terminal's line discipline interprets the keys; a pipe-backed
         // process gets what a terminal would have done with them.
         terminal.send_keys(keys)?;
+        if entry.with_person.is_none() {
+            entry.agent_acted = true;
+        }
         if let Some(process) = self.processes.get_mut(&id) {
             // Interaction resets the auto-termination timer.
             process.refresh_timeout();
@@ -1084,8 +1115,10 @@ impl BackgroundProcessManager {
     /// and its auto-termination deadline is **suspended** until it is handed
     /// back ([`Self::hand_back`]) or ends. It returns at once; nothing waits
     /// for the person. `session_id` is the session the manager belongs to,
-    /// which names the item ([`HandoverItem::item_id`]); `reason` is the
-    /// agent's `--reason` ([`HandoverItem::reason`] for the default).
+    /// which, with the command id and [`HandoverItem::handed_over_at_ms`],
+    /// names the hand-over (never an inbox item id, which the inbox
+    /// assigns); `reason` is the agent's `--reason` ([`HandoverItem::reason`]
+    /// for the default).
     ///
     /// Only a command on a **pseudo-terminal** can be handed over. A
     /// pipe-backed one ([`TerminalSession::from_pipes`]) is refused like one
@@ -1110,6 +1143,19 @@ impl BackgroundProcessManager {
         reason: Option<&str>,
     ) -> Result<HandoverItem, HandoverError> {
         let key = self.resolve_for_handover(id)?;
+        self.hand_over(key, session_id, reason)
+    }
+
+    /// The hand-over of [`Self::ask_user`], of the command `key`: by the
+    /// agent (`ask-user`), or by the watchdog when the agent did not
+    /// ([`Self::route_to_a_person`], with [`FALLBACK_REASON`]).
+    #[cfg(unix)]
+    fn hand_over(
+        &mut self,
+        key: Uuid,
+        session_id: &str,
+        reason: Option<&str>,
+    ) -> Result<HandoverItem, HandoverError> {
         let command_id = self.command_id_of(key);
         let Some(entry) = self.taken_over.get(&key) else {
             return Err(HandoverError::NoTerminal(command_id));
@@ -1125,7 +1171,8 @@ impl BackgroundProcessManager {
         if let Some(open) = &entry.with_person {
             return Err(HandoverError::AlreadyWithPerson {
                 id: command_id,
-                item_id: open.item_id.clone(),
+                session_id: open.session_id.clone(),
+                handed_over_at_ms: open.handed_over_at_ms,
             });
         }
         let last_output = entry.last_output(LAST_OUTPUT_LINES);
@@ -1138,7 +1185,6 @@ impl BackgroundProcessManager {
             .map(|process| (process.name.clone(), process.classification.clone()))
             .unwrap_or_default();
         let item = HandoverItem {
-            item_id: crate::handover::item_id(session_id, handed_over_at_ms),
             session_id: session_id.to_string(),
             command_id,
             command_line,
@@ -1149,6 +1195,7 @@ impl BackgroundProcessManager {
         };
         if let Some(entry) = self.taken_over.get_mut(&key) {
             entry.with_person = Some(item.clone());
+            entry.been_with_person = true;
         }
         // A person answering a prompt is not an agent that forgot the
         // command: the watchdog leaves it alone until it is handed back.
@@ -1159,7 +1206,9 @@ impl BackgroundProcessManager {
             component = "ah-background-proc",
             operation = "ask_user",
             background_id = %key,
-            item_id = %item.item_id,
+            session_id = %item.session_id,
+            command_id = %item.command_id,
+            handed_over_at_ms = item.handed_over_at_ms,
             "a taken-over command was handed to a person; its auto-termination is suspended"
         );
         self.notify(HandoverTransition::HandedOver { item: item.clone() });
@@ -1188,6 +1237,9 @@ impl BackgroundProcessManager {
             .get_mut(&key)
             .and_then(|entry| {
                 let item = entry.with_person.take()?;
+                // What is on its screen now was the person's to answer: only
+                // a prompt printed after this goes back to a person.
+                entry.handed_back();
                 Some((item, entry.last_output(LAST_OUTPUT_LINES)))
             })
             .ok_or(HandoverError::NotWithPerson(command_id))?;
@@ -1204,7 +1256,9 @@ impl BackgroundProcessManager {
             component = "ah-background-proc",
             operation = "hand_back",
             background_id = %key,
-            item_id = %item.item_id,
+            session_id = %item.session_id,
+            command_id = %item.command_id,
+            handed_over_at_ms = item.handed_over_at_ms,
             "a command with a person was handed back to the agent; its auto-termination timer \
              restarted"
         );
@@ -1216,7 +1270,7 @@ impl BackgroundProcessManager {
         Ok((item, remaining))
     }
 
-    /// The open inbox item of `id`, while it is with a person.
+    /// The hand-over of `id`, while it is with a person.
     #[cfg(unix)]
     #[must_use]
     pub fn with_person(&self, id: Uuid) -> Option<&HandoverItem> {
@@ -1302,6 +1356,81 @@ impl BackgroundProcessManager {
             );
         }
         self.release_lease_if_clean(&survivors);
+    }
+
+    /// The watchdog's fallback routing (AAH-AREQ5, ICH1 D3): hand to a person,
+    /// with [`FALLBACK_REASON`], each command on a pseudo-terminal that is
+    /// the agent's and
+    ///
+    /// - shows a **secret prompt** ([`crate::handover::is_secret_prompt`] of
+    ///   the last non-empty screen line, printed since its latest hand-back)
+    ///   that has waited out the agent's grace
+    ///   ([`crate::handover::secret_prompt_grace`]) or reached its deadline;
+    ///   or
+    /// - reached its **deadline** with no agent action (no keys from the
+    ///   agent) and has never been with a person.
+    ///
+    /// The hand-over is [`Self::ask_user`]'s; a command it refuses (one that
+    /// has ended) is left to the deadline. A screen is rendered only when its
+    /// command wrote since the last tick
+    /// (`specs/Agent-Anti-Halting.md` § "Handing a command to a person").
+    #[cfg(unix)]
+    fn route_to_a_person(&mut self) {
+        let now = std::time::Instant::now();
+        let mut due = Vec::new();
+        for (key, entry) in &mut self.taken_over {
+            if entry.with_person.is_some()
+                || !entry.terminal.as_ref().is_some_and(TerminalSession::is_terminal)
+            {
+                continue;
+            }
+            let Some(process) = self.processes.get(key) else {
+                continue;
+            };
+            if process.status.is_terminated() {
+                continue;
+            }
+            entry.watch_for_secret_prompt(now);
+            let expired = process.is_expired();
+            let secret_prompt_due = entry.secret_prompt_since.is_some_and(|since| {
+                expired
+                    || now.duration_since(since)
+                        >= crate::handover::secret_prompt_grace(process.timeout)
+            });
+            let unattended = expired && !entry.agent_acted && !entry.been_with_person;
+            if secret_prompt_due || unattended {
+                due.push((*key, secret_prompt_due));
+            }
+        }
+        let session_id = self.session_id.clone();
+        for (key, secret_prompt) in due {
+            match self.hand_over(key, &session_id, Some(FALLBACK_REASON)) {
+                Ok(item) => tracing::info!(
+                    component = "ah-background-proc",
+                    operation = "route_to_a_person",
+                    background_id = %key,
+                    session_id = %item.session_id,
+                    command_id = %item.command_id,
+                    handed_over_at_ms = item.handed_over_at_ms,
+                    secret_prompt,
+                    "the agent did not hand a command a person could answer over; it was \
+                     handed to a person instead of being terminated"
+                ),
+                Err(error) => {
+                    // It ended: nothing to answer, and nothing to look at
+                    // again until it writes; the deadline removes it.
+                    if let Some(entry) = self.taken_over.get_mut(&key) {
+                        entry.secret_prompt_since = None;
+                    }
+                    tracing::debug!(
+                        component = "ah-background-proc",
+                        operation = "route_to_a_person",
+                        background_id = %key,
+                        "not handed to a person: {error}"
+                    );
+                }
+            }
+        }
     }
 
     /// Answer one [`ControlOp`](crate::control::ControlOp) against this
@@ -1396,7 +1525,8 @@ impl BackgroundProcessManager {
             ControlOp::HandBack { id } => match self.hand_back(&id) {
                 Ok((item, remaining)) => ControlAnswer::HandedBack {
                     id: item.command_id,
-                    item_id: item.item_id,
+                    session_id: item.session_id,
+                    handed_over_at_ms: item.handed_over_at_ms,
                     auto_terminate_in_secs: remaining.as_secs(),
                 },
                 Err(error) => ControlAnswer::HandoverRefused {
@@ -1427,9 +1557,9 @@ impl BackgroundProcessManager {
                         has_terminal: taken.is_some_and(|entry| entry.terminal.is_some()),
                         age_secs: process.age().as_secs(),
                         auto_terminate_in_secs: process.time_remaining().as_secs(),
-                        with_person: taken
+                        with_person_since_ms: taken
                             .and_then(|entry| entry.with_person.as_ref())
-                            .map(|item| item.item_id.clone()),
+                            .map(|item| item.handed_over_at_ms),
                         status: match &process.status {
                             ProcessStatus::Running => "running".to_string(),
                             ProcessStatus::WaitingForInput => "waiting-for-input".to_string(),
@@ -4062,10 +4192,60 @@ sleep 100000;
     /// as `GOT:<line>` and exits.
     const PROMPT_SCRIPT: &str = "printf 'Password: '; IFS= read -r line; echo \"GOT:$line\"";
 
+    /// Nothing the manager says about a hand-over quotes an inbox item id:
+    /// the inbox may give the item another millisecond than the hand-over's
+    /// (`specs/Agent-Anti-Halting.md` § "Handing a command to a person"), so
+    /// `value` — an item, a list entry, an answer — serializes with no
+    /// `item_id` key anywhere in it.
+    fn assert_quotes_no_item_id(value: &impl serde::Serialize, log: &TestLog) {
+        fn has_item_id(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.contains_key("item_id") || map.values().any(has_item_id)
+                }
+                serde_json::Value::Array(values) => values.iter().any(has_item_id),
+                _ => false,
+            }
+        }
+        let wire = serde_json::to_value(value).unwrap_or_default();
+        assert!(
+            !has_item_id(&wire),
+            "no inbox item id is quoted: {wire} {log}"
+        );
+    }
+
+    /// `answer` (a `handed_back`) names the hand-over that closed by its
+    /// command, session and millisecond, on the wire the CLI reads.
+    fn assert_names_the_hand_over(
+        answer: &crate::ControlAnswer,
+        command_id: &str,
+        session_id: &str,
+        handed_over_at_ms: u64,
+        log: &TestLog,
+    ) {
+        let wire = serde_json::to_value(answer).unwrap_or_default();
+        assert_eq!(wire["id"], command_id, "{wire} {log}");
+        assert_eq!(wire["session_id"], session_id, "{wire} {log}");
+        assert_eq!(wire["handed_over_at_ms"], handed_over_at_ms, "{wire} {log}");
+        assert_quotes_no_item_id(answer, log);
+    }
+
     /// Spawn [`PROMPT_SCRIPT`] on a fresh pseudo-terminal whose master the
     /// returned [`TerminalSession`] owns (as the recorder owns a taken-over
     /// command's), and wait until its prompt is on the screen.
     fn spawn_prompt_on_pty(tree: &mut ProcessTree, log: &mut TestLog) -> (u32, TerminalSession) {
+        spawn_on_pty(tree, log, PROMPT_SCRIPT, "Password:")
+    }
+
+    /// Spawn the shell `script` on a fresh pseudo-terminal whose master the
+    /// returned [`TerminalSession`] owns, and wait until `shows` is on its
+    /// screen.
+    fn spawn_on_pty(
+        tree: &mut ProcessTree,
+        log: &mut TestLog,
+        script: &str,
+        shows: &str,
+    ) -> (u32, TerminalSession) {
         use std::os::fd::{AsRawFd as _, OwnedFd};
         use std::os::unix::process::CommandExt as _;
 
@@ -4075,7 +4255,7 @@ sleep 100000;
         set_cloexec(master.as_raw_fd());
         let slave_fd = slave.as_raw_fd();
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", PROMPT_SCRIPT]);
+        command.args(["-c", script]);
         // SAFETY: pre_exec runs in the forked child before exec; it only makes
         // async-signal-safe syscalls (setsid, dup2) on the inherited slave fd.
         unsafe {
@@ -4093,18 +4273,22 @@ sleep 100000;
         drop(slave);
         let terminal = TerminalSession::new(master, 80, 24, b"").expect("terminal session");
         let prompted = poll_until(Instant::now() + Duration::from_secs(10), || {
-            terminal
-                .snapshot(10)
-                .recent_output
-                .iter()
-                .any(|line| line.contains("Password:"))
+            terminal.snapshot(10).recent_output.iter().any(|line| line.contains(shows))
         });
         log.line(format!(
             "pid {pid} screen {:?}",
             terminal.snapshot(10).recent_output
         ));
-        assert!(prompted, "the command never showed its prompt: {log}");
+        assert!(prompted, "the command never showed {shows:?}: {log}");
         (pid, terminal)
+    }
+
+    /// Spawn a command with no terminal at all (`sleep`), as one taken over
+    /// without one: a person cannot answer it.
+    fn spawn_without_terminal(tree: &mut ProcessTree) -> u32 {
+        tree.spawn(Command::new("/bin/sh").args(["-c", "sleep 600"]))
+            .expect("spawn a command without a terminal")
+            .id()
     }
 
     /// A manager with a `timeout` deadline whose hand-over transitions arrive
@@ -4127,7 +4311,12 @@ sleep 100000;
     /// command with a short timeout survives past it while it is with a
     /// person; after hand-back it is terminated at the timeout, counted from
     /// the hand-back, as before. Control: a command not handed over is
-    /// terminated at the timeout.
+    /// terminated at the timeout. The control has no terminal: since ICH1 D3
+    /// a command on a terminal the agent never acted on is handed to a person
+    /// at its deadline instead (and this one's `Password:` prompt would be a
+    /// secret prompt), which
+    /// `secret_prompt_or_timeout_routes_to_a_person_instead_of_killing`
+    /// covers.
     ///
     /// Real processes on real pseudo-terminals, and the real watchdog
     /// (`cleanup_expired`, the monitor's sampling tick) driven every 50 ms.
@@ -4139,14 +4328,9 @@ sleep 100000;
         let mut tree = ProcessTree::new("bgproc_ask_user_deadline");
         let (mut manager, transitions) = observed_manager(TIMEOUT);
 
-        let (control_pid, control_terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
+        let control_pid = spawn_without_terminal(&mut tree);
         let control = manager
-            .take_over_as(
-                control_pid,
-                "sudo -k true".to_string(),
-                "cmd-control",
-                Some(control_terminal),
-            )
+            .take_over_as(control_pid, "sleep 600".to_string(), "cmd-control", None)
             .expect("take the control over");
         let (pid, terminal) = spawn_prompt_on_pty(&mut tree, &mut log);
         let handed = manager
@@ -4162,12 +4346,13 @@ sleep 100000;
         // The agent hands it to a person: one call, answered at once.
         let item = manager.ask_user("cmd-person", "ses_ask", None).expect("hand it over");
         log.line(format!("item: {item:?}"));
-        assert_eq!(
-            item.item_id,
-            format!("ses_ask@{}", item.handed_over_at_ms),
-            "{log}"
-        );
+        // The hand-over names its session, command and millisecond, and no
+        // inbox item id: the inbox may give the item another millisecond
+        // than this one (`specs/Agent-Anti-Halting.md` § "Handing a command
+        // to a person").
+        assert_eq!(item.session_id, "ses_ask", "{log}");
         assert_eq!(item.command_id, "cmd-person", "{log}");
+        assert_quotes_no_item_id(&item, &log);
         assert_eq!(item.command_line, "sudo apt install hello", "{log}");
         assert_eq!(item.classification.as_deref(), Some("interactive"), "{log}");
         assert_eq!(
@@ -4184,14 +4369,21 @@ sleep 100000;
             "the recorder learns of the hand-over: {log}"
         );
         let entries = manager.background_entries();
-        let entry = |id: &str| entries.iter().find(|entry| entry.id == id).cloned();
+        let entry = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| serde_json::to_value(entry).ok())
+                .unwrap_or_default()
+        };
         assert_eq!(
-            entry("cmd-person").and_then(|entry| entry.with_person),
-            Some(item.item_id.clone()),
-            "{log}"
+            entry("cmd-person").get("with_person_since_ms"),
+            Some(&serde_json::json!(item.handed_over_at_ms)),
+            "the list says since when it is with a person: {log}"
         );
+        assert_quotes_no_item_id(&entry("cmd-person"), &log);
         assert_eq!(
-            entry("cmd-control").and_then(|entry| entry.with_person),
+            entry("cmd-control").get("with_person_since_ms"),
             None,
             "{log}"
         );
@@ -4279,6 +4471,297 @@ sleep 100000;
         );
         // The agent's own command expiring is not a person's item.
         assert!(transitions.try_recv().is_err(), "{log}");
+    }
+
+    /// sudo's prompt, printed by a test helper (never real sudo).
+    const SUDO_SCRIPT: &str =
+        "printf '[sudo] password for x: '; IFS= read -r line; echo \"GOT:$line\"; sleep 600";
+    /// A prompt a person could answer that is not a secret one; answered, the
+    /// command then asks for a password.
+    const CONFIRM_THEN_SUDO_SCRIPT: &str = "printf 'Continue? [y/N] '; IFS= read -r line; \
+         printf '[sudo] password for x: '; IFS= read -r line; echo \"GOT:$line\"; sleep 600";
+    /// A prompt that asks again whatever it is told.
+    const CONFIRM_LOOP_SCRIPT: &str =
+        "while :; do printf 'Continue? [y/N] '; IFS= read -r line; done";
+
+    /// The Verification test named in ICH1 (D3): the fallback routing of
+    /// AAH-AREQ5. A command on a pseudo-terminal that shows a secret prompt,
+    /// or that the agent never acted on, is handed to a person at its
+    /// deadline — with the reason "The agent did not hand it over" — instead
+    /// of being terminated, and is alive past its timeout. Controls: a
+    /// command without a terminal is terminated at its timeout, and so is a
+    /// command on a terminal the agent acted on (`send-keys`). After a
+    /// hand-back, a secret prompt still on the screen is not routed again (the
+    /// command is terminated at the restarted deadline), while one printed
+    /// after the hand-back is.
+    ///
+    /// Real processes on real pseudo-terminals, and the real watchdog
+    /// (`cleanup_expired`, the monitor's sampling tick) driven every 50 ms.
+    /// No mocks.
+    #[test]
+    fn secret_prompt_or_timeout_routes_to_a_person_instead_of_killing() {
+        const TIMEOUT: Duration = Duration::from_millis(3000);
+        /// The agent's grace on a secret prompt: half the timeout (at most
+        /// 60 s).
+        const GRACE: Duration = Duration::from_millis(1500);
+        const TICK: Duration = Duration::from_millis(50);
+        const REASON: &str = "The agent did not hand it over";
+        let mut log =
+            TestLog::new("secret_prompt_or_timeout_routes_to_a_person_instead_of_killing");
+        let mut tree = ProcessTree::new("bgproc_fallback_routing");
+        let (manager, transitions) = observed_manager(TIMEOUT);
+        let mut manager = manager.with_session_id("ses_fallback");
+
+        let (sudo_pid, sudo_terminal) =
+            spawn_on_pty(&mut tree, &mut log, SUDO_SCRIPT, "[sudo] password for x:");
+        let (quiet_pid, quiet_terminal) = spawn_on_pty(
+            &mut tree,
+            &mut log,
+            CONFIRM_THEN_SUDO_SCRIPT,
+            "Continue? [y/N]",
+        );
+        let (acted_pid, acted_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let bare_pid = spawn_without_terminal(&mut tree);
+        // Every deadline is counted from its takeover, so the test's clock
+        // starts before the first one: no time below is measured short.
+        let started = Instant::now();
+        let sudo = manager
+            .take_over_as(
+                sudo_pid,
+                "sudo apt install hello".to_string(),
+                "cmd-sudo",
+                Some(sudo_terminal),
+            )
+            .expect("take the sudo command over");
+        let quiet = manager
+            .take_over_as(
+                quiet_pid,
+                "./configure".to_string(),
+                "cmd-quiet",
+                Some(quiet_terminal),
+            )
+            .expect("take the quiet command over");
+        let acted = manager
+            .take_over_as(
+                acted_pid,
+                "./confirm".to_string(),
+                "cmd-acted",
+                Some(acted_terminal),
+            )
+            .expect("take the acted-on command over");
+        let bare = manager
+            .take_over_as(bare_pid, "sleep 600".to_string(), "cmd-bare", None)
+            .expect("take the command without a terminal over");
+        let names = |key: Uuid| match key {
+            key if key == sudo => "cmd-sudo",
+            key if key == quiet => "cmd-quiet",
+            key if key == acted => "cmd-acted",
+            key if key == bare => "cmd-bare",
+            _ => "unknown",
+        };
+
+        // Phase 1: two timeouts under the watchdog. The agent acts on
+        // `cmd-acted` once, a third of a timeout in; nothing else.
+        let mut keys_sent_at = None;
+        let mut removed_at: Vec<(&str, Duration)> = Vec::new();
+        let mut handed_over: Vec<(HandoverItem, Duration)> = Vec::new();
+        while started.elapsed() < TIMEOUT * 2 {
+            if keys_sent_at.is_none() && started.elapsed() >= TIMEOUT / 3 {
+                manager
+                    .send_keys(acted, &KeySequence::from_text("n").enter())
+                    .expect("the agent answers cmd-acted");
+                keys_sent_at = Some(started.elapsed());
+            }
+            for removed in manager.cleanup_expired() {
+                removed_at.push((names(removed.id), started.elapsed()));
+            }
+            while let Ok(transition) = transitions.try_recv() {
+                match transition {
+                    HandoverTransition::HandedOver { item } => {
+                        handed_over.push((item, started.elapsed()));
+                    }
+                    other => panic!("phase 1 closed an item: {other:?} {log}"),
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+        log.line(format!(
+            "phase 1: removed {removed_at:?}; handed over {:?}; keys at {keys_sent_at:?}",
+            handed_over
+                .iter()
+                .map(|(item, at)| (item.command_id.clone(), *at))
+                .collect::<Vec<_>>()
+        ));
+
+        // Anti-vacuity: exactly the two commands a person could answer and the
+        // agent did not hand over were routed, each once, with the reason.
+        let routed: Vec<&str> =
+            handed_over.iter().map(|(item, _)| item.command_id.as_str()).collect();
+        assert_eq!(
+            routed,
+            vec!["cmd-sudo", "cmd-quiet"],
+            "the observer sees exactly the two fallback hand-overs, the secret prompt first: {log}"
+        );
+        for (item, _) in &handed_over {
+            assert_eq!(item.reason, REASON, "{log}");
+            assert_eq!(item.session_id, "ses_fallback", "{log}");
+            assert_quotes_no_item_id(item, &log);
+        }
+        let (sudo_item, sudo_at) = handed_over[0].clone();
+        let (quiet_item, quiet_at) = handed_over[1].clone();
+        assert_eq!(sudo_item.command_line, "sudo apt install hello", "{log}");
+        assert!(
+            sudo_item.last_output.iter().any(|line| line.contains("[sudo] password for x:")),
+            "the item quotes the secret prompt: {log}"
+        );
+        assert!(
+            sudo_at >= GRACE && sudo_at < TIMEOUT,
+            "a secret prompt reaches a person after the agent's grace, before the deadline, \
+             not at {sudo_at:?}: {log}"
+        );
+        assert!(
+            quiet_item.last_output.iter().any(|line| line.contains("Continue? [y/N]")),
+            "{log}"
+        );
+        assert!(
+            quiet_at >= TIMEOUT,
+            "a command with no secret prompt reaches a person at its deadline, not at \
+             {quiet_at:?}: {log}"
+        );
+
+        // The controls were terminated at their deadlines, and only they.
+        let removed: Vec<&str> = removed_at.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            {
+                let mut sorted = removed.clone();
+                sorted.sort_unstable();
+                sorted
+            },
+            vec!["cmd-acted", "cmd-bare"],
+            "only the command without a terminal and the one the agent acted on are \
+             terminated: {log}"
+        );
+        let at = |name: &str| removed_at.iter().find(|(n, _)| *n == name).map(|(_, at)| *at);
+        let bare_at = at("cmd-bare").unwrap_or_default();
+        // Up to half a timeout late: the time is taken after the tick's
+        // termination sequence returns, on a host that may be busy.
+        assert!(
+            bare_at >= TIMEOUT && bare_at <= TIMEOUT + TIMEOUT / 2,
+            "the command without a terminal is terminated at its timeout, not {bare_at:?}: {log}"
+        );
+        let acted_at = at("cmd-acted").unwrap_or_default();
+        let keys_sent_at = keys_sent_at.unwrap_or_default();
+        assert!(
+            acted_at >= keys_sent_at + TIMEOUT,
+            "the acted-on command is terminated a timeout after the agent's keys, not at \
+             {acted_at:?}: {log}"
+        );
+        for pid in [bare_pid, acted_pid] {
+            assert!(
+                poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
+                "pid {pid} is terminated: {log}"
+            );
+        }
+        // The routed commands are alive past their timeout, with a person.
+        for (key, pid) in [(sudo, sudo_pid), (quiet, quiet_pid)] {
+            assert!(
+                !terminated(pid),
+                "{} is alive past its timeout: {log}",
+                names(key)
+            );
+            assert!(manager.with_person(key).is_some(), "{log}");
+        }
+        let entries = manager.background_entries();
+        for (item, _) in &handed_over {
+            let entry = entries.iter().find(|entry| entry.id == item.command_id);
+            assert_eq!(
+                entry.and_then(|entry| entry.with_person_since_ms),
+                Some(item.handed_over_at_ms),
+                "list-background shows it with a person: {log}"
+            );
+        }
+
+        // Phase 2: the person hands both back, the secret prompt still on
+        // `cmd-sudo`'s screen; the agent answers `cmd-quiet`, which then asks
+        // for a password: a new secret prompt.
+        manager.hand_back("cmd-sudo").expect("hand cmd-sudo back");
+        manager.hand_back("cmd-quiet").expect("hand cmd-quiet back");
+        let handed_back_at = Instant::now();
+        for _ in 0..2 {
+            assert!(
+                matches!(
+                    transitions.try_recv(),
+                    Ok(HandoverTransition::HandedBack { .. })
+                ),
+                "{log}"
+            );
+        }
+        manager
+            .send_keys(quiet, &KeySequence::from_text("y").enter())
+            .expect("the agent answers cmd-quiet");
+        let mut sudo_removed_at = None;
+        let mut again: Vec<(HandoverItem, Duration)> = Vec::new();
+        while handed_back_at.elapsed() < TIMEOUT * 2 {
+            for removed in manager.cleanup_expired() {
+                assert_eq!(removed.id, sudo, "only cmd-sudo may expire now: {log}");
+                sudo_removed_at.get_or_insert(handed_back_at.elapsed());
+            }
+            while let Ok(transition) = transitions.try_recv() {
+                match transition {
+                    HandoverTransition::HandedOver { item } => {
+                        again.push((item, handed_back_at.elapsed()));
+                    }
+                    other => panic!("phase 2 closed an item: {other:?} {log}"),
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+        log.line(format!(
+            "phase 2: cmd-sudo removed {sudo_removed_at:?}; handed over again {:?}",
+            again
+                .iter()
+                .map(|(item, at)| (item.command_id.clone(), *at))
+                .collect::<Vec<_>>()
+        ));
+        let sudo_removed_at = sudo_removed_at
+            .unwrap_or_else(|| panic!("the handed-back cmd-sudo was never terminated: {log}"));
+        assert!(
+            sudo_removed_at >= TIMEOUT,
+            "a secret prompt left on the screen at the hand-back is not routed again: the \
+             command is terminated at the restarted deadline, not at {sudo_removed_at:?}: {log}"
+        );
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                sudo_pid
+            )),
+            "{log}"
+        );
+        assert_eq!(
+            again.iter().map(|(item, _)| item.command_id.as_str()).collect::<Vec<_>>(),
+            vec!["cmd-quiet"],
+            "only the new secret prompt goes back to a person, once: {log}"
+        );
+        let (quiet_again, quiet_again_at) = again[0].clone();
+        assert_eq!(quiet_again.reason, REASON, "{log}");
+        assert!(
+            quiet_again
+                .last_output
+                .iter()
+                .any(|line| line.contains("[sudo] password for x:")),
+            "{log}"
+        );
+        assert!(
+            quiet_again.handed_over_at_ms > quiet_item.handed_over_at_ms,
+            "a new hand-over, at a new time: {log}"
+        );
+        assert!(
+            quiet_again_at < TIMEOUT,
+            "the new secret prompt reaches a person after the grace, not at the deadline \
+             ({quiet_again_at:?}): {log}"
+        );
+        assert!(!terminated(quiet_pid), "{log}");
+        manager.terminate_all();
     }
 
     /// Every refusal of `ask-user` and `hand-back` is distinct, both from the
@@ -4372,10 +4855,8 @@ sleep 100000;
             ControlAnswer::HandedToPerson { id, item } => {
                 assert_eq!(id, "cmd-a-person", "{log}");
                 assert_eq!(item.reason, "the user's password", "{log}");
-                assert!(
-                    item.item_id == format!("ses_refusals@{}", item.handed_over_at_ms),
-                    "{log}"
-                );
+                assert_eq!(item.session_id, "ses_refusals", "{log}");
+                assert_quotes_no_item_id(&item, &log);
                 item
             }
             other => panic!("the first ask-user is answered with the item: {other:?} {log}"),
@@ -4384,7 +4865,16 @@ sleep 100000;
             ControlAnswer::HandoverRefused {
                 refusal: HandoverRefusal::AlreadyWithPerson,
                 message,
-            } => assert!(message.contains(&first.item_id), "{message} {log}"),
+            } => assert!(
+                // It names the command, its session and since when it is
+                // with a person; never an inbox item id.
+                message.contains("cmd-a-person")
+                    && message.contains("ses_refusals")
+                    && message.contains(&first.handed_over_at_ms.to_string())
+                    && !message.contains("inbox item")
+                    && !message.contains("ses_refusals@"),
+                "{message} {log}"
+            ),
             other => panic!("a second ask-user must be refused: {other:?} {log}"),
         }
         assert!(
@@ -4397,8 +4887,8 @@ sleep 100000;
         assert!(transitions.try_recv().is_err(), "one item, not two: {log}");
 
         // Two commands of the session handed over back to back — in the same
-        // millisecond more often than not — get distinct ids, both of the
-        // `<session>@<ms>` form.
+        // millisecond more often than not — are recorded at distinct
+        // milliseconds.
         let (pid_b, terminal_b) = spawn_prompt_on_pty(&mut tree, &mut log);
         manager
             .take_over_as(
@@ -4420,20 +4910,18 @@ sleep 100000;
         let second = manager.ask_user("cmd-b-person", "ses_refusals", None).expect("hand over");
         let third = manager.ask_user("cmd-c-person", "ses_refusals", None).expect("hand over");
         log.line(format!(
-            "ids {} {} {}",
-            first.item_id, second.item_id, third.item_id
+            "hand-overs at {} {} {}",
+            first.handed_over_at_ms, second.handed_over_at_ms, third.handed_over_at_ms
         ));
         assert!(
             first.handed_over_at_ms < second.handed_over_at_ms
                 && second.handed_over_at_ms < third.handed_over_at_ms,
             "{log}"
         );
-        for item in [&second, &third] {
-            assert_eq!(
-                item.item_id,
-                format!("ses_refusals@{}", item.handed_over_at_ms),
-                "{log}"
-            );
+        for (item, command) in [(&second, "cmd-b-person"), (&third, "cmd-c-person")] {
+            assert_eq!(item.session_id, "ses_refusals", "{log}");
+            assert_eq!(item.command_id, command, "{log}");
+            assert_quotes_no_item_id(item, &log);
         }
         let _ = transitions.try_iter().count();
 
@@ -4491,10 +4979,17 @@ sleep 100000;
         assert!(
             matches!(
                 &answer,
-                ControlAnswer::HandedBack { item_id, auto_terminate_in_secs, .. }
-                    if *item_id == first.item_id && *auto_terminate_in_secs >= 299
+                ControlAnswer::HandedBack { auto_terminate_in_secs, .. }
+                    if *auto_terminate_in_secs >= 299
             ),
             "{answer:?} {log}"
+        );
+        assert_names_the_hand_over(
+            &answer,
+            "cmd-a-person",
+            "ses_refusals",
+            first.handed_over_at_ms,
+            &log,
         );
         let _ = manager.terminate_all();
     }
@@ -4634,18 +5129,16 @@ sleep 100000;
         .expect("the recorder answers");
         let took = asked.elapsed();
         log.line(format!("{answer:?} in {took:?}"));
-        let item_id = match answer {
+        let handed_over_at_ms = match answer {
             ControlAnswer::HandedToPerson { id, item } => {
                 assert_eq!(id, "cmd-socket", "the prefix resolves: {log}");
                 assert_eq!(item.reason, "npm asks for the package name", "{log}");
-                item.item_id
+                assert_eq!(item.session_id, "ses_socket", "{log}");
+                assert_quotes_no_item_id(&item, &log);
+                item.handed_over_at_ms
             }
             other => panic!("ask-user is answered with the item: {other:?} {log}"),
         };
-        assert!(
-            item_id.strip_prefix("ses_socket@").is_some_and(|ms| ms.parse::<u64>().is_ok()),
-            "{item_id} {log}"
-        );
         assert!(
             took < Duration::from_secs(2),
             "answered at once, not after {took:?}: {log}"
@@ -4653,15 +5146,13 @@ sleep 100000;
 
         let listed = crate::control::request(&socket, ControlOp::ListBackground {})
             .expect("the recorder answers");
-        assert!(
-            matches!(
-                &listed,
-                ControlAnswer::Background { processes, .. }
-                    if processes.first().and_then(|p| p.with_person.as_deref())
-                        == Some(item_id.as_str())
-            ),
+        let listed_wire = serde_json::to_value(&listed).unwrap_or_default();
+        assert_eq!(
+            listed_wire["processes"][0].get("with_person_since_ms"),
+            Some(&serde_json::json!(handed_over_at_ms)),
             "{listed:?} {log}"
         );
+        assert_quotes_no_item_id(&listed_wire, &log);
 
         let answer = crate::control::request(
             &socket,
@@ -4671,9 +5162,10 @@ sleep 100000;
         )
         .expect("the recorder answers");
         assert!(
-            matches!(&answer, ControlAnswer::HandedBack { item_id: closed, .. } if *closed == item_id),
+            matches!(&answer, ControlAnswer::HandedBack { .. }),
             "{answer:?} {log}"
         );
+        assert_names_the_hand_over(&answer, "cmd-socket", "ses_socket", handed_over_at_ms, &log);
         drop(endpoint);
         let _ = handler
             .0

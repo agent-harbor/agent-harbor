@@ -41,6 +41,15 @@ pub struct RecognizedOption {
     /// Whether this option is currently *chosen* (radio selected / checkbox
     /// checked). For a fresh single-select list this matches `focused`.
     pub selected: bool,
+    /// The text the agent shows with the option besides its label, when it
+    /// shows one (`specs/REST-Service/API.md` § "The held prompt":
+    /// `description`), one row per line.
+    pub description: Option<String>,
+    /// Whether choosing the option opens a field for a typed answer: the
+    /// agent's `Type something`, `Other` (`freeText`).
+    pub free_text: bool,
+    /// The key the agent draws beside the option to choose it (`key`).
+    pub key: Option<String>,
 }
 
 /// The shape of a recognized question on screen.
@@ -74,6 +83,19 @@ pub struct PromptContext {
     pub detail: Option<String>,
     /// The exact command the gate guards, as the agent shows it.
     pub command: Option<String>,
+    /// Which question of a questionnaire asked one at a time this is, as the
+    /// agent shows it (`step`).
+    pub step: Option<PromptStep>,
+}
+
+/// A question's place in a questionnaire the agent asks one question at a
+/// time: `index` of `count`, both 1-based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptStep {
+    /// The question's place, from 1.
+    pub index: usize,
+    /// How many questions the questionnaire has.
+    pub count: usize,
 }
 
 /// A question detected on the settled screen.
@@ -654,12 +676,25 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             label,
             focused,
             selected: focused,
+            description: None,
+            free_text: false,
+            key: None,
         });
     }
     if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
         return None;
     }
-    let prompt = nearest_question_prompt(&lines[..start]);
+    // Codex's approval overlay draws the same `›` numbered menu as a question,
+    // so the title above the menu is what tells a permission gate apart.
+    let approval = codex_approval_title(&lines[..start]);
+    let gate = approval.is_some();
+    let context = approval
+        .as_ref()
+        .map(|approval| codex_approval_context(lines, approval, start))
+        .unwrap_or_default();
+    let prompt = approval
+        .map(|approval| approval.title)
+        .or_else(|| nearest_question_prompt(&lines[..start]));
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),
@@ -667,10 +702,155 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             options,
             multi_select: false,
         },
-        gate: false,
+        gate,
         review_step: false,
-        context: PromptContext::default(),
+        context,
     })
+}
+
+/// How Codex CLI titles its approval overlay for each kind of request it holds
+/// until the operator approves: a command (or input to a running terminal, or
+/// network access for a command), extra permissions, and file edits. See
+/// `ApprovalOverlay::build_options` in Codex's
+/// `codex-rs/tui/src/bottom_pane/approval_overlay.rs`
+/// (<https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex's MCP elicitation ("<server> needs your approval.") is left out: Codex
+/// itself reports it as a question, not an approval.
+const CODEX_APPROVAL_TITLE_PREFIXES: &[&str] = &[
+    "Would you like to run the following command?",
+    "Would you like to send input to ",
+    "Do you want to approve network access to ",
+    "Would you like to grant these permissions?",
+    "Would you like to make the following edits?",
+];
+
+/// A Codex approval overlay's title and where it is drawn.
+struct CodexApprovalTitle {
+    /// The title, its wrapped rows rejoined.
+    title: String,
+    /// The title's first row.
+    row: usize,
+    /// The row after the title's last, where the overlay's header begins.
+    header: usize,
+}
+
+/// The title of the Codex approval overlay whose menu starts below `lines`, if
+/// the menu belongs to one.
+///
+/// The title is the overlay's first row; the reason, the command or the diff
+/// sit between it and the menu. Above the title is the transcript, whose cells
+/// begin with `•` (the agent) or `›` (the submitted prompt), so the search
+/// stops at the first such row: a title quoted in the transcript never turns a
+/// later question into a gate.
+fn codex_approval_title(lines: &[String]) -> Option<CodexApprovalTitle> {
+    for (index, line) in lines.iter().enumerate().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('•') || trimmed.starts_with('›') {
+            return None;
+        }
+        if !CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            continue;
+        }
+        // Codex wraps a long title (a network host, a terminal id) onto the
+        // rows below it; the title ends at its question mark.
+        let mut title = trimmed.to_string();
+        let mut header = index + 1;
+        for next in &lines[index + 1..] {
+            let next = next.trim();
+            if title.ends_with('?') || next.is_empty() {
+                break;
+            }
+            title.push(' ');
+            title.push_str(next);
+            header += 1;
+        }
+        return title.ends_with('?').then_some(CodexApprovalTitle {
+            title,
+            row: index,
+            header,
+        });
+    }
+    None
+}
+
+/// The labels Codex gives the rows of an approval's header above the command
+/// (`build_header` in Codex's `codex-rs/tui/src/bottom_pane/approval_overlay.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/approval_overlay.rs>).
+/// Codex draws each as one paragraph, wrapped to the overlay's width, with a
+/// blank row after it.
+const CODEX_HEADER_LABELS: &[&str] =
+    &["Thread: ", "Environment: ", "Reason: ", "Permission rule: "];
+
+/// What a Codex approval guards, read from its header: the rows between its
+/// title and its menu, which starts at row `menu`.
+///
+/// The labelled paragraphs at the top of the header are the text, each one's
+/// wrapped rows rejoined with a space; the first unlabelled row (a command,
+/// an edit's diff, a terminal's input) ends it. The title is the prompt, so
+/// the gate has no other heading.
+///
+/// The command a command approval draws under the text (`$ ` and its lines)
+/// is not reported: it cannot be read exactly. Codex leaves out of the row
+/// every character it cannot draw, a tab or another control character, so
+/// `rm -rf ./build<TAB>~` is drawn `$ rm -rf ./build~`; it wraps a long line
+/// with nothing to mark the break; and a run of spaces can end a row while
+/// drawing nothing. A person approves a tool by its command, and the screen
+/// cannot show that a command read from it is the one Codex runs.
+///
+/// The command's text is drawn in the header and can itself draw a title
+/// under the real one, so the title found nearest the menu is the overlay's
+/// only when no other row above it reads as one. Codex keeps the overlay's
+/// title on screen (a header too tall is cut at its end), so with a second
+/// title on screen nothing is read.
+fn codex_approval_context(
+    lines: &[String],
+    approval: &CodexApprovalTitle,
+    menu: usize,
+) -> PromptContext {
+    let reads_as_title = |row: &String| {
+        let row = row.trim();
+        CODEX_APPROVAL_TITLE_PREFIXES.iter().any(|prefix| row.starts_with(prefix))
+    };
+    if lines[..approval.row].iter().any(reads_as_title) {
+        return PromptContext::default();
+    }
+    let rows = lines.get(approval.header..menu).unwrap_or_default();
+    let blank = |row: &String| row.trim().is_empty();
+    let mut paragraphs = Vec::new();
+    let mut at = 0;
+    loop {
+        while rows.get(at).is_some_and(blank) {
+            at += 1;
+        }
+        let Some(row) = rows.get(at) else {
+            break;
+        };
+        if !CODEX_HEADER_LABELS.iter().any(|label| row.trim().starts_with(label)) {
+            break;
+        }
+        // A paragraph ends at a blank row, or at the row Codex draws where it
+        // cut the header, which ends the header too.
+        let end = rows[at..]
+            .iter()
+            .position(|row| blank(row) || is_codex_elision(row.trim()))
+            .map_or(rows.len(), |gap| at + gap);
+        paragraphs.push(rows[at..end].iter().map(|row| row.trim()).collect::<Vec<_>>().join(" "));
+        at = end;
+    }
+    PromptContext {
+        title: None,
+        detail: (!paragraphs.is_empty()).then(|| paragraphs.join("\n")),
+        command: None,
+        step: None,
+    }
+}
+
+/// The row Codex draws in place of a header's last rows when the header is
+/// taller than its space: `[… N lines] ctrl + o view all`
+/// (`ListSelectionView::render` in Codex's
+/// `codex-rs/tui/src/bottom_pane/list_selection_view.rs`).
+fn is_codex_elision(text: &str) -> bool {
+    text.starts_with("[… ") && text.contains(" lines]")
 }
 
 /// Claude Code `AskUserQuestion`: a header chip + prompt, an arrow-cursor option
@@ -711,20 +891,11 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                     (is_chrome(trimmed) || is_horizontal_rule(trimmed)).then_some(row)
                 })
                 .unwrap_or(lines.len());
-            let options = lines[start..end]
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, line)| {
-                    parse_numbered_option(line.trim_start(), '❯').map(|(focused, label)| {
-                        RecognizedOption {
-                            row: start + offset,
-                            label,
-                            focused,
-                            selected: focused,
-                        }
-                    })
-                })
-                .collect::<Vec<_>>();
+            // Claude 2.1.322 draws `[ ]` boxes on a multi-select picker, but its
+            // footer says Enter selects, and the keys that check a box and
+            // submit have not been captured, so the boxes do not change the
+            // plan the driver has for this screen.
+            let options = claude_numbered_options(lines, start, end);
             let first_option_row = options.first().map(|option| option.row);
             let prompt =
                 first_option_row.and_then(|row| nearest_question_prompt(&lines[start..row]));
@@ -734,6 +905,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             let Some(prompt) = prompt else {
                 continue;
             };
+            let title = first_option_row.and_then(|row| claude_question_chip(&lines[..row]));
             return Some(RecognizedQuestion {
                 agent: QuestionAgent::Claude,
                 prompt,
@@ -743,7 +915,10 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 },
                 gate: false,
                 review_step: false,
-                context: PromptContext::default(),
+                context: PromptContext {
+                    title,
+                    ..PromptContext::default()
+                },
             });
         }
 
@@ -788,6 +963,9 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         }
         // A genuine Claude `AskUserQuestion` always presents at least two
@@ -813,6 +991,143 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
     }
 
     None
+}
+
+/// The numbered options of Claude's `AskUserQuestion` picker in the rows
+/// `start..end`.
+///
+/// ```text
+/// ❯ 1. [ ] Alpha            1. JWT (Recommended)     Counts   ┌ preview ┐
+///          first               Stateless bearer tokens
+///   4. [ ] Type something   3. Type something.
+///      Submit
+/// ```
+///
+/// An option's description is the rows under it that start at its label's
+/// column; a row at any other column (the multi-select picker's `Submit`, a
+/// preview pane) is not. Claude wraps a label too long for its row to the
+/// same column, so the rest of such a label is read as its description. A
+/// preview pane drawn on an option's own row, two or more columns right of
+/// its label, is not the label. Claude adds the `Type something` row last,
+/// for a typed answer. On a multi-select picker every option starts with a
+/// box (`[ ]` empty, `[✔]` checked), which is its state and not its label; a
+/// picker whose options do not all have one keeps its labels whole.
+fn claude_numbered_options(lines: &[String], start: usize, end: usize) -> Vec<RecognizedOption> {
+    // Each option: its row, focus, text after the number, and the rows of its
+    // description.
+    let mut parsed: Vec<(usize, bool, String, Vec<String>)> = Vec::new();
+    // The column the last option's label starts at, while rows under it may
+    // still be its description.
+    let mut label_column: Option<usize> = None;
+    for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+        let Some((focused, text)) = parse_numbered_option(line.trim_start(), '❯') else {
+            let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+            let text = line.trim();
+            match (label_column, parsed.last_mut()) {
+                (Some(column), Some((.., description))) if !text.is_empty() && indent == column => {
+                    description.push(text.to_string());
+                }
+                _ => label_column = None,
+            }
+            continue;
+        };
+        // The text is what follows the number, so it ends the row; a box
+        // before the label moves the label four columns right.
+        let at = line.trim_end().len() - text.len();
+        let boxed = claude_option_box(claude_label_beside_preview(&text)).is_some();
+        label_column = Some(line[..at].chars().count() + if boxed { 4 } else { 0 });
+        parsed.push((row, focused, text, Vec::new()));
+    }
+    let texts: Vec<&str> =
+        parsed.iter().map(|(_, _, text, _)| claude_label_beside_preview(text)).collect();
+    let boxes: Option<Vec<(bool, &str)>> =
+        texts.iter().map(|text| claude_option_box(text)).collect();
+    let count = parsed.len();
+    parsed
+        .iter()
+        .zip(&texts)
+        .enumerate()
+        .map(|(index, ((row, focused, _, description), text))| {
+            let (checked, label) = match &boxes {
+                Some(boxes) => (Some(boxes[index].0), boxes[index].1),
+                None => (None, *text),
+            };
+            let label = label.trim().to_string();
+            RecognizedOption {
+                row: *row,
+                free_text: index + 1 == count
+                    && label.trim_end_matches('.') == CLAUDE_FREE_TEXT_LABEL,
+                label,
+                focused: *focused,
+                selected: checked.unwrap_or(*focused),
+                description: (!description.is_empty()).then(|| description.join("\n")),
+                key: None,
+            }
+        })
+        .collect()
+}
+
+/// The row Claude adds to its `AskUserQuestion` picker for a typed answer
+/// (`Type something.` on 2.1.220, `Type something` on 2.1.322).
+const CLAUDE_FREE_TEXT_LABEL: &str = "Type something";
+
+/// An option's text without the preview pane Claude 2.1.322 draws on the
+/// same row, two or more columns right of it (`Counts      ┌─────┐`).
+fn claude_label_beside_preview(text: &str) -> &str {
+    let mut from = 0;
+    while let Some(gap) = text[from..].find("  ") {
+        let at = from + gap;
+        if text[at..].trim_start().starts_with(['┌', '│', '└']) {
+            return text[..at].trim_end();
+        }
+        from = at + 1;
+    }
+    text
+}
+
+/// A multi-select option's box and the label after it: `[ ] Alpha` is
+/// `(false, "Alpha")`, and a box with a check mark is checked. Any other
+/// bracketed text is the label's own.
+fn claude_option_box(text: &str) -> Option<(bool, &str)> {
+    let rest = text.strip_prefix('[')?;
+    let mut chars = rest.chars();
+    let mark = chars.next()?;
+    let label = chars.as_str().strip_prefix("] ")?;
+    match mark {
+        ' ' => Some((false, label)),
+        '✔' | '✓' | '✗' | '×' | 'x' | 'X' | '■' | '☒' => Some((true, label)),
+        _ => None,
+    }
+}
+
+/// The marks Claude draws before a question's chip: unanswered, answered.
+const CLAUDE_CHIP_MARKS: &[char] = &['☐', '☒', '✔', '✓', '□', '■'];
+
+/// The title of Claude's `AskUserQuestion` picker above row `lines.len()`:
+/// its question's header chip (` ☐ Auth`), the first row under the last rule.
+/// A questionnaire draws one chip per question and a `Submit` chip
+/// (`←  ☐ Auth  ☐ Store  ✔ Submit  →`) and marks the one asked only by its
+/// colour, so it gives a title only with one question chip.
+fn claude_question_chip(lines: &[String]) -> Option<String> {
+    let rule = lines.iter().rposition(|line| is_horizontal_rule(line.trim()))?;
+    let row = lines[rule + 1..].iter().find(|line| !line.trim().is_empty())?;
+    let row = row.trim().trim_start_matches('←').trim_end_matches('→');
+    let mut chips = Vec::new();
+    for chip in row.split("  ").map(str::trim).filter(|chip| !chip.is_empty()) {
+        let mut chars = chip.chars();
+        let mark = chars.next()?;
+        if !CLAUDE_CHIP_MARKS.contains(&mark) {
+            return None;
+        }
+        let name = chars.as_str().strip_prefix(' ')?.trim();
+        if name != "Submit" {
+            chips.push(name);
+        }
+    }
+    match chips[..] {
+        [chip] if !chip.is_empty() => Some(chip.to_string()),
+        _ => None,
+    }
 }
 
 /// Whether the rows `start..=end` are Claude Code's composer (ruled above and
@@ -851,6 +1166,9 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: checked,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if let Some((selected, label)) = parse_radio_option(trimmed) {
             options.push(RecognizedOption {
@@ -858,6 +1176,9 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused: selected,
                 selected,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if trimmed.ends_with('?') && prompt.is_none() {
             prompt = Some(trimmed.to_string());
@@ -904,6 +1225,9 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if line.ends_with('?') && !is_chrome(line) {
             prompt = Some(line.clone());
@@ -966,13 +1290,16 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
     let mut options = Vec::new();
     let mut prompt = None;
     for (row, line) in unboxed.iter().enumerate() {
-        if let Some(label) = parse_grok_option(line) {
+        if let Some((key, label)) = parse_grok_option(line) {
             let focused = options.is_empty();
             options.push(RecognizedOption {
                 row,
+                free_text: false,
                 label,
                 focused,
                 selected: false,
+                description: None,
+                key: Some(key.to_string()),
             });
         } else if line.ends_with('?') && !is_chrome(line) {
             // The prompt renders both as an "Ask …" status line and inside the
@@ -983,6 +1310,10 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
 
     if options.len() < 2 {
         return None;
+    }
+    // Grok adds its typed-answer row last.
+    if let Some(last) = options.last_mut().filter(|last| last.label == GROK_FREE_TEXT_LABEL) {
+        last.free_text = true;
     }
 
     Some(RecognizedQuestion {
@@ -1018,23 +1349,27 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
 /// `Review answers` panel that one more Enter submits ([`RecognizedQuestion::review_step`]);
 /// that panel, and the `Other:` text editor, are not questions.
 fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
-    let (title_row, current, total) = lines.iter().enumerate().rev().find_map(|(row, line)| {
-        let title = line.split_once("Question ")?.1;
-        let (position, _header) = title.split_once(':')?;
-        let (current, total) = position.split_once('/')?;
-        Some((
-            row,
-            current.trim().parse::<usize>().ok()?,
-            total.trim().parse::<usize>().ok()?,
-        ))
-    })?;
+    let (title_row, current, total, header) =
+        lines.iter().enumerate().rev().find_map(|(row, line)| {
+            let title = line.split_once("Question ")?.1;
+            let (position, header) = title.split_once(':')?;
+            let (current, total) = position.split_once('/')?;
+            // The header runs to the box's top border.
+            let header = header.trim().trim_end_matches(['─', '┐']).trim();
+            Some((
+                row,
+                current.trim().parse::<usize>().ok()?,
+                total.trim().parse::<usize>().ok()?,
+                (!header.is_empty()).then(|| header.to_string()),
+            ))
+        })?;
     if current == 0 || current > total {
         return None;
     }
     let mut prompt = None;
     let mut options = Vec::new();
     let mut multi_select = None;
-    let mut footer = false;
+    let mut footer = None;
     for (row, line) in lines.iter().enumerate().skip(title_row + 1) {
         if line.trim_start().starts_with('\u{2514}') {
             break;
@@ -1048,7 +1383,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
             continue;
         }
         if inner.ends_with("Esc declines") {
-            footer = true;
+            footer = Some(inner);
             break;
         }
         let (focused, rest) = match inner.strip_prefix('>') {
@@ -1064,7 +1399,10 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
                     return None;
                 }
                 let text = rest[marker.len()..].trim();
-                let label = text.split_once(" - ").map_or(text, |(label, _)| label).trim();
+                let (label, description) = match text.split_once(" - ") {
+                    Some((label, description)) => (label.trim(), Some(description.trim())),
+                    None => (text, None),
+                };
                 if label.is_empty() {
                     return None;
                 }
@@ -1073,14 +1411,27 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
                     label: label.to_string(),
                     focused,
                     selected: matches!(marker, "(*)" | "[x]"),
+                    description: description
+                        .filter(|description| !description.is_empty())
+                        .map(str::to_string),
+                    free_text: false,
+                    key: None,
                 });
             }
             None if options.is_empty() && prompt.is_none() => prompt = Some(inner.to_string()),
             None => return None,
         }
     }
-    if !footer || options.len() < 2 || options.iter().filter(|o| o.focused).count() != 1 {
+    let footer = footer?;
+    if options.len() < 2 || options.iter().filter(|o| o.focused).count() != 1 {
         return None;
+    }
+    // ZCode's own `Other` row, which its footer's `o edits Other` names, takes
+    // a typed answer; it is the last row, after the question's options.
+    if footer.contains(ZCODE_EDITS_OTHER) {
+        if let Some(last) = options.last_mut().filter(|last| last.label == "Other") {
+            last.free_text = true;
+        }
     }
     Some(RecognizedQuestion {
         agent: QuestionAgent::Zcode,
@@ -1091,9 +1442,19 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
         },
         gate: false,
         review_step: current == total,
-        context: PromptContext::default(),
+        context: PromptContext {
+            title: header,
+            step: Some(PromptStep {
+                index: current,
+                count: total,
+            }),
+            ..PromptContext::default()
+        },
     })
 }
+
+/// ZCode's footer hint for the key that edits its `Other` row's typed answer.
+const ZCODE_EDITS_OTHER: &str = "o edits Other";
 
 /// MiniMax Code's `ask_user` card (0.7.6, captured first-hand under a PTY at
 /// 80x24 and 120x40; golden screens `minimax_code_{single,multi}_choice`):
@@ -1117,6 +1478,7 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
 /// last text line above the first option (the header precedes it).
 fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
     let top = lines.iter().rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
+    let step = minimax_code_step(&lines[top]);
     let mut options = Vec::new();
     let mut text_above = Vec::new();
     let mut multi_select = false;
@@ -1141,12 +1503,15 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select = content.contains("Space toggle");
             continue;
         }
-        if let Some((focused, checked, label)) = parse_minimax_code_option(content) {
+        if let Some((focused, checked, key, label)) = parse_minimax_code_option(content) {
             options.push(RecognizedOption {
                 row,
+                free_text: false,
                 label,
                 focused,
                 selected: checked,
+                description: None,
+                key: Some(key),
             });
         } else if options.is_empty() && !content.is_empty() {
             text_above.push(content.to_string());
@@ -1161,6 +1526,18 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
             option.selected = option.focused;
         }
     }
+    // MiniMax adds its `Other…` row last, for a typed answer.
+    if let Some(last) = options.last_mut().filter(|last| last.label == MINIMAX_CODE_FREE_TEXT_LABEL)
+    {
+        last.free_text = true;
+    }
+    // The card's first row is the question's header, when a question row
+    // follows it. A question wrapped over two rows without a header reads the
+    // same, and its first row is taken for a header.
+    let title = match &text_above[..] {
+        [header, _, ..] => Some(header.clone()),
+        _ => None,
+    };
     Some(RecognizedQuestion {
         agent: QuestionAgent::MinimaxCode,
         prompt: text_above.last().cloned().unwrap_or_default(),
@@ -1171,15 +1548,35 @@ fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
         gate: false,
         // Enter on MiniMax Code's card submits it: there is no review panel.
         review_step: false,
-        context: PromptContext::default(),
+        context: PromptContext {
+            title,
+            step,
+            ..PromptContext::default()
+        },
     })
 }
 
+/// The row MiniMax Code adds to its `Ask` card for a typed answer.
+const MINIMAX_CODE_FREE_TEXT_LABEL: &str = "Other…";
+
+/// The `i of n` at the right of MiniMax Code's `Ask` card's top border
+/// (`╭─ Ask ──── 1 of 1 ─╮`).
+fn minimax_code_step(border: &str) -> Option<PromptStep> {
+    let words: Vec<&str> = border
+        .split(|c: char| c.is_whitespace() || c == '─' || c == '╮')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let at = words.iter().rposition(|word| *word == "of")?;
+    let index = words.get(at.checked_sub(1)?)?.parse().ok()?;
+    let count = words.get(at + 1)?.parse().ok()?;
+    (index >= 1 && index <= count).then_some(PromptStep { index, count })
+}
+
 /// Parse one option row of MiniMax Code's `Ask` card into (focused, checked,
-/// label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
+/// key, label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
 /// `o  Other…`. The key is a number (or `o` for the multi-choice free-text
 /// row) followed by at least two spaces.
-fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
+fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String, String)> {
     let mut rest = content;
     let mut focused = false;
     for cursor in ['›', '→'] {
@@ -1205,15 +1602,18 @@ fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
     if label.is_empty() {
         return None;
     }
-    Some((focused, checked, label.to_string()))
+    Some((focused, checked, key.to_string(), label.to_string()))
 }
 
 /// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.
-/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the label
-/// (with the leading key + radio marker stripped). The radio glyph is `○`
+/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the key
+/// and the label (with the leading key + radio marker stripped). The radio glyph is `○`
 /// (unselected) or `●` (selected); the key is a single alphanumeric navigation
 /// character followed by a space and a parenthesised radio.
-fn parse_grok_option(line: &str) -> Option<String> {
+/// The row grok adds to its picker for a typed answer.
+const GROK_FREE_TEXT_LABEL: &str = "Type your answer here";
+
+fn parse_grok_option(line: &str) -> Option<(char, String)> {
     let mut chars = line.char_indices();
     let (_, key) = chars.next()?;
     if !key.is_alphanumeric() {
@@ -1233,7 +1633,7 @@ fn parse_grok_option(line: &str) -> Option<String> {
     if label.is_empty() {
         return None;
     }
-    Some(label)
+    Some((key, label))
 }
 
 /// Generic on-screen approval / free-form prompt heuristic for the
@@ -1256,6 +1656,11 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     // shape). The generic last-line y/N heuristic below never matches this, so
     // recognize the numbered-Yes approval explicitly. Only Copilot uses this shape.
     if agent == QuestionAgent::Copilot {
+        // The folder-trust dialog shares the numbered shape but is not a gate,
+        // so it is recognized first.
+        if let Some(question) = recognize_copilot_folder_trust(lines) {
+            return Some(question);
+        }
         if let Some(prompt) = recognize_copilot_numbered_approval(lines) {
             return Some(RecognizedQuestion {
                 agent,
@@ -1295,6 +1700,59 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     } else {
         None
     }
+}
+
+/// The question GitHub Copilot CLI asks in its "Confirm folder trust" dialog.
+const COPILOT_FOLDER_TRUST_QUESTION: &str = "Do you trust the files in this folder?";
+
+/// Recognize GitHub Copilot CLI's folder-trust dialog (captured from 1.0.40 in a
+/// folder it had not seen): a boxed "Confirm folder trust" dialog whose question
+/// is [`COPILOT_FOLDER_TRUST_QUESTION`], above a numbered `❯` menu
+///   ❯ 1. Yes
+///     2. Yes, and remember this folder for future sessions
+///     3. No (Esc)
+///
+/// It asks whether to trust the working folder before any operation is pending,
+/// so it is a dialog, not a permission gate: a gate is an approval the agent
+/// waits on before it runs an operation (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). Its options are kept as Copilot words them
+/// so the browser can show the dialog whole (AQA-AREQ4).
+fn recognize_copilot_folder_trust(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<String> =
+        lines.iter().map(|line| strip_border(line.trim()).trim().to_string()).collect();
+    let question = rows.iter().rposition(|row| row == COPILOT_FOLDER_TRUST_QUESTION)?;
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, text) in rows.iter().enumerate().skip(question + 1) {
+        if text.is_empty() && options.is_empty() {
+            continue;
+        }
+        let Some((focused, label)) = parse_numbered_option(text, '❯') else {
+            break;
+        };
+        options.push(RecognizedOption {
+            row,
+            label,
+            focused,
+            selected: focused,
+            description: None,
+            free_text: false,
+            key: None,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Copilot,
+        prompt: COPILOT_FOLDER_TRUST_QUESTION.to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext::default(),
+    })
 }
 
 /// Recognize GitHub Copilot CLI's numbered tool-approval dialog.
@@ -1452,6 +1910,9 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<RecognizedQu
             label,
             focused: index == 0,
             selected: index == 0,
+            description: None,
+            free_text: false,
+            key: None,
         })
         .collect();
     Some(RecognizedQuestion {
@@ -1563,6 +2024,9 @@ fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<RecognizedQuest
                 label: label.to_string(),
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             })
         })
         .collect();
@@ -1657,6 +2121,9 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         }
     }
@@ -1761,6 +2228,7 @@ fn amp_context(rows: &[&str]) -> PromptContext {
         title: Some(tool.to_string()),
         command,
         detail: joined_rows(body[end..].iter().copied()),
+        step: None,
     }
 }
 
@@ -1822,6 +2290,9 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 label: text.to_string(),
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
         } else if continues && !text.is_empty() {
             // A continuation row of a wrapped label: rejoin it, and fold a focus
@@ -1861,6 +2332,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
                 .map(String::as_str),
         ),
         command: None,
+        step: None,
     };
 
     Some(RecognizedQuestion {
@@ -2269,6 +2741,9 @@ fn claude_options_below(
                 label,
                 focused,
                 selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
             });
             continue;
         }
@@ -2420,6 +2895,7 @@ fn claude_permission_context(logical: &[(usize, String)], question_index: usize)
         title: Some(title.to_string()),
         detail,
         command,
+        step: None,
     }
 }
 
@@ -2513,30 +2989,13 @@ fn recognize_claude_safety_prompt_lines(
         options,
         accepting_index,
         rejecting_index,
-        proposed_command: claude_proposed_command(&logical, reason_index),
+        proposed_command: claude_proposed_command(lines, logical[reason_index].0, cols),
         auto_deny_in: claude_auto_deny_in(&logical, reason_index, question_index),
     })
 }
 
 /// The header of Claude Code's command panel, on both measured layouts.
 const CLAUDE_COMMAND_PANEL_HEADER: &str = "Bash command";
-
-/// The index of the command among `body`, the rows under Claude Code's `Bash
-/// command` header, on both measured layouts ([`claude_proposed_command`]):
-/// the first row inside the dashed frame when there is one (2.1.300 and
-/// later), else the first content row (2.1.272). `None` when that row is
-/// chrome rather than a command.
-fn claude_command_row(body: &[&str]) -> Option<usize> {
-    let start = body
-        .iter()
-        .position(|line| is_claude_dashed_rule(line))
-        .map_or(0, |rule| rule + 1);
-    let row = (start..body.len()).find(|&row| {
-        let line = body[row].trim();
-        !line.is_empty() && !is_claude_dashed_rule(line)
-    })?;
-    (!is_chrome(body[row].trim())).then_some(row)
-}
 
 /// The tool-call line Claude Code prints above the panel, `● Bash(<command>)`.
 const CLAUDE_TOOL_CALL_PREFIX: &str = "Bash(";
@@ -2548,40 +3007,94 @@ fn is_claude_dashed_rule(line: &str) -> bool {
     trimmed.chars().count() >= 4 && trimmed.chars().all(|c| matches!(c, '╌' | '┄' | '┈' | '╍'))
 }
 
-/// The command text the agent proposed, read off the screen above the reason
-/// line at `reason_index`.
+/// A screen row that holds exactly one whole line of command text, trimmed:
+/// not behind Claude Code's wrap gutter (which marks a command drawn on more
+/// than one row), not filling the terminal (which a line continued on the
+/// next row would), and not chrome.
+fn claude_whole_command_row(row: &str, cols: usize) -> Option<&str> {
+    let text = row.trim();
+    let whole = !text.is_empty()
+        && !text.starts_with(CLAUDE_WRAP_GUTTER)
+        && row.trim_end().chars().count() < cols
+        && !is_chrome(text);
+    whole.then_some(text)
+}
+
+/// The command on the tool-call line `● Bash(<command>)` in `rows`, when that
+/// line holds all of it: it closes on its own row and the row after it is
+/// blank or the `⎿` result row, not a continuation of the command.
+fn claude_tool_call_command(rows: &[String], cols: usize) -> Option<&str> {
+    let index = rows.iter().rposition(|row| row.contains(CLAUDE_TOOL_CALL_PREFIX))?;
+    let row = rows[index].trim_end();
+    if row.chars().count() >= cols {
+        return None;
+    }
+    let next = rows.get(index + 1).map_or("", |next| next.trim());
+    if !(next.is_empty() || next.starts_with('⎿')) {
+        return None;
+    }
+    let start = row.find(CLAUDE_TOOL_CALL_PREFIX)? + CLAUDE_TOOL_CALL_PREFIX.len();
+    let command = row.strip_suffix(')')?.get(start..)?.trim();
+    (!command.is_empty()).then_some(command)
+}
+
+/// The command text the agent proposed, read off the screen rows above the
+/// reason line, which starts on screen row `reason_row`. `None` unless the
+/// screen shows the command whole.
 ///
-/// Two layouts, both measured (the catalogue's § "2.1.300 redraws this
+/// Two panel layouts, both measured (the catalogue's § "2.1.300 redraws this
 /// panel"), and the difference between them is exactly whether the panel is
 /// framed with dashed rules:
 ///
+/// - **2.1.300 and later**: `Bash command`, the description, a dashed rule,
+///   the command, a dashed rule. The command is whole when it is the one row
+///   between the two rules.
 /// - **2.1.272**: `Bash command`, a blank row, the command, the description.
-///   The command is the first content row under the header.
-/// - **2.1.300**: `Bash command`, the description, a dashed rule, the command,
-///   a dashed rule. The command is the row after the first dashed rule.
+///   Nothing marks where the command ends and the description begins, so the
+///   command is whole when it is the block's only row, or when the block has
+///   two rows and the tool-call line above shows the first one whole.
 ///
-/// A release that changes the panel again falls through to the tool-call line
-/// `● Bash(<command>)`, which both measured versions also draw; and when even
-/// that has scrolled away the answer is `None`. A caller logs what it got —
-/// it must never treat a missing command as a reason to say nothing.
-fn claude_proposed_command(logical: &[(usize, String)], reason_index: usize) -> Option<String> {
-    let header = logical[..reason_index]
-        .iter()
-        .rposition(|(_, line)| line.trim() == CLAUDE_COMMAND_PANEL_HEADER);
-    if let Some(header) = header {
-        let body: Vec<&str> =
-            logical[header + 1..reason_index].iter().map(|(_, line)| line.trim()).collect();
-        if let Some(row) = claude_command_row(&body) {
-            return Some(body[row].to_string());
-        }
+/// With no panel on the screen, the tool-call line `● Bash(<command>)` that
+/// both versions draw is read, when it holds the whole command.
+///
+/// Whole or nothing: a command drawn on several rows is not reported, because
+/// Claude Code marks neither its wrapped rows from its new lines nor the tabs
+/// it draws as spaces, and a part of a command would let the gate's text
+/// checks pass over the part it did not see (`specs/Agent-Safety-Prompts.md`
+/// § "Prompts parked by their text": a command the recognizer could not read
+/// whole is treated as matching). A caller logs what it got; it must never
+/// treat a missing command as a reason to say nothing.
+fn claude_proposed_command(lines: &[String], reason_row: usize, cols: usize) -> Option<String> {
+    let above = &lines[..reason_row];
+    let Some(header) = above.iter().rposition(|line| line.trim() == CLAUDE_COMMAND_PANEL_HEADER)
+    else {
+        return claude_tool_call_command(above, cols).map(str::to_string);
+    };
+    let body = &above[header + 1..];
+
+    if let Some(open) = body.iter().position(|line| is_claude_dashed_rule(line)) {
+        let close =
+            open + 1 + body[open + 1..].iter().position(|line| is_claude_dashed_rule(line))?;
+        let rows: Vec<&String> =
+            body[open + 1..close].iter().filter(|row| !row.trim().is_empty()).collect();
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        return claude_whole_command_row(row, cols).map(str::to_string);
     }
-    // Fall back to the tool-call line the agent printed before the panel.
-    logical[..reason_index].iter().rev().find_map(|(_, line)| {
-        let trimmed = line.trim();
-        let start = trimmed.find(CLAUDE_TOOL_CALL_PREFIX)? + CLAUDE_TOOL_CALL_PREFIX.len();
-        let end = trimmed.rfind(')')?;
-        (end > start).then(|| trimmed[start..end].to_string())
-    })
+
+    let block: Vec<&String> = body
+        .iter()
+        .skip_while(|row| row.trim().is_empty())
+        .take_while(|row| !row.trim().is_empty())
+        .collect();
+    let command = claude_whole_command_row(block.first()?, cols)?;
+    let whole = match block.len() {
+        1 => true,
+        2 => claude_tool_call_command(&lines[..header], cols) == Some(command),
+        _ => false,
+    };
+    whole.then(|| command.to_string())
 }
 
 /// The phrase on 2.1.300's countdown row, ahead of its `M:SS`.
@@ -3026,6 +3539,101 @@ mod tests {
         let recognized = recognize_claude_safety_prompt(parser.screen()).expect("a safety prompt");
         assert_eq!(recognized.proposed_command, None);
         assert_eq!(recognized.auto_deny_in, None);
+    }
+
+    /// A command the screen does not show whole is reported as no command,
+    /// never as the part that is visible.
+    ///
+    /// The gate parks on a delivery wrapper or an escaping shape anywhere in
+    /// the **full** proposed command, and on a command it could not read
+    /// whole. An excerpt defeats both: the wrapper on the row the recognizer
+    /// did not read is never judged, and nothing says the text is partial.
+    /// Claude Code 2.1.322 draws a multi-line command, and a long one it
+    /// wraps, as rows behind its `│ ` gutter with no mark telling a wrapped
+    /// row from a new line (measured on its tool-permission panel, which
+    /// shares this panel's frame), so a command on more than one row cannot
+    /// be read back exactly. The screens below are reconstructions on the
+    /// measured frames; the 2.1.272 multi-line layout is unmeasured, which is
+    /// the reason the recognizer must not claim to read it.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn safety_prompt_reports_no_command_it_cannot_read_whole() {
+        let rule = "╌".repeat(80);
+        let filled_token = "a".repeat(77);
+        let tail = concat!(
+            " Dangerous rm operation on critical path: /\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " ❯ 1. Yes\n",
+            "   2. No\n",
+        );
+        let cases = [
+            (
+                "2.1.300 frame, a two-line command behind the gutter",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ rm -rf /tmp/x\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame, a filled first row whose break hides the next word",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ {filled_token}\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame whose closing rule is off the screen",
+                format!(" Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{tail}"),
+            ),
+            (
+                "2.1.272 layout, a two-line command with no description",
+                format!(
+                    "● Bash(rm -rf /tmp/x\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   ssh host rm -rf /\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a tool-call line that continues on the next row",
+                format!("● Bash(echo $(date)\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ];
+        for (label, text) in cases {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command, None,
+                "{label}: only part of the command is on the screen"
+            );
+        }
+
+        // Vacuity guard: the same frames with a one-row command still read it,
+        // so the cases above fail on the multi-row command and nothing else.
+        for (label, text) in [
+            (
+                "2.1.300 frame",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.272 layout",
+                format!(
+                    "● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   S1 catalogue candidate\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a one-row tool-call line",
+                format!("● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ] {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command.as_deref(),
+                Some("rm -rf /tmp/x"),
+                "{label}"
+            );
+        }
     }
 
     /// The reason-line parser, which is the discriminator the whole

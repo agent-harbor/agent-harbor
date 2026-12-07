@@ -74,7 +74,9 @@ production interval among hundreds of unrelated processes make no process-table 
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
 
-#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:proposed]`
+#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:approved]`
+
+Approved by the operator, 2026-12-07.
 
 Operator requests (2026-12-03), verbatim: "Does agent harbor currently specify anything about
 commands started by the agent which get stuck in interactive inputs. This is also something that
@@ -1458,6 +1460,10 @@ SEND INPUT TO PROCESS:
   ah agent send-keys cmd-456 --ctrl-c             # Send Ctrl+C
   ah agent send-keys cmd-456 "y" --enter          # Send "y" then Enter
 
+ASK THE USER (secrets, trust confirmations, the user's own choices):
+  ah agent ask-user cmd-456 --reason "<why a person is needed>"
+  Never type a password, passphrase or one-time code yourself.
+
 TERMINATE PROCESS:
   ah agent kill cmd-456
 
@@ -1478,6 +1484,22 @@ RECOMMENDED ALTERNATIVES (to avoid non-terminating commands):
 
 Exit code: 119 (detached - still running, not a failure; do not re-run)
 ```
+
+**Asking the user is offered only where it can work.** The `ASK THE USER`
+section is AAH-AREQ5's input alternative, placed after `send-keys`
+([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+The block shows it only for a command taken over on a pseudo-terminal, the only
+kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
+person": a command on pipes, or taken over without a terminal, is refused with
+`no_terminal`). A pipe-backed command's block is the one above without that
+section. The takeover transport decides it, because only it knows whether the
+command's keeper handed over a pseudo-terminal or pipes
+(`AntiHaltBlock::on_pseudo_terminal`). The line names the block's own command
+id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
+for the agent to replace. It is not a fixed sentence, because the reason is the
+first line the person reads on the inbox card and the block is rendered for
+every command. AAH-AREQ5's `"npm asks for the package name"` is the reason an
+agent would write for this `npm init` example.
 
 **Text Agent Harbor did not write is framed.** The model reads the block as
 part of its own tool result. The process's last output is untrusted (a hung
@@ -1918,18 +1940,20 @@ holds that id — refused when more than one does.
 
 #### Handing a command to a person
 
-☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
-the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
-session events the recorder records for it (ICH1 D0) and `ah agent ask-user` itself (ICH1 D1,
-[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)). The inbox item, the
-monitor event and the REST routes are not.
+☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
+the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), with its fallback
+routing (ICH1 D3, "Routing without the agent" below), and so are the two
+session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
+[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
+`ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
+Background)"). The inbox item, the monitor event and the REST routes are not.
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
 
 - **Hand-over** (`ask-user`) suspends the auto-termination deadline. The watchdog never
   terminates a command with a person. `list-background` says the command is with a person
-  and names the item instead of a time left; its `--json` form reports the full timeout as
+  and since when, instead of a time left; its `--json` form reports the full timeout as
   `auto_terminate_in_secs`, which is what the command gets back.
 - **Hand-back** makes the command the agent's again, with the **full** timeout counted from
   the hand-back. The time it spent with the person is not held against it.
@@ -1942,41 +1966,102 @@ A hand-over is refused, each reason with its own code, when the id names no back
 process (`unknown`) or more than one (`ambiguous`), when the command has ended (`ended`:
 no member of its tree is running, or its exit was recorded), when it has no terminal
 (`no_terminal`), and when it is already with a person (`already_with_person`, naming the
-open item). A command has no terminal when it was taken over without one, when it was
-registered rather than taken over, and when it runs on pipes. A pipe-backed command can be
-driven by `send-keys`, but a person cannot answer it: `sudo` and `ssh` prompt on
-`/dev/tty`, which it does not have, and the inbox card attaches to a PTY stream. A
-hand-back is refused for `unknown`, `ambiguous`, and a command that is not with a person
-(`not_with_person`).
+command, its session and the time it was handed over). A command has no terminal when it
+was taken over without one, when it was registered rather than taken over, and when it
+runs on pipes. A pipe-backed command can be driven by `send-keys`, but a person cannot
+answer it: `sudo` and `ssh` prompt on `/dev/tty`, which it does not have, and the inbox
+card attaches to a PTY stream. A hand-back is refused for `unknown`, `ambiguous`, and a
+command that is not with a person (`not_with_person`).
 
 The hand-over records what the `interactive_command` item carries
 ([REST-Service/API.md § Inbox](REST-Service/API.md)), so nothing has to be reconstructed
 later:
 
-- the item id `<session_id>@<handed_over_at_ms>`. This is the form of every inbox item id
-  (the session and the start of its wait), and the inbox reads the session back by
-  splitting at the last `@`, so the id carries no command id. A session can have several
-  commands with a person at once, so no two hand-overs of a session are recorded in the
-  same millisecond. A hand-over that falls in the millisecond of the previous one, or
-  before it, is recorded at the millisecond after it, and the item's time of hand-over is
-  that same value. A second hand-over after a hand-back is a new wait with a new id.
-- the command id, the command line, and the classification the takeover was made under.
+- the session id, the command id and the time of the hand-over (`handed_over_at_ms`, in
+  milliseconds since the Unix epoch). A session can have several commands with a person
+  at once, so no two hand-overs of a session are recorded in the same millisecond. A
+  hand-over that falls in the millisecond of the previous one, or before it, is recorded at
+  the millisecond after it. A second hand-over after a hand-back is a new one, at a new
+  time.
+- the command line, and the classification the takeover was made under.
 - the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
   with control characters removed. When the agent runs `ask-user` without `--reason`, it is
   the command's last output line, and "The agent asked for a person" when the command
-  printed nothing. A command that reaches a person without any agent acting on it (the
-  fallback routing above, ICH1 D3, not built) has the reason "The agent did not hand it
-  over" instead.
+  printed nothing. A command that reaches a person without the agent handing it over (the
+  fallback routing, "Routing without the agent" below, ICH1 D3) has the reason "The agent
+  did not hand it over" instead.
 - the last 10 non-empty screen lines.
-- the time of the hand-over.
+
+**Routing without the agent** (ICH1 D3, the fallback of AAH-AREQ5). The watchdog tick
+(`BackgroundProcessManager::cleanup_expired`, the monitor's sampling tick) hands a command
+to a person itself, instead of letting it be terminated: the same hand-over as `ask-user`
+— the same `HandedOver` transition and `command_handed_to_person` event, the same item
+fields, the deadline suspended — with the reason "The agent did not hand it over". Only a
+command on a **pseudo-terminal** is routed. One taken over without a terminal or on pipes
+cannot be answered by a person (the refusals above) and keeps its lifecycle: it is
+terminated at its deadline. A tick routes a command in two cases:
+
+- **A secret prompt.** The prompt is the line the command waits on: the **last non-empty
+  line** of its screen. It is a secret prompt when it contains, **ignoring case**,
+  `password:`, `passphrase`, `verification code`, `Are you sure you want to continue
+connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key` and
+  `Verification code:` match; a log line above the prompt that mentions a password does
+  not). The agent first gets **half its timeout, at most 60 s**, counted from the first tick
+  that saw the prompt, to hand the command over itself with its own `--reason`, as the
+  block tells it to; after that the tick routes it. A secret prompt still on the screen
+  when the deadline arrives is routed then, whatever the agent did before: a person could
+  answer it, so it is not terminated.
+- **The deadline, with no agent action.** At its deadline a command the agent never acted
+  on is routed instead of terminated. An **agent action** is keys sent to the command
+  (`send-keys`) while it is the agent's, or the agent handing it to a person (`ask-user`).
+  Reading its screen (`pty-snapshot`) or listing it (`list-background`) is not one, and
+  `kill` ends the command. Keys the person types while the command is with them are not
+  the agent's. A command the agent acted on is terminated at its deadline, as before.
+
+**After a hand-back** the deadline restarts with the full timeout, and the fallback does
+not bounce the command straight back to the person. A command that has been with a person
+once, whoever handed it over, is not routed at a later deadline: the person saw it and gave
+it back, and the agent was told (`command_returned`). It is terminated at the restarted
+deadline unless the agent acts on it or hands it over again. A secret prompt that was
+already on the screen at the hand-back is not routed again either. Only one the command
+prints **after** the hand-back is (its screen counts output past the hand-back), with the
+grace above. So a `sudo` that asks again after a wrong password reaches a person again,
+and a prompt the person chose to hand back does not.
+
+**Where it looks, and what it costs.** The check reads the command's own terminal screen,
+the `vt100` screen that `pty-snapshot` and the item's last output read; there is no second
+scraper. A tick renders a command's screen only when the command wrote bytes since the
+tick before (the terminal's byte counter). Otherwise the check costs one atomic load per
+command, so the tick stays within the watchdog's budget (§ "Membership refresh cost",
+`watchdog_scan_budget`). The item names the session the manager belongs to, which the
+owner gives it (`BackgroundProcessManager::with_session_id`); the live recorder does.
+
+**`list-background`** shows a routed command exactly like one the agent handed over: with
+a person, since `with_person_since_ms`. The fallback's reason is on the item, not in the
+list. Before its deadline, a command's `auto_terminate_in_secs` (`auto-terminated in Ns`)
+is the agent's time to act, whatever happens at its end. The listing does not say that a
+person will get the command then, because the agent is expected to act before (the block's
+guidance), not to wait for the fallback.
+
+Nothing in the manager, the control endpoint, the recorder or `ah agent ask-user` quotes
+an inbox item id. The inbox gives the `interactive_command` item its id when it folds the
+`command_handed_to_person` event (below), and that id is not always
+`<session_id>@<handed_over_at_ms>`: when that millisecond already names another item of
+the session (its own wait, or another item beside it), the inbox takes the next free one
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)). A hand-over
+is therefore named everywhere on this side by its session id, its command id and
+`handed_over_at_ms`.
 
 The control endpoint takes the two operations as `ask_user {id, reason?}` and
 `hand_back {id}`. Both are steering operations, refused to a sandboxed peer like `send-keys`
 and `kill`. Each is one request answered at once, and nothing waits for the person. The
-answers are `handed_to_person {id, item}`, `handed_back {id, item_id,
-auto_terminate_in_secs}` and `handover_refused {refusal, message}`, where `refusal` is one
-of the codes above. `list_background` gives each entry `with_person`, the open item's id,
-while it has one.
+answers are `handed_to_person {id, item}`, where `item` is what the hand-over recorded
+(above, with `session_id`, `command_id` and `handed_over_at_ms`),
+`handed_back {id, session_id, handed_over_at_ms, auto_terminate_in_secs}`, naming the
+hand-over that ended, and `handover_refused {refusal, message}`, where `refusal` is one of
+the codes above.
+`list_background` gives each entry `with_person_since_ms`, its `handed_over_at_ms`, while
+it is with a person.
 
 The manager reports each transition to its owner through one observer
 (`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
@@ -1997,7 +2082,7 @@ built yet:
 
 - `HandedOver` is recorded as `command_handed_to_person`, with a `command` block (`id`,
   `commandLine`, `classification`, `reason`, `lastOutput`, `pty`) and `ts`. `ts` is `handed_over_at_ms`, the item's
-  `enteredAt`, so the item id `<session_id>@<ts>` is the one above. `classification` is
+  `enteredAt`, from which the inbox gives the item its id (above). `classification` is
   empty when none was recorded. `pty` is the string path
   `/api/v1/sessions/{sid}/commands/{cmdId}/pty`.
 - `HandedBack` is recorded as `command_returned` with `outcome` `handed_back`, with `ts` the hand-back's `at_ms` and `lastOutput` the screen at the
@@ -2371,7 +2456,10 @@ relays every trace notification to it, so no bridge shadows another.
   A command whose first standard-output message is JSON-RPC — a stdio MCP or language server the
   agent launched through a shell — is released at that message, long before any deadline. A
   command running Agent Harbor's own `ah agent monitor`, which waits for notifications by design,
-  is released too. User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
+  is released too. Agent Harbor's program is recognised as `ah`, as `ah.exe`, and as `.ah-wrapped`,
+  the binary a Nix install's `makeWrapper` script executes. A Nix-installed `ah` writes that name
+  into the commands it builds from its own `current_exe()` (the monitor bootstrap, the notification
+  hook). User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
   and the agents' sub-second internal probes (`/bin/sh -c 'ps -o ppid= -p N'`, `command -v git`)
   are monitored like commands: they are short-lived — hooks are bounded by the agents' own hook
   timeouts (Claude Code's default is 60 s) — and end long before the first deadline
@@ -2877,13 +2965,18 @@ max_total_size = "1GB"
 
 Until `output_dir`, `retention_hours` and `max_total_size` are honoured (M23; see "Not honoured
 yet" under the configuration reference), the guard writes each redirect log as
-`output-guard-<pid>-<millis>.log` in `/tmp`. `<pid>` is the process that wrote it, the log's
-_writer_: the `ah` process hosting the agent. Unbounded, these logs filled hosts' disks: a single
+`output-guard-<pid>-<millis>.log` in `agent-harbor/output-guard` under the user's cache directory
+(`${XDG_CACHE_HOME:-$HOME/.cache}`, `%LOCALAPPDATA%` on Windows), created `0700` if missing, or in
+the system temporary directory when there is no such directory or it cannot be created
+(`ah_output_guard::default_redirect_dir`). `<pid>` is the process that wrote it, the log's
+_writer_: the `ah` process hosting the agent. A sandboxed agent can read the log there, since the
+sandbox leaves paths outside the workspace readable. Unbounded, these logs filled hosts' disks: a single
 live log reached 9.3 GB, and one host held 92 GB of logs whose writers were gone
 (`issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org`).
 On a host whose `/tmp` is a 32 GB tmpfs, the logs used its quota and failed an unrelated release
-build. Four rules bound them, so that the default `/tmp` stays safe on such a host
-(`ah_output_guard::retention`):
+build, and later other lanes' compiles (`Disk quota exceeded`): a tmpfs holds the logs in RAM and
+counts them against the user's quota there, so they no longer go to `/tmp`. Four rules bound them
+wherever they go (`ah_output_guard::retention`):
 
 1. **Each log is capped**, at 64 MiB by default (`max_redirect_file_bytes`). The log is written in
    two halves: when the current half is full it moves to `<log>.1`, discarding the half before it,
@@ -2898,7 +2991,8 @@ build. Four rules bound them, so that the default `/tmp` stays safe on such a ho
 3. **A writer that exits normally removes its logs** (an exit handler: returning from `main` or
    calling `exit`). A log must outlive its command, since the agent is told to read it, but
    nothing reads it once its writer is gone.
-4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory. A
+4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory,
+   and from `/tmp`, where builds before the move wrote them. A
    writer is dead when its pid no longer exists (`kill(pid, 0)` fails with `ESRCH`; another
    user's live process answers `EPERM` and counts as live). Of each dead writer's logs, the sweep
    keeps the newest, for diagnosing the death, until it is a day old by its last write, and

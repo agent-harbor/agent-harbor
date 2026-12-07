@@ -203,6 +203,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -1046,6 +1047,44 @@ async fn the_recording_carries_the_account_handoff_from_start_and_on_change() {
         ah_rest_api_contract::replay_account_handoff(&recorded),
         Some(grown),
         "replaying the recording reconstructs the current handoff"
+    );
+}
+
+/// FM2 Spec Changes record 20 (`specs/Credentials-Management.md`, "History
+/// exposure, in general": the exposure record never shrinks): a
+/// whole-affinity write that knows less than the row (a snapshot taken
+/// earlier, an inherited child affinity) does not shrink it, so the handoff
+/// the server writes into the recording afterwards still carries the full
+/// exposure: the exposed repository and the narrowed account allow-list.
+#[tokio::test]
+async fn the_handoff_after_a_smaller_affinity_write_carries_the_full_exposure() {
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_id = create_live_session(&store).await;
+    bind_corp_session(&db, &session_id).await;
+    // The same binding, no exposed repository and unrestricted allow-lists.
+    let mut smaller = SessionAccountAffinity::default();
+    smaller.bind(
+        "corp-account-a",
+        Some("anthropic".to_string()),
+        AccountLineageReason::Initial,
+        2,
+    );
+    assert!(
+        ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+            .record_account_affinity(&session_id, &smaller)
+            .await
+            .expect("the write lands")
+    );
+
+    record_session_start(&store, &session_id).await;
+    let events = store.get_session_events(&session_id).await.unwrap();
+    assert_eq!(
+        ah_rest_api_contract::replay_account_handoff(&events),
+        Some(corp_row_handoff()),
+        "the handoff carries the exposure the row held before the smaller write"
     );
 }
 

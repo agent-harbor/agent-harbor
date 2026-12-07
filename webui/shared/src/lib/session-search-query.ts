@@ -13,8 +13,11 @@
  * - **scope keys** (`title:`, `session:`, `content:`, `issue:`,
  *   `milestone:`), valid alone or followed by one text term;
  * - **text terms**: words, `"phrases"` and `prefix*` (at least three letters
- *   or digits), the operators the FTS5 store runs; `OR`, `NOT`, `-word` and
+ *   or digits), the operators the FTS5 store runs; `OR`, `NOT` and
  *   parentheses are literal words;
+ * - **exclusions**: `-` before a text term (`-draft`, `-"a phrase"`,
+ *   `-prefix*`, `-https://…`) drops every session the term matches
+ *   anywhere; a query of exclusions alone is `exclusion_only`;
  * - **regular expressions rejected** with the construct and its position.
  *
  * The hub's parser (`crates/ah-search-query`) is authoritative: the box sends
@@ -34,6 +37,7 @@ import {
   parseValues,
   splitTerms,
   type FilterQueryErrorCode,
+  type RawTerm,
   type FilterQuerySpan,
   type FilterSigil,
 } from './filter-language.js';
@@ -125,6 +129,8 @@ export interface SessionSearchText {
 export type SessionSearchTerm =
   | (FilterQuerySpan & { type: 'pending'; text: string })
   | (FilterQuerySpan & { type: 'text'; text: string; term: SessionSearchText })
+  /** `-` and a text term: the term matches as it would without the `-`, and drops its sessions. */
+  | (FilterQuerySpan & { type: 'exclusion'; text: string; term: SessionSearchText })
   | (FilterQuerySpan & {
       type: 'scope';
       text: string;
@@ -480,6 +486,12 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
       errors.push(error);
       terms.push({ type: 'invalid', ...raw, error });
     };
+    // `-` and a URL is the URL's exclusion, not the key `-https:`.
+    if (raw.text.startsWith('-') && isUrlShaped(raw.text.slice(1))) {
+      const excluded = exclusion(raw, invalid);
+      if (excluded) terms.push(excluded);
+      continue;
+    }
     // A URL is literal text before anything else reads it: its scheme is not a key.
     if (isUrlShaped(raw.text)) {
       terms.push({ type: 'text', ...raw, term: { kind: 'url', text: raw.text } });
@@ -492,6 +504,12 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
     }
     const match = FILTER_TERM.exec(sugar.text);
     if (!match) {
+      // A leading `-` excludes the text term after it.
+      if (raw.text.startsWith('-')) {
+        const excluded = exclusion(raw, invalid);
+        if (excluded) terms.push(excluded);
+        continue;
+      }
       const text = classifySessionSearchText(raw.text);
       if (text.ok) terms.push({ type: 'text', ...raw, term: text.term });
       else invalid(text.code, text.operator, raw.start + text.offset, text.message);
@@ -533,6 +551,17 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
         terms.push({ type: 'scope', ...raw, key, canonical });
         continue;
       }
+      // A scope's term cannot be excluded: an exclusion drops a session that
+      // holds the term anywhere, so it is written outside the scope.
+      if (valueText.startsWith('-')) {
+        invalid(
+          'negation_unsupported',
+          '-',
+          valueStart,
+          `${key}:-… is not supported: write -term outside the scope; it drops the sessions that hold the term anywhere`,
+        );
+        continue;
+      }
       const text = classifySessionSearchText(valueText);
       if (text.ok) terms.push({ type: 'scope', ...raw, key, term: text.term, canonical });
       else invalid(text.code, text.operator, valueStart + text.offset, text.message);
@@ -558,7 +587,83 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
     }
     terms.push({ type: 'filter', ...raw, key, negated, values: checked.values, canonical });
   }
-  return { terms, errors };
+  return refuseExclusionsAlone(terms, errors);
+}
+
+type InvalidReporter = (
+  code: FilterQueryErrorCode,
+  operator: string,
+  position: number,
+  message: string,
+) => void;
+
+/**
+ * An exclusion term: `raw` starts with `-`, and the rest is read as a free
+ * text term. A bare `-` is `missing_value`; `--…` is `invalid_value`; the
+ * rest's own errors keep their operator, at their position in the query
+ * (Rust: `parse::exclusion`).
+ */
+function exclusion(raw: RawTerm, invalid: InvalidReporter): SessionSearchTerm | null {
+  const rest = raw.text.slice(1);
+  if (rest === '') {
+    invalid(
+      'missing_value',
+      '-',
+      raw.start,
+      '- needs a term to exclude: -word drops the sessions that hold the word',
+    );
+    return null;
+  }
+  if (rest.startsWith('-')) {
+    invalid(
+      'invalid_value',
+      '--',
+      raw.start,
+      'One - excludes a term; quote text that starts with - to search for it',
+    );
+    return null;
+  }
+  const text = classifySessionSearchText(rest);
+  if (text.ok) return { type: 'exclusion', ...raw, term: text.term };
+  invalid(text.code, text.operator, raw.start + 1 + text.offset, text.message);
+  return null;
+}
+
+/** A text term as it is written (a phrase quoted, a prefix with its star), for messages. */
+function displayText(term: SessionSearchText): string {
+  if (term.kind === 'phrase') return `"${term.text}"`;
+  if (term.kind === 'prefix') return `${term.text}*`;
+  return term.text;
+}
+
+/**
+ * An exclusion narrows what the rest of the query selects; it selects nothing
+ * itself. When no valid term selects (no positive text, scope or filter),
+ * every exclusion becomes an `exclusion_only` error at its `-` (Rust:
+ * `parse::refuse_exclusions_alone`). The errors stay in the order of the terms.
+ */
+function refuseExclusionsAlone(
+  terms: SessionSearchTerm[],
+  errors: SessionSearchError[],
+): ParsedSessionSearchQuery {
+  const selects = terms.some(t => t.type === 'text' || t.type === 'scope' || t.type === 'filter');
+  if (selects || !terms.some(t => t.type === 'exclusion')) return { terms, errors };
+  const refused = terms.map((term): SessionSearchTerm => {
+    if (term.type !== 'exclusion') return term;
+    const error: SessionSearchError = {
+      start: term.start,
+      end: term.end,
+      code: 'exclusion_only',
+      message: `-${displayText(term.term)} only excludes; add a word to search for, a scope or a filter`,
+      operator: '-',
+      position: term.start,
+    };
+    return { type: 'invalid', start: term.start, end: term.end, text: term.text, error };
+  });
+  return {
+    terms: refused,
+    errors: refused.flatMap(t => (t.type === 'invalid' ? [t.error] : [])),
+  };
 }
 
 /**

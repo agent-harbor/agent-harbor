@@ -15,15 +15,20 @@ import type { AnalyticsServices } from '../pages/analytics/services';
 import type { SessionAnalyticsPageServices } from '../pages/session-analytics/services';
 import { mockSession } from '../stories/fixtures/task-details';
 import { LOCAL_CAPABILITIES } from './capabilities';
+import { STAND_IN_LEAF_TABLE } from './halts-popup';
 
 /** HAND-MADE: a global rollup that fills every Analytics tile. */
 export const HAND_ROLLUP: AnalyticsRollup = {
   scope: 'global',
   scopeId: 'global',
   counters: [
-    { metric: 'prevented_halt', bucket: 'kind=proxy', value: 14 },
-    { metric: 'prevented_halt', bucket: 'kind=manager', value: 6 },
-    { metric: 'prevented_halt', bucket: 'kind=permission', value: 3 },
+    // The store's `leaf=<key>` buckets (specs/Prevented-Halts-Metric.md
+    // § "Publication of the leaves"); the tile names them from the leaf table.
+    { metric: 'prevented_halt', bucket: 'leaf=proxy.rate_limit', value: 9 },
+    { metric: 'prevented_halt', bucket: 'leaf=proxy.rotation', value: 5 },
+    { metric: 'prevented_halt', bucket: 'leaf=manager.continue', value: 6 },
+    { metric: 'prevented_halt', bucket: 'leaf=stall.interactive', value: 2 },
+    { metric: 'prevented_halt', bucket: 'leaf=safety.prompt', value: 1 },
     { metric: 'tokens', bucket: 'input', value: 18_420_000 },
     { metric: 'tokens', bucket: 'output', value: 912_000 },
     { metric: 'tokens', bucket: 'cached', value: 11_300_000 },
@@ -67,6 +72,7 @@ export function createStandInAnalyticsServices(
   return {
     api: {
       getAnalytics: async () => options.rollup ?? HAND_ROLLUP,
+      getPreventedHaltLeaves: async () => STAND_IN_LEAF_TABLE,
       getPlatformAnalytics: notInStandIn,
       getPromptFeed: notInStandIn,
     },
@@ -121,6 +127,7 @@ export function createStandInSessionAnalyticsServices(
       },
       getAnalytics: query =>
         options.loading ? new Promise(() => undefined) : Promise.resolve(rollups[query.scope]),
+      getPreventedHaltLeaves: async () => STAND_IN_LEAF_TABLE,
     },
   };
 }

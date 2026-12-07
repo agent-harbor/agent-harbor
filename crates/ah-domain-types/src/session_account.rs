@@ -517,6 +517,48 @@ impl SessionAccountAffinity {
         });
     }
 
+    /// Keep the exposure record `stored` already holds (the session row this
+    /// affinity is about to replace): `specs/Credentials-Management.md`,
+    /// "History exposure, in general", says the record grows during the
+    /// session and never shrinks, and it decides which accounts may take the
+    /// session over when its account pin breaks.
+    ///
+    /// - the exposed repositories and the governing data sources become the
+    ///   union of both (this affinity's first, in order, then any of
+    ///   `stored`'s it lacks);
+    /// - each allow-list becomes the intersection of both, so it can only
+    ///   narrow: `None` is unrestricted, so `None` ∩ X = X. An account token
+    ///   is kept when the other list admits it (the same token, or the bare
+    ///   label of a qualified `<agent>:<label>` token), so a bare `personal`
+    ///   met with `claude:personal` keeps only `claude:personal`. Provider ids
+    ///   compare case-insensitively. Disjoint lists leave an empty list, which
+    ///   permits nothing (fail closed).
+    ///
+    /// The binding (account, provider, lineage) is not exposure and is left
+    /// as this affinity has it.
+    pub fn keep_exposure_of(&mut self, stored: &Self) {
+        for repository in &stored.history_exposed_repositories {
+            if !self.history_exposed_repositories.contains(repository) {
+                self.history_exposed_repositories.push(repository.clone());
+            }
+        }
+        for governance in &stored.governing_data_sources {
+            if !self.governing_data_sources.contains(governance) {
+                self.governing_data_sources.push(governance.clone());
+            }
+        }
+        self.effective_allowed_accounts = meet_allow_lists(
+            self.effective_allowed_accounts.take(),
+            stored.effective_allowed_accounts.as_deref(),
+            account_list_admits,
+        );
+        self.effective_allowed_providers = meet_allow_lists(
+            self.effective_allowed_providers.take(),
+            stored.effective_allowed_providers.as_deref(),
+            |list, provider| list.iter().any(|p| p.trim().eq_ignore_ascii_case(provider.trim())),
+        );
+    }
+
     /// Record a switch to `to` (a no-op when `to` is already bound).
     pub fn switch_to(
         &mut self,
@@ -558,6 +600,42 @@ impl SessionAccountAffinity {
         }
         child
     }
+}
+
+/// The intersection of two allow-lists ([`SessionAccountAffinity::keep_exposure_of`]):
+/// `None` is unrestricted, and otherwise a token of either list is kept when
+/// the other list `admits` it, `incoming`'s tokens first, leaving out a
+/// token the result already admits.
+fn meet_allow_lists(
+    incoming: Option<Vec<String>>,
+    stored: Option<&[String]>,
+    admits: impl Fn(&[String], &str) -> bool,
+) -> Option<Vec<String>> {
+    let Some(stored) = stored else {
+        return incoming;
+    };
+    let Some(incoming) = incoming else {
+        return Some(stored.to_vec());
+    };
+    let mut met: Vec<String> = Vec::new();
+    let kept_incoming = incoming.iter().filter(|token| admits(stored, token));
+    let kept_stored = stored.iter().filter(|token| admits(&incoming, token));
+    for token in kept_incoming.chain(kept_stored) {
+        // A token the result already admits adds nothing (the same token,
+        // a provider in another case, a qualified token under its bare label).
+        if !admits(&met, token) {
+            met.push(token.clone());
+        }
+    }
+    Some(met)
+}
+
+/// Whether an account allow-list admits `token`: it holds the token itself,
+/// or the bare label of a qualified `<agent>:<label>` token (a bare label
+/// names that label's account under any agent).
+fn account_list_admits(list: &[String], token: &str) -> bool {
+    let label = account_label(token);
+    list.iter().any(|allowed| allowed == token || allowed == label)
 }
 
 /// The account part of an `<agent>:<account>` token (the whole token when it
@@ -895,6 +973,62 @@ impl AccountLineageReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `specs/Credentials-Management.md`, "History exposure, in general":
+    /// merging a stored affinity unions the exposure, only narrows the
+    /// allow-lists (`None` is unrestricted), meets a bare label with a
+    /// qualified token at the qualified one, and keeps the incoming binding.
+    #[test]
+    fn keep_exposure_of_unions_exposure_and_only_narrows_allow_lists() {
+        let strings = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect();
+        let source = DataSourceGovernance::unrestricted("directory:finance");
+        let mut stored = SessionAccountAffinity {
+            effective_allowed_providers: Some(strings(&["Anthropic"])),
+            effective_allowed_accounts: Some(strings(&["claude:personal", "corp"])),
+            history_exposed_repositories: strings(&["api", "billing"]),
+            governing_data_sources: vec![source.clone()],
+            ..Default::default()
+        };
+        stored.bind("corp", None, AccountLineageReason::Initial, 1);
+        let mut incoming = SessionAccountAffinity {
+            effective_allowed_providers: None,
+            effective_allowed_accounts: Some(strings(&["personal", "other"])),
+            history_exposed_repositories: strings(&["docs", "api"]),
+            ..Default::default()
+        };
+        incoming.bind("personal", None, AccountLineageReason::Initial, 2);
+        incoming.keep_exposure_of(&stored);
+        assert_eq!(
+            incoming.history_exposed_repositories,
+            strings(&["docs", "api", "billing"])
+        );
+        assert_eq!(incoming.governing_data_sources, vec![source]);
+        assert_eq!(
+            incoming.effective_allowed_providers,
+            Some(strings(&["Anthropic"])),
+            "unrestricted meets a list at the list"
+        );
+        assert_eq!(
+            incoming.effective_allowed_accounts,
+            Some(strings(&["claude:personal"])),
+            "a bare label meets a qualified token at the qualified token"
+        );
+        assert_eq!(incoming.associated_account.as_deref(), Some("personal"));
+        assert_eq!(incoming.account_lineage.len(), 1);
+
+        // Providers compare case-insensitively; disjoint lists permit nothing.
+        let mut narrower = SessionAccountAffinity {
+            effective_allowed_providers: Some(strings(&["anthropic", "openai"])),
+            effective_allowed_accounts: Some(strings(&["elsewhere"])),
+            ..Default::default()
+        };
+        narrower.keep_exposure_of(&stored);
+        assert_eq!(
+            narrower.effective_allowed_providers,
+            Some(strings(&["anthropic"]))
+        );
+        assert_eq!(narrower.effective_allowed_accounts, Some(Vec::new()));
+    }
 
     #[test]
     fn bind_is_idempotent_and_switch_extends_lineage() {

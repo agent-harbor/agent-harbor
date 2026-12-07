@@ -2726,6 +2726,66 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.bounce("slow", sha)["reason"], lq.GATE_TIMEOUT)
         self.assertEqual(self.agents(), self.base)
 
+    def _stop_mid_gate(self, q: lq.Queue) -> threading.Thread:
+        """Stops ``q`` the way systemd stops its unit, once a gate is running.
+
+        KillMode=control-group sends SIGTERM to every process of the unit at
+        once: the gate's hooks and the queue alike. The gate's group gets it
+        here first and the queue a moment later, the order that bounced
+        hub-perf-fanout-h@98f2ff5b2790 as red after an out-of-memory kill
+        stopped the unit (2026-12-06 22:40).
+        """
+
+        def stop() -> None:
+            deadline = time.monotonic() + 60
+            while q.gate_process is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            os.killpg(q.gate_process.pid, signal.SIGTERM)
+            time.sleep(0.2)
+            q.request_stop()
+
+        thread = threading.Thread(target=stop, daemon=True)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def restarted(q: lq.Queue) -> lq.Queue:
+        """The queue systemd starts again: same configuration, state read from disk."""
+
+        fresh = lq.Queue(q.c)
+        fresh.log = q.log
+        return fresh
+
+    def test_a_gate_ended_by_the_queue_s_own_stop_is_not_red(self) -> None:
+        (self.control / "sleep").write_text("5")
+        sha = self.push(self.session("cut"), ("cut.rs", "x\n"))
+        q = self.make_queue()
+        self._stop_mid_gate(q)  # it runs beside the step
+        q.step()
+        self.assertIsNone(self.bounce("cut", sha), "a stop is not the candidate's verdict")
+        self.assertEqual(q.state["timeouts"].get(sha), 1, "it counts as a gate that did not finish")
+        self.assertEqual(self.agents(), self.base)
+        # Vacuity guard: the same gate, not stopped, lands (the sleep alone is no failure).
+        (self.control / "sleep").unlink()
+        again = self.restarted(q)
+        again.step()
+        self.assertIsNone(self.bounce("cut", sha))
+        self.assertNotEqual(self.agents(), self.base, "the restarted queue gated the snapshot again and landed it")
+
+    def test_a_snapshot_whose_gate_two_stops_end_bounces_as_not_finishing(self) -> None:
+        # A gate that fills the unit's memory is killed with the unit on every
+        # restart; Restart=always must not re-gate it forever.
+        (self.control / "sleep").write_text("5")
+        sha = self.push(self.session("cut"), ("cut.rs", "x\n"))
+        q = self.make_queue()
+        for _ in range(2):
+            self._stop_mid_gate(q)
+            q.step()
+            q = self.restarted(q)
+        self.assertEqual(self.bounce("cut", sha)["reason"], lq.GATE_TIMEOUT)
+        self.assertEqual(self.agents(), self.base)
+
     # -- never stuck (§4) -----------------------------------------------------
 
     def test_a_restart_records_a_batch_that_landed_and_abandons_one_that_did_not(self) -> None:

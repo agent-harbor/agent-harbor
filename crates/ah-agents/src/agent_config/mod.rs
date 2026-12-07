@@ -23,9 +23,9 @@
 //!
 //! # Adding a concept
 //!
-//! Each concept lives in its own module (`commands.rs`, `subagents.rs` and
-//! `session_settings.rs` here; SAC-M3, M5 and M6 add `instructions.rs`,
-//! `hooks.rs`, `permissions.rs`) implementing [`ConceptEmitter`], and is listed once in
+//! Each concept lives in its own module (`commands.rs`, `instructions.rs`
+//! with `rules.rs`, `subagents.rs`, `permissions.rs`, `session_settings.rs`
+//! and `hooks/` here) implementing [`ConceptEmitter`], and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -38,10 +38,14 @@
 
 pub mod commands;
 pub mod delivery;
+pub mod hooks;
+pub mod instructions;
 pub mod keyed_files;
 pub mod model_tiers;
 pub mod pending;
+pub mod permissions;
 pub mod report;
+pub mod rules;
 pub mod session_settings;
 pub mod subagents;
 pub mod tools;
@@ -79,6 +83,9 @@ pub struct AgentConfigInputs<'a> {
     /// The consent answers, for values classified only when a file is read at
     /// launch (a `prompt-file` template using `!{…}`, `README.md` § Security).
     pub consent: &'a dyn ConsentLookup,
+    /// The `ah` a hook registration runs and the command execution shell
+    /// (`hooks::HookRuntime`), fixed at launch.
+    pub hook_runtime: hooks::HookRuntime,
 }
 
 /// The launched agent, and the configuration facet its support is read from.
@@ -272,11 +279,11 @@ pub trait ConceptEmitter: Sync {
 /// reported by [`pending`] (see the module documentation).
 pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
-    &pending::INSTRUCTIONS,
+    &instructions::InstructionsAndRules,
     &subagents::Subagents,
-    &pending::HOOKS,
+    &hooks::Hooks,
     &pending::SKILLS_AND_MCP,
-    &pending::PERMISSIONS,
+    &permissions::Permissions,
     &session_settings::SessionSettings,
 ];
 
@@ -299,6 +306,12 @@ impl AgentConfigPlan {
     pub fn launch_args(&self) -> &[String] {
         &self.delivery.launch_args
     }
+
+    /// The permission values the adapter merges into its own arguments and
+    /// settings (SAC-M6).
+    pub fn permissions(&self) -> Option<&permissions::NativePermissions> {
+        self.delivery.permissions.as_ref()
+    }
 }
 
 /// What a launch tells the emitters beyond where it runs
@@ -315,6 +328,28 @@ pub struct LaunchFacts {
     /// `acp_stdio_command` launch), whose command line takes only the flags
     /// the facet records for it (`session_settings::ACP_LAUNCH_FLAGS`).
     pub acp_stdio: bool,
+    /// How the launcher runs the agent when no `approval-mode` is configured
+    /// ([`permissions::launcher_approval`] of the launch's configuration):
+    /// the posture permission rules compose with (SAC-M6). `None` reads as a
+    /// default `ah <agent>` launch ([`permissions::default_launcher_approval`]),
+    /// as `ah agent-config preview` plans.
+    pub launcher_approval: Option<permissions::LauncherApproval>,
+    /// The variables the launch sets for the agent over the environment it
+    /// inherits from `ah` (`AgentLaunchConfig::env_vars`), the later of two
+    /// entries for one name winning. Permission rules read the agent's own
+    /// configuration locations from them (`OPENCODE_CONFIG`,
+    /// `GEMINI_CLI_HOME`, …; [`permissions::launch_var`]), so the report can
+    /// say when a native rule outside the launch outranks a delivered one
+    /// (SAC-M6).
+    pub env: Vec<(String, String)>,
+}
+
+impl LaunchFacts {
+    /// The launcher's approval posture for `agent` in this launch.
+    pub fn launcher_approval_for(&self, agent: AgentSoftware) -> permissions::LauncherApproval {
+        self.launcher_approval
+            .unwrap_or_else(|| permissions::default_launcher_approval(agent))
+    }
 }
 
 /// Translate everything for `target` under `context`, writing nothing.

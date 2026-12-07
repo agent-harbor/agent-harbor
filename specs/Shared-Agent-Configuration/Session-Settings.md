@@ -482,6 +482,17 @@ configuration. The launcher writes that file too.
 
 ## Delivery of session settings
 
+**The launch mode never changes a setting's value.** Each key alone decides
+its value in every launch mode (interactive, headless, ACP): `auto-memory`
+alone decides the agent's memory, `subagent-delegation` alone its subagents,
+`telemetry` alone its telemetry, headless or not. A key that is unset leaves
+the agent's own default; no launcher sets a value of its own for a launch
+mode. Grok Build's headless launches pass neither `--no-memory` nor
+`--no-subagents`: `auto-memory` reaches Grok as `GROK_MEMORY` (`0` or `1`)
+in every mode, and only `subagent-delegation = false` (SAC-M11) will pass
+`--no-subagents`. A launch mode can only limit which form a value can take,
+as an ACP stdio launch does below.
+
 Each value goes where the README's delivery rules allow, in this order:
 
 - **Launch arguments and variables** (rule 1): flags (`--effort`,
@@ -542,7 +553,3 @@ records the flags each agent's ACP command takes (Grok Build's `grok agent`:
 and every document a flag carries, is reported `unsupported` for that launch
 with the reason, while variables and session files are delivered as usual.
 An agent with no recorded ACP flags takes none.
-
-Grok Build's headless launches pass `--no-memory` for determinism, which
-overrides `GROK_MEMORY`; the launcher leaves it out when the launch sets
-`GROK_MEMORY` itself, so `auto-memory = true` is in effect there too.

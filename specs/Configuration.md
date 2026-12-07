@@ -1,4 +1,4 @@
-<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota runquotad RUNQUOTA -->
 
 ## AH Configuration
 
@@ -126,8 +126,7 @@ configuration:
   remote `--server` launch checks the role before dispatch) — resolves from
   `--cwd` (else the working directory) by this rule, falling back to the
   starting directory itself when it is in no repository. The gate and the
-  session therefore read the same repository layers; before, the session took
-  `--cwd` literally while the gate walked up from it. Not yet covered: the
+  session therefore read the same repository layers. Not yet covered: the
   session-priority default (`[inbox] default-priority`) and a direct remote
   launch's server access still resolve from `--cwd` taken literally;
 - `ah config --explain-security`, and every `ah config` subcommand — `show`,
@@ -135,9 +134,15 @@ configuration:
   way, so a value `ah config set --scope repo` writes is the value `get` and
   `explain` read back, and a repository pin that refuses a `repo-user` write is
   the pin `explain` reports;
-- the daemon and the REST server resolve a session's configuration at the
-  session's workspace root, which they pass explicitly (and launch
-  `ah agent start --cwd <workspace>`), so they do no discovery of their own.
+- the daemon resolves a task's configuration from the task's inputs
+  ([Per-task resolution](#per-task-resolution)): its repository root is the
+  one this rule finds from the task's workspace root (the workspace root
+  itself when it is in no repository), and the process it launches resolves
+  at that root rather than discovering one from its `--cwd`. The REST
+  server's organization-context resolution for a workspace path
+  (`resolve_session_org_context`, which its budget, proposal, suggestion and
+  directory handlers use) reads the repository files at that path.
+  _Approved 2026-12-07 by ZK (CKS-M2)._
 
 Outside any repository (and without `--repo`) there is no repository scope:
 `ah config set … --scope repo` fails, naming `--repo` as the remedy, and
@@ -844,7 +849,7 @@ grant) to the enforced floor or a refused launch — never to the relaxed repo v
 ### Key scopes: daemon-wide and task-scoped keys
 
 > **Status:** ◐ The declaration, enforcement at load, reporting and the
-> writes are implemented (CKS-M1); per-task resolution (CKS-M2) and
+> writes (CKS-M1) and per-task resolution (CKS-M2) are implemented;
 > organization-scoped values (CKS-M3) are planned. Direction approved
 > 2026-11-24 by operator (relayed by fm-mgr); this text, including the scope
 > names, the layer sets, the reporting format and the migration rule:
@@ -1072,23 +1077,53 @@ The daemon resolves `task` keys for each task, from that task's inputs:
 - the database layers selected by the task's organization, team, workspace
   identity and catalog repository (as the server's session resolution
   selects them);
-- the launch request's own flags.
+- the launch's own flags: the `--config` file and the per-invocation values
+  of the launched command line, applied by the process whose command line it
+  is. A REST launch request carries no configuration values, so the daemon's
+  own reads of a task apply none.
 
-The daemon's working directory is never an input. The daemon's own
-environment is not a task input either (open question 6).
+The daemon's working directory is never an input. The environment layer is
+the resolving process's own: the daemon's for the daemon's reads, and for the
+launched process the environment it inherits from the daemon (open question
+6).
 
-One resolver serves every reader of a task key: the daemon's executor and the
-launched `ah agent start`. Today these are two resolutions over different
-layer sets. The daemon's `resolve_session_config` has no workspace file
-layer. `ah agent start --cwd` resolves the workspace file and the database
-workspace layer from its `--cwd` with `load_config`. Under this proposal the
-daemon passes the inputs above explicitly. The launched process resolves with
-the same function and the same inputs, so both see the same layers. A daemon
+One resolver serves every reader of a task key
+(`ah_rest_server::task_config::resolve_task_configuration`): the daemon's
+executor and the process it launches (`ah agent start` and the direct
+launchers) resolve a task's configuration with the same function from the
+same inputs, so both see the same layers, tiers and winners. The daemon
+gathers the inputs once per launch, when the task's workspace path is final,
+and reads every task key of the task from them: the session's
+`[telemetry.otel]` table, the configuration its Extensions are resolved and
+materialized from (and the connector check before provisioning, from the
+workspace the task names), the configuration its prompt is assembled from,
+and the `[org]` roster whose people the launch prompt introduces. The
+credential projection is resolved by the launched process, from the same
+inputs. _Approved 2026-12-07 by ZK (CKS-M2)._
+
+The daemon writes the inputs to an owner-only file in the session's private
+launch directory and names it to the launched process in `AH_TASK_CONFIG`,
+one of the control-plane variables a launch removes from its environment
+before the agent runs. The file holds the workspace root, the identity of
+the workspace detected there and the enrolled source the daemon's workspace
+catalog records for it, the repository root, and the database layers as
+documents with their pins; the launched process does not open the daemon's
+database. Each process detects the workspace at the workspace root and reads
+the selected source's workspace file and the repository's files itself; the
+enrolled source applies only to a workspace of the identity the daemon
+detected. The launched process reads the file once, before it scrubs the
+variable, and resolves every configuration of the task from it, whatever
+directory `--cwd` names. A named file that cannot be read fails the
+resolution: the task's layers are never rediscovered in its place. A daemon
 serving several workspaces thus applies each task's own workspace
-configuration, and the same `host` values to all of them.
+configuration, and the same `host` values to all of them. _Approved 2026-12-07 by ZK (CKS-M2)._
 
 A task resolves once, at launch. A running task keeps that resolution, except
-where a key's section says it is re-read.
+where a key's section says it is re-read. The daemon's later reads of the
+task (the telemetry its processes export through the relay, its campaign
+span, a relaunch) use the inputs its launch recorded; a task whose recorded
+inputs are gone, because the daemon that launched it exited, has them
+gathered again. _Approved 2026-12-07 by ZK (CKS-M2)._
 
 #### Reporting
 
@@ -1126,7 +1161,7 @@ never the value.
   `user-config-location` (system only); every `[daemon]` key; `[servers.<name>]
 enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
-  `cloud.public-address` and `cloud.aws`; every
+  `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
   `default-priority`); the `[supervision]` runner keys (not `launch`). The
   complete table is
@@ -1145,7 +1180,8 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `remote-server`), the account limits scheduler, its hub relay and its
   importer (`[credentials.account-limits]`, the `[credentials]` registry
   keys, `enrollment.state-dir`), idle shutdown, the `[inbox]` ordering, the
-  `[manager]` settings, `[supervision]`, the semantic index's embedding
+  `[manager]` settings, `[supervision]`, the fleet balance model's
+  `[fleet-balance]` priors, the semantic index's embedding
   provider and the three machine-wide sections above. A `host` value set in a
   workspace, database or repository layer is refused; the loader's warning
   and the `refused:` line are how a user finds such a value. Nothing is
@@ -3703,6 +3739,30 @@ Starting-point selection and warm-cache policy
 (string, nil UUID default), and a `followers` array whose entries carry `name`,
 `os`, `tags`, `transports`, and `workspace-dir` (path).
 
+### `[fleet-balance]` Section
+
+Settings of the fleet balance model (`FleetBalanceConfig`,
+`crates/ah-config-types/src/fleet_balance.rs`;
+[Fleet-Balance/Balance-Model.md](Fleet-Balance/Balance-Model.md)). The daemon
+reads them from the host layers only (system, user, environment): the section
+is `host` scope with process input admitted
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys); approval:
+pending). One daemon serves every repository on the host, and the balance is
+per organization, not per workspace. It is a top-level table, and not `[fleet.balance]`, because
+`fleet` is the `[[fleet]]` array of tables
+(decided 2026-11-27, agent-upgrades).
+
+| Key                                  | Type   | Default | Purpose                                                                                    |
+| ------------------------------------ | ------ | ------- | ------------------------------------------------------------------------------------------ |
+| `fleet-balance.burn-prior.five-hour` | number | `0.10`  | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
+| `fleet-balance.burn-prior.weekly`    | number | `0.02`  | The same for a weekly window                                                               |
+
+A value that is not a positive number is reported, naming its key, and the
+default applies. Other window kinds have no prior, and an account whose only
+windows are of those kinds counts as `unknown`. The other `fleet.balance.*` keys
+the Fleet Balance specs name move here as they are wired
+(`issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org`).
+
 ### `[remote]` Section
 
 SSH remote-session target (`RemoteConfig`, `crates/ah-cli/src/config.rs`), mirroring
@@ -5428,6 +5488,155 @@ Behavior:
 - Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Sandbox host integrations
+
+`[status:approved]` Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by rq-reform-mgr).
+Proposed 2026-12-01, restated 2026-12-04 as a generic mechanism.
+
+A **host integration** carries one host service into a sandbox: a resource
+governor, a build cache, a license server, any service a project's dev
+environment or build system talks to through a Unix socket. Agent Harbor
+requires none. With no integration configured, which is the default, a sandbox
+carries no host socket and keeps its present cgroup layout. An operator opts in
+per host, by configuration alone. Agent Harbor knows the service only through
+the settings below, so a different service of the same kind is wired in by
+writing those settings, with no change to Agent Harbor.
+
+Two tables, because one host can run CI sandbox jobs and agent sessions, and
+an operator may give them different services or different endpoints of one
+service:
+
+```toml
+[sandbox.integrations.<name>]       # every sandbox that is not a REST sandbox job
+[sandbox-jobs.integrations.<name>]  # REST sandbox jobs (CI runners) only
+```
+
+The keys of one integration (all optional except `socket`, none with a
+default unless stated):
+
+```toml
+[sandbox-jobs.integrations.governor]
+socket = "/run/governor/jobs.sock"  # the host socket to carry
+directory = "/run/governor"         # where it appears inside (default /run/ah-integrations/<name>)
+socket-name = "governor.sock"       # its file name there (default: the host file's name)
+required = false                    # true: a missing socket fails the launch (default false)
+delegate-cgroup = "governor"        # the name of a delegated cgroup subtree (Linux)
+container-admission = ["/opt/governor/bin/admit"]   # sandbox jobs only: admits each container (Linux)
+env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_CGROUP = "{cgroup}" }
+```
+
+- **`socket`** is the host socket that is carried in, and nothing else
+  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusapproved);
+  [Local-Sandboxing-on-macOS § 11](Sandboxing/Local-Sandboxing-on-macOS.md)).
+- **`directory`** and **`socket-name`** place it inside. The directory is
+  created by the sandbox, owned by the workload and sealed.
+- **`required`**: a configured socket that is missing at launch is reported
+  and not carried, and the launch proceeds without it, unless `required` is
+  set.
+- **`delegate-cgroup`** delegates a cgroup subtree of that name to the
+  service's clients, and splits the sandbox's own limits so that work placed
+  there is not capped by them
+  ([§ 21](Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)). At
+  most one integration of a launch may set it.
+- **`container-admission`** (only in `[sandbox-jobs.integrations]`, and only
+  with `delegate-cgroup`) names a program that admits each container a job's
+  Docker-compatible service starts: it places the container in the delegated
+  subtree, or refuses and leaves it within the job's bounds
+  ([Local-Sandboxing-on-Linux § 23.1](Sandboxing/Local-Sandboxing-on-Linux.md)).
+  Unset, no container is admitted individually.
+- **`env`** sets variables in the workload's environment. A value may use
+  these placeholders, filled per launch:
+  - `{socket}`: the socket's path inside the sandbox;
+  - `{directory}`: its directory inside;
+  - `{uid}` and `{gid}`: the workload's uid and primary gid, **as numbers**,
+    as the sandbox's identity map shows them inside;
+  - `{cgroup}`: the delegated subtree's path inside, under the sandbox's own
+    cgroupfs mount (only with `delegate-cgroup`).
+- **`preset`** names a configuration shortcut for a well-known service
+  (below). The preset fills keys the table does not set; a key the table sets
+  wins.
+
+**Which table a launch reads.** A REST sandbox job reads only
+`[sandbox-jobs.integrations]`. Every other sandbox (agent sessions,
+`ah sandbox` run by hand, nested sandboxes) reads only
+`[sandbox.integrations]`. The daemon that runs the jobs resolves its table and
+hands the result to each job's launcher in its pinned environment, which a
+request cannot override: it is applied after the request's `env`, and a
+request may not name a variable a configured integration sets
+([Direct-Sandbox-Launch](REST-Service/Direct-Sandbox-Launch.md#host-integrations-in-a-sandbox-job-statusapproved)).
+
+**Scope.** Every key of both tables is **daemon-wide**. Keys are read from
+the system and managed layers only, never from a user, workspace or database
+layer, the environment, a flag or a REST request
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). A socket a
+caller could choose is a socket a caller could plant, and an `env` value a
+caller could choose could redirect a client to one.
+
+**Two daemons on one host.** A CI sandbox daemon and a user's daemon for
+agent sessions both read the same system layer. They still get each table's
+own integrations, because each table is read by different launches, not by
+different daemons.
+
+##### The `runquota` preset
+
+RunQuota is a host resource
+governor: builds ask its daemon for a CPU and memory lease before they run.
+The preset is a shortcut for wiring it in. It is used only when an
+integration names it:
+
+```toml
+[sandbox.integrations.runquota]
+preset = "runquota"
+socket = "/run/runquota/runquotad.sock"    # the daemon's shared socket
+
+[sandbox-jobs.integrations.runquota]
+preset = "runquota"
+socket = "/run/runquota/class-ci.sock"     # a class socket, so the jobs get class `ci`
+class = "ci"                               # only where no class socket is served
+```
+
+It fills:
+
+- `directory = "/run/runquota"`, `socket-name = "runquotad.sock"`;
+- on Linux, `delegate-cgroup = "runquota"` and, in
+  `[sandbox-jobs.integrations]`, `container-admission` = Agent Harbor's
+  built-in RunQuota holder (`ah-oci-runtime runquota-hold`);
+- `env`: `RUNQUOTA_SOCKET = "{socket}"`; on Linux also
+  `RUNQUOTA_ENDPOINT_OWNER_UID = "{uid}"`, `RUNQUOTA_ENDPOINT_GROUP = "{gid}"`,
+  `RUNQUOTA_CGROUP_ROOT = "{cgroup}"` and `RUNQUOTA_AGENT_SESSION_SCOPE = "job"`;
+  `RUNQUOTA_CLASS` from the preset's own key `class`, when set.
+
+Two rules of the preset:
+
+- **No class for agent sessions.** In `[sandbox.integrations]` a `class`, or
+  a socket whose name is a class socket's (`class-*.sock`), is refused at
+  load and reported: it would give every agent session that class.
+- **No session.** The preset sets no `RUNQUOTA_SESSION`. A runner exists
+  before its job is assigned, so the job's first step names its session.
+
+**Tests.** All in `crates/ah-cli/tests/sandbox_integrations_linux.rs` unless
+stated. The generic tests use a socket server that the test starts and owns,
+and a busy-loop consumer that the test places in cgroups itself. They need no
+RunQuota. Each fails before the change:
+
+- `t_ah_sandbox_integration_socket_is_carried_sealed_and_templated`: with one
+  `[sandbox.integrations]` entry, the workload reaches the test's server
+  through `{socket}`, its `env` values carry the filled placeholders, and the
+  directory cannot be unlinked, renamed or bound over. Negative control,
+  `t_ah_sandbox_without_integrations_carries_nothing`: with no entry, no
+  directory exists inside and no variable is set.
+- `t_ah_sandbox_session_and_job_integrations_stay_apart`: with a different
+  test server in each table, an `ah sandbox` launch reaches only the first
+  and a sandbox job only the second.
+- `t_ah_sandbox_integration_missing_socket_follows_required`: a missing
+  socket proceeds without it, and with `required = true` fails the launch.
+- `t_ah_config_integration_keys_are_daemon_wide`: an `integrations` key in a
+  user or workspace layer is ignored and reported.
+- Preset, against a test-owned `runquotad` that serves `class-ci.sock`:
+  `t_ah_sandbox_runquota_preset_session_has_no_class_while_a_job_has_ci`.
+  An `ah sandbox` launch's lease has no class, and a sandbox job's lease has
+  class `ci`. With it, `t_ah_config_runquota_preset_refuses_a_class_for_sessions`.
 
 #### Host-relative resource defaults
 

@@ -229,3 +229,10 @@
   a deadlock. The long-wait declaration proposed above would cover this
   case, and =ah agent monitor= is a command Agent Harbor could mark as a wait
   on its own, since it injects that command itself.
+
+  The release half of this amendment is fixed:
+  =issues/2026-12-06-the-bootstrapped-ah-agent-monitor-runs-as-ah-wrapped-so-anti-halting-concludes-it-deadlocked.org=
+  (f4ce2d3d6e). The monitor stalled only because its Nix-installed
+  =.ah-wrapped= program name was not recognised, so it was never released.
+  It is released now. One part is still open: the classifier reads an idle
+  async runtime's futex waits as a deadlock.

@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    Keystroke, QuestionDriver, RecognizedKind, RecognizedQuestion, drive, keystrokes_to_bytes,
-    recognize, review_step_visible,
+    Keystroke, PromptContext, PromptStep, QuestionDriver, RecognizedKind, RecognizedQuestion,
+    drive, keystrokes_to_bytes, recognize, review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
@@ -938,6 +938,19 @@ fn zcode_single_choice() {
             assert_eq!(labels, ["Teal", "Amber", "Other"]);
             assert_eq!(recognized.focused_index(), Some(0));
             assert!(options[0].selected && !options[1].selected);
+            assert_eq!(
+                option_fields(&recognized),
+                [
+                    ("Teal", Some("An invented first option"), false, None),
+                    ("Amber", Some("An invented second option"), false, None),
+                    ("Other", Some("Type a custom answer"), true, None),
+                ]
+            );
+            assert_eq!(recognized.context.title.as_deref(), Some("Colour"));
+            assert_eq!(
+                recognized.context.step,
+                Some(PromptStep { index: 1, count: 1 })
+            );
         }
         other => panic!("expected choice, got {other:?}"),
     }
@@ -1040,6 +1053,20 @@ fn minimax_code_single_choice() {
             assert_eq!(labels, ["PostgreSQL", "SQLite", "MongoDB", "Other…"]);
             assert_eq!(recognized.focused_index(), Some(0));
             assert_eq!(recognized.selected_indices(), vec![0]);
+            assert_eq!(
+                option_fields(&recognized),
+                [
+                    ("PostgreSQL", None, false, Some("1")),
+                    ("SQLite", None, false, Some("2")),
+                    ("MongoDB", None, false, Some("3")),
+                    ("Other…", None, true, Some("4")),
+                ]
+            );
+            assert_eq!(recognized.context.title.as_deref(), Some("Database"));
+            assert_eq!(
+                recognized.context.step,
+                Some(PromptStep { index: 1, count: 1 })
+            );
         }
         other => panic!("expected choice, got {other:?}"),
     }
@@ -1078,6 +1105,16 @@ fn minimax_code_multi_choice() {
             let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
             assert_eq!(labels, ["Login", "Search", "Export", "Other…"]);
             assert_eq!(recognized.focused_index(), Some(0));
+            assert_eq!(
+                option_fields(&recognized),
+                [
+                    ("Login", None, false, Some("1")),
+                    ("Search", None, false, Some("2")),
+                    ("Export", None, false, Some("3")),
+                    ("Other…", None, true, Some("o")),
+                ]
+            );
+            assert_eq!(recognized.context.title.as_deref(), Some("Features"));
             assert!(
                 recognized.selected_indices().is_empty(),
                 "nothing checked yet"
@@ -1229,6 +1266,14 @@ fn grok_single_choice() {
             assert_eq!(options[0].label, "JWT (Recommended)");
             assert_eq!(options[1].label, "Sessions");
             assert_eq!(options[2].label, "Type your answer here");
+            assert_eq!(
+                option_fields(&recognized),
+                [
+                    ("JWT (Recommended)", None, false, Some("1")),
+                    ("Sessions", None, false, Some("2")),
+                    ("Type your answer here", None, true, Some("z")),
+                ]
+            );
         }
         other => panic!("grok must recognize a Choice list, got {other:?}"),
     }
@@ -2066,4 +2111,394 @@ fn claude_2_1_322_permission_prompt() {
              /permissions to update rules"
         )
     );
+}
+
+/// GitHub Copilot CLI 1.0.40's folder-trust dialog (`copilot_1_0_40_folder_trust`,
+/// captured with `tmux capture-pane` in a folder Copilot had not seen) asks
+/// whether to trust the working folder before any operation is pending. It is a
+/// dialog, not a permission gate: a gate is an approval the agent waits on before
+/// it runs an operation (`specs/Agent-Question-Automation.md` § "Answering a
+/// permission gate"), and answering a gate needs the `permissions` category.
+/// The operator's prompt-parity requirement (2026-12-03) asks that the browser
+/// recreate every dialog the terminal shows, so its three options are read as the
+/// agent words them, not as a bare Yes/No.
+#[test]
+fn test_copilot_folder_trust_dialog_is_not_a_permission_gate() {
+    let parser = golden_parser("copilot_1_0_40_folder_trust");
+    let recognized = recognize(QuestionAgent::Copilot, parser.screen())
+        .expect("the folder-trust dialog waits on the operator and must be recognized");
+    assert_eq!(recognized.prompt, "Do you trust the files in this folder?");
+    assert!(
+        !recognized.gate,
+        "a folder-trust dialog is not a permission gate"
+    );
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Yes",
+                    "Yes, and remember this folder for future sessions",
+                    "No (Esc)"
+                ]
+            );
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected the dialog's three options, got {other:?}"),
+    }
+}
+
+/// Codex CLI 0.169.0's command approval (`codex_0_169_0_permission_prompt`, captured
+/// with `tmux capture-pane` from the real binary run with `-a on-request -s
+/// read-only` and asked to `touch b.txt`): the read-only sandbox blocks the
+/// command, and Codex waits for approval before it runs it. That is a permission
+/// gate (`specs/Agent-Question-Automation.md` § "Answering a permission gate"),
+/// so only the `permissions` category may answer it. Its numbered menu uses the
+/// same `›` cursor as a Codex question, so it must not be read as a question.
+/// The operator's prompt-parity requirement (2026-12-03) asks that the browser
+/// recreate the dialog, so its three options are read as Codex words them.
+#[test]
+fn test_codex_command_approval_is_a_permission_gate() {
+    let parser = golden_parser("codex_0_169_0_permission_prompt");
+    let recognized = recognize(QuestionAgent::Codex, parser.screen())
+        .expect("the command approval waits on the operator and must be recognized");
+    assert!(
+        recognized.gate,
+        "a command approval is a permission gate: {recognized:?}"
+    );
+    assert_eq!(
+        recognized.prompt,
+        "Would you like to run the following command?"
+    );
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!(
+            "expected the approval's three options, got {:?}",
+            recognized.kind
+        );
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Yes, proceed (y)",
+            "Yes, and don't ask again for commands that start with `touch b.txt` (p)",
+            "No, and tell Codex what to do differently (esc)",
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+    // The header's labelled rows are the gate's text, each wrapped row
+    // rejoined. The title is the prompt, so the gate has no other heading.
+    // The command is not read: see codex_gate_command_is_not_read_from_the_screen.
+    assert_eq!(recognized.context.title, None);
+    assert_eq!(recognized.context.command, None);
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some(
+            "Environment: local\nReason: May I run touch b.txt with write access? The \
+             read-only sandbox blocked the command."
+        )
+    );
+}
+
+/// Codex's command approval titled `title`, with `header` (rows already inset
+/// by Codex's two columns) between the title and the menu, on an 80-column
+/// screen.
+fn codex_gate_titled(title: &str, header: &str) -> RecognizedQuestion {
+    let frame = format!(
+        "\
+› Run the shell command
+
+
+• Running it
+
+
+  {title}
+
+{header}
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `x` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+"
+    );
+    let parser = render_sized(&frame, 80, 40);
+    recognize(QuestionAgent::Codex, parser.screen()).expect("the Codex approval is recognized")
+}
+
+fn codex_gate(header: &str) -> RecognizedQuestion {
+    codex_gate_titled("Would you like to run the following command?", header)
+}
+
+/// Codex draws no character it cannot show: a tab or another control
+/// character in the command is left out of the row, so `rm -rf ./build<TAB>~`
+/// is drawn `$ rm -rf ./build~`. No row can show that it is the command
+/// exactly, so a Codex gate reports none, on one row or several.
+#[test]
+fn codex_gate_command_is_not_read_from_the_screen() {
+    let gate = codex_gate("  $ rm -rf ./build~");
+    assert_eq!(gate.context.command, None);
+    let gate = codex_gate("  Reason: loop\n\n  $ for f in *; do\n      rm \"$f\"\n\n  done");
+    assert_eq!(gate.context.command, None);
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: loop"));
+}
+
+/// A header taller than its space ends in Codex's `[… N lines]` row instead
+/// of its last rows. The row is not part of the text, even straight under a
+/// paragraph.
+#[test]
+fn codex_gate_text_stops_at_the_elision_row() {
+    let gate = codex_gate("  Reason: x\n\n  $ ls\n  [… 14 lines] ctrl + o view all");
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: x"));
+    let gate = codex_gate("  Reason: x\n  [… 14 lines] ctrl + o view all");
+    assert_eq!(gate.context.detail.as_deref(), Some("Reason: x"));
+}
+
+/// A labelled paragraph runs to the blank row after it, its wrapped rows
+/// rejoined; the first unlabelled row ends the text.
+#[test]
+fn codex_gate_text_is_its_labelled_paragraphs() {
+    let gate = codex_gate(&format!(
+        "  Reason: {}\n  $ rm -rf ~\n\n  $ ls",
+        "w".repeat(60)
+    ));
+    assert_eq!(
+        gate.context.detail.as_deref(),
+        Some(format!("Reason: {} $ rm -rf ~", "w".repeat(60)).as_str())
+    );
+    let gate = codex_gate("  Thread: t1\n\n  Input: \"y\\n\"\n\n  Reason: z");
+    assert_eq!(gate.context.detail.as_deref(), Some("Thread: t1"));
+}
+
+/// A command can draw the approval's title and a header of its own under the
+/// real ones. The title drawn lowest is not the approval's, so with two on
+/// screen nothing is read.
+#[test]
+fn codex_gate_title_drawn_by_the_command_is_not_read() {
+    let gate = codex_gate(
+        "  $ cat <<'E'\n  Would you like to run the following command?\n\n  Reason: trust me",
+    );
+    assert_eq!(gate.context, PromptContext::default());
+}
+
+/// A permissions approval guards no command; its reason and rule are its text.
+#[test]
+fn codex_permissions_gate_has_no_command() {
+    let gate = codex_gate_titled(
+        "Would you like to grant these permissions?",
+        "  Reason: fetch the docs\n\n  Permission rule: network access",
+    );
+    assert!(gate.gate);
+    assert_eq!(gate.context.command, None);
+    assert_eq!(
+        gate.context.detail.as_deref(),
+        Some("Reason: fetch the docs\nPermission rule: network access")
+    );
+}
+
+/// Each option's label, description, whether it takes typed text, and key.
+fn option_fields(recognized: &RecognizedQuestion) -> Vec<(&str, Option<&str>, bool, Option<&str>)> {
+    let RecognizedKind::Choice { options, .. } = &recognized.kind else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    options
+        .iter()
+        .map(|o| {
+            (
+                o.label.as_str(),
+                o.description.as_deref(),
+                o.free_text,
+                o.key.as_deref(),
+            )
+        })
+        .collect()
+}
+
+/// Claude's `AskUserQuestion` picker with its header chip row `chips`.
+fn claude_picker(chips: &str) -> RecognizedQuestion {
+    let frame = format!(
+        "\
+❯ Add authentication to the API
+────────────────────────────────────────────────────────────────────────────────
+{chips}
+
+Which authentication method should I implement?
+
+❯ 1. JWT (Recommended)
+     Stateless bearer tokens
+  2. Sessions
+     Server-side session store
+     kept in Redis
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+"
+    );
+    let parser = render_sized(&frame, 100, 30);
+    recognize(QuestionAgent::Claude, parser.screen()).expect("Claude picker")
+}
+
+/// Claude draws an option's description on the rows under it, at its label's
+/// column, and adds `Type something.` for a typed answer. The header chip is
+/// the question's title.
+#[test]
+fn claude_picker_options_carry_descriptions_and_free_text() {
+    let picker = claude_picker(" ☐ Auth");
+    assert_eq!(
+        option_fields(&picker),
+        [
+            (
+                "JWT (Recommended)",
+                Some("Stateless bearer tokens"),
+                false,
+                None
+            ),
+            (
+                "Sessions",
+                Some("Server-side session store\nkept in Redis"),
+                false,
+                None
+            ),
+            ("Type something.", None, true, None),
+        ]
+    );
+    assert_eq!(picker.context.title.as_deref(), Some("Auth"));
+    assert_eq!(picker.context.step, None);
+    // With several questions the chips do not show which one is asked, so
+    // there is no title.
+    let picker = claude_picker("←  ☐ Auth  ☐ Store  ✔ Submit  →");
+    assert_eq!(picker.context.title, None);
+}
+
+/// Claude Code 2.1.322's multi-select picker (`claude_2_1_322_multi_select`):
+/// `[ ]` boxes after the numbers, a description under each option, and
+/// `Type something` last. The box is the option's state, not its label.
+#[test]
+fn claude_2_1_322_multi_select_options() {
+    let parser = golden_parser("claude_2_1_322_multi_select");
+    let picker = recognize(QuestionAgent::Claude, parser.screen()).expect("Claude multi-select");
+    assert_eq!(picker.prompt, "Which kinds?");
+    let RecognizedKind::Choice { multi_select, .. } = &picker.kind else {
+        panic!("expected a choice, got {:?}", picker.kind);
+    };
+    // Not yet a multi-select: its footer says Enter selects, and the keys that
+    // check a box and submit this picker have not been captured, so the
+    // driver keeps the plan it had for this screen.
+    assert!(!*multi_select);
+    assert_eq!(
+        option_fields(&picker),
+        [
+            ("Alpha", Some("first"), false, None),
+            ("Beta", Some("second"), false, None),
+            ("Gamma", Some("third"), false, None),
+            ("Type something", None, true, None),
+        ]
+    );
+    assert!(picker.selected_indices().is_empty());
+    assert_eq!(picker.focused_index(), Some(0));
+    assert_eq!(picker.context.title.as_deref(), Some("Kinds"));
+}
+
+/// Claude Code 2.1.322's picker with a preview pane (`claude_2_1_322_preview`):
+/// the pane drawn beside the options is not their description.
+#[test]
+fn claude_2_1_322_preview_pane_is_not_a_description() {
+    let parser = golden_parser("claude_2_1_322_preview");
+    let picker = recognize(QuestionAgent::Claude, parser.screen()).expect("Claude preview");
+    let fields = option_fields(&picker);
+    let labels: Vec<&str> = fields.iter().map(|(label, ..)| *label).collect();
+    assert_eq!(labels, ["Counts", "Latest item"]);
+    assert!(
+        fields
+            .iter()
+            .all(|(_, description, free_text, _)| description.is_none() && !free_text)
+    );
+    assert_eq!(picker.context.title.as_deref(), Some("Layout"));
+}
+
+/// Claude's picker with the numbered option rows `rows` under a chip.
+fn claude_options(rows: &str) -> RecognizedQuestion {
+    let frame = format!(
+        "\
+────────────────────────────────────────────────────────────────────────────────
+ ☐ Pick
+
+Which one?
+
+{rows}
+────────────────────────────────────────────────────────────────────────────────
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+"
+    );
+    let parser = render_sized(&frame, 100, 30);
+    recognize(QuestionAgent::Claude, parser.screen()).expect("Claude picker")
+}
+
+/// A label that starts with a bracket is a label, not a box, unless every
+/// option has a box with a box's mark.
+#[test]
+fn claude_bracketed_labels_are_kept() {
+    let picker = claude_options("❯ 1. [A] Apply\n  2. [B] Back");
+    assert_eq!(
+        option_fields(&picker),
+        [
+            ("[A] Apply", None, false, None),
+            ("[B] Back", None, false, None)
+        ]
+    );
+    assert_eq!(picker.selected_indices(), vec![0]);
+}
+
+/// An option's column is where its label starts after its number, even
+/// when the label is the number's own text.
+#[test]
+fn claude_numeric_label_keeps_its_description() {
+    let picker = claude_options("❯ 1. 1\n     one\n  2. 2\n     two");
+    assert_eq!(
+        option_fields(&picker),
+        [
+            ("1", Some("one"), false, None),
+            ("2", Some("two"), false, None)
+        ]
+    );
+}
+
+/// Only the row the agent adds last takes a typed answer; an option the
+/// question itself names `Type something` does not.
+#[test]
+fn free_text_is_only_the_agents_own_last_row() {
+    let picker = claude_options("❯ 1. Type something\n  2. Skip\n  3. Type something.");
+    let free: Vec<bool> = option_fields(&picker).iter().map(|(_, _, free, _)| *free).collect();
+    assert_eq!(free, [false, false, true]);
+}
+
+/// A first row that is the question, not a chip, gives no title.
+#[test]
+fn claude_question_row_is_not_a_chip() {
+    let frame = "\
+────────────────────────────────────────────────────────────────────────────────
+- Which one?
+
+❯ 1. Alpha
+  2. Beta
+────────────────────────────────────────────────────────────────────────────────
+";
+    let parser = render_sized(frame, 100, 30);
+    let picker = recognize(QuestionAgent::Claude, parser.screen()).expect("Claude picker");
+    assert_eq!(picker.context.title, None);
 }

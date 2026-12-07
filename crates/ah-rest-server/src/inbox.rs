@@ -1079,6 +1079,8 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         // An AREQ approval does not stop the agent: like an async feedback
         // request, it never hides a wait that does.
         ah_inbox::InboxItemKind::AreqApproval => 0,
+        // Nor does a call's verdict: no agent waits on it.
+        ah_inbox::InboxItemKind::CallVerdict => 0,
         ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
             3
         }
@@ -2538,6 +2540,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
         ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
         ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
+        ah_inbox::InboxItemKind::CallVerdict => InboxItemKind::CallVerdict,
     }
 }
 
@@ -2612,6 +2615,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: context.command,
+        call: None,
         last_message: context.last_message,
         manager_disposition: None,
     }
@@ -2630,6 +2634,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict => ah_inbox::InboxItemKind::CallVerdict,
     }
 }
 
@@ -2849,6 +2854,31 @@ pub(crate) fn default_inbox_scope(state: &AppState) -> (String, bool) {
             crate::config::DeploymentMode::SingleUser
         ),
     )
+}
+
+/// The sessions of `org_id` that wait in its inbox now, by id: what the fleet
+/// balance counts as work waiting on the operator, and not as running
+/// (`specs/Fleet-Balance/Balance-Model.md`, Snapshot additions, `fleet.work`:
+/// "A session blocked in the inbox counts as waiting and not as running").
+///
+/// The same read `GET /api/v1/inbox` answers from, unfiltered and over the
+/// whole organization (team scoping of the balance is out of scope, see
+/// `crate::handlers::fleet_balance`), so the two cannot disagree about which
+/// sessions wait.
+pub(crate) async fn waiting_session_ids(
+    state: &AppState,
+    org_id: &str,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<String>> {
+    let ranked = Box::pin(ranked_inbox(
+        state,
+        &FilterQuery::default(),
+        org_id,
+        None,
+        allow_unscoped,
+    ))
+    .await?;
+    Ok(ranked.items.into_iter().map(|(item, _)| item.candidate.session_id).collect())
 }
 
 /// One waiting item of the default inbox, with what the evaluation scheduler

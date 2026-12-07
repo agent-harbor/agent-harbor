@@ -309,6 +309,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::InboxSecurityGate,
             ah_rest_api_contract::InboxSecurityApproval,
             ah_rest_api_contract::InboxAreqApproval,
+            ah_rest_api_contract::InboxCallVerdict,
             ah_rest_api_contract::InboxInteractiveCommand,
             ah_rest_api_contract::ManagerDispositionKind,
             ah_rest_api_contract::InboxManagerDisposition,

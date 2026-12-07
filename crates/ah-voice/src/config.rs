@@ -17,6 +17,7 @@ use crate::tts::{PIPER_TTS_ID, SYSTEM_TTS_ID};
 use crate::vad::{ONNX_VAD_ID, THRESHOLD_VAD_ID};
 use crate::whisper_local::WHISPER_LOCAL_BACKEND_ID;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Backend role in a voice pipeline.
@@ -106,6 +107,8 @@ pub struct VoicePipelineConfig {
     pub default_asr: String,
     pub default_tts: Option<String>,
     pub default_vad: Option<String>,
+    /// The dialogue backend used by default (`voice.pipeline.default_dialogue`).
+    pub default_dialogue: Option<String>,
 }
 
 /// Parsed backend definitions.
@@ -114,6 +117,8 @@ pub struct VoiceBackendsConfig {
     pub asr: Vec<VoiceBackendDefinition>,
     pub tts: Vec<VoiceBackendDefinition>,
     pub vad: Vec<VoiceBackendDefinition>,
+    /// Full voice-dialogue backends (`[[voice.backends.dialogue]]`).
+    pub dialogue: Vec<VoiceBackendDefinition>,
 }
 
 /// One configured backend entry.
@@ -164,6 +169,40 @@ pub struct VoiceBackendDefinition {
     /// The voice names a server TTS backend offers; overrides discovery.
     #[serde(default)]
     pub voice_names: Vec<String>,
+    /// The wire protocol a server backend speaks, as an inference-node
+    /// manifest names it (for example `openai-audio-transcriptions`);
+    /// overrides discovery (Inference-Node.md IN-AREQ4, IN-AREQ5).
+    pub protocol: Option<String>,
+    /// A dialogue backend's conversation context, in tokens; overrides
+    /// discovery.
+    pub context_tokens: Option<u64>,
+    /// A server backend's limits (slots, context, sample rate, …), keyed as
+    /// in the manifest's `limits`; each key set here overrides discovery.
+    #[serde(default)]
+    pub limits: BTreeMap<String, LimitValue>,
+}
+
+/// One configured limit of a server backend: the value types an
+/// inference-node manifest's `limits` carries.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum LimitValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    List(Vec<String>),
+}
+
+impl LimitValue {
+    /// The value as JSON, to compare with a manifest's.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Int(i) => serde_json::Value::from(*i),
+            Self::Text(t) => serde_json::Value::String(t.clone()),
+            Self::List(l) => serde_json::Value::from(l.clone()),
+        }
+    }
 }
 
 impl VoiceConfig {
@@ -209,6 +248,7 @@ impl VoiceConfig {
                 default_asr,
                 default_tts: pipeline.default_tts,
                 default_vad: pipeline.default_vad,
+                default_dialogue: pipeline.default_dialogue,
             },
             backends,
             privacy: voice.privacy.unwrap_or_default(),
@@ -224,6 +264,7 @@ impl VoiceConfig {
                 default_asr: FIXTURE_ASR_ID.to_string(),
                 default_tts: Some(FIXTURE_TTS_ID.to_string()),
                 default_vad: Some(FIXTURE_VAD_ID.to_string()),
+                default_dialogue: None,
             },
             backends: VoiceBackendsConfig {
                 asr: vec![VoiceBackendDefinition {
@@ -241,6 +282,7 @@ impl VoiceConfig {
                     kind: Some("fixture".to_string()),
                     ..VoiceBackendDefinition::default()
                 }],
+                dialogue: Vec::new(),
             },
             privacy: VoicePrivacyConfig::default(),
             notes: VoiceNotesConfig::default(),
@@ -327,6 +369,7 @@ struct RawVoicePipelineConfig {
     default_asr: Option<String>,
     default_tts: Option<String>,
     default_vad: Option<String>,
+    default_dialogue: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -337,6 +380,8 @@ struct RawVoiceBackendsConfig {
     tts: Vec<VoiceBackendDefinition>,
     #[serde(default)]
     vad: Vec<VoiceBackendDefinition>,
+    #[serde(default)]
+    dialogue: Vec<VoiceBackendDefinition>,
 }
 
 impl From<RawVoiceBackendsConfig> for VoiceBackendsConfig {
@@ -345,6 +390,7 @@ impl From<RawVoiceBackendsConfig> for VoiceBackendsConfig {
             asr: raw.asr,
             tts: raw.tts,
             vad: raw.vad,
+            dialogue: raw.dialogue,
         }
     }
 }

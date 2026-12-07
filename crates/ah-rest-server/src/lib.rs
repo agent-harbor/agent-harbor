@@ -18,6 +18,7 @@ pub mod acp_bridge_terminals;
 pub mod active_session;
 pub mod admission;
 pub mod allocator;
+pub mod completion_criteria;
 mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
@@ -255,6 +256,9 @@ pub mod switch_os_materialize;
 /// Session-Leadership-Migration — the deployment-supplied boundaries that make
 /// `switch-os` reachable over REST (see [`handlers::switch_os`]).
 pub mod switch_os_wiring;
+/// Per-task configuration resolution: one resolver of a task's
+/// configuration, shared by the executor and the launcher it starts.
+pub mod task_config;
 /// Task-Orchestration-SDK M16 — the plan as a durable graph the server
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.

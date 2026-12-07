@@ -139,7 +139,7 @@ session's page.
   Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
-  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   The item carries `command {id, commandLine, classification, reason,
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
@@ -153,7 +153,10 @@ lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
     inbox reads the session back by splitting at the last `@`. One session's
     hand-overs never share a millisecond. When the session's own wait, or
     another of its items, already holds that millisecond, the item takes the
-    next free one, so two items of a session never share an id.
+    next free one, so two items of a session never share an id. The
+    recorder, its control socket and `ah agent ask-user` quote no item id:
+    they name a hand-over by its session id, command id and `ts`, and a
+    client takes the item's id from the inbox.
   - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
     closes the item of that command, whatever the `outcome` (`exited`,
     `handed_back` or `killed`). The end of the execution whose terminal

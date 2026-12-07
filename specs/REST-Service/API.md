@@ -1266,6 +1266,8 @@ Notes:
 
 - `allowedTools` (optional): the **per-task tool allow-list**. See [Per-task tool allow-list](#per-task-tool-allow-list) below.
 
+- `completionCriteria` (optional): the files that must exist and the validator command that must pass for the task's sessions to complete. Evaluated at every turn end and every exit with status 0, against the workspace as the agent left it; a met verdict publishes `completed` (for a supervised session, through the authorized terminal action `complete`), and a not-met one is sent to the agent as a `completion.unmet` notification and the agent continues. A required path is relative to the workspace or absolute inside one of the task's `sandbox.rw-paths`. Invalid criteria, criteria for a session this server's executor does not run, and on a multi-tenant deployment any criteria with a `validator`, are refused with `400`. `POST /api/v1/sessions` takes the same field. See [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
+
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
   - `patterns`: Enable the detect-secrets-style backstop for undeclared secrets.
@@ -3080,7 +3082,7 @@ and `project_id` query filters.
     PTY stream that carries the command's terminal), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
-    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
     `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
@@ -3092,7 +3094,9 @@ and `project_id` query filters.
     where `enteredAt` is that event's `ts`, so the id carries no command id
     (when the session's own wait, or another of its items, already holds
     that millisecond, the item takes the next free one, as every side item
-    does). It
+    does). The recorder, its control socket and `ah agent ask-user` quote no
+    item id: they name a hand-over by its session id, command id and `ts`,
+    and a client takes the item's id from the inbox. It
     leaves on the command's `command_returned`, whatever the `outcome`, or
     when the execution whose terminal holds the command ends (the session
     stops, is interrupted or ends, or a later execution starts; a pause and
@@ -5376,12 +5380,17 @@ A feedback request flows through four stages:
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
-  - ☐ `reframes` _(set by the server, never by the caller)_: on a request a
-    Manager's event fork creates while it evaluates an inbox item,
-    `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
-    sends `reframes` naming any other item is refused with `400`
-    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+  - `reframes` _(optional)_: on a request a Manager creates to reframe an
+    inbox item, `{inboxItemId, sessionId, requestId?}` naming that item. The
+    caller sends it; the server checks only that the named item is waiting in
+    the caller's organization's inbox, and refuses one that is not with `400`.
+    Reads carry it as stored. A Manager's request is raised as the Manager's
+    own session (`sessionId`); one that names another session is refused with
+    `403`. A Manager token has every feedback route, as any session token has
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+    _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+    _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes,
+    full feedback routes)._
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded
@@ -6894,6 +6903,43 @@ of:
   resolves reports.
 
 `message` is the human-readable text the log carries.
+
+##### Adopt a Seeded Baseline
+
+- `POST /api/v1/manager/baseline`
+
+The local daemon's Manager adopts a baseline conversation S that
+`ah manager tui` seeded, and forks it at events
+([Manager-Agent.md → The seed script](../Manager-Agent.md#the-seed-script);
+[CLI/manager.md](../CLI/manager.md)).
+
+Request:
+
+```json
+{
+  "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+  "stateDir": "<ah state>/manager-seed/4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f/feed",
+  "workspaceRoot": "/home/op/m/manager",
+  "launchConfig": { "workdir": "/home/op/dotfiles", "env": { "PATH": "/usr/bin" } }
+}
+```
+
+Response `200 OK`: `{"adopted": "<S>", "replaced": "<the previously adopted S>" | null}`.
+
+The route admits only a human UI credential (a GUI token or the WebUI
+cookie) of an owner or admin of the server's own organization, since the
+launch configuration chooses what the Manager's forks run. It refuses:
+
+- `403 Forbidden`: another role, another organization, or an agent's session
+  token;
+- `409 Conflict`: the server runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` is
+  unset), or its Manager is for another workspace than `workspaceRoot`;
+- `409 Conflict`: S's seed failed: the seed state the proxy keeps in
+  `stateDir` says so, or cannot be read. S was never handed off, so no fork
+  of it is made. _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
+- `400 Bad Request`: S is not a UUID, `stateDir` is not an absolute
+  directory on this host, or `launchConfig` is unusable, names no `workdir`,
+  or pins an executor.
 
 ##### List Channels
 
@@ -10053,6 +10099,47 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Prevented-Halt Leaf Names
+
+The names of the prevented-halt leaves, for a surface that cannot link Rust
+([Prevented-Halts-Metric.md § Leaf counters and their names](../Prevented-Halts-Metric.md#leaf-counters-and-their-names)).
+A session's published level (`SessionEvent::PreventedHalts`) carries leaf keys
+and counts only; the WebUI's halts popup
+([Session-Viewer-Status-Bar.md § Halts popup](../Session-Viewer-Status-Bar.md#halts-popup))
+and its analytics view join them to this table by key and show no name it
+does not hold. The server generates the answer from the one table in code,
+`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and their notes),
+and adds nothing to it.
+
+- `GET /api/v1/analytics/prevented-halt-leaves` → `200`
+  `PreventedHaltLeafTable`, the same for every caller (it names causes and
+  carries no session's data), under the analytics routes' authentication:
+
+  ```json
+  {
+    "leaves": [
+      { "key": "proxy.rate_limit", "name": "Rate limit waited out", "group": "proxy" },
+      { "key": "safety.prompt", "name": "Safety prompt answered", "group": "safety" }
+    ],
+    "groups": [
+      { "key": "proxy", "name": "LLM provider" },
+      {
+        "key": "stall",
+        "name": "Stuck commands",
+        "note": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      }
+    ]
+  }
+  ```
+
+  (abridged: `leaves` holds every leaf of the table, in its order, which is
+  the order a surface lists leaves in; `groups` every group, in the spec's
+  order.) A leaf's `group` is the `<source>` part of its key; a leaf whose
+  `group` names no entry of `groups` (`safety`, a source with one leaf) is
+  never headed. `note` is absent for a group the spec gives no note. A
+  publication key the table does not hold (one a newer host counts) is listed
+  under its key.
 
 #### OpenTelemetry Export Health
 

@@ -297,11 +297,23 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   (=session-search-query.ts=) is for completion only and is kept in step by
   the shared conformance fixtures
   (=crates/ah-search-query/tests/fixtures/session_query_conformance.json=,
-  140 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
+  162 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
   and the vitest suite =session-search-query.test.ts=); one key catalogue
   feeds the parser and the =?= menu so help and completion cannot drift.
   Approved by the operator on 2026-12-03 (no WebAssembly).
 - [X] Bad queries return an error naming the operator and position.
+- [X] =-term= is an exclusion, per session (operator decision 2026-12-05,
+  spec "Exclusion" under "Text operators"): the parser, its AST
+  (=TermKind::Exclusion=, =SessionQuery::excluded=), the WebUI's reading,
+  the conformance fixtures, =--help-query= and the agents' guide. The CLI
+  refuses it as =not_served= and the box leaves it out of =q= until the hub
+  evaluates it (the next deliverable).
+- [ ] Backend, after SDS30: the hub evaluates exclusions. An FTS5 =NOT=
+  within the query's column scope and a session-level anti-join
+  (=session_id NOT IN (SELECT session_id FROM <index> WHERE <index> MATCH
+  word)=), so a session that holds the term anywhere is dropped with all its
+  hits; paging by keyset cursors, so the exclusion stays correct across
+  pages. Then =HubCapabilities= serves it in the CLI and the box sends it.
 *** Implementation Notes
 - 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
   SDS30). The deliverables ticked above are the language, the parser and the
@@ -367,7 +379,19 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   and fragment, beside words, beside a filter, as a scope's term, and the near
   misses =https:=, =https:/x=, =https://=, =url:https://…=, =-https://…=).
   Run by the HSS3 review (below): the Rust tests and vitest pass.
+- 2026-12-05, operator decision (relayed by session-search-mgr): =-word= is
+  an exclusion, per session, evaluated on the hub (FTS5 =NOT= within a
+  column scope, a session-level anti-join, keyset cursors). Recorded in the
+  spec as approved, replacing the Proposed literal-word rule. The parser
+  part landed now; the design details it needed are marked as such in the
+  spec, and one is ☐ Proposed for the operator: a query of exclusions alone
+  is the error =exclusion_only=. =-https://…= is now the URL's exclusion
+  instead of the unknown key =-https:=. 22 fixture cases added (162 in
+  all). The hub's evaluation waits for SDS30 (deliverable above).
 *** Verification
+- test_name: exclusion drops whole sessions across pages
+  description: Against a seeded index, =flaky -draft= finds no session holding =draft= anywhere (title, handle or a turn other than the matching one), each paging through keyset cursors returns the same set as one page, and =-"phrase"=, =-prefix*= and =-URL= drop what the positive term would find.
+  status: pending
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
   status: pending
@@ -601,13 +625,34 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Investigate the old HMS chat store (key-storage failure through Secret
   Service): recover it, or record why it cannot be and re-import instead.
+  Operator decisions 2026-12-07: specs/Hub-Synced-Session-Search.md
+  HSS-AREQ3. Findings (2026-12-07), all read only:
+  - high-mem-server's own =daemon.sqlite= holds no chat rows. There is no
+    =history.sqlite= and no chat backup. The Secret Service keyring cannot
+    prompt, and there is no key file.
+  - The staging copy of the production hub (=~/ah-hub-staging-25.3=),
+    counted on a copy: 0 web chats. Its =history.sqlite= has 10,093 coding
+    sessions and its =daemon.sqlite= 7,648. All chat-account, sync and
+    =conversations= tables are empty. Nothing there is missing from the
+    hub or the bundles.
+  - Bundles on nixos-ci-bare-001 (=~/history-export=): hbr6 holds 1846
+    sessions (ChatGPT 1346, Claude 30, Gemini 66, Grok 404). hbr5 p1 holds
+    1507, the same chats minus about 339 Grok.
+  - The live hub was not counted: no light read-only path exists without
+    a data credential.
+  - Blocker: all three bundles are format version 1, and import refuses
+    version 1 (=unsupported-version=; Encrypted-Chat-History-Database.md
+    "Format version 2"). The re-import needs a new export after the source
+    store's account-key migration (Chat-History-Account-Key-Migration.md
+    §3 step 11). That is HBR8's outstanding operator step in
+    milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
 - [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
   operation that imports exported or scraped chats into the hub index, safe
   to re-run (no duplicates).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
-- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+- [X] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
   nixos-ci-bare-003). Today =PgContentStore=
   (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
   bundle import (=import_target=, =upsert_imported_session=,
@@ -615,6 +660,11 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   =apply_envelope_page=, =store_sync_read=); add them there, with the same
   tests as the SQLite store. The hourly =ah session import --upload= is not
   affected: it goes through the session index, which PostgreSQL serves.
+  Governed by specs/Encrypted-Chat-History-Database.md, "A single-owner hub
+  on PostgreSQL serves them" (single-owner only; a multi-tenant server keeps
+  answering InvalidArgument). Landed 2026-12-07: =cc1b4f3bffa7= (merged as
+  =0a5285f8368b=); tests =backfill_sync_state_and_bundle_import_conform_on_both_backends=
+  and =a_multi_tenant_postgres_store_still_refuses_import_and_sync_state=.
 - [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
   the hits and their order agree across the two stores but the bm25 scores
   differ; the HSS3 JSON output must not promise a score that is comparable

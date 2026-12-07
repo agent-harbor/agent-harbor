@@ -916,6 +916,42 @@ actions the receiving owner **re-checks current membership and permissions
 against the DB** rather than trusting a cached role or the forwarded claim —
 a forwarded request is an authenticated _hint_, never the authorization.
 
+**Load-balancer-to-replica transport.** 🚧
+([gap](../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+The hop from the load balancer to a replica carries every client's bearer
+tokens, session cookies and request bodies, and the replica takes the
+client's address and scheme from the forwarding headers the load balancer
+writes. A backend is therefore reached over one of three transports, and the
+load balancer module (`services.agent-harbor.load-balancer`,
+[nix/nixos-modules/README.md](../nix/nixos-modules/README.md#servicesagent-harborload-balancer))
+refuses at evaluation any backend that is on none of them:
+
+1. **Loopback.** The backend address is `localhost`, in `127.0.0.0/8`, or
+   `::1`: the replica runs on the load balancer's host, and the hop is plain
+   HTTP. This is the single-host hub (`ah-fleet-hub`), whose REST listener
+   binds loopback.
+2. **Mutual TLS.** The load balancer connects over TLS 1.3 and verifies the
+   replica's certificate against a backend CA that the operator names (never
+   the system trust store) and against the backend's name. It presents a
+   client certificate issued by the same CA. The replica serves its REST
+   listener over HTTPS (`--rest-tls-dir`) and requires a client certificate
+   that chains to that CA (`--rest-tls-client-ca`,
+   [CLI/server.md](CLI/server.md)); a handshake without one fails. The
+   backend CA is the deployment's own and is separate from the certificate
+   the load balancer presents to clients.
+3. **A named WireGuard network.** The backend address lies within the
+   `allowedIPs` of a peer of a WireGuard interface that the operator names
+   for that backend and that is declared on the load balancer's host.
+   WireGuard authenticates both ends by their keys and encrypts the hop, so
+   the hop inside the tunnel is plain HTTP. The replica binds its REST
+   listener to its address on that interface only.
+
+A network the module cannot name and check (a cloud VPC, a VLAN, a firewall
+rule) is not one of these transports: a backend on it uses mutual TLS. On
+every transport the replica reads the forwarding headers only from the load
+balancer's address on that transport (`webui.trusted-proxies`,
+[WebUI-PRD.md](WebUI-PRD.md) WSIGN-AREQ5).
+
 **First-release status (implementation note).** The internal owner-routing
 mechanism (`OwnerRouter`/`OwnerHandler`: authenticated internal proxy, signed
 service principal, stale-owner retry-once, owner-side membership re-check) is

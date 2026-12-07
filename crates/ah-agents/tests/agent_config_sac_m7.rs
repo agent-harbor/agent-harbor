@@ -146,6 +146,7 @@ impl Launch {
             session_dir: root.join("session"),
             home: AgentHome::Managed(root.join("home")),
             workspace,
+            first_turn: true,
         };
         Self {
             _root: root_dir,
@@ -179,6 +180,7 @@ impl Launch {
             resolution,
             extensions: Vec::new(),
             consent: &NoConsent,
+            hook_runtime: Default::default(),
         };
         plan_for_launch(
             &inputs,
@@ -340,10 +342,18 @@ fn sac_m7_session_settings_golden_per_agent() {
         let text = render(&launch, &plan);
         check_golden(&format!("{}.txt.golden", agent.cli_arg()), &text, &mut log);
         let values = 4 + 1 + 3 + 3; // switches+effort, env, context, ui
-        assert_eq!(
-            plan.report.lines.len(),
-            values,
-            "{agent:?}: one line per value"
+        // The instructions emitter (SAC-M3) runs in the same plan: the
+        // default `agents-md = true` gives a line wherever it delivers
+        // something or cannot be delivered (Gemini CLI's workspace
+        // settings, Qwen Code's `unsupported`). Every other line is one of
+        // this layer's values, exactly one each; the golden pins the text.
+        let (instructions, session): (Vec<_>, Vec<_>) =
+            plan.report.lines.iter().partition(|line| line.name.starts_with("instructions"));
+        assert_eq!(session.len(), values, "{agent:?}: one line per value");
+        assert!(
+            instructions.len() <= 1
+                && instructions.iter().all(|line| line.name == "instructions.agents-md"),
+            "{agent:?}: only the default agents-md line besides the values: {instructions:#?}"
         );
         for file in &plan.delivery.files {
             assert!(
@@ -1340,6 +1350,7 @@ fn sac_m7_session_emitter_reads_the_targets_facet_table() {
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &NoConsent,
+        hook_runtime: Default::default(),
     };
     let facts = LaunchFacts::default();
     let plan = plan_for_launch(&inputs, &authored, &launch.context, &facts);
@@ -1369,4 +1380,78 @@ fn sac_m7_session_emitter_reads_the_targets_facet_table() {
     assert_eq!(telemetry.result, ReportResult::Unsupported, "{telemetry:?}");
     assert_eq!(telemetry.detail, FLIPPED);
     assert!(plan.delivery.env.is_empty(), "{:?}", plan.delivery.env);
+}
+
+/// The launch mode never changes a setting's value (operator decision of
+/// 2026-12-06; Session-Settings.md § Delivery of session settings). A
+/// headless Grok launch with `auto-memory` unset forces no memory setting
+/// (no `--no-memory`, no `GROK_MEMORY`: Grok keeps its default); with
+/// `auto-memory = false` the facet's form reaches it, `GROK_MEMORY=0`, the
+/// variable Grok documents as the equivalent of `--no-memory`. Neither launch
+/// passes `--no-subagents`: only `subagent-delegation = false` may, and that
+/// key is not in the schema yet (SAC-M11).
+#[test]
+fn sac_m7_headless_grok_memory_and_subagents_follow_only_their_settings() {
+    use ah_agents::AgentExecutor as _;
+    let mut log =
+        TestLog::new("sac_m7_headless_grok_memory_and_subagents_follow_only_their_settings");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let headless = |toml_text: &str| -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+        let launch = Launch::new();
+        let plan = launch.plan(&resolve_user(toml_text), AgentSoftware::Grok, GROK, None);
+        let mut config = ah_agents::AgentLaunchConfig::new(launch.home())
+            .prompt("hi")
+            .interactive(false)
+            .working_dir(&launch.context.workspace)
+            .copy_credentials(false);
+        config.agent_config_args = plan.delivery.launch_args.clone();
+        config.env_vars.extend(plan.delivery.env.iter().cloned());
+        let command = runtime
+            .block_on(ah_agents::grok::GrokAgent::new().prepare_launch(config))
+            .expect("prepare the headless Grok launch");
+        let argv: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let env = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        (argv, env)
+    };
+
+    let (argv, env) = headless("[agent-config]\neffort = \"high\"\n");
+    log.record("unset", (&argv, &env));
+    assert!(
+        argv.iter().any(|arg| arg == "-p"),
+        "a headless launch: {argv:?}"
+    );
+    assert!(!argv.iter().any(|arg| arg == "--no-memory"), "{argv:?}");
+    assert!(!argv.iter().any(|arg| arg == "--no-subagents"), "{argv:?}");
+    assert!(!env.contains_key("GROK_MEMORY"), "{env:?}");
+
+    let (argv, env) = headless("[agent-config]\nauto-memory = false\n");
+    log.record("auto-memory = false", (&argv, &env));
+    assert_eq!(
+        env.get("GROK_MEMORY").map(String::as_str),
+        Some("0"),
+        "{env:?}"
+    );
+    assert!(!argv.iter().any(|arg| arg == "--no-subagents"), "{argv:?}");
+
+    let (argv, env) = headless("[agent-config]\nauto-memory = true\n");
+    log.record("auto-memory = true", (&argv, &env));
+    assert_eq!(
+        env.get("GROK_MEMORY").map(String::as_str),
+        Some("1"),
+        "{env:?}"
+    );
+    assert!(!argv.iter().any(|arg| arg == "--no-memory"), "{argv:?}");
 }
