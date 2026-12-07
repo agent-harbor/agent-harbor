@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written, and chose no interim runtime: macOS releases wait for AHE-M3. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). Remaining in AHE-S1: the operator's approval of the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too). A Linux proof build of the unpatched release runs on the Linux build executor meanwhile. Then AHE-M1 test-first: the unpatched build of the pinned Electron 44 release on the darwin-arm64 build executor, which needs the Xcode version that Electron branch requires (installed by the operator), started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk.
+  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written, and chose no interim runtime: macOS releases wait for AHE-M3. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). A Linux proof build of the unpatched release runs on the Linux build executor meanwhile. Then AHE-M1 test-first: the unpatched build of the pinned Electron 44 release on the darwin-arm64 build executor, which needs the Xcode version that Electron branch requires (installed by the operator), started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk.
   :last_updated: 2026-12-07
   :current_milestone: AHE-S1
   :manager: @voice-mgr
@@ -47,7 +47,7 @@
     - [X] specs/Agent-Harbor-Electron.md and this plan approved by the operator, its Browsing part reviewed by him directly (2026-12-06, ZK, BPP AHE)
     - [X] The ah-node gate design reviewed by the Sensitive-Data-Sources owner (subs-mgr), with any change folded in (2026-12-06: agreed; the custody-refusal test and the NODE_OPTIONS fuse folded in)
     - [X] The build executors recorded in the operator's dotfiles (docs/home-fleet.md), through a dotfiles worktree (b38d980)
-    - [ ] The 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows) approved by the operator
+    - [X] The 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows) approved by the operator (2026-12-07, ZK, BPP AHE)
 
 *** Verification
     - test_name: ahe_s1_spec_text_matches_approval

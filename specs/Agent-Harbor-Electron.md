@@ -52,10 +52,10 @@ the release checks; the release job failing when the dist it is given lacks the 
 
 _Approved 2026-12-06 by ZK (BPP AHE)_ for macOS. The gate's design was reviewed by the
 Sensitive-Data-Sources owner (subs-mgr, 2026-12-06: agreed, with the custody-refusal
-test and the `NODE_OPTIONS` fuse folded in below). **Amendment proposed 2026-12-07,
-pending operator approval:** the requirement covers Linux and Windows too (operator,
-relayed by voice-mgr, 2026-12-07); their mechanism is designed in AHE-M4 and reviewed
-by the Sensitive-Data-Sources owner before it ships. ☐ Not implemented (AHE-M3 for
+test and the `NODE_OPTIONS` fuse folded in below). Amended to cover Linux and Windows
+too (operator, relayed by voice-mgr, 2026-12-07): _Approved 2026-12-07 by ZK (BPP
+AHE)._ Their mechanism is designed in AHE-M4 and reviewed by the Sensitive-Data-Sources
+owner before it ships. ☐ Not implemented (AHE-M3 for
 macOS, AHE-M4 for Linux and Windows).
 
 See [The ah-node gate](#the-ah-node-gate). The `RunAsNode` and
