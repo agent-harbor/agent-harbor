@@ -25,7 +25,11 @@
 //!
 //! Each concept lives in its own module (`commands.rs`, `instructions.rs`
 //! with `rules.rs`, `subagents.rs`, `permissions.rs`, `session_settings.rs`
-//! and `hooks/` here) implementing [`ConceptEmitter`], and is listed once in
+//! and `hooks/` here, and the keys SAC-M11 promoted in
+//! `session_behaviour.rs`, `tools_and_shell.rs`, `ui_promoted.rs`,
+//! `agent_sandbox.rs` and `lsp.rs`, which plan into the session settings'
+//! shared outputs through `promoted_forms.rs`) implementing
+//! [`ConceptEmitter`], and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -36,19 +40,25 @@
 //! subagents, permission rules and hook matchers share, is [`tools`]; the
 //! model-tier resolver commands and subagents share is [`model_tiers`].
 
+pub mod agent_sandbox;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;
 pub mod instructions;
 pub mod keyed_files;
+pub mod lsp;
 pub mod model_tiers;
 pub mod pending;
 pub mod permissions;
+pub mod promoted_forms;
 pub mod report;
 pub mod rules;
+pub mod session_behaviour;
 pub mod session_settings;
 pub mod subagents;
 pub mod tools;
+pub mod tools_and_shell;
+pub mod ui_promoted;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -342,6 +352,13 @@ pub struct LaunchFacts {
     /// say when a native rule outside the launch outranks a delivered one
     /// (SAC-M6).
     pub env: Vec<(String, String)>,
+    /// Whether the launch is non-interactive (`--print`, `exec`, a headless
+    /// run): `Some(true)`, an interactive one `Some(false)`, unknown (`ah
+    /// agent-config preview`) `None`. A flag only the other mode takes
+    /// (`config_facet::promoted::LAUNCH_MODE_FLAGS`) cannot carry its value
+    /// in this launch, which reports it `unsupported`; the value itself
+    /// never depends on the mode.
+    pub non_interactive: Option<bool>,
 }
 
 impl LaunchFacts {

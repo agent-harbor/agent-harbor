@@ -485,6 +485,21 @@ impl MuseAgent {
         config.unrestricted
     }
 
+    /// Whether Muse's own sandbox is turned off for this launch: where Agent
+    /// Harbor owns containment, unless `agent-config.agent-sandbox` decided
+    /// the sandbox itself (its flags arrive among the agent-config
+    /// arguments: `--sandbox-network`, `--permission-profile`, or its own
+    /// `--disable-sandbox`; `crate::agent_config::agent_sandbox`).
+    fn disables_own_sandbox(config: &AgentLaunchConfig) -> bool {
+        Self::ah_owns_containment(config)
+            && !config.agent_config_args.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--sandbox-network" | "--permission-profile" | "--disable-sandbox"
+                )
+            })
+    }
+
     /// True when `name` is one of the provider variables Muse must not see.
     pub fn is_stripped_env(name: &str) -> bool {
         STRIPPED_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
@@ -541,7 +556,7 @@ impl MuseAgent {
     fn apply_session_flags(cmd: &mut Command, config: &AgentLaunchConfig, headless: bool) {
         cmd.arg("--trust-workspace");
         cmd.arg("--approval-judge").arg("off");
-        if Self::ah_owns_containment(config) {
+        if Self::disables_own_sandbox(config) {
             cmd.arg("--disable-sandbox");
         }
         if headless || Self::ah_owns_containment(config) {
@@ -778,11 +793,14 @@ impl MuseAgent {
                     cmd.arg("--json");
                 }
                 Self::apply_session_flags(&mut cmd, &config, true);
-                // Reminder agents add model calls of their own on every turn,
-                // and foreign personal context would import the host's Claude
-                // and Codex rules; both are `exec`-only switches.
+                // Reminder agents add model calls of their own on every turn
+                // (an `exec`-only switch). Other agents' personal rules and
+                // skills follow `agent-config.context.read-other-agents`
+                // alone, in every launch mode (`-c context.foreign_personal_*`
+                // among the agent-config arguments); unset, Muse keeps its
+                // default (Session-Settings.md § Delivery of session
+                // settings).
                 cmd.arg("--disable-reminders");
-                cmd.arg("--no-foreign-personal-context");
                 if let Some(url) = Self::base_url(&config) {
                     cmd.arg("--base-url").arg(url);
                 }
@@ -803,7 +821,7 @@ impl MuseAgent {
             MuseLaunchMode::Serve => {
                 cmd.arg("serve");
                 cmd.arg("--trust-workspace");
-                if Self::ah_owns_containment(&config) {
+                if Self::disables_own_sandbox(&config) {
                     cmd.arg("--disable-sandbox");
                 }
                 Self::apply_model(&mut cmd, &config);
@@ -1539,6 +1557,30 @@ mod tests {
             &format!("restricted TUI argv: {restricted_args:?}"),
         );
 
+        // SAC-M11: `agent-config.agent-sandbox` decides the sandbox when it
+        // passes its flags, so the launcher passes no `--disable-sandbox`;
+        // and other agents' personal context follows
+        // `context.read-other-agents` alone (no `exec` switch of the
+        // launcher's).
+        let mut sandboxed = config();
+        sandboxed.agent_config_args = vec![
+            "--sandbox-network".to_string(),
+            "restricted".to_string(),
+            "-c".to_string(),
+            "context.foreign_personal_rules=false".to_string(),
+        ];
+        let sandboxed = agent.prepare_launch(sandboxed).await.unwrap();
+        let sandboxed_args = args(&sandboxed);
+        log.check(
+            !sandboxed_args.iter().any(|a| a == "--disable-sandbox")
+                && sandboxed_args.windows(2).any(|w| w == ["--sandbox-network", "restricted"])
+                && !sandboxed_args.iter().any(|a| a == "--no-foreign-personal-context")
+                && sandboxed_args
+                    .windows(2)
+                    .any(|w| w == ["-c", "context.foreign_personal_rules=false"]),
+            &format!("agent-sandbox exec argv: {sandboxed_args:?}"),
+        );
+
         // exec, text and json.
         let exec_text = agent.prepare_launch(config()).await.unwrap();
         let expected_exec = |json: bool| {
@@ -1556,7 +1598,6 @@ mod tests {
                 "--model",
                 "muse-test",
                 "--disable-reminders",
-                "--no-foreign-personal-context",
                 "--base-url",
                 "http://127.0.0.1:4010/v1",
                 "--reasoning-effort",

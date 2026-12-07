@@ -372,6 +372,9 @@ pub async fn apply_to_launch(
         // The variables the launch adds for the agent, over the inherited
         // environment: where the agent reads its own configuration from.
         env: config.env_vars.clone(),
+        // A flag only one launch mode takes (`mcode exec --max-steps`) is
+        // reported unsupported in the other; the value never changes.
+        non_interactive: Some(config.output_config.non_interactive || !config.interactive),
     };
     let mut planned = plan_launch(
         facts.layers,

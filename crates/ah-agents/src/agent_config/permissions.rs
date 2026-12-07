@@ -1052,6 +1052,17 @@ struct Decided {
     detail: String,
     weakening: bool,
     native: Vec<NativeRule>,
+    /// For a tool removal that falls back to a bare `deny` rule (SAC-M11,
+    /// `promoted_forms::deny_fallbacks`): the report line's key and name.
+    /// `permissions.strict` governs only configured rules, not these.
+    fallback: Option<(String, String)>,
+}
+
+impl Decided {
+    /// Whether `permissions.strict` applies to this rule.
+    fn strict_applies(&self, strict: bool) -> bool {
+        strict && self.fallback.is_none()
+    }
 }
 
 impl ConceptEmitter for Permissions {
@@ -1108,6 +1119,18 @@ impl ConceptEmitter for Permissions {
                 decided.push(decide_rule(list, sourced, target, posture));
             }
         }
+        // Tool removals the agent can take only as a bare `deny` rule
+        // (SAC-M11, `Session-Settings.md` § Tools and shell): decided and
+        // delivered exactly as a configured `deny` rule is, never wider.
+        for fallback in super::promoted_forms::deny_fallbacks(inputs.resolution, target) {
+            let sourced = Sourced {
+                value: fallback.tool.clone(),
+                layer: fallback.layer.clone(),
+            };
+            let mut rule = decide_rule(List::Deny, &sourced, target, posture);
+            rule.fallback = Some((fallback.key, fallback.name));
+            decided.push(rule);
+        }
 
         // A native rule outside the launch can outrank a delivered one
         // (Gemini CLI's admin tier, OpenCode's merged order): `deny`, then
@@ -1125,7 +1148,7 @@ impl ConceptEmitter for Permissions {
         // Render and place what is delivered.
         let mut collected = Collected::default();
         for rule in &decided {
-            if rule.result.reached_agent() && !(strict && rule.weakening) {
+            if rule.result.reached_agent() && !(rule.strict_applies(strict) && rule.weakening) {
                 collected.list_mut(rule.list).extend(rule.native.iter().cloned());
             }
         }
@@ -1138,7 +1161,8 @@ impl ConceptEmitter for Permissions {
             &mut native,
         );
         for mut rule in decided {
-            let delivered_here = rule.result.reached_agent() && !(strict && rule.weakening);
+            let delivered_here =
+                rule.result.reached_agent() && !(rule.strict_applies(strict) && rule.weakening);
             if delivered_here && !rule.native.is_empty() {
                 if let Err(reason) = &placed {
                     rule.result = ReportResult::Unsupported;
@@ -2317,6 +2341,7 @@ fn decide_rule(
         detail: String::new(),
         weakening: false,
         native: Vec::new(),
+        fallback: None,
     };
     let refuse = |mut decided: Decided, reason: String| {
         decided.weakening = list.narrows();
@@ -2408,6 +2433,9 @@ fn decide_rule(
 /// `strict` a `deny` or `ask` line is `required`, a weakening one
 /// `unsupported`, so the launch fails before the agent starts.
 fn rule_line(rule: Decided, strict: bool) -> ReportLine {
+    if let Some((key, name)) = rule.fallback.clone() {
+        return fallback_line(rule, key, name);
+    }
     let mut result = rule.result;
     let mut detail = rule.detail;
     if rule.weakening {
@@ -2426,6 +2454,46 @@ fn rule_line(rule: Decided, strict: bool) -> ReportLine {
         native_name: None,
         layer: rule.sourced.layer.to_string(),
         required: strict && rule.list.narrows(),
+    }
+}
+
+/// The report line of a tool removal delivered as a bare `deny` rule: at
+/// best `partial` (the tool stays offered and its calls are refused), and,
+/// like a `deny` rule, a weakening when the agent enforces it less than
+/// asked.
+fn fallback_line(rule: Decided, key: String, name: String) -> ReportLine {
+    const OFFERED: &str = "offered, refused: a bare `deny` rule";
+    let (result, detail) = match rule.result {
+        ReportResult::Delivered | ReportResult::Partial => (
+            ReportResult::Partial,
+            if rule.weakening {
+                format!(
+                    "{OFFERED} {}; {WEAKENING}{}",
+                    rule.sourced.value, rule.detail
+                )
+            } else {
+                format!("{OFFERED} {}: {}", rule.sourced.value, rule.detail)
+            },
+        ),
+        other => (
+            other,
+            format!(
+                "{}the bare `deny` rule {} the removal falls back to: {}",
+                if rule.weakening { WEAKENING } else { "" },
+                rule.sourced.value,
+                rule.detail
+            ),
+        ),
+    };
+    ReportLine {
+        key,
+        kind: "setting".to_string(),
+        name,
+        result,
+        detail,
+        native_name: None,
+        layer: rule.sourced.layer.to_string(),
+        required: false,
     }
 }
 
@@ -2978,6 +3046,7 @@ mod tests {
                 key: "bash".into(),
                 pattern: "x".into(),
             }],
+            fallback: None,
         };
         let mut allow = decided(List::Allow, ReportResult::Delivered);
         apply_native_override(&mut allow, &outranking);

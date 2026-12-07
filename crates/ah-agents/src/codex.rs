@@ -2230,9 +2230,21 @@ impl AgentExecutor for CodexAgent {
             config.apply_credential_role_to_command(*role, &mut cmd);
         }
 
+        // `agent-config.agent-sandbox` chose Codex's sandbox itself: its
+        // `--sandbox <mode>` arrives among the agent-config arguments, and
+        // Codex takes the flag once (`crate::agent_config::agent_sandbox`).
+        let agent_config_sandbox = config.agent_config_args.iter().any(|arg| arg == "--sandbox");
         // Add security and capability flags
         if config.unrestricted {
-            if !crate::passthrough_args::contains_option(
+            if agent_config_sandbox {
+                // The bypass flag would also bypass the configured sandbox;
+                // only its approval half stays (`codex exec` forces
+                // `never` itself and rejects the flag).
+                if !needs_exec {
+                    cmd.arg("--ask-for-approval");
+                    cmd.arg("never");
+                }
+            } else if !crate::passthrough_args::contains_option(
                 &config.passthrough_args,
                 &crate::passthrough_args::DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
             ) {
@@ -2243,8 +2255,10 @@ impl AgentExecutor for CodexAgent {
             // its former restricted policy with the supported explicit flags.
             // `codex exec` itself forces approval policy `never` and rejects an
             // approval flag, while the interactive TUI needs `on-request`.
-            cmd.arg("--sandbox");
-            cmd.arg("workspace-write");
+            if !agent_config_sandbox {
+                cmd.arg("--sandbox");
+                cmd.arg("workspace-write");
+            }
             if !needs_exec {
                 cmd.arg("--ask-for-approval");
                 cmd.arg("on-request");
@@ -2743,6 +2757,7 @@ mod tests {
     use ah_domain_types::AgentOutputConfig;
 
     use super::*;
+
     use crate::test_support::EnvVarGuard;
 
     struct CodexTestLog {
@@ -4170,6 +4185,47 @@ mod tests {
             Some(&api_server.to_string())
         );
         assert_eq!(env_map.get("CODEX_API_BASE"), Some(&api_server.to_string()));
+    }
+
+    /// SAC-M11: `agent-config.agent-sandbox` passes `--sandbox <mode>`; the
+    /// launcher then passes no sandbox flag of its own (Codex takes it once),
+    /// and an unrestricted launch keeps only the approval half of its bypass.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_prepare_launch_yields_the_sandbox_flag_to_agent_config() {
+        use tempfile::TempDir;
+
+        for unrestricted in [false, true] {
+            let agent = CodexAgent {
+                binary_path: "true".to_string(),
+            };
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let mut config = AgentLaunchConfig::new(temp_home.path())
+                .working_dir(temp_work.path())
+                .api_server("http://127.0.0.1:52795/v1")
+                .api_key("test-key")
+                .copy_credentials(false)
+                .unrestricted(unrestricted)
+                .interactive(true);
+            config.agent_config_args = vec!["--sandbox".to_string(), "read-only".to_string()];
+            let cmd = agent.prepare_launch(config).await.expect("prepare the launch");
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "--sandbox").count(),
+                1,
+                "unrestricted={unrestricted}: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|pair| pair == ["--sandbox", "read-only"]),
+                "{args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"),
+                "{args:?}"
+            );
+        }
     }
 
     #[tokio::test]
