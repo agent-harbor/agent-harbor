@@ -25,10 +25,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{AnyConnection, Row};
 
-use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL};
-use super::{BindHistoryScope as _, ChatHistoryResult, EncryptedChatHistoryStore};
+use super::sync::{BARE_CONVERSATION_ID_SQL, SYNC_PROVIDERS_SQL, state_sql};
+use super::{BindHistoryScope as _, ChatHistoryResult, EncryptedChatHistoryStore, HistoryScope};
 
 /// The six §7.1 columns, added to `chat_backfill_cursors` by `ensure_schema`'s
 /// `ALTER TABLE … ADD COLUMN` guards (a column that exists makes its guard
@@ -318,37 +318,9 @@ impl EncryptedChatHistoryStore {
         profile_name: &str,
         record: &BackfillOutcomeRecord,
     ) -> ChatHistoryResult<()> {
-        let at = record.outcome_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let success_at = record.succeeded().then(|| at.clone());
-        let detail = record.error.as_deref().map(error_detail).filter(|d| !d.is_empty());
-        let key = record.account_key.as_deref().filter(|k| !k.is_empty());
-        sqlx::query(
-            r#"
-            INSERT INTO chat_backfill_cursors (
-                provider, profile_name, last_outcome_at, last_reason, last_timeout_secs,
-                last_error_detail, last_success_at, last_account_key, org_id, owner_user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, profile_name) DO UPDATE SET
-                last_outcome_at   = excluded.last_outcome_at,
-                last_reason       = excluded.last_reason,
-                last_timeout_secs = excluded.last_timeout_secs,
-                last_error_detail = excluded.last_error_detail,
-                last_success_at   = COALESCE(excluded.last_success_at, last_success_at),
-                last_account_key  = COALESCE(excluded.last_account_key, last_account_key)
-            "#,
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind(&at)
-        .bind(record.reason.map(SweepReason::as_str))
-        .bind(record.timeout_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX)))
-        .bind(detail)
-        .bind(success_at)
-        .bind(key)
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        record_backfill_sweep_report_in(&mut conn, &self.scope, provider, profile_name, record)
+            .await
     }
 
     /// The account key the newest sweep of `(provider, profile)` obtained
@@ -359,19 +331,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         profile_name: &str,
     ) -> ChatHistoryResult<Option<String>> {
-        let row = sqlx::query(
-            "SELECT last_account_key FROM chat_backfill_cursors \
-             WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(provider)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(match row {
-            Some(row) => row.try_get::<Option<String>, _>("last_account_key")?,
-            None => None,
-        })
+        let mut conn = self.pool.acquire().await?;
+        backfill_last_account_key_in(&mut conn, &self.scope, provider, profile_name).await
     }
 
     /// Every `(provider, profile)` row of `chat_backfill_cursors`, with the
@@ -379,62 +340,14 @@ impl EncryptedChatHistoryStore {
     pub async fn list_backfill_profile_statuses(
         &self,
     ) -> ChatHistoryResult<Vec<BackfillProfileStatus>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT provider, profile_name, last_outcome, throttled_until, deferred_count,
-                   last_outcome_at, last_reason, last_timeout_secs, last_error_detail,
-                   last_success_at, last_account_key
-            FROM chat_backfill_cursors
-            WHERE org_id = ? AND owner_user_id = ?
-            ORDER BY provider ASC, profile_name ASC
-            "#,
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(BackfillProfileStatus {
-                provider: row.try_get("provider")?,
-                profile_name: row.try_get("profile_name")?,
-                last_outcome: row.try_get("last_outcome")?,
-                throttled_until: row.try_get("throttled_until")?,
-                deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?)
-                    .unwrap_or(0),
-                last_outcome_at: row.try_get("last_outcome_at")?,
-                last_reason: row.try_get("last_reason")?,
-                last_timeout_secs: opt_u64(row.try_get("last_timeout_secs")?),
-                last_error_detail: row.try_get("last_error_detail")?,
-                last_success_at: row.try_get("last_success_at")?,
-                last_account_key: row.try_get("last_account_key")?,
-            });
-        }
-        Ok(out)
+        let mut conn = self.pool.acquire().await?;
+        list_backfill_profile_statuses_in(&mut conn, &self.scope).await
     }
 
     /// Every account of `chat_accounts` (§7.1 "Accounts"), by provider and key.
     pub async fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>> {
-        let rows = sqlx::query(
-            "SELECT provider, account_key, provider_account_id, email, email_reported_at, \
-             first_seen_at, archived_at FROM chat_accounts WHERE org_id = ? AND owner_user_id = ? \
-             ORDER BY provider, account_key",
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(ChatAccountRow {
-                provider: row.try_get("provider")?,
-                account_key: row.try_get("account_key")?,
-                provider_account_id: row.try_get("provider_account_id")?,
-                email: row.try_get("email")?,
-                email_reported_at: row.try_get("email_reported_at")?,
-                first_seen_at: row.try_get("first_seen_at")?,
-                archived_at: row.try_get("archived_at")?,
-            });
-        }
-        Ok(out)
+        let mut conn = self.pool.acquire().await?;
+        list_chat_accounts_in(&mut conn, &self.scope).await
     }
 
     /// One account of `chat_accounts`, if it is recorded.
@@ -443,11 +356,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         account_key: &str,
     ) -> ChatHistoryResult<Option<ChatAccountRow>> {
-        Ok(self
-            .list_chat_accounts()
-            .await?
-            .into_iter()
-            .find(|a| a.provider == provider && a.account_key == account_key))
+        let mut conn = self.pool.acquire().await?;
+        get_chat_account_in(&mut conn, &self.scope, provider, account_key).await
     }
 
     /// Chat sessions of the backfill providers per `(provider, account key,
@@ -466,90 +376,14 @@ impl EncryptedChatHistoryStore {
     /// query over `chat_sync_conversations`, whose key is a conversation of
     /// one account, so a conversation two contexts listed counts once.
     pub async fn account_sync_summaries(&self) -> ChatHistoryResult<Vec<AccountSyncSummary>> {
-        let rows = sqlx::query(
-            "SELECT c.provider AS provider, c.account_key AS account_key, c.body_state AS body_state, \
-             c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, c.fetched_at AS fetched_at, \
-             CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
-               AND l.account_key = c.account_key \
-               AND l.provider_conversation_id = c.provider_conversation_id \
-               AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id) THEN 1 ELSE 0 END AS listed \
-             FROM chat_sync_conversations c WHERE c.org_id = ? AND c.owner_user_id = ? \
-             ORDER BY c.provider, c.account_key",
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out: BTreeMap<(String, String), AccountSyncSummary> = BTreeMap::new();
-        for row in &rows {
-            let provider: String = row.try_get("provider")?;
-            let account_key: String = row.try_get("account_key")?;
-            let state: String = row.try_get("body_state")?;
-            let gone: Option<String> = row.try_get("gone_at")?;
-            let next: Option<String> = row.try_get("next_attempt_at")?;
-            let fetched: Option<String> = row.try_get("fetched_at")?;
-            let listed = row.try_get::<i64, _>("listed")? != 0;
-            let summary = out.entry((provider.clone(), account_key.clone())).or_insert_with(|| {
-                AccountSyncSummary {
-                    provider,
-                    account_key,
-                    ..AccountSyncSummary::default()
-                }
-            });
-            if let Some(fetched) = fetched {
-                if summary.newest_fetched_at.as_ref().is_none_or(|n| fetched > *n) {
-                    summary.newest_fetched_at = Some(fetched);
-                }
-            }
-            if gone.is_some() {
-                summary.gone += 1;
-                continue;
-            }
-            if !listed {
-                summary.not_yet_confirmed += 1;
-                continue;
-            }
-            match state.as_str() {
-                "fetched" => summary.up_to_date += 1,
-                "discovered" | "stale" => summary.waiting += 1,
-                "empty" => summary.empty += 1,
-                "failed" => {
-                    summary.failed += 1;
-                    if let Some(next) = next {
-                        if summary.next_attempt_at.as_ref().is_none_or(|n| next < *n) {
-                            summary.next_attempt_at = Some(next);
-                        }
-                    }
-                }
-                "unreadable" => summary.unreadable += 1,
-                // A state a newer release added: waiting, as far as this
-                // release can tell.
-                _ => summary.waiting += 1,
-            }
-        }
-        Ok(out.into_values().collect())
+        let mut conn = self.pool.acquire().await?;
+        account_sync_summaries_in(&mut conn, &self.scope).await
     }
 
     /// Every account's throttle window (`chat_sync_account_throttle`).
     pub async fn list_account_throttles(&self) -> ChatHistoryResult<Vec<AccountThrottleRow>> {
-        let rows = sqlx::query(
-            "SELECT provider, account_key, throttled_until, deferred_count \
-             FROM chat_sync_account_throttle WHERE org_id = ? AND owner_user_id = ? \
-             ORDER BY provider, account_key",
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(AccountThrottleRow {
-                provider: row.try_get("provider")?,
-                account_key: row.try_get("account_key")?,
-                throttled_until: row.try_get("throttled_until")?,
-                deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?)
-                    .unwrap_or(0),
-            });
-        }
-        Ok(out)
+        let mut conn = self.pool.acquire().await?;
+        list_account_throttles_in(&mut conn, &self.scope).await
     }
 
     /// The conversations stored under two or more accounts (§7.1
@@ -563,6 +397,244 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<Vec<ConflictingConversation>> {
         conflicting_account_conversations_in(&self.pool).await
     }
+}
+
+// The statements of the methods above, on a connection of either backend
+// (`super::sync::state_sql`; a single-owner hub's PostgreSQL content store
+// runs them too, HSS6). The lists are ordered here, in byte order, rather
+// than by `ORDER BY`, which on PostgreSQL follows the database's collation.
+
+pub(crate) async fn record_backfill_sweep_report_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+    record: &BackfillOutcomeRecord,
+) -> ChatHistoryResult<()> {
+    let at = record.outcome_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let success_at = record.succeeded().then(|| at.clone());
+    let detail = record.error.as_deref().map(error_detail).filter(|d| !d.is_empty());
+    let key = record.account_key.as_deref().filter(|k| !k.is_empty());
+    sqlx::query(&state_sql(
+        conn,
+        r#"
+        INSERT INTO chat_backfill_cursors (
+            provider, profile_name, last_outcome_at, last_reason, last_timeout_secs,
+            last_error_detail, last_success_at, last_account_key, org_id, owner_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, profile_name) DO UPDATE SET
+            last_outcome_at   = excluded.last_outcome_at,
+            last_reason       = excluded.last_reason,
+            last_timeout_secs = excluded.last_timeout_secs,
+            last_error_detail = excluded.last_error_detail,
+            last_success_at   = COALESCE(excluded.last_success_at, chat_backfill_cursors.last_success_at),
+            last_account_key  = COALESCE(excluded.last_account_key, chat_backfill_cursors.last_account_key)
+        "#,
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind(&at)
+    .bind(record.reason.map(SweepReason::as_str))
+    .bind(record.timeout_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX)))
+    .bind(detail)
+    .bind(success_at)
+    .bind(key)
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn backfill_last_account_key_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    profile_name: &str,
+) -> ChatHistoryResult<Option<String>> {
+    let row = sqlx::query(&state_sql(
+        conn,
+        "SELECT last_account_key FROM chat_backfill_cursors \
+         WHERE provider = ? AND profile_name = ? AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        Some(row) => row.try_get::<Option<String>, _>("last_account_key")?,
+        None => None,
+    })
+}
+
+pub(crate) async fn list_backfill_profile_statuses_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<BackfillProfileStatus>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        r#"
+        SELECT provider, profile_name, last_outcome, throttled_until, deferred_count,
+               last_outcome_at, last_reason, last_timeout_secs, last_error_detail,
+               last_success_at, last_account_key
+        FROM chat_backfill_cursors
+        WHERE org_id = ? AND owner_user_id = ?
+        "#,
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(BackfillProfileStatus {
+            provider: row.try_get("provider")?,
+            profile_name: row.try_get("profile_name")?,
+            last_outcome: row.try_get("last_outcome")?,
+            throttled_until: row.try_get("throttled_until")?,
+            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+            last_outcome_at: row.try_get("last_outcome_at")?,
+            last_reason: row.try_get("last_reason")?,
+            last_timeout_secs: opt_u64(row.try_get("last_timeout_secs")?),
+            last_error_detail: row.try_get("last_error_detail")?,
+            last_success_at: row.try_get("last_success_at")?,
+            last_account_key: row.try_get("last_account_key")?,
+        });
+    }
+    out.sort_by(|a, b| (&a.provider, &a.profile_name).cmp(&(&b.provider, &b.profile_name)));
+    Ok(out)
+}
+
+pub(crate) async fn list_chat_accounts_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<ChatAccountRow>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        "SELECT provider, account_key, provider_account_id, email, email_reported_at, \
+         first_seen_at, archived_at FROM chat_accounts WHERE org_id = ? AND owner_user_id = ?",
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(ChatAccountRow {
+            provider: row.try_get("provider")?,
+            account_key: row.try_get("account_key")?,
+            provider_account_id: row.try_get("provider_account_id")?,
+            email: row.try_get("email")?,
+            email_reported_at: row.try_get("email_reported_at")?,
+            first_seen_at: row.try_get("first_seen_at")?,
+            archived_at: row.try_get("archived_at")?,
+        });
+    }
+    out.sort_by(|a, b| (&a.provider, &a.account_key).cmp(&(&b.provider, &b.account_key)));
+    Ok(out)
+}
+
+pub(crate) async fn get_chat_account_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+) -> ChatHistoryResult<Option<ChatAccountRow>> {
+    Ok(list_chat_accounts_in(conn, scope)
+        .await?
+        .into_iter()
+        .find(|a| a.provider == provider && a.account_key == account_key))
+}
+
+pub(crate) async fn account_sync_summaries_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<AccountSyncSummary>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        "SELECT c.provider AS provider, c.account_key AS account_key, c.body_state AS body_state, \
+         c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, c.fetched_at AS fetched_at, \
+         CAST(CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
+           AND l.account_key = c.account_key \
+           AND l.provider_conversation_id = c.provider_conversation_id \
+           AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id) THEN 1 ELSE 0 END \
+           AS BIGINT) AS listed \
+         FROM chat_sync_conversations c WHERE c.org_id = ? AND c.owner_user_id = ?",
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out: BTreeMap<(String, String), AccountSyncSummary> = BTreeMap::new();
+    for row in &rows {
+        let provider: String = row.try_get("provider")?;
+        let account_key: String = row.try_get("account_key")?;
+        let state: String = row.try_get("body_state")?;
+        let gone: Option<String> = row.try_get("gone_at")?;
+        let next: Option<String> = row.try_get("next_attempt_at")?;
+        let fetched: Option<String> = row.try_get("fetched_at")?;
+        let listed = row.try_get::<i64, _>("listed")? != 0;
+        let summary = out.entry((provider.clone(), account_key.clone())).or_insert_with(|| {
+            AccountSyncSummary {
+                provider,
+                account_key,
+                ..AccountSyncSummary::default()
+            }
+        });
+        if let Some(fetched) = fetched {
+            if summary.newest_fetched_at.as_ref().is_none_or(|n| fetched > *n) {
+                summary.newest_fetched_at = Some(fetched);
+            }
+        }
+        if gone.is_some() {
+            summary.gone += 1;
+            continue;
+        }
+        if !listed {
+            summary.not_yet_confirmed += 1;
+            continue;
+        }
+        match state.as_str() {
+            "fetched" => summary.up_to_date += 1,
+            "discovered" | "stale" => summary.waiting += 1,
+            "empty" => summary.empty += 1,
+            "failed" => {
+                summary.failed += 1;
+                if let Some(next) = next {
+                    if summary.next_attempt_at.as_ref().is_none_or(|n| next < *n) {
+                        summary.next_attempt_at = Some(next);
+                    }
+                }
+            }
+            "unreadable" => summary.unreadable += 1,
+            // A state a newer release added: waiting, as far as this
+            // release can tell.
+            _ => summary.waiting += 1,
+        }
+    }
+    Ok(out.into_values().collect())
+}
+
+pub(crate) async fn list_account_throttles_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<AccountThrottleRow>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        "SELECT provider, account_key, throttled_until, deferred_count \
+         FROM chat_sync_account_throttle WHERE org_id = ? AND owner_user_id = ?",
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(AccountThrottleRow {
+            provider: row.try_get("provider")?,
+            account_key: row.try_get("account_key")?,
+            throttled_until: row.try_get("throttled_until")?,
+            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+        });
+    }
+    out.sort_by(|a, b| (&a.provider, &a.account_key).cmp(&(&b.provider, &b.account_key)));
+    Ok(out)
 }
 
 /// [`EncryptedChatHistoryStore::chat_session_counts`] over the
