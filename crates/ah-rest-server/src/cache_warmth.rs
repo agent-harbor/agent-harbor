@@ -190,8 +190,8 @@ struct TrimState {
 /// valve) give the allocator's free memory back to the system, on the blocking pool
 /// (HF-hydrate-bound): the histories' many small blocks went back to glibc's
 /// arenas and stay resident otherwise.
-fn release_after_install(inner: &Arc<Inner>, history: Vec<SessionEvent>) {
-    let events = history.len();
+fn release_after_install(inner: &Arc<Inner>, history: WarmthHistory) {
+    let events = history.inputs.len();
     drop(history);
     {
         let mut state = inner.trim_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -215,7 +215,10 @@ fn release_after_install(inner: &Arc<Inner>, history: Vec<SessionEvent>) {
     drop(tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
         crate::allocator::trim_freed_memory();
-        ah_hub_metrics::hub().allocator_trim_seconds.with(&[]).observe_duration(started.elapsed());
+        ah_hub_metrics::hub()
+            .allocator_trim_seconds
+            .with(&[])
+            .observe_duration(started.elapsed());
         trims.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         ah_hub_metrics::hub().cache_warmth_allocator_trims_total.with(&[]).inc();
     }));
@@ -274,15 +277,23 @@ impl InstallQueue {
         use std::sync::atomic::Ordering::SeqCst;
         let events = u64::try_from(events).unwrap_or(u64::MAX);
         let _ = self.depth.fetch_update(SeqCst, SeqCst, |depth| Some(depth.saturating_sub(1)));
-        let _ = self.events.fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_sub(events)));
+        let _ = self
+            .events
+            .fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_sub(events)));
         self.publish();
     }
 
     fn publish(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         let metrics = ah_hub_metrics::hub();
-        metrics.cache_warmth_install_queue_depth.with(&[]).set(self.depth.load(SeqCst) as f64);
-        metrics.cache_warmth_install_queue_events.with(&[]).set(self.events.load(SeqCst) as f64);
+        metrics
+            .cache_warmth_install_queue_depth
+            .with(&[])
+            .set(self.depth.load(SeqCst) as f64);
+        metrics
+            .cache_warmth_install_queue_events
+            .with(&[])
+            .set(self.events.load(SeqCst) as f64);
     }
 }
 
@@ -712,6 +723,13 @@ impl AccountAuthModes for ChainedAuthModes {
 pub trait SessionHistorySource: Send + Sync {
     async fn session(&self, session_id: &str) -> Option<Session>;
     async fn history(&self, session_id: &str) -> Vec<SessionEvent>;
+
+    /// The session's history as the estimate folds it (HF-warmth-stream):
+    /// by default the whole history reduced; a source over the server's
+    /// stores reads each as a stream and keeps only the inputs.
+    async fn warmth_history(&self, session_id: &str) -> WarmthHistory {
+        WarmthHistory::of_events(&self.history(session_id).await)
+    }
 }
 
 /// [`SessionHistorySource`] over a session store, holding it weakly (the
@@ -745,6 +763,24 @@ impl SessionHistorySource for StoreHistory {
             "cache_warmth",
         )
         .await
+    }
+
+    async fn warmth_history(&self, session_id: &str) -> WarmthHistory {
+        let Some(store) = self.store.upgrade() else {
+            return WarmthHistory::default();
+        };
+        let (inputs, events_read) = crate::handlers::sessions::load_session_history_reduced(
+            store.as_ref(),
+            self.recordings_dir.as_deref(),
+            session_id,
+            "cache_warmth",
+            warmth_input,
+        )
+        .await;
+        WarmthHistory {
+            inputs,
+            events_read,
+        }
     }
 }
 
@@ -787,21 +823,20 @@ impl SessionActivitySource for DatabaseSessionActivity {
         let pool = self.db.read_pool();
         // The wait's own event times (HF-cold-open2), never the row's write
         // time: a backfill or a lazy derive writes an idle session's row now.
-        let waited = match ah_local_db::SessionWaitStateStore::event_times_of(pool, session_id)
-            .await
-        {
-            Ok(times) => times.and_then(|(state_since, entered_at)| {
-                let since = state_since.and_then(DateTime::<Utc>::from_timestamp_millis);
-                let entered = entered_at
-                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-                    .map(|at| at.with_timezone(&Utc));
-                since.max(entered)
-            }),
-            Err(error) => {
-                debug!(%session_id, %error, "cache warmth: could not read the wait's times");
-                None
-            }
-        };
+        let waited =
+            match ah_local_db::SessionWaitStateStore::event_times_of(pool, session_id).await {
+                Ok(times) => times.and_then(|(state_since, entered_at)| {
+                    let since = state_since.and_then(DateTime::<Utc>::from_timestamp_millis);
+                    let entered = entered_at
+                        .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                        .map(|at| at.with_timezone(&Utc));
+                    since.max(entered)
+                }),
+                Err(error) => {
+                    debug!(%session_id, %error, "cache warmth: could not read the wait's times");
+                    None
+                }
+            };
         let recorded = match ah_local_db::RecordingSummaries::modified_ms_of(pool, session_id).await
         {
             Ok(ms) => ms.and_then(DateTime::<Utc>::from_timestamp_millis),
@@ -1174,6 +1209,101 @@ fn is_loopback_mitm_alias(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
+/// What the estimate reads of one event of a session's history
+/// ([`CacheWarmthTracker`]'s fold): nothing else of the event is kept
+/// (HF-warmth-stream). `None` from [`warmth_input`] for every event the fold
+/// passes over.
+#[derive(Debug, Clone)]
+pub(crate) enum WarmthInput {
+    /// Agent activity, at its time.
+    Activity(DateTime<Utc>),
+    /// A model selection, at its time.
+    Model(DateTime<Utc>, String),
+    /// An agent's own cache report.
+    CacheReport(ah_llm_cost::AgentCacheReport),
+    /// An LLM request: the fields the fold reads.
+    Request(Box<RequestInput>),
+}
+
+/// The fields of an `LlmRequest` the fold reads ([`WarmthInput::Request`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RequestInput {
+    started_at: DateTime<Utc>,
+    is_session_tied: bool,
+    model: String,
+    usage: UsageBreakdown,
+    /// The captured provider host, lowercased, unless a loopback alias.
+    provider_host: Option<String>,
+    /// The serving credential's account as recorded (`agent:name` or `name`).
+    account: Option<String>,
+    observation: Option<CacheObservation>,
+}
+
+/// What the estimate reads of `event`, if anything ([`WarmthInput`]).
+pub(crate) fn warmth_input(event: &SessionEvent) -> Option<WarmthInput> {
+    if is_agent_activity(event) {
+        return event_time(event).map(WarmthInput::Activity);
+    }
+    if let Some(model) = selected_model(event) {
+        return event_time(event).map(|at| WarmthInput::Model(at, model));
+    }
+    if let SessionEvent::AgentCacheReport(report) = event {
+        return agent_cache_report(report).map(WarmthInput::CacheReport);
+    }
+    let SessionEvent::LlmRequest(request) = event else {
+        return None;
+    };
+    let started_at = event_time(event)?;
+    let usage = request
+        .usage
+        .as_ref()
+        .map(|usage| UsageBreakdown::from_usage(&ah_domain_types::TokenUsage::from(usage.as_ref())))
+        .unwrap_or_default();
+    let capture = request.capture.as_deref();
+    Some(WarmthInput::Request(Box::new(RequestInput {
+        started_at,
+        is_session_tied: request.is_session_tied,
+        model: String::from_utf8_lossy(&request.model).into_owned(),
+        usage,
+        provider_host: capture
+            .and_then(|capture| capture.provider_host.as_deref())
+            .and_then(utf8)
+            .map(|host| host.to_ascii_lowercase())
+            .filter(|host| !is_loopback_mitm_alias(host)),
+        account: request.serving_credential_account.as_deref().and_then(utf8),
+        observation: capture
+            .and_then(|capture| capture.cache_observation.as_deref())
+            .and_then(|bytes| CacheObservation::from_json_slice(bytes).ok()),
+    })))
+}
+
+/// A session's history as the estimate folds it (HF-warmth-stream): its
+/// inputs in the merged history's order, and how many events were read.
+#[derive(Debug, Clone, Default)]
+pub struct WarmthHistory {
+    pub(crate) inputs: Vec<WarmthInput>,
+    /// Every event read, folded or not: `0` for no history at all.
+    pub(crate) events_read: usize,
+}
+
+impl WarmthHistory {
+    /// A history already reduced to its inputs as it was read.
+    pub(crate) fn from_inputs(inputs: Vec<WarmthInput>, events_read: usize) -> Self {
+        Self {
+            inputs,
+            events_read,
+        }
+    }
+
+    /// The inputs of a whole merged history ([`warmth_input`]).
+    pub fn of_events(events: &[SessionEvent]) -> Self {
+        Self {
+            inputs: events.iter().filter_map(warmth_input).collect(),
+            events_read: events.len(),
+        }
+    }
+}
+
 fn utf8(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes).trim().to_string();
     (!text.is_empty()).then_some(text)
@@ -1421,7 +1551,7 @@ enum Command {
     Install {
         session_id: String,
         session: Option<Box<Session>>,
-        history: Vec<SessionEvent>,
+        history: WarmthHistory,
         generation: u64,
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
@@ -1594,6 +1724,24 @@ impl CacheWarmthTracker {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Vec<SessionEvent>>,
     {
+        self.session_warmth_reduced(session, || async {
+            WarmthHistory::of_events(&history().await)
+        })
+        .await
+    }
+
+    /// [`Self::session_warmth`] from a history the caller reduced as it read
+    /// it ([`WarmthHistory`], HF-warmth-stream): the server's own session
+    /// detail reads only the estimate's inputs, never the whole history.
+    pub async fn session_warmth_reduced<F, Fut>(
+        &self,
+        session: &Session,
+        history: F,
+    ) -> Option<SessionCacheWarmth>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = WarmthHistory>,
+    {
         self.ensure_worker();
         let generation = {
             let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -1616,25 +1764,20 @@ impl CacheWarmthTracker {
         };
         // Cold by age: installed without a history read (HF-warmth; an open
         // session by its last activity, HF-cold-open).
-        let (history, permit) = if cold_by_age_now(
-            self.inner.activity.as_ref(),
-            session,
-            self.inner.now(),
-        )
-        .await
-        {
-            self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            (Vec::new(), None)
-        } else {
-            // One of the bound's reads (HF-hydrate-bound), held until the
-            // worker applied the install (A1), not while this caller waits for
-            // its answer after that.
-            let permit = self.inner.gates.permit(&session.id).await;
-            (history().await, permit)
-        };
+        let (history, permit) =
+            if cold_by_age_now(self.inner.activity.as_ref(), session, self.inner.now()).await {
+                self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (WarmthHistory::default(), None)
+            } else {
+                // One of the bound's reads (HF-hydrate-bound), held until the
+                // worker applied the install (A1), not while this caller waits for
+                // its answer after that.
+                let permit = self.inner.gates.permit(&session.id).await;
+                (history().await, permit)
+            };
         mark.armed = false;
         let (reply, answer) = oneshot::channel();
-        self.inner.install_queue.queued(history.len());
+        self.inner.install_queue.queued(history.inputs.len());
         self.send(Command::Install {
             session_id: session.id.clone(),
             session: Some(Box::new(session.clone())),
@@ -1749,7 +1892,10 @@ impl CacheWarmthTracker {
     /// (HF-hydrate-bound).
     pub fn install_queue(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::SeqCst;
-        (self.inner.install_queue.depth.load(SeqCst), self.inner.install_queue.events.load(SeqCst))
+        (
+            self.inner.install_queue.depth.load(SeqCst),
+            self.inner.install_queue.events.load(SeqCst),
+        )
     }
 
     /// How many trims were due but skipped under the resident-memory
@@ -2045,20 +2191,31 @@ impl Inner {
         tracked: &mut TrackedSession,
         event: &SessionEvent,
     ) -> Option<NewSample> {
-        if is_agent_activity(event) {
-            if let Some(at) = event_time(event) {
+        let input = warmth_input(event)?;
+        self.apply_input(session_id, tracked, &input)
+    }
+
+    /// [`Self::apply`] for what the estimate reads of one event
+    /// ([`warmth_input`]): a history reduced to its inputs as it is read
+    /// (HF-warmth-stream) folds to the same estimate and gap samples as the
+    /// whole history.
+    fn apply_input(
+        &self,
+        session_id: &str,
+        tracked: &mut TrackedSession,
+        input: &WarmthInput,
+    ) -> Option<NewSample> {
+        let request = match input {
+            WarmthInput::Activity(at) => {
+                let at = *at;
                 tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+                return None;
             }
-            return None;
-        }
-        if let Some(model) = selected_model(event) {
-            if let Some(at) = event_time(event) {
-                tracked.select_model(at, model);
+            WarmthInput::Model(at, model) => {
+                tracked.select_model(*at, model.clone());
+                return None;
             }
-            return None;
-        }
-        if let SessionEvent::AgentCacheReport(report) = event {
-            if let Some(report) = agent_cache_report(report) {
+            WarmthInput::CacheReport(report) => {
                 // The latest report stands; one replayed out of order does not
                 // replace a newer one.
                 let newer = tracked
@@ -2067,32 +2224,17 @@ impl Inner {
                     .as_ref()
                     .is_none_or(|last| report.reported_at >= last.reported_at);
                 if newer {
-                    tracked.observations.agent_report = Some(report);
+                    tracked.observations.agent_report = Some(report.clone());
                 }
+                return None;
             }
-            return None;
-        }
-        let SessionEvent::LlmRequest(request) = event else {
-            return None;
+            WarmthInput::Request(request) => request,
         };
-        let started_at = event_time(event)?;
-        let usage = request
-            .usage
-            .as_ref()
-            .map(|usage| {
-                UsageBreakdown::from_usage(&ah_domain_types::TokenUsage::from(usage.as_ref()))
-            })
-            .unwrap_or_default();
-        let capture = request.capture.as_deref();
-        if let Some(host) = capture
-            .and_then(|capture| capture.provider_host.as_deref())
-            .and_then(utf8)
-            .map(|host| host.to_ascii_lowercase())
-            .filter(|host| !is_loopback_mitm_alias(host))
-        {
-            tracked.capture_host = Some(host);
+        let started_at = request.started_at;
+        if let Some(host) = &request.provider_host {
+            tracked.capture_host = Some(host.clone());
         }
-        if let Some(name) = request.serving_credential_account.as_deref().and_then(utf8) {
+        if let Some(name) = request.account.clone() {
             let id = match (name.contains(':'), tracked.profile.agent) {
                 (false, Some(agent)) => ah_account_limits::account_id(agent, &name),
                 _ => name.clone(),
@@ -2104,11 +2246,9 @@ impl Inner {
         let observed = ObservedRequest {
             started_at,
             is_session_tied: request.is_session_tied,
-            model: String::from_utf8_lossy(&request.model).into_owned(),
-            observation: capture
-                .and_then(|capture| capture.cache_observation.as_deref())
-                .and_then(|bytes| CacheObservation::from_json_slice(bytes).ok()),
-            usage,
+            model: request.model.clone(),
+            observation: request.observation.clone(),
+            usage: request.usage,
             shape: Default::default(),
             agent_version: None,
         };
@@ -2262,7 +2402,7 @@ impl Worker {
                 // again.
                 let background = reply.is_none();
                 if let Some(inner) = self.inner.upgrade() {
-                    inner.install_queue.taken(history.len());
+                    inner.install_queue.taken(history.inputs.len());
                     if background {
                         inner
                             .hydrations_in_flight
@@ -2442,10 +2582,10 @@ impl Worker {
                 None => false,
             };
             let history = match source {
-                Some(source) if !cold => source.history(&session.id).await,
-                _ => Vec::new(),
+                Some(source) if !cold => source.warmth_history(&session.id).await,
+                _ => WarmthHistory::default(),
             };
-            queue.queued(history.len());
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id: session.id.clone(),
                 session: Some(session),
@@ -2491,15 +2631,15 @@ impl Worker {
                         inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     let history = if cold {
-                        Vec::new()
+                        WarmthHistory::default()
                     } else {
-                        source.history(&session_id).await
+                        source.warmth_history(&session_id).await
                     };
                     (session, history)
                 }
-                None => (None, Vec::new()),
+                None => (None, WarmthHistory::default()),
             };
-            queue.queued(history.len());
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
@@ -2530,11 +2670,13 @@ impl Worker {
                 Some(source) => source.session(&session_id).await.map(Box::new),
                 None => None,
             };
-            queue.queued(1);
+            // Queued and taken by the same count (the inputs).
+            let history = WarmthHistory::of_events(std::slice::from_ref(&event));
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
-                history: vec![event],
+                history,
                 generation,
                 attempt: 0,
                 reply: None,
@@ -2578,11 +2720,11 @@ impl Worker {
                         Some(session) => Some(session),
                         None => source.session(&session_id).await.map(Box::new),
                     };
-                    (session, source.history(&session_id).await)
+                    (session, source.warmth_history(&session_id).await)
                 }
-                None => (known, Vec::new()),
+                None => (known, WarmthHistory::default()),
             };
-            queue.queued(history.len());
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
@@ -2599,7 +2741,7 @@ impl Worker {
         &self,
         session_id: String,
         session: Option<Box<Session>>,
-        history: Vec<SessionEvent>,
+        history: WarmthHistory,
         generation: u64,
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
@@ -2645,8 +2787,8 @@ impl Worker {
                 ended: session.as_ref().is_some_and(|session| session.ended_at.is_some()),
                 ..TrackedSession::default()
             };
-            for event in &history {
-                if let Some(sample) = inner.apply(&session_id, &mut rebuilt, event) {
+            for input in &history.inputs {
+                if let Some(sample) = inner.apply_input(&session_id, &mut rebuilt, input) {
                     samples.push(sample);
                 }
             }
@@ -2670,7 +2812,8 @@ impl Worker {
                 None
             }
         };
-        let history_was_empty = history.is_empty();
+        // No event read at all (not: none folded), as before HF-warmth-stream.
+        let history_was_empty = history.events_read == 0;
         release_after_install(&inner, history);
         if let Some(generation) = retry {
             // Load again from the same record: one the store does not hold
