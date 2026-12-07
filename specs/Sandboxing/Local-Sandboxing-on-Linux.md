@@ -1,5 +1,5 @@
 <!-- cspell:ignore RMODE autofs cifs configfs devtmpfs efivarfs fusectl glusterfs mqueue nsfs pstore securityfs unbranchable -->
-<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost RUNQUOTA -->
 
 # Local Sandboxing on Linux
 
@@ -190,6 +190,69 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 **Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
 
 Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
+
+#### 5.4.2 Host endpoints carried into a sandbox `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-01, restated 2026-12-04 as a generic
+> mechanism. Verified by experiment on 2026-12-01 with an identity-mapped user
+> namespace, a private `/run` and the `runquota` preset's settings
+> (runquota 0.1.3). A client inside the namespace leased through the carried
+> socket, and the daemon recorded `foreign_pid_namespace = true` with the
+> host-translated pid. The socket could not be unlinked from inside.
+
+Every posture hides the host's `/run` (§5.4.1), so a host service's socket is
+invisible in a sandbox unless the sandbox carries it in. A host opts in by
+configuring a host integration
+([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)).
+For each integration of the launch, the setup helper carries **that socket
+and nothing else**:
+
+1. **Where it appears.** It creates the integration's `directory` in the
+   sandbox's private `/run` (or the private tmpfs that holds it). The
+   directory is mode `0750`, owned by the workload's uid and primary gid as
+   the identity map shows them inside.
+2. **How the socket gets there.** It binds the configured socket's **inode**
+   onto `<directory>/<socket-name>`. The source is the configured socket,
+   never its directory, so nothing else in the host's rendezvous directory
+   becomes visible.
+3. **Sealing.** It seals the directory read-only with the other endpoint
+   directories. The workload can `connect(2)` but cannot unlink, rename or
+   bind over the socket.
+4. **The client's environment.** It sets the integration's `env`, with the
+   placeholders filled. `{uid}` and `{gid}` are the workload's own ids **as
+   numbers**. A client that checks the directory it connects through against
+   an expected owner can be given these: inside a user namespace, the host
+   service's own account and group show as the overflow ids, so a check
+   against the host's names would refuse a correctly carried socket. Naming
+   the workload's own ids does not weaken such a check: the directory was
+   made by the setup helper in a tmpfs only this sandbox sees, and it is
+   sealed.
+
+Why a carried inode and not a forwarding proxy:
+
+- The workload keeps the caller's supplementary groups. The kernel's
+  permission check at `connect(2)` is therefore exactly the host's: a socket
+  whose group admits only certain accounts admits the workload only if the
+  caller is a member.
+- The service sees the client itself as the peer. It can judge the client's
+  pid and user namespaces from `/proc` and its peer credentials, and watch the
+  real process, with no proxy process in between.
+
+The integrations are **host configuration only**. They are read from the
+system and managed layers, like the other daemon-wide keys
+([Configuration § Key scopes](../Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)).
+Neither a workspace file nor an environment variable nor a REST request can
+name one, so no caller can point a sandbox at another socket. A configured
+socket that is missing at launch is reported and not carried, and the launch
+proceeds without it unless the integration is `required`. A sandbox with no
+integration runs exactly as before.
+
+The `runquota` preset
+([Configuration § The `runquota` preset](../Configuration.md#the-runquota-preset))
+is one such integration. It fills these settings for RunQuota's client,
+whose directory check reads `RUNQUOTA_ENDPOINT_OWNER_UID` and
+`RUNQUOTA_ENDPOINT_GROUP`.
 
 ---
 
@@ -691,6 +754,69 @@ fails with `EROFS`, and passes after.
 - Expose usage metrics via procfs/cgroupfs to the supervisor for live charts
   and kill thresholds. Explicit `io.max` policy currently fails closed until
   its production wiring is implemented.
+
+- **With a delegated cgroup subtree (§5.4.2)** `[status:approved]`. A host
+  integration that sets `delegate-cgroup = "<name>"` gives its service's
+  clients a subtree in which they size work themselves, for example a
+  resource governor that grants a tree a CPU width. A tree placed there must
+  run at the size its service grants, which the sandbox's own limits must not
+  cap. The `sbx-<uuid>/` child is therefore split:
+
+  ```
+  sbx-<uuid>/        pids.max; memory.max = host-relative memory-max; NO cpu.max
+    job/             cpu.max = cpu-max; memory.max = memory-max (when set);
+                     memory.swap.max = 0. The workload starts here.
+    <name>/          empty. The delegated subtree.
+  ```
+
+  - **The namespace.** The workload gets a cgroup namespace rooted at
+    `sbx-<uuid>/`, and its own cgroupfs mount at `/sys/fs/cgroup`. The mount
+    is sealed read-only like every other mount, except `<name>/`, which is
+    re-opened writable.
+  - **What the workload can and cannot write.** It cannot raise `job/`'s
+    bounds or `sbx-<uuid>/`'s, because those files are on a read-only mount.
+    It can create cgroups under `<name>/`, set their controllers' limits, and
+    move its own processes into them: cgroup v2's delegation rule for a move
+    checks the common ancestor's `cgroup.procs`, whose permission is the
+    owner's and not the mount's.
+  - **The client's settings.** `{cgroup}` in the integration's `env` is
+    `/sys/fs/cgroup/<name>`, so the service's client knows where to place
+    work. Agent Harbor sets nothing else for it.
+  - **The result.** Work the service's client places in `<name>/` runs at the
+    limits the client sets there. A process left in `job/` stays inside `job/`'s
+    `cpu-max` and `memory-max`, which are now bounds on work that does not
+    cooperate with the service, sized by the caller. All of it stays under
+    `sbx-<uuid>/`'s `memory.max` and `pids.max`.
+  - **Without a delegated subtree,** the layout is unchanged: one
+    `sbx-<uuid>/` that holds the workload and every limit.
+  - **Tests.** In `crates/ah-cli/tests/sandbox_integrations_linux.rs`, each
+    failing before the change. The generic tests place a busy-loop consumer
+    themselves and need no resource governor:
+    - `t_ah_sandbox_delegated_subtree_runs_at_its_own_cpu_max`: for each N in
+      1..cores, the test creates `<name>/w`, writes `cpu.max` = N CPUs, moves
+      N busy loops there, and measures about N CPUs of CPU time per second of
+      wall time, with `cpu-max` below N.
+    - `t_ah_sandbox_work_left_in_job_stays_within_cpu_max`: busy loops on every
+      core that stay in `job/` are throttled to `cpu-max`.
+    - `t_ah_sandbox_cannot_raise_its_own_bounds`: writes to `cpu.max` and
+      `memory.max` of `job/` and `sbx-<uuid>/` fail with `EROFS` inside.
+    - Negative control, `t_ah_sandbox_without_delegation_keeps_one_cgroup`:
+      with no `delegate-cgroup`, the workload's cgroup is `sbx-<uuid>/` and
+      holds every limit.
+    - Preset, against a test-owned `runquotad`:
+      `t_ah_sandbox_runquota_preset_leased_step_runs_at_granted_width`.
+  - **Verification.** Verified by experiment on 2026-12-01, on Linux 6.18
+    with a delegated user scope, with the `runquota` preset's settings
+    (`<name>` = `runquota`). The setup matched this section: a cgroup
+    namespace rooted at `sbx/`, a read-only cgroupfs except `runquota/`, the
+    workload stripped of every capability, `job/` `cpu.max` = one CPU, and
+    RunQuota's client given `RUNQUOTA_CGROUP_ROOT` and
+    `RUNQUOTA_AGENT_SESSION_SCOPE=job`. Results:
+    - writing `job/cpu.max` from inside failed with `EROFS`;
+    - four busy processes with no lease ran at 1.00 CPU;
+    - steps leased at widths 2, 4 and 6 were placed in
+      `runquota/group-<session>/cap-*` with `cpu.max` = the grant, and ran at
+      1.97, 3.98 and 5.95 CPUs.
 
 ---
 
