@@ -2239,7 +2239,7 @@ EXIT STATUS
 Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
 the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
 agent" — and `ah agent monitor`'s report of the command coming back, so the requirement
-stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]

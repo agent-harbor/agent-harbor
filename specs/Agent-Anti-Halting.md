@@ -74,7 +74,9 @@ production interval among hundreds of unrelated processes make no process-table 
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
 
-#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:proposed]`
+#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:approved]`
+
+Approved by the operator, 2026-12-07.
 
 Operator requests (2026-12-03), verbatim: "Does agent harbor currently specify anything about
 commands started by the agent which get stuck in interactive inputs. This is also something that
@@ -1485,7 +1487,7 @@ Exit code: 119 (detached - still running, not a failure; do not re-run)
 
 **Asking the user is offered only where it can work.** The `ASK THE USER`
 section is AAH-AREQ5's input alternative, placed after `send-keys`
-([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 The block shows it only for a command taken over on a pseudo-terminal, the only
 kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
 person": a command on pipes, or taken over without a terminal, is refused with
@@ -1938,7 +1940,7 @@ holds that id — refused when more than one does.
 
 #### Handing a command to a person
 
-☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
+☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
 the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), with its fallback
 routing (ICH1 D3, "Routing without the agent" below), and so are the two
 session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,

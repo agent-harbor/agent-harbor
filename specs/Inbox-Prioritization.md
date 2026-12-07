@@ -139,7 +139,7 @@ session's page.
   Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
-  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   The item carries `command {id, commandLine, classification, reason,
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
