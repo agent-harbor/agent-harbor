@@ -55,10 +55,12 @@ _Approved 2026-12-06 by ZK (BPP AHE)_ for macOS. The gate's design was reviewed 
 Sensitive-Data-Sources owner (subs-mgr, 2026-12-06: agreed, with the custody-refusal
 test and the `NODE_OPTIONS` fuse folded in). Amended to cover Linux and Windows too
 (operator, relayed by voice-mgr, 2026-12-07): _Approved 2026-12-07 by ZK (BPP AHE)._
-**Amendment proposed 2026-12-07, pending operator approval:** on every platform
-`ah-node` is a small executable that links the one shared Electron runtime, never a
-second copy of Node.js, so on Linux and Windows the build is split into a shared
-library (operator's requirement, relayed by voice-mgr, 2026-12-07). ☐ Not implemented
+Amended again the same day: on every platform `ah-node` is a small executable, under
+100 KiB, that links the one shared Electron runtime, never a second copy of Node.js, so
+on Linux and Windows the build is split into a shared library (operator's requirement,
+relayed by voice-mgr, 2026-12-07), with `ah-node` specified for every platform in
+[The ah-node gate](#the-ah-node-gate): _Approved 2026-12-07 by ZK (BPP ah-node shared
+runtime)._ ☐ Not implemented
 (AHE-M3 for macOS, AHE-M4 for Linux and Windows).
 
 The `RunAsNode` and `EnableNodeOptionsEnvironmentVariable` fuses stay off in the shipped
