@@ -2228,6 +2228,20 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
+  _Amendment (M4, 2026-12-07), pending the operator's review:_ it also
+  precedes the terminal commit that names the fence, as milestone M4's
+  deliverable states. The commit is refused until each launched replacement
+  of the current epoch carrying that fence is recorded stopped: the stop acts
+  only on the recorded fence, finds the replacement's runner from its
+  manifest, which must name the session and the attempt's epoch (a manifest
+  of another epoch is not the replacement's, and nothing is signalled through
+  it), retires the runner by its PID and start time (its unit's stop, or a
+  pidfd), fences the agent's recorded execution through the containment
+  controller, and records the confirmation with the boundary that proved
+  absence (§3.4 rule 3) on the attempt. A tree that is not confirmed gone
+  records nothing, and the commit stays refused (§4 step 6: an unreachable
+  execution is not assumed dead). A replacement of an earlier epoch needs its
+  fence only.
 - **Stale completion.** A proof for another execution epoch loses the swap.
   While an open in-place operation has fenced its source generation, the
   terminal commit is refused: a completion of that generation is stale, and
@@ -2235,9 +2249,14 @@ attempt and operation rows after a race.
   rollback (§7.8). A fork child records its own identities, so its source's
   proof names none of them and is refused.
 
-A refusal changes nothing. The store's implementation is `commit_terminal`
-and `fence_recovery_replacement` in
-`crates/ah-local-db/src/session_obligations.rs`.
+A refusal changes nothing. The store's implementation is `commit_terminal`,
+`fence_recovery_replacement` and `record_replacement_stop` in
+`crates/ah-local-db/src/session_obligations.rs` (migration
+`20261207000200_session_recovery_replacement_stop`); the physical stop is
+`stop_fenced_replacement` in
+`crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
+path it shares with an adopted runner's owner
+(`crates/ah-session-supervision/src/runner_stop.rs`).
 
 **Implementation.** The capability's decision is
 `RecoveryCapability::evaluate_completion` and `judge_execution_end` in
