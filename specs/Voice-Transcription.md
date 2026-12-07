@@ -182,15 +182,13 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   request. The model is the **`fast` tier** of the user's default agent,
   `agent-config.model-tiers.fast.<agent>`
   ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
-  whose defaults ship in `ah-lib://agent-config/model-tiers.toml` and differ per agent (for example
-  Claude Code `haiku`, Gemini CLI `gemini-3.1-flash-lite`). Every LLM provider has a fast model.
-  Where the shipped tiers have no `fast` entry for the agent, it is the fast model of the agent's
-  configured provider: for example `haiku` for Anthropic, `gpt-6-luna` for OpenAI (Codex's Luna),
-  `gemini-3.1-flash-lite` for Google; for OpenCode, the provider of its configured model. Codex's
-  and OpenCode's entries are missing from the shipped tiers today
-  ([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)).
-  Only a provider with no known fast model skips strategy 4, logged as `no_model`; it never runs on
-  a larger model in its place ([Model-Selection.md](Model-Selection.md)).
+  whose defaults ship in `ah-lib://agent-config/model-tiers.toml`. The names live in that table,
+  per agent and per agent version, not in this spec. Every LLM provider has a fast model, so a
+  missing entry is a gap in the table
+  ([the issue](../issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org)),
+  not a missing model. Until the table has an entry for the user's agent, strategy 4 is skipped
+  and logged as `no_model`; it never runs on a larger model in its place
+  ([Model-Selection.md](Model-Selection.md)).
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
   `contextual_pass_provider` may pin one `[[llm-provider]]` entry
   ([Configuration.md](Configuration.md)) instead of the automatic choice. An inference node is pinned

@@ -37,6 +37,23 @@
   The operator, 2026-12-07 (relayed by voice-mgr): "I think all LLM providers have a fast model. In
   Codex, isn't it called Luna?"
 
+  Antigravity (=agy=) has no entry either. The operator, 2026-12-07: "For agy, the current fast
+  model is called hydrogen." The installed agy 1.5.23 (=/opt/homebrew/bin/agy=) carries the model ids
+  =gemini-4-hydrogen= (with =-low=, =-medium=, =-high= and =-xhigh=) and the display names "Gemini 4
+  Hydrogen (Low|Medium|High|XHigh)". Its changelog (=~/.gemini/antigravity-cli/cache/CHANGELOG.md=,
+  1.5.8) added Hydrogen to =--model= for =GEMINI_API_KEY=, ADC and enterprise-gateway connections, and
+  its Orchestrator hands execution from Gemini 4 Carbon to Hydrogen. agy's =--model= takes a
+  version-specific display name (specs/3rd-Party-Agents/AntiGravity.md).
+
+  The tiers are version-specific, and nothing keys them by version:
+  - =resolve_model= (=crates/ah-agents/src/agent_config/model_tiers.rs=) and =model-tiers.toml= name
+    one model per agent and tier. The agent's version appears only in comments (Claude Code 2.1.322,
+    Gemini CLI 0.68.0, Codex 0.167.1).
+  - A model's name changes between agent versions. Codex 0.169.0 migrates =gpt-5.4-mini= to
+    =gpt-6-luna=, and agy's names arrived in 1.5.8. On 2026-12-07, Gemini CLI 0.68.0 asked for
+    =gemini-3.1-flash-lite= sent =gemini-3.5-flash-lite= in its request (VUC's harness timing, a local
+    stub endpoint). The CLI resolves the name itself, so the shipped name and the model used can differ.
+
 * Expected
 
   Session-Settings.md § Model and reasoning effort ships tier defaults that "name only models
@@ -48,6 +65,17 @@
   OpenCode's tier should follow the provider the user configured. Its =fast= model would be that provider's own fast model: =haiku= for Anthropic, =gpt-6-luna= for OpenAI, =gemini-3.1-flash-lite= for Google. The provider stays the user's own choice. This needs the tier resolver to read OpenCode's configured provider, which is a change to Session-Settings.md for its plan to make.
 
 * Suggested fix
+
+  - Keep the tiers current per agent version. The operator: "We need to figure out a way to keep this
+    list up-to-date. It's also version-specific I think." Two directions, with the design left to the
+    plan:
+    - read the installed harness's own model catalog at launch (Codex's =models.json=, agy's model
+      list, Gemini CLI's model constants);
+    - ship entries keyed by agent version, with a check that flags an installed version that has no
+      entry (in =ah health=, or at launch as a reported =partial=).
+  - Add =agy= entries: =fast= is Hydrogen. Which effort variant, and the exact =--model= spelling for
+    agy's version, are for the plan to ground. Also ground whether Hydrogen is available to an
+    ordinary sign-in (the changelog names API-key, ADC and gateway connections).
 
   - Add =codex= entries to =model-tiers.toml=, citing the catalog lines above and the Codex revision they were read at. At least =fast = "gpt-6-luna"=, and =balanced= and =strongest= if the plan accepts the catalog's descriptions as their order. Measure a Codex subagent or command with =model = "fast"= as Claude Code's =haiku= was measured.
   - Specify, and then implement, OpenCode's tiers as a per-provider mapping: =<provider>/<that provider's tier model>=.
