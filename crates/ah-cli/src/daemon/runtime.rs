@@ -2538,11 +2538,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Agent Session Supervision §3.3: the `[supervision]` keys of the
         // runners this daemon starts, from the host's own layers, once.
         let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        // The address a supervised runner reconnects to (Agent Session
+        // Supervision §4, operator decision 2026-12-06, requirement 2): the
+        // task-manager socket this daemon serves at a path that does not
+        // depend on its process, `run/` where it is served, else the one
+        // socket it binds.
+        let daemon_task_manager_socket =
+            task_manager_socks.run().or_else(|| task_manager_socks.advertised()).cloned();
         let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
             server_config.clone(),
             cloud_vm_image_backend.clone(),
             per_host_database_path,
             runner_supervision,
+            daemon_task_manager_socket,
         )
         .await
         .context("constructing REST server dependencies")?;

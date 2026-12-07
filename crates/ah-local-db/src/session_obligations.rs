@@ -386,6 +386,25 @@ pub struct NativeSessionIdentities {
     pub provider_job_id: Option<String>,
 }
 
+/// What [`SessionObligationStore::record_execution_adopted`] records: the
+/// execution the adopting daemon validated, that daemon's boot id, and the
+/// `execution_adopted` record (Agent Session Supervision §10.1) appended in
+/// the same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionAdoption<'a> {
+    pub session_id: &'a str,
+    /// The obligation's current execution epoch, which adoption keeps.
+    pub execution_epoch: u64,
+    /// The published process id and birth identity of the adopted execution.
+    pub process_id: i64,
+    pub process_birth_identity: &'a str,
+    /// The adopting daemon's boot id, the obligation's new `daemon_boot_id`.
+    pub adopting_daemon_boot_id: &'a str,
+    /// The durable event's kind (`session_supervision`) and JSON payload.
+    pub event_kind: &'a str,
+    pub event_payload: &'a str,
+}
+
 /// Stable process and substrate identity. A PID alone is never authoritative.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2961,6 +2980,106 @@ impl SessionObligationStore {
         }
         tx.commit().await?;
         Ok(RunnerReportRecording::Stored)
+    }
+
+    /// Record that the daemon whose boot id is `adoption.adopting_daemon_boot_id`
+    /// adopted the surviving execution the obligation published (Agent
+    /// Session Supervision §4, operator decision 2026-12-06, requirement 3):
+    /// the obligation's `daemon_boot_id` becomes the adopting daemon's and
+    /// the `execution_adopted` record (§10.1, `adoption.event_kind` with its
+    /// JSON `adoption.event_payload`) is appended to the session's durable
+    /// events, in one transaction, so both are present or neither is.
+    ///
+    /// The update is conditioned on the execution the caller validated: the
+    /// obligation's current epoch, its published process id and birth
+    /// identity, and an obligation that is not terminal. Neither the epoch
+    /// nor the execution identity changes (§5: the same current-epoch
+    /// execution is adopted, not replaced); `revision` advances, since the
+    /// owning daemon is part of the row's state a compare-and-swap reads.
+    /// Returns the appended event's sequence number.
+    ///
+    /// # Errors
+    ///
+    /// The obligation no longer names that execution (another claim advanced
+    /// it, or it became terminal), or a database error; in both cases nothing
+    /// is written.
+    pub async fn record_execution_adopted(&self, adoption: &ExecutionAdoption<'_>) -> Result<i64> {
+        require_non_empty("adopting_daemon_boot_id", adoption.adopting_daemon_boot_id)?;
+        require_non_empty("event_kind", adoption.event_kind)?;
+        let epoch = as_i64(adoption.execution_epoch, "execution_epoch")?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET daemon_boot_id = ?, updated_at = ?, \
+                 revision = revision + 1 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND execution_epoch = ? AND process_id = ? AND process_birth_identity = ? \
+                 AND desired_progress <> 'terminal'"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(adoption.adopting_daemon_boot_id)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(adoption.session_id)
+            .bind(epoch)
+            .bind(adoption.process_id)
+            .bind(adoption.process_birth_identity)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "the obligation of session {} no longer names the adopted execution \
+                 (epoch {}, process {} {})",
+                adoption.session_id,
+                adoption.execution_epoch,
+                adoption.process_id,
+                adoption.process_birth_identity
+            )));
+        }
+        // The next number of the session's durable event stream, in this
+        // transaction: on SQLite the update above already holds the write
+        // lock; on PostgreSQL a concurrent append that takes the same number
+        // fails the `(session_id, seq)` key, and this whole adoption with it.
+        let next_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+        );
+        let seq: i64 = sqlx::query(&next_sql)
+            .bind(adoption.session_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("next")?;
+        let insert = portable_conn(
+            tx.as_mut(),
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        );
+        sqlx::query(&insert)
+            .bind(adoption.session_id)
+            .bind(seq)
+            .bind(adoption.event_kind)
+            .bind(adoption.event_payload)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        // The workspace feed's session producer, as every durable append
+        // runs it (EP17).
+        crate::workspace_feed::mirror_session_event(
+            &mut tx,
+            adoption.session_id,
+            seq,
+            adoption.event_kind,
+            Some(adoption.event_payload),
+            &now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(seq)
     }
 
     /// The latest runner report stored for `session_id`

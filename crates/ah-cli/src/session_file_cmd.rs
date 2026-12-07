@@ -1914,7 +1914,9 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         // on a person, like the approval and login requests above; an
         // observed-session import has no kind for them.
         | SessionEvent::CommandHandedToPerson(_)
-        | SessionEvent::CommandReturned(_) => None,
+        | SessionEvent::CommandReturned(_)
+        // A supervision record (§10.1) is the supervisor's, not the agent's.
+        | SessionEvent::SessionSupervision(_) => None,
     }
 }
 

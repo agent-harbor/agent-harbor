@@ -4944,7 +4944,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionAccountHandoff(_)
         // A command handed to a person and its return (ICH1 D0).
         | RestSessionEvent::CommandHandedToPerson(_)
-        | RestSessionEvent::CommandReturned(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::CommandReturned(_)
+        // A supervision record (Agent Session Supervision §10.1).
+        | RestSessionEvent::SessionSupervision(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,

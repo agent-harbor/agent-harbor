@@ -1725,6 +1725,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -1973,6 +1974,9 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionSupervision(event) => {
+            format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
+        }
         SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
         SessionEvent::CommandHandedToPerson(event) => format!(
             "Command {} handed to a person: {}",
