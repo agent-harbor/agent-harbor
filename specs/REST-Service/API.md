@@ -4097,8 +4097,51 @@ by the request so a replay refreshes the same entry rather than adding one.
     time, a wave of about 70 such streams is caught up in about 9 rounds of
     3-11 minutes, so the last stream waits roughly 30-90 minutes for its
     history; a waiting stream receives nothing until its catch-up starts.
-    An id the session never had (another hub's, or one
-    from before this numbering) replays the session from its start.
+    **An id past what the topic has published is a position or is clamped,
+    never a replay from the start (hotfix hff26).**
+    - After a restart, a direct session's topic knows its latest event only
+      from the upload mark it persisted. That mark trails the ids its
+      followers were sent before the restart. On a topic that has published
+      nothing since the restart, an id past the mark is the follower's
+      position. The stream sends the recorded events after it, then live
+      ones, each once by id.
+    - An id past everything the session holds is clamped: past the
+      recording's last event, and past every event the topic published
+      (another hub's, or a numbering the session no longer has). The stream
+      first sends a `lagged` frame naming the session's latest id, then
+      resumes after it. An `after` below the id the client sent tells the
+      client that it holds events the session does not.
+    - No client acts on that frame today, so a clamped follower keeps what it
+      holds and appends the live events. The Rust session-event client
+      (`ah-rest-client`, used by daemon followers) passes on only `session`
+      frames. The WebUI's `subscribeToSessionEvents` listens only to
+      `session` frames and unnamed ones. A client that keeps derived state
+      and acts on the frame must rebuild from what it holds and what follows.
+      It must not fetch the session's history again through another route.
+    - `ah_hub_event_stream_cursor_ahead_total{outcome}` counts each such
+      stream, as `resumed` (a position) or `clamped`.
+    - Why: on production (2026-12-06), after every restart each stream of a
+      long direct session replayed the session from its first event:
+      2.7–10 million events, 35–54 minutes a stream. Its id was past the
+      persisted upload mark, and the catch-up turned "ahead" into "from the
+      start".
+    - Resuming after an id still decodes the recording's blocks before it
+      (it no longer encodes or sends them). Seeking to the block that holds
+      the id is a later change.
+
+    **One failed history read ends that stream only (hff26).** A history page
+    that cannot be read (an I/O error, a refused read) ends the stream after
+    a `lagged` frame naming the last id it passed. Its client reconnects
+    from its own last id (the frame carries no SSE id). The topic keeps
+    serving its other followers. Only a gap the store cannot number like the
+    topic (uploads the store did not number) turns the topic history-only
+    for its life. That gap is counted under
+    `ah_hub_topic_history_only_total{reason="unnumbered"}`; it was counted as
+    `source_changed`, which keeps its own meaning (producer frames on a
+    store-numbered topic). Before, one failed page turned the topic
+    history-only for good, so every later stream of that session went down
+    the legacy whole-history path.
+
   - **`lagged`.** A follower that falls behind the session's live stream is sent
     an event of type `lagged` with data `{"after": "<id>"}` (`null` when it held
     nothing yet), the last id the stream passed in the session's order; the
@@ -4115,6 +4158,7 @@ by the request so a replay refreshes the same entry rather than adding one.
     keeps only usage records reconnects with
     `?kinds=llm_usage` and `Last-Event-ID` and costs only the records it missed
     (ah-redundancy-audit R4).
+
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
 

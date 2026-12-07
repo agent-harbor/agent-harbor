@@ -134,6 +134,7 @@ pub struct HubMetrics {
     pub process_walk_duration_seconds: Family<Histogram>,
     // Active-session topics (HHP-M4).
     pub topic_history_only_total: Family<Counter>,
+    pub event_stream_cursor_ahead_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
     // The roster of active sessions (HHP-M3).
@@ -401,8 +402,16 @@ impl HubMetrics {
             topic_history_only_total: Family::new(
                 "ah_hub_topic_history_only_total",
                 "Active-session topics whose followers are served from history only, by reason \
-                 (gap, source_changed, producer_restarted).",
+                 (gap, source_changed, producer_restarted, unnumbered).",
                 &["reason"],
+                Counter::default,
+            ),
+            event_stream_cursor_ahead_total: Family::new(
+                "ah_hub_event_stream_cursor_ahead_total",
+                "Event streams resumed from an id past what the session's topic had published, \
+                 by outcome: resumed (the id was the follower's position past a restart's \
+                 upload mark) or clamped (past everything the session holds).",
+                &["outcome"],
                 Counter::default,
             ),
             topic_renumbers_total: Family::new(
@@ -841,6 +850,7 @@ impl HubMetrics {
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,
+            &self.event_stream_cursor_ahead_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
             &self.roster_seed_fallbacks_total,

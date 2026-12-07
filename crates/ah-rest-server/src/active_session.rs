@@ -200,6 +200,9 @@ pub enum HistoryOnlyReason {
     SourceChanged,
     /// The producer's numbering restarted (a new recording generation).
     ProducerRestarted,
+    /// A history gap the store cannot number like the topic (uploads the
+    /// store did not number).
+    Unnumbered,
 }
 
 impl HistoryOnlyReason {
@@ -209,6 +212,7 @@ impl HistoryOnlyReason {
             Self::Gap => "gap",
             Self::SourceChanged => "source_changed",
             Self::ProducerRestarted => "producer_restarted",
+            Self::Unnumbered => "unnumbered",
         }
     }
 }
@@ -427,6 +431,12 @@ pub struct Subscription {
     /// published one, so live events still arrive; the caller should tell
     /// the client to resync.
     pub cursor_ahead: bool,
+    /// The cursor named an id past the upload mark a producer topic was
+    /// sequenced from at a restart, before the topic published anything
+    /// (REST-Service/API.md, "Resume by id", hotfix hff26): the mark trails
+    /// the ids followers were sent before the restart, so the id is taken as
+    /// the follower's position. `history` is the open gap after it.
+    pub past_mark: bool,
     /// The topic serves its followers from history only: `history` is
     /// open-ended, and the follower reads the session's log instead.
     pub history_only: Option<HistoryOnlyReason>,
@@ -487,6 +497,12 @@ impl Subscription {
     /// history read), so live deliveries at or below it are dropped.
     pub fn mark_delivered(&mut self, id: EventId) {
         self.last = Some(self.last.map_or(id, |last| last.max(id)));
+    }
+
+    /// Hand live events after `id` on, though the cursor named a later one:
+    /// a cursor past everything the session holds, clamped (hff26).
+    pub fn clamp_to(&mut self, id: Option<EventId>) {
+        self.last = id;
     }
 }
 
@@ -978,6 +994,7 @@ impl ActiveSession {
                 }),
                 backlog: Vec::new(),
                 cursor_ahead: false,
+                past_mark: false,
                 history_only: Some(reason),
                 rx,
                 epoch,
@@ -996,6 +1013,7 @@ impl ActiveSession {
                 }),
                 backlog: Vec::new(),
                 cursor_ahead: false,
+                past_mark: false,
                 history_only: None,
                 rx,
                 epoch,
@@ -1007,6 +1025,31 @@ impl ActiveSession {
         // The latest id the topic knows exists: its last publish, or (nothing
         // published since it was entered or numbered) the log's last event.
         let latest = fanout.last_id.or(fanout.floor);
+        // A producer topic that has published nothing since a restart knows
+        // its log only from the upload mark it was sequenced from, which
+        // trails the ids its followers were sent before the restart: a
+        // cursor past the mark is the follower's position, read on from the
+        // log (the gap after it is open; events also published live are
+        // passed once, by id). Not clamped: that would send again what the
+        // follower holds (REST-Service/API.md, "Resume by id", hff26).
+        if fanout.last_id.is_none()
+            && fanout.numbering == Some(Numbering::Producer)
+            && after.is_some_and(|after| latest.is_none_or(|latest| after > latest))
+        {
+            return Subscription {
+                history: Some(HistoryGap {
+                    after,
+                    through: None,
+                }),
+                backlog: Vec::new(),
+                cursor_ahead: false,
+                past_mark: true,
+                history_only: None,
+                rx,
+                epoch,
+                last: after,
+            };
+        }
         let cursor_ahead = match (after, latest) {
             (Some(after), Some(latest)) => after > latest,
             (Some(_), None) => true,
@@ -1035,6 +1078,7 @@ impl ActiveSession {
             history,
             backlog,
             cursor_ahead,
+            past_mark: false,
             history_only: None,
             rx,
             epoch,

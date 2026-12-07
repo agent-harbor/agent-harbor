@@ -75,6 +75,15 @@ pub(crate) struct HistoryRange {
 pub(crate) struct HistoryPage {
     pub events: Vec<(EventId, SessionEvent)>,
     pub more: bool,
+    /// The latest id the source holds as far as it was read (a producer
+    /// stream's, or the whole history's last), passed over or kept; `None`
+    /// when the source does not say. Tells a cursor past everything the
+    /// session holds (hff26).
+    pub source_last: Option<EventId>,
+    /// The gap cannot be numbered like the topic (uploads the store did not
+    /// number): the topic turns history-only. A read that fails is `None`
+    /// instead, and ends only the stream that read it.
+    pub unnumbered: bool,
 }
 
 /// The page `range` of `history` (every event with its id, in id order).
@@ -91,6 +100,7 @@ pub(crate) fn page_of(history: &[(EventId, SessionEvent)], range: HistoryRange) 
         }
         page.events.push((*id, event.clone()));
     }
+    page.source_last = history.last().map(|(id, _)| *id);
     page
 }
 
@@ -249,7 +259,12 @@ fn state_history(state: &AppState) -> HistoryReader {
                     };
                     *held = Some(match source {
                         GapSource::Ranged => GapPaging::Ranged,
-                        GapSource::Unnumbered => return None,
+                        GapSource::Unnumbered => {
+                            return Some(HistoryPage {
+                                unnumbered: true,
+                                ..HistoryPage::default()
+                            });
+                        }
                         GapSource::Whole => {
                             let hold = HeldCatchUp::take().await?;
                             GapPaging::Whole {
@@ -527,6 +542,7 @@ impl ProducerStream {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+        page.source_last = self.last_out;
         page
     }
 }
@@ -677,7 +693,11 @@ async fn ranged_page(
         .take(range.limit)
         .filter_map(|(seq, event)| Some((EventId::from(u64::try_from(seq).ok()?), event)))
         .collect();
-    Some(HistoryPage { events, more })
+    Some(HistoryPage {
+        events,
+        more,
+        ..HistoryPage::default()
+    })
 }
 
 /// At most this many whole-history reads of event streams run at once
@@ -1119,6 +1139,8 @@ struct CaughtUp {
     subscription: Subscription,
     frames: VecDeque<Frame>,
     paging: Option<Paging>,
+    /// The first page could not be read: the stream ends after `frames`.
+    end: bool,
 }
 
 /// A history gap being paged through ([`next_page`]): the last id read, the
@@ -1127,6 +1149,31 @@ struct Paging {
     after: Option<EventId>,
     through: Option<EventId>,
     backlog: Vec<Arc<EncodedEvent>>,
+    /// The cursor a follower named past a producer topic's restart mark
+    /// ([`Subscription::past_mark`]): when the gap ends, a source whose last
+    /// id is below it means the cursor was past everything the session
+    /// holds, and the follower is clamped (hff26).
+    past_mark: Option<EventId>,
+}
+
+/// What [`next_page`] made of the gap's next page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRead {
+    /// Read (or no gap to read).
+    Read,
+    /// The read failed: this stream ends, after a `lagged` frame naming the
+    /// last id it passed, and its client reconnects from it. The topic keeps
+    /// serving its other followers.
+    Failed,
+    /// The gap cannot be numbered like the topic: the topic is now
+    /// history-only.
+    Unnumbered,
+}
+
+/// Count an event stream resumed past what its topic had published
+/// (`ah_hub_event_stream_cursor_ahead_total`).
+fn count_cursor_ahead(outcome: &str) {
+    ah_hub_metrics::hub().event_stream_cursor_ahead_total.with(&[outcome]).inc();
 }
 
 /// Subscribe to `topic` after `after` and read the first page of what the
@@ -1143,16 +1190,21 @@ async fn catch_up(
     if subscription.history_only.is_some() {
         return None;
     }
+    let mut frames = VecDeque::new();
     if subscription.cursor_ahead {
-        // An id the topic never published (another hub's, or a stale one):
-        // replay the session from its start rather than skip what the
-        // follower may lack.
-        subscription = topic.subscribe(None);
+        // An id past everything the topic published (another hub's, or a
+        // numbering the session no longer has): resumed after the latest, as
+        // `subscribe` clamped it, never replayed from the start. The
+        // `lagged` frame names that latest id; one below the id the client
+        // sent tells it that it holds events the session does not
+        // (REST-Service/API.md, "Resume by id", hff26).
+        count_cursor_ahead("clamped");
+        frames.push_back(lagged_frame(subscription.last_id()));
     }
     let after = subscription.history.map_or(after, |gap| gap.after);
     let backlog = std::mem::take(&mut subscription.backlog);
-    let mut frames = VecDeque::new();
     let mut paging = None;
+    let mut end = false;
     match subscription.history {
         // The history read gives each event the id the topic gives it, so the
         // handover to the ring has no gap and no duplicate.
@@ -1161,8 +1213,9 @@ async fn catch_up(
                 after,
                 through: gap.through,
                 backlog,
+                past_mark: subscription.past_mark.then_some(after).flatten(),
             });
-            let read = next_page(
+            match next_page(
                 history,
                 topic,
                 cursor,
@@ -1171,9 +1224,14 @@ async fn catch_up(
                 &mut paging,
                 &mut frames,
             )
-            .await;
-            if !read {
-                return None;
+            .await
+            {
+                PageRead::Read => {}
+                PageRead::Failed => {
+                    paging = None;
+                    end = true;
+                }
+                PageRead::Unnumbered => return None,
             }
         }
         None => push_backlog(&mut frames, backlog, cursor, policy),
@@ -1182,6 +1240,7 @@ async fn catch_up(
         subscription,
         frames,
         paging,
+        end,
     })
 }
 
@@ -1211,9 +1270,9 @@ async fn next_page(
     subscription: &mut Subscription,
     paging: &mut Option<Paging>,
     frames: &mut VecDeque<Frame>,
-) -> bool {
+) -> PageRead {
     let Some(gap) = paging.as_mut() else {
-        return true;
+        return PageRead::Read;
     };
     let numbering = topic.numbering().unwrap_or(Numbering::Store);
     let range = HistoryRange {
@@ -1223,10 +1282,18 @@ async fn next_page(
         high_water: topic.last_seq(),
     };
     let Some(page) = history(topic.id().to_string(), numbering, range).await else {
-        topic.serve_from_history(HistoryOnlyReason::SourceChanged);
-        return false;
+        // One failed read ends this stream only: its client reconnects from
+        // the last id it was passed (REST-Service/API.md, "Resume by id",
+        // hff26). Before, it turned the topic history-only for its life.
+        frames.push_back(lagged_frame(gap.after));
+        return PageRead::Failed;
     };
+    if page.unnumbered {
+        topic.serve_from_history(HistoryOnlyReason::Unnumbered);
+        return PageRead::Unnumbered;
+    }
     let last_page = !page.more || page.events.is_empty();
+    let source_last = page.source_last;
     for (id, event) in page.events {
         if gap.after.is_some_and(|after| id <= after)
             || gap.through.is_some_and(|through| id > through)
@@ -1244,10 +1311,21 @@ async fn next_page(
             if let Some(through) = gap.through {
                 subscription.mark_delivered(through);
             }
+            if let Some(named) = gap.past_mark {
+                if source_last.is_none_or(|last| last < named) {
+                    // Past everything the session holds: clamped to its
+                    // latest, so the live events after it still arrive.
+                    count_cursor_ahead("clamped");
+                    subscription.clamp_to(source_last);
+                    frames.push_back(lagged_frame(source_last));
+                } else {
+                    count_cursor_ahead("resumed");
+                }
+            }
             push_backlog(frames, gap.backlog, cursor, policy);
         }
     }
-    true
+    PageRead::Read
 }
 
 /// A follow in progress: the frames due before the next live event, and the
@@ -1284,13 +1362,22 @@ impl Follow {
                     &mut self.frames,
                 )
                 .await;
-                if !read {
-                    // Not servable from the topic any more, mid-gap: end as
-                    // an unresumable lag does, after the last id passed.
-                    let after = subscription.last_id();
-                    self.paging = None;
-                    self.frames.push_back(lagged_frame(after));
-                    self.end_after_lag(after).await;
+                match read {
+                    PageRead::Read => {}
+                    // Its `lagged` frame is queued: end after it, and the
+                    // client reconnects from the last id it was passed.
+                    PageRead::Failed => {
+                        self.paging = None;
+                        self.subscription = None;
+                    }
+                    PageRead::Unnumbered => {
+                        // Not servable from the topic any more, mid-gap: end
+                        // as an unresumable lag does, after the last id passed.
+                        let after = subscription.last_id();
+                        self.paging = None;
+                        self.frames.push_back(lagged_frame(after));
+                        self.end_after_lag(after).await;
+                    }
                 }
                 continue;
             }
@@ -1317,8 +1404,9 @@ impl Follow {
                             subscription,
                             frames,
                             paging,
+                            end,
                         }) => {
-                            self.subscription = Some(subscription);
+                            self.subscription = (!end).then_some(subscription);
                             self.frames.extend(frames);
                             self.paging = paging;
                         }
@@ -1415,6 +1503,7 @@ pub(crate) async fn follow_topic(
         subscription,
         frames,
         paging,
+        end,
     } = Box::pin(catch_up(&history, &topic, cursor.after, &cursor, policy)).await?;
     tracing::debug!(
         session_id = %session_id,
@@ -1428,7 +1517,7 @@ pub(crate) async fn follow_topic(
         topic,
         cursor,
         policy,
-        subscription: Some(subscription),
+        subscription: (!end).then_some(subscription),
         frames,
         paging,
     };

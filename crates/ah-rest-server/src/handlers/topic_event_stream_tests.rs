@@ -305,6 +305,135 @@ async fn a_producer_topic_hands_over_from_history_to_live_without_a_gap_or_dupli
     assert_eq!(ids(&mut after_hub, 2).await, ["57", "57.11"]);
 }
 
+/// A direct session's topic entered after a restart, sequenced from an
+/// upload mark (50) that trails its log (uploads 1..=80): what a restart
+/// finds when the mark was persisted before the last uploads were.
+fn topic_behind_its_log() -> (Arc<ActiveSession>, HistoryReader) {
+    let producer = Arc::new(ActiveSession::new(
+        ActiveSessionMeta::new(session("s-mark", SessionStatus::Running)),
+        SEQ_UNKNOWN,
+        ActiveSessionConfig::default(),
+    ));
+    producer.fix_numbering(Numbering::Producer);
+    producer.sequence_producer_from(50, 0);
+    let logged: Vec<_> = (1..=80).map(|n| (EventId::from(n), log(n))).collect();
+    let (history, _) = history_with_ids(logged);
+    (producer, history)
+}
+
+fn cursor_ahead_count(outcome: &str) -> u64 {
+    ah_hub_metrics::hub().event_stream_cursor_ahead_total.with(&[outcome]).get()
+}
+
+/// REST-Service/API.md, "Resume by id" (hotfix hff26): after a restart, a
+/// follower naming an id past the upload mark its session's topic was
+/// sequenced from is resumed at that id, not replayed. Production
+/// 2026-12-06: every such stream replayed its session from the start, 2.7 to
+/// 10 million events, 35 to 54 minutes each.
+///
+/// Revert check: the catch-up re-subscribes from the start for a cursor past
+/// the mark ("a follower ahead of the restart's mark is not replayed").
+#[tokio::test]
+async fn a_follower_past_a_restarts_upload_mark_resumes_at_its_id() {
+    let (producer, history) = topic_behind_its_log();
+    let resumed_before = cursor_ahead_count("resumed");
+
+    let mut resumed = follow(&producer, &history, cursor(Some(70), None)).await;
+    assert_eq!(
+        ids(&mut resumed, 10).await,
+        strings(71..=80),
+        "a follower ahead of the restart's mark is not replayed"
+    );
+    producer.publish_producer(81, log(81), 1);
+    assert_eq!(ids(&mut resumed, 1).await, strings([81]), "then live, once");
+    assert!(
+        cursor_ahead_count("resumed") > resumed_before,
+        "counted as resumed"
+    );
+}
+
+/// "Resume by id" (hff26): an id past everything the session holds (the
+/// recording's last event and every event published) is clamped to the
+/// latest: a `lagged` frame names it and the live events after it arrive.
+/// The stream never waits for an id that does not come.
+///
+/// Revert check: the clamp removed, the follower's id kept ("a follower
+/// genuinely ahead is clamped to the latest").
+#[tokio::test]
+async fn a_follower_past_everything_the_session_holds_is_clamped_to_the_latest() {
+    let (producer, history) = topic_behind_its_log();
+    let clamped_before = cursor_ahead_count("clamped");
+
+    let mut clamped = follow(&producer, &history, cursor(Some(500), None)).await;
+    producer.publish_producer(81, log(81), 1);
+    let first = tokio::time::timeout(WAIT, clamped.next()).await;
+    assert!(
+        matches!(
+            first,
+            Ok(Some(Frame::Lagged { after: Some(after), .. })) if after == EventId::from(80)
+        ),
+        "a follower genuinely ahead is clamped to the latest"
+    );
+    assert_eq!(ids(&mut clamped, 1).await, strings([81]), "then live");
+    assert!(
+        cursor_ahead_count("clamped") > clamped_before,
+        "counted as clamped"
+    );
+}
+
+/// "Resume by id" (hff26): one history read that fails ends the stream that
+/// read it, after a `lagged` frame naming its last id, and leaves the topic
+/// serving its followers: the next stream of the session reads its gap.
+/// Before, it turned the topic history-only for its life.
+///
+/// Revert check: a failed read turns the topic history-only ("one failed
+/// history read does not turn the topic history-only").
+#[tokio::test]
+async fn one_failed_history_read_ends_only_its_stream() {
+    let topic = topic(ActiveSessionConfig {
+        ring_max_events: 3,
+        ..Default::default()
+    });
+    let events: Vec<_> = (1..=10).map(log).collect();
+    for (seq, event) in (1..).zip(&events) {
+        topic.publish_as(seq, event.clone(), 1);
+    }
+    let numbered: Arc<Vec<_>> = Arc::new((1..).map(EventId::from).zip(events).collect());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    // The first read fails; later ones are served.
+    let history: HistoryReader = Arc::new(move |_, _, range| {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        let page = (call > 0).then(|| page_of(&numbered, range));
+        Box::pin(async move { page })
+    });
+
+    let failed = follow_topic(
+        Arc::clone(&topic),
+        Arc::clone(&history),
+        no_positions(),
+        cursor(Some(2), None),
+        RedactionPolicy::None,
+    )
+    .await;
+    assert!(
+        topic.history_only().is_none(),
+        "one failed history read does not turn the topic history-only"
+    );
+    let mut failed = failed.expect("the failed read's stream is served, to end it");
+    assert!(
+        matches!(next(&mut failed).await, Frame::Lagged { after: Some(after), .. } if after == EventId::from(2)),
+        "the failed stream names the last id it passed"
+    );
+    assert!(
+        tokio::time::timeout(WAIT, failed.next()).await.expect("ends").is_none(),
+        "and ends, for its client to reconnect"
+    );
+
+    let mut next_stream = follow(&topic, &history, cursor(Some(2), None)).await;
+    assert_eq!(ids(&mut next_stream, 8).await, strings(3..=10));
+}
+
 #[tokio::test]
 async fn a_history_only_topic_is_left_to_the_legacy_stream() {
     let (history, reads) = history_of(Vec::new());
@@ -566,7 +695,14 @@ async fn a_history_the_topic_cannot_number_turns_the_topic_history_only() {
         ActiveSessionConfig::default(),
     ));
     recorded.fix_numbering(Numbering::Store);
-    let unnumbered: HistoryReader = Arc::new(|_, _, _| Box::pin(async { None }));
+    let unnumbered: HistoryReader = Arc::new(|_, _, _| {
+        Box::pin(async {
+            Some(HistoryPage {
+                unnumbered: true,
+                ..HistoryPage::default()
+            })
+        })
+    });
     assert!(
         follow_topic(
             Arc::clone(&recorded),
@@ -578,10 +714,7 @@ async fn a_history_the_topic_cannot_number_turns_the_topic_history_only() {
         .await
         .is_none()
     );
-    assert_eq!(
-        recorded.history_only(),
-        Some(HistoryOnlyReason::SourceChanged)
-    );
+    assert_eq!(recorded.history_only(), Some(HistoryOnlyReason::Unnumbered));
 }
 
 #[test]
