@@ -49,7 +49,7 @@ class MicService : Service() {
         private const val FRAME_SAMPLES = 320 // 20 ms
     }
 
-    private val limits = WatchdogLimits(noFramesSeconds = 30, flatLevelSeconds = 600, flatLevelRms = 0.0005)
+    private val limits = WatchdogLimits.forTerminal()
     private lateinit var watchdog: Watchdog
     private var wakeLock: PowerManager.WakeLock? = null
     private var worker: Thread? = null

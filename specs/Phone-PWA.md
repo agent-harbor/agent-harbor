@@ -116,7 +116,7 @@ One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Wo
 - **Push:** shows each push ([Push](#push)), and closes a shown notification on a retract.
 - **Click:** focuses an open window of the app or opens one at the push's `url`.
 - **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
-  ☐ Proposed 2026-12-07 (moved from the plan's PHN-M1, approval pending): it registers a
+  _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._ It registers a
   Background Sync for the queue where the browser has one (Chromium), so the notes go up even
   with the app closed; Safari has none, and the next launch uploads them.
 
@@ -206,7 +206,7 @@ a same-origin navigation, so the `SameSite=Strict` cookie is sent.
 - Real phones verify what emulation can't: the vendor push path, the install, and iOS audio when
   the screen locks.
 
-☐ Proposed 2026-12-07 (moved from the plan's PHN-M6 and the test rules, approval pending):
+_Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
 
 - **A phone in the development loop.** A phone connected over USB to a developer's machine runs
   the current build with no gated step: a development hub serves the CSR build from disk,
@@ -277,8 +277,7 @@ From the operator's request that the terminal listen with the screen off (2026-1
   a deliberate wake.
 - **The service keeps the CPU awake** with a partial wake lock while it listens.
 
-☐ Proposed 2026-12-07 (moved from the plan's PHN-T1, PHN-T2 and PHN-T3, where it was built and
-tested; approval pending):
+_Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._
 
 - **Provisioning.** The phone's owner removes its screen lock and its accounts (the apps that own
   an account are uninstalled), and the app is installed and made Device Owner over USB
@@ -291,10 +290,10 @@ tested; approval pending):
 - **Boot.** Nothing starts the microphone service at boot. Boot brings up Home, and Home starts
   the service while it is visible.
 - **The self-test.** The app restarts its audio pipeline when no frame has arrived for 30 s, or
-  when the level has stayed below a silence floor for 10 minutes while listening. Open question:
-  the hub reports a terminal deaf after 5 minutes of flat level
-  ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the operator is alerted before the app
-  has tried its own restart; the app's window could be shorter than the hub's.
+  when the level has stayed below a silence floor for 3 minutes while listening. That is
+  shorter than the 5 minutes after which the hub reports a terminal deaf
+  ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the app tries its own restart before the
+  operator is alerted.
 
 ## Cross-References
 
