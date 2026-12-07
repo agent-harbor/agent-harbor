@@ -296,3 +296,70 @@ async fn configured_context_wins_over_the_manifest() {
     assert!(backend.discover().await);
     assert_eq!(backend.capabilities().context_tokens, Some(8000));
 }
+
+/// IN-AREQ5 (operator, 2026-12-07, (a)): a dialogue entry may name the node's
+/// control URL (http or https). Discovery reads `/v1/node` there, and the
+/// session opens on the port and path the manifest gives `dialogue`.
+#[tokio::test]
+async fn a_control_url_entry_opens_the_session_on_the_manifest_port_and_path() {
+    let (engine_ws, seen) = start().await;
+    let engine = url::Url::parse(&engine_ws).unwrap();
+    let port = engine.port().unwrap();
+    let control_app = axum::Router::new().route(
+        "/v1/node",
+        axum::routing::get(move || async move {
+            axum::Json(serde_json::json!({
+                "schema": "agent-harbor.inference-node.manifest.v1",
+                "capabilities": [{
+                    "capability": "dialogue",
+                    "protocol": "realtime-ws",
+                    "port": port,
+                    "path": "/v1/realtime",
+                    "limits": {}
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, control_app).await.unwrap() });
+
+    // SAFETY: tests in this file do not read this variable concurrently.
+    unsafe { std::env::set_var("AH_VOICE_REALTIME_TEST_KEY", KEY) };
+    let backend = RealtimeWsDialogueBackend::from_backend_definition(&definition(
+        &control,
+        Some("AH_VOICE_REALTIME_TEST_KEY"),
+    ))
+    .unwrap();
+    let mut session = backend.open_session(DialogueSessionOptions::default()).await.unwrap();
+    assert_eq!(
+        session.next_event().await.unwrap(),
+        Some(DialogueEvent::SessionStarted {
+            backend_id: "talker".into()
+        })
+    );
+    session.send_text("hi").await.unwrap();
+    let _ = events_until_response_done(&mut session).await;
+    session.close().await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().typed,
+        vec!["hi"],
+        "the session reached the engine"
+    );
+}
+
+/// A control URL with no manifest cannot be reached: the error says so.
+#[tokio::test]
+async fn a_control_url_without_a_manifest_is_an_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+    let backend =
+        RealtimeWsDialogueBackend::from_backend_definition(&definition(&control, None)).unwrap();
+    let err = backend
+        .open_session(DialogueSessionOptions::default())
+        .await
+        .err()
+        .expect("no manifest");
+    assert!(err.to_string().contains("/v1/node"), "{err}");
+}

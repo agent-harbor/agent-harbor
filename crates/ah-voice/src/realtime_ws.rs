@@ -19,6 +19,12 @@
 //! The connection sends `Authorization: Bearer <key>` when a key is
 //! configured, as a node reachable from the network requires (IN-AREQ9).
 //!
+//! **Control URL or engine URL** (IN-AREQ5): an entry whose `url` is
+//! `ws://` or `wss://` names the talker's WebSocket directly. One whose
+//! `url` is `http://` or `https://` names an inference node's control URL:
+//! the backend reads `/v1/node` there and opens sessions on the port and
+//! path the manifest gives `dialogue` (`ws` for `http`, `wss` for `https`).
+//!
 //! **Configuration first** (IN-AREQ5): `context_tokens`, `sample_rate_hz`,
 //! `model`, `protocol` and `limits` set in the backend's entry are used as
 //! given. On the first session the backend reads the server's
@@ -70,11 +76,29 @@ pub fn http_base_of(ws_url: &str) -> std::result::Result<String, String> {
     })
 }
 
+/// The WebSocket URL of the `dialogue` capability that a manifest found at
+/// the control URL `control_base` describes: same host, the capability's
+/// port and path, `ws` for `http` and `wss` for `https`.
+pub fn session_url(control_base: &str, cap: &serde_json::Value) -> Option<String> {
+    let port = cap["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+    let path = cap["path"].as_str().unwrap_or("/v1/realtime");
+    let mut url = url::Url::parse(control_base).ok()?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme).ok()?;
+    url.set_port(Some(port)).ok()?;
+    url.set_path(path);
+    Some(url.to_string())
+}
+
 /// A dialogue backend over the talker's Realtime-subset WebSocket protocol.
 #[derive(Debug)]
 pub struct RealtimeWsDialogueBackend {
     id: String,
-    url: String,
+    /// The WebSocket URL sessions open: configured, or (for a control URL)
+    /// built from the manifest.
+    url: RwLock<Option<String>>,
+    /// Whether the configured URL is a node's control URL.
+    control: bool,
     /// The same host over HTTP, for the key, `/v1/node` and nothing else.
     server: Server,
     configured: Configured,
@@ -94,8 +118,16 @@ impl RealtimeWsDialogueBackend {
             .url
             .clone()
             .ok_or_else(|| format!("a backend of kind {PROTOCOL} needs `url`"))?;
+        let control = matches!(
+            url::Url::parse(&url).map(|u| u.scheme().to_string()).as_deref(),
+            Ok("http" | "https")
+        );
         let mut http = def.clone();
-        http.url = Some(http_base_of(&url)?);
+        http.url = Some(if control {
+            url.trim_end_matches('/').to_string()
+        } else {
+            http_base_of(&url)?
+        });
         let mut configured = Configured::from_definition(def);
         // The dialogue fields are manifest limits too, under these names.
         if let Some(context) = def.context_tokens {
@@ -114,7 +146,8 @@ impl RealtimeWsDialogueBackend {
         }
         Ok(Self {
             id: def.id.clone(),
-            url,
+            url: RwLock::new(if control { None } else { Some(url) }),
+            control,
             server: Server::from_definition(&http)?,
             configured,
             configured_context: def.context_tokens,
@@ -135,6 +168,9 @@ impl RealtimeWsDialogueBackend {
                 let Some(cap) = self.server.manifest_capability("dialogue").await else {
                     return false;
                 };
+                if self.control {
+                    *self.url.write().expect("not poisoned") = session_url(&self.server.base, &cap);
+                }
                 let (_, found) = reconcile(&cap, &self.configured, PROTOCOL);
                 for d in &found {
                     d.warn(&self.id);
@@ -193,11 +229,16 @@ impl DialogueBackend for RealtimeWsDialogueBackend {
         options: DialogueSessionOptions,
     ) -> Result<Box<dyn DialogueSession>> {
         self.discover().await;
-        let mut request = self
-            .url
+        let url = self.url.read().expect("not poisoned").clone().ok_or_else(|| {
+            VoiceError::Config(format!(
+                "{}: {}/v1/node gives no dialogue capability with a port, so the control URL leads nowhere",
+                self.id, self.server.base
+            ))
+        })?;
+        let mut request = url
             .as_str()
             .into_client_request()
-            .map_err(|e| VoiceError::Config(format!("{}: {e}", self.url)))?;
+            .map_err(|e| VoiceError::Config(format!("{url}: {e}")))?;
         if let Some(key) = self.server.key.read()? {
             let value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
                 VoiceError::Config("the API key is not a valid header value".into())
@@ -206,7 +247,7 @@ impl DialogueBackend for RealtimeWsDialogueBackend {
         }
         let (socket, _) = tokio_tungstenite::connect_async(request)
             .await
-            .map_err(|e| VoiceError::Model(format!("{}: {e}", self.url)))?;
+            .map_err(|e| VoiceError::Model(format!("{url}: {e}")))?;
         let mut session = RealtimeWsSession {
             backend_id: self.id.clone(),
             socket,
@@ -421,5 +462,22 @@ mod tests {
             "https://node.example"
         );
         assert!(http_base_of("http://node.example:8770").is_err());
+    }
+
+    #[test]
+    fn a_control_url_leads_to_the_manifests_port_and_path() {
+        let cap = serde_json::json!({"port": 8770, "path": "/v1/realtime"});
+        assert_eq!(
+            session_url("http://node.example:8769", &cap).as_deref(),
+            Some("ws://node.example:8770/v1/realtime")
+        );
+        assert_eq!(
+            session_url("https://node.example", &cap).as_deref(),
+            Some("wss://node.example:8770/v1/realtime")
+        );
+        assert_eq!(
+            session_url("http://node.example:8769", &serde_json::json!({})),
+            None
+        );
     }
 }
