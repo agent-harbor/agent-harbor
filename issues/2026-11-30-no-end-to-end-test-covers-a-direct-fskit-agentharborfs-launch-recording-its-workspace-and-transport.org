@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (FSKit cases added 2026-12-07; the FUSE-T case remains, see Progress)
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ tui-session-run (TUI Workspace Tools M2, uncommitted), by reading the tests; the Linux hosts that run this suite cannot run FSKit.
   :area: =crates/ah-cli/tests/session_run_snapshot.rs=; =crates/ah-cli/src/run_sessions.rs= (=agentharborfs_transport=); =crates/ah-cli/src/agent/start.rs= (=record_agentharborfs_launch_workspace=, =acp_workspace_record=)
@@ -52,6 +52,69 @@
   direct AgentHarborFS launches (operator, 2026-11-30: bind the branch
   directory over the source path) changes what these cases assert about the
   workspace path, so write them against the behaviour current at that time.
+
+* Progress
+
+  2026-12-07, on m3 (macOS 26.5, Apple silicon), TUI Workspace Tools M2
+  verification (uncommitted in the M2 worktree): the FSKit half is covered.
+  =crates/ah-cli/tests/session_run_snapshot.rs= now builds on macOS. Its
+  ZFS, Btrfs and FUSE cases are =cfg(target_os = "linux")=, and two macOS
+  cases were added:
+
+  - =e2e_session_run_in_an_agentharborfs_fskit_session_runs_in_its_branch_directory=
+    launches =ah claude --working-copy cow-overlay --fs-snapshots
+    agentharborfs-fskit=;
+  - =e2e_a_bare_agentharborfs_launch_on_macos_records_its_fskit_transport=
+    launches the bare =--fs-snapshots agentharborfs=, which takes FSKit on
+    macOS.
+
+  Each case mounts an FSKit volume of its own (=ah system create-fskit-image=
+  and =mount-fskit-image=, as =just create-test-filesystems= does for the
+  shared mount). It pins the launch to that volume with
+  =AGENTHARBORFS_FSKIT_MOUNT_POINT= and unmounts it at the end. Pinning is
+  needed: when the provider makes an FSKit mount for itself, the mount holds
+  resources local to the =ah branch create= process, which cannot hand them
+  to the launch. Without the pin, the launch fails with "this AgentHarborFS
+  session owns process-local resources and cannot be handed off".
+
+  The cases assert that:
+
+  - the agent runs in a branch of that volume;
+  - the session row records =snapshotProvider= =agentharborfs=, =transport=
+    =fskit=, =continuousSnapshots= =on=, =workingCopy= =cow-overlay=, a
+    =branchId=, the branch directory as =mountPath=, and no =boundClone=;
+  - =ah session run= runs from elsewhere as the caller's own user, in that
+    directory, sees the agent's file there and forwards exit 7;
+  - =ah session show= prints the directory with =(provider: agentharborfs)=
+    and the line =Isolated:  agentharborfs branch <id> (fskit)=.
+
+  If FSKit cannot mount the volume, the cases fail. They never skip.
+
+  Results on m3: 4 passing runs, together with the interpose case, which now
+  runs on macOS as well. Two negative controls each failed as expected:
+
+  - an opaque token recorded as =fuse= in =agentharborfs_transport= failed
+    both cases on the transport;
+  - the unbound branch left unrecorded in =settle_launch_workspace= failed on
+    =mountPath= =None=.
+
+  Both files were restored byte-identical (=cmp=).
+
+  Still open: the FUSE-T case (=--fs-snapshots agentharborfs-fuse= on macOS,
+  recorded =transport= =fuse=). m3 cannot run it. FUSE-T is not installed,
+  and macFUSE 5.1.3 is installed but its system extension is not loaded
+  (no =/dev/macfuse*=). Loading it needs the operator's approval in System
+  Settings and a reboot.
+
+  2026-12-07, M2 macOS review on m3: the three cases passed in two more
+  runs (3 of 3 each). A third negative control, =session_run::local_command=
+  not setting the command's working directory, failed all three at "the
+  command runs in the agent's branch directory" (=session_run.rs= restored
+  byte-identical, =cmp=). The FUSE-T case remains open for the reason
+  above: m3 has no FUSE-T, and its macFUSE system extension is not loaded,
+  so no FUSE transport can run there. The pin to a test-owned mount is
+  needed because of
+  =issues/2026-12-07-a-direct-fskit-launch-with-no-shared-mount-fails-because-the-mount-it-creates-cannot-be-handed-off.org=.
 
 * Cross-references
   - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M2 (operator's
