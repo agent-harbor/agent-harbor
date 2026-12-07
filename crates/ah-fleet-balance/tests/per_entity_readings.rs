@@ -127,7 +127,7 @@ fn test_running_session_after_version_drift_counts_in_its_pool() {
     let s = snapshot(&i);
     let p = pool(&s, &cuda1.pool_id());
     assert_eq!(p.compute, 1.0);
-    assert_eq!(p.backlog, 1.0);
+    assert_eq!(p.backlog, Some(1.0));
 }
 
 /// C: membership of unknown and offline executors is structural, so they

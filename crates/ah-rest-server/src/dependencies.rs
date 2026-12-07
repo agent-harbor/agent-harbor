@@ -4900,6 +4900,10 @@ struct BuildOptions {
     /// services of their own where a user manager answers
     /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, handed to the
+    /// supervised runners its executor launches
+    /// (`TaskExecutor::with_daemon_task_manager_socket`).
+    daemon_task_manager_socket: Option<std::path::PathBuf>,
 }
 
 impl BuildOptions {
@@ -4914,6 +4918,7 @@ impl BuildOptions {
             per_host_database_path: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
         }
     }
 
@@ -4982,8 +4987,10 @@ impl DefaultServerDependencies {
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+        daemon_task_manager_socket: Option<std::path::PathBuf>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
+        options.daemon_task_manager_socket = daemon_task_manager_socket;
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -5815,6 +5822,7 @@ impl DefaultServerDependencies {
             )
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
+            .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -6299,6 +6307,9 @@ impl DefaultServerDependencies {
                         as crate::service_credential_status::SharedServiceCredentialFacts)
                 });
         }
+        let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+            config.context_poller_fresh,
+        ));
         let state = AppState {
             db,
             background_db,
@@ -6360,7 +6371,7 @@ impl DefaultServerDependencies {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks,
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),

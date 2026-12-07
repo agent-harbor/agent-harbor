@@ -377,7 +377,14 @@ These events let the UI show live-vs-dormant accurately, let the analytics
 reconstruct idle/non-idle/turn intervals precisely (rather than inferring them only from the
 feedback table), and let the Manager know when a session is parked and resumable. The
 `SessionResumed` deliverer field is what lets analytics distinguish a human-resolved wait from
-a Manager-resolved one. A native terminal question that disappears without an
+a Manager-resolved one. A Manager-resolved resume is followed by `SessionResumedKind { kind, timestamp }`
+(the resume's own timestamp) when the delivery knows what wait it ended: `question_pending`
+when it answered a question the session was blocked on, `turn_ended` when it continued the
+session after a turn end. It is a refinement appended to the event union, so a reader that
+predates it keeps the resume ([Session-Events.md](Session-Events.md) § Wire compatibility of
+the SSZ union); the prevented-halts metric counts the first as `manager.answer` and the second,
+or a resume without a kind, as `manager.continue`
+([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md) § Implementation Status). A native terminal question that disappears without an
 observed delivery uses `unknown`: it may have been answered directly in the terminal
 or withdrawn. Unknown attribution must not claim a system or human delivery and
 must not count as a Manager-prevented halt. Recorder question lifecycle events use

@@ -67,7 +67,7 @@ fn pool(state: &str, throughput: f64, deficit: f64) -> BalancePool {
         pool: "any".to_owned(),
         compute: 14.0,
         inference: 22.0,
-        backlog: 6.0,
+        backlog: Some(6.0),
         operator: Some(16.0),
         throughput,
         state: state.to_owned(),
@@ -880,4 +880,42 @@ fn the_saving_line_names_the_window_g10_covers() {
     assert!(day[0].ends_with(" over the last 24 h"), "{day:?}");
     let month = with_window("2026-10-25T11:30:00Z", "2026-11-24T11:30:00Z");
     assert!(month[0].ends_with(" over the last 30 days"), "{month:?}");
+}
+
+/// A server with no source of ready work (Balance-Model.md § Backlog supply
+/// `B`, decided 2026-11-27) reports the backlog and `fleet.work.ready` as
+/// `null`. The popup reads that snapshot, the shared contract fixture
+/// `fixtures/fleet-balance/snapshots/backlog-unknown.json`, and says the
+/// ready work is not known: never 0, and never left out. The refined
+/// rendering is the popup owner's (issues/2026-11-27-the-fleet-popup-renders-
+/// unknown-backlog-and-ready-work.org); this pins only the narrow reading.
+#[test]
+fn an_unknown_backlog_reads_as_not_known() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/fleet-balance/snapshots/backlog-unknown.json");
+    let text = std::fs::read_to_string(&path).expect("the backlog-unknown fixture");
+    let snapshot: reads::BalanceSnapshot =
+        serde_json::from_str(&text).expect("the popup reads a snapshot with a null backlog");
+    let mut input = case("calm");
+    if let Some(reads) = input.reads.as_mut() {
+        reads.balance = reads::Read::Ready(snapshot);
+    }
+    let v = build_popup_view(&input, &metrics());
+
+    assert_eq!(
+        texts(&v, RowKind::Verdict),
+        [
+            "The current bottleneck is not known: ready work not known, 1 account not checked, 1 machine not reporting."
+        ]
+    );
+    let ready = v.rows_of(RowKind::Capacity).last().expect("the Ready work row");
+    assert_eq!(ready.detail, "ready work not known");
+    assert_eq!(
+        ready.accessible,
+        "Ready work: ready work not known. Show the backlog details"
+    );
+    assert!(
+        ready.value.is_empty() && ready.fraction == 0.0,
+        "no bar for an unknown backlog: {ready:?}"
+    );
 }

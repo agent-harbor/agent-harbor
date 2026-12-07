@@ -552,6 +552,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
@@ -577,7 +579,9 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // A command handed to a person, and its return, is a wait on a person,
         // not activity of the agent's (ICH1 D0).
         | SessionEvent::CommandHandedToPerson(_)
-        | SessionEvent::CommandReturned(_) => 0,
+        | SessionEvent::CommandReturned(_)
+        // A supervision record (§10.1) is the supervisor's, not activity.
+        | SessionEvent::SessionSupervision(_) => 0,
     }
 }
 

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-12-06, f4ce2d3d6e)
   :recorded: 2026-12-06
   :observed_in: a fleet host's =agent-harbor-cli-0.6.22= release pin (=ah --version=: =0.6.22-dev (channel release)=, revision not printed); code read on agents @ aea5fcfa7dc
   :area: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (=is_agent_harbor_monitor=); crates/ah-agents/src/notification_capability/stream.rs (=monitor_command=)
@@ -42,6 +42,14 @@
   concluded stalled once its deadline passes. The tests cover only =ah=,
   =/usr/local/bin/ah= and =ah --config …=.
 
+  =is_agent_harbor_hook_command= (=ah-command-trace-proto=,
+  =command_selection.rs=) has the same base-name test for the hooks
+  Agent Harbor installs (=<ah> agent notification-hook=,
+  =<ah> agent fs snapshot=). The hook commands seen in this session name
+  =bin/ah=, so nothing was observed failing there. But the
+  notification-hook launch is also built from =current_exe()=, so a hook
+  spelled with =.ah-wrapped= would be monitored as a command too.
+
 * Expected
 
   AAH-AREQ2 delivers a stall through the session's =ah agent monitor=.
@@ -61,3 +69,60 @@
   2. Add a test that feeds =monitor_command='s own output for a
      =/nix/store/…/bin/.ah-wrapped= binary through the live recorder and
      asserts the command is released.
+
+* Resolution
+
+  The base-name test now lives in one place,
+  =command_selection::is_agent_harbor_program=, which accepts =ah=,
+  =ah.exe= and =.ah-wrapped=, and both matchers use it. A file named
+  =.ah-wrapped= is what =makeWrapper= makes of a program named =ah=, and
+  both matchers still require the =agent monitor= or hook subcommand
+  after it. =specs/Agent-Anti-Halting.md= § "Live command execution" now
+  names the three spellings.
+
+  Tests:
+  - =command_selection::tests=: the program names accepted and refused,
+    and the =.ah-wrapped= spelling of both hooks;
+  - =live_anti_halting.rs=, =is_agent_harbor_monitor='s cases: the
+    =.ah-wrapped agent monitor= argv;
+  - =live_anti_halting.rs=, the notification-monitor scenario: the
+    observed shape, a snapshot-sourcing =bash -c … eval …= whose child
+    runs =/nix/store/…/bin/.ah-wrapped agent monitor=, is monitored until
+    that child starts and released when it does;
+  - =command_placement.rs=: the =.ah-wrapped= spelling of both hooks
+    publishes no command.
+
+  How the work items above were met:
+  1. The fix keeps a name test instead of comparing against the path the
+     bootstrap was given. The test is shared with the command-trace shim,
+     which applies it at spawn time and has no view of the bootstrap's
+     path. A name test also covers a monitor that a different Nix build of
+     =ah= starts. If the bootstrap ever names a binary that is not called
+     =ah=, =ah.exe= or =.ah-wrapped=, the two can still drift apart.
+  2. The scenario test drives the live recorder with the observed argv
+     (Claude Code's snapshot-sourcing =bash -c … eval …= and its
+     =.ah-wrapped agent monitor= child). It does not call
+     =monitor_command= to produce that argv.
+
+  The duplicate report
+  =issues/2026-12-06-a-nix-installed-ah-concludes-its-own-agent-monitor-stalled.org=
+  was folded into this file and removed.
+
+* Follow-ups
+
+  Other base-name tests for =ah= do not accept =.ah-wrapped=. They belong
+  to other features and were left alone here; each needs its own check
+  of whether a Nix install reaches it with that name:
+
+  - =ah-tui/src/record.rs= (=command_is_ah_agent_start=,
+    =command_is_ah_capture_launcher=): a recorded =.ah-wrapped claude …=
+    would not be treated as an =ah= launcher of a captured agent.
+    =record_directly_spawned_agent= also compares canonical paths with
+    =current_exe()=, so it covers this =ah= but not another Nix build.
+  - =ah-cli/src/server/in_vm_local_services.rs= (=is_ah_binary_arg=).
+  - =llm-api-proxy/src/main.rs= (=is_agent_harbor_wrapper=), which counts
+    wrapper levels for =LD_PRELOAD= hiding.
+  - =ah-core/src/agent_executor.rs= (=ah_full_path=) and
+    =ah-core/src/server_lifecycle.rs= (=find_ah_executable=) do not take
+    =.ah-wrapped= as the running =ah=, and look for another one
+    (=AH_PATH=, =PATH=) instead.

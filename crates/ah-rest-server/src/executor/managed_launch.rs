@@ -231,7 +231,22 @@ impl TaskExecutor {
         }
         .map_err(ManagedSpawnError::Refused)?;
 
+        // Where the runner writes its manifest, and so what the obligation
+        // records as its `runner_manifest_id` (Agent Session Supervision §4,
+        // operator decision 2026-12-06, requirement 1): this daemon's
+        // per-session default path, which depends on neither its process nor
+        // the per-launch socket directory the runner is given, so a daemon
+        // that restarts finds it through the ledger.
+        #[cfg(target_os = "linux")]
+        let manifest = ah_core::task_manager_wire::runner_manifests_dir().join(
+            ah_core::task_manager_wire::runner_manifest_file_name(&session_id),
+        );
+        #[cfg(not(target_os = "linux"))]
         let manifest = format!("process-launcher:{}", runtime.executable_identity());
+        // The daemon's stable task-manager socket, which a supervised runner
+        // reconnects to (requirement 2).
+        #[cfg(target_os = "linux")]
+        let daemon_socket = self.daemon_task_manager_socket.clone();
         let runner_supervision = self.runner_supervision.clone();
         let ManagedSpawn {
             session: _,
@@ -287,8 +302,19 @@ impl TaskExecutor {
             coordinator
                 .run_attested_spawn_with_identity(attested, |authorization| async move {
                     let (started, root) = tokio::sync::oneshot::channel();
-                    let runner_args =
-                        runner_supervision.runner_args(Some(authorization.execution_epoch()));
+                    // The epoch and the execution id go to the runner's
+                    // manifest, which a daemon that restarts validates the
+                    // reconnecting runner against (Agent Session Supervision
+                    // §4 step 3); the manifest's path and the daemon's socket
+                    // are the decision of 2026-12-06.
+                    let runner_args = runner_supervision.runner_args_for_execution(
+                        &ah_session_supervision::runner_settings::SupervisedRunner {
+                            execution_epoch: authorization.execution_epoch(),
+                            execution_id: &authorization.allocation().execution_id,
+                            runner_manifest: &manifest,
+                            daemon_socket: daemon_socket.as_deref(),
+                        },
+                    );
                     let handle = start(
                         Some(Box::new(move |root| {
                             let _ = started.send(root);
@@ -313,7 +339,7 @@ impl TaskExecutor {
                     let identity = ah_session_supervision::local_process_identity(
                         authorization.allocation(),
                         root.pid,
-                        &manifest,
+                        &manifest.to_string_lossy(),
                     )?;
                     Ok((handle, identity))
                 })
