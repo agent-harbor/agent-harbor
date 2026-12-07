@@ -229,8 +229,11 @@ async fn retire_registered_agent_process(
     Ok(())
 }
 
+/// The private launch directory of a REST-launched session: its child
+/// sockets, its prompt snapshot and its task configuration inputs
+/// (`crate::task_config`).
 #[cfg(unix)]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -244,8 +247,10 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     PathBuf::from("/tmp").join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
+/// The private launch directory of a REST-launched session (see the Unix
+/// variant).
 #[cfg(not(unix))]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -1881,6 +1886,17 @@ fn apply_resume_launch_env(
     env_vars.extend(config.env_vars.iter().cloned());
 }
 
+/// Name the file of a launch's task configuration inputs to its launcher
+/// ([`crate::task_config::TASK_CONFIG_ENV`]), replacing whatever an operator's
+/// `agent_env_overrides` set for it: the inputs are this launch's own.
+fn push_task_config_env(env_vars: &mut Vec<(String, String)>, file: &Path) {
+    env_vars.retain(|(key, _)| key != crate::task_config::TASK_CONFIG_ENV);
+    env_vars.push((
+        crate::task_config::TASK_CONFIG_ENV.to_string(),
+        file.to_string_lossy().into_owned(),
+    ));
+}
+
 /// Turn a session branch child's first launch into a resumed one
 /// (`crate::branch_resume`): the resume environment, the seeded session the
 /// launcher carries, and the agent-native resume arguments after a `--` that
@@ -2939,9 +2955,9 @@ impl TaskExecutor {
     ///   its parent session, its role (the `sdk.role` / `role` task label) and
     ///   its sandbox type;
     /// - `AH_TELEMETRY_OTEL`: the session's `[telemetry.otel]` table, when the
-    ///   session's own configuration — its organization's and team's database
-    ///   layers over the file layers of its workspace, with their `enforced`
-    ///   pins applied — sets one.
+    ///   configuration of its task — resolved from `task`, its inputs
+    ///   (`crate::task_config`), with the layers' `enforced` pins applied —
+    ///   sets one.
     ///
     /// The launched process never inherits the daemon's own
     /// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`]: they are always in
@@ -2956,7 +2972,11 @@ impl TaskExecutor {
     /// session is handed a disabled table, so that its processes do not fall
     /// back to a resolution of their own that lacks the database layers'
     /// pins.
-    async fn session_telemetry_env(&self, session: &Session) -> SessionTelemetryEnv {
+    async fn session_telemetry_env(
+        &self,
+        session: &Session,
+        task: &crate::task_config::TaskConfigInputs,
+    ) -> SessionTelemetryEnv {
         let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
         let scope = self.session_scope(session).await;
         let attributes = ah_otel::LaunchSessionAttributes {
@@ -2976,7 +2996,7 @@ impl TaskExecutor {
             campaign_key: Some(root),
         };
         let mut env: Vec<(String, String)> = attributes.env_pair().into_iter().collect();
-        let table = self.session_otel_table(session, &scope).await;
+        let table = crate::session_otel::task_otel_table(&session.id, task.clone()).await;
         let refused = match table {
             Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
                 Ok(pairs) => {
@@ -4948,7 +4968,18 @@ impl TaskExecutor {
         // and its telemetry (M4).
         env_vars
             .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
-        let telemetry = self.session_telemetry_env(&session.session).await;
+        // The relaunch resolves the configuration its task launched with, and
+        // its launcher is handed the same inputs (CKS-M2).
+        let task_config = self.launched_task_config(session_id, &session).await?;
+        let launch_dir = rest_child_socket_dir(session_id);
+        ensure_private_dir(&launch_dir).with_context(|| {
+            format!("prepare the private launch directory for session {session_id}")
+        })?;
+        let task_config_file =
+            crate::task_config::write_task_config_file(&launch_dir, &task_config)
+                .with_context(|| format!("refusing to relaunch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
+        let telemetry = self.session_telemetry_env(&session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
@@ -4996,7 +5027,13 @@ impl TaskExecutor {
         let mut handed_off_connectors = Vec::new();
         if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, handed_off) = self
-                .consume_task_extras(session_id, &session, None, &extensions_request)
+                .consume_task_extras(
+                    session_id,
+                    &session,
+                    None,
+                    &task_config,
+                    &extensions_request,
+                )
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
@@ -5792,6 +5829,48 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// The configuration inputs of `internal_session`'s task, gathered now from
+    /// its workspace path and its configuration scope
+    /// ([`crate::task_config::gather_task_config_inputs`]): what every task key
+    /// this executor reads for the task is resolved from, and what its launch
+    /// is handed (`specs/Configuration.md` § "Per-task resolution"). The
+    /// executor's own working directory is never one of them.
+    async fn gather_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        let root = crate::task_config::session_workspace_root(&internal_session.session);
+        crate::task_config::gather_task_config_inputs(&self.db, &scope, root.as_deref())
+            .await
+            .with_context(|| {
+                format!("refusing to launch session {session_id}: its configuration cannot be read")
+            })
+    }
+
+    /// The configuration inputs a relaunch of `internal_session` resolves:
+    /// those its launch recorded, so a running task keeps the resolution it
+    /// launched with, else gathered now
+    /// ([`crate::task_config::session_task_config`]).
+    async fn launched_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        crate::task_config::session_task_config(
+            &self.db,
+            &internal_session.session,
+            &scope,
+            &rest_child_socket_dir(session_id),
+        )
+        .await
+        .with_context(|| {
+            format!("refusing to relaunch session {session_id}: its configuration cannot be read")
+        })
+    }
+
     /// The configuration scope a session's Extensions resolve in: its own
     /// configuration scopes (WA1), its team's and its workspace's DB layers on
     /// top of the organization's. An unreadable scope falls back to the
@@ -5866,9 +5945,13 @@ impl TaskExecutor {
         };
         let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extensions_consume::refuse_unlaunchable_connector_set(
+        // Before provisioning: the configuration of the workspace the task
+        // names, which provisioning copies or uses in place.
+        let task = self.gather_task_config(session_id, internal_session).await?;
+        crate::extensions_consume::refuse_unlaunchable_task_connector_set(
             &self.db,
             &scope,
+            Some(&task),
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
@@ -5946,6 +6029,7 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
+        task: &crate::task_config::TaskConfigInputs,
         request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
@@ -5965,9 +6049,10 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extensions_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_for_task(
             &self.db,
             &scope,
+            Some(task),
             request,
             &store,
             agent,
@@ -6957,6 +7042,36 @@ impl TaskExecutor {
         // The request is the one stored with the session
         // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
+        //
+        // Every task key this launch reads — the Extensions below, the prompt,
+        // the session's telemetry — and its launcher resolve from one set of
+        // inputs, gathered here once its workspace path is final
+        // (`specs/Configuration.md` § "Per-task resolution", CKS-M2).
+        let task_config = match self.gather_task_config(session_id, &internal_session).await {
+            Ok(task_config) => task_config,
+            Err(error) => {
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
         let stored_extras = stored_task_extensions_request(&internal_session, session_id);
         let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
         let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
@@ -6966,6 +7081,7 @@ impl TaskExecutor {
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
+                    &task_config,
                     extensions_request,
                 )
                 .await,
@@ -7020,6 +7136,7 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
+            Some(&task_config),
             task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
@@ -7234,7 +7351,7 @@ impl TaskExecutor {
         // OpenTelemetry (M4): the session's telemetry table and the session
         // attributes its recorder exports with; the daemon's own are withheld
         // (`telemetry_remove`, applied with the envelope's removals below).
-        let telemetry = self.session_telemetry_env(&internal_session.session).await;
+        let telemetry = self.session_telemetry_env(&internal_session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         let telemetry_remove = telemetry.remove;
         env_vars.push((
@@ -7280,6 +7397,12 @@ impl TaskExecutor {
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
         ));
+        // The launcher resolves every configuration of the task from the
+        // inputs this launch resolved from, named in `AH_TASK_CONFIG` (CKS-M2).
+        let task_config_file =
+            crate::task_config::write_task_config_file(&child_socket_dir, &task_config)
+                .with_context(|| format!("refusing to launch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
 
         // M10: the session's `ah agent record` runs its live Anti-Halting
         // Monitor (on the bridge the shim in the agent's commands reports to;
@@ -7556,15 +7679,15 @@ impl TaskExecutor {
         // on a broken configuration so it never blocks an agent launch.
         let task_prompt = {
             let base = internal_session.session.task.prompt.clone();
-            let org_id = internal_session
-                .session
-                .org_id
-                .as_deref()
-                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
-            let workspace_root =
-                std::path::Path::new(&internal_session.session.workspace.mount_path);
-            match crate::config::resolve_session_org_context(&self.db, org_id, Some(workspace_root))
-                .await
+            // The task's own configuration (CKS-M2): its organization's and
+            // team's database layers, its workspace file and its repository's
+            // files, as the launcher resolves them.
+            match crate::task_config::resolve_task_configuration_blocking(
+                task_config.clone(),
+                Vec::new(),
+            )
+            .await
+            .and_then(|resolved| crate::config::org_context_from_configuration(&resolved.json))
             {
                 Ok(Some(ctx)) => match ctx.people_prose_preamble_from_config() {
                     Some(preamble) => format!("{preamble}\n\n{base}"),

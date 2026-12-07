@@ -135,9 +135,15 @@ configuration:
   way, so a value `ah config set --scope repo` writes is the value `get` and
   `explain` read back, and a repository pin that refuses a `repo-user` write is
   the pin `explain` reports;
-- the daemon and the REST server resolve a session's configuration at the
-  session's workspace root, which they pass explicitly (and launch
-  `ah agent start --cwd <workspace>`), so they do no discovery of their own.
+- the daemon resolves a task's configuration from the task's inputs
+  ([Per-task resolution](#per-task-resolution)): its repository root is the
+  one this rule finds from the task's workspace root (the workspace root
+  itself when it is in no repository), and the process it launches resolves
+  at that root rather than discovering one from its `--cwd`. The REST
+  server's organization-context resolution for a workspace path
+  (`resolve_session_org_context`, which its budget, proposal, suggestion and
+  directory handlers use) reads the repository files at that path. (approval:
+  pending)
 
 Outside any repository (and without `--repo`) there is no repository scope:
 `ah config set … --scope repo` fails, naming `--repo` as the remedy, and
@@ -840,14 +846,14 @@ grant) to the enforced floor or a refused launch — never to the relaxed repo v
 ### Key scopes: daemon-wide and task-scoped keys
 
 > **Status:** ◐ The declaration, enforcement at load, reporting and the
-> writes are implemented (CKS-M1); per-task resolution (CKS-M2) and
+> writes (CKS-M1) and per-task resolution (CKS-M2) are implemented;
 > organization-scoped values (CKS-M3) are planned. Direction approved
 > 2026-11-24 by operator (relayed by fm-mgr); this text, including the scope
 > names, the layer sets, the reporting format and the migration rule:
 > _Approved 2026-12-01 by ZK (per-key configuration scopes)._ The statements
 > marked _(direction)_ restate the direction. The open questions below stay
 > open until answered. The passages marked approval: pending are CKS-M1's
-> amendments.
+> and CKS-M2's amendments.
 >
 > **Milestones:** [2026-11-24-Configuration-Key-Scopes](../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org)
 > (CKS-M0 to CKS-M3). Triggering defect:
@@ -1068,23 +1074,55 @@ The daemon resolves `task` keys for each task, from that task's inputs:
 - the database layers selected by the task's organization, team, workspace
   identity and catalog repository (as the server's session resolution
   selects them);
-- the launch request's own flags.
+- the launch's own flags: the `--config` file and the per-invocation values
+  of the launched command line, applied by the process whose command line it
+  is. A REST launch request carries no configuration values, so the daemon's
+  own reads of a task apply none.
 
-The daemon's working directory is never an input. The daemon's own
-environment is not a task input either (open question 6).
+The daemon's working directory is never an input. The environment layer is
+the resolving process's own: the daemon's for the daemon's reads, and for the
+launched process the environment it inherits from the daemon (open question
+6).
 
-One resolver serves every reader of a task key: the daemon's executor and the
-launched `ah agent start`. Today these are two resolutions over different
-layer sets. The daemon's `resolve_session_config` has no workspace file
-layer. `ah agent start --cwd` resolves the workspace file and the database
-workspace layer from its `--cwd` with `load_config`. Under this proposal the
-daemon passes the inputs above explicitly. The launched process resolves with
-the same function and the same inputs, so both see the same layers. A daemon
+One resolver serves every reader of a task key
+(`ah_rest_server::task_config::resolve_task_configuration`): the daemon's
+executor and the process it launches (`ah agent start` and the direct
+launchers) resolve a task's configuration with the same function from the
+same inputs, so both see the same layers, tiers and winners. The daemon
+gathers the inputs once per launch, when the task's workspace path is final,
+and reads every task key of the task from them: the session's
+`[telemetry.otel]` table, the configuration its Extensions are resolved and
+materialized from (and the connector check before provisioning, from the
+workspace the task names), the configuration its prompt is assembled from,
+and the `[org]` roster whose people the launch prompt introduces. The
+credential projection is resolved by the launched process, from the same
+inputs. (approval: pending: the readers.)
+
+The daemon writes the inputs to an owner-only file in the session's private
+launch directory and names it to the launched process in `AH_TASK_CONFIG`,
+one of the control-plane variables a launch removes from its environment
+before the agent runs. The file holds the workspace root, the identity of
+the workspace detected there and the enrolled source the daemon's workspace
+catalog records for it, the repository root, and the database layers as
+documents with their pins; the launched process does not open the daemon's
+database. Each process detects the workspace at the workspace root and reads
+the selected source's workspace file and the repository's files itself; the
+enrolled source applies only to a workspace of the identity the daemon
+detected. The launched process reads the file once, before it scrubs the
+variable, and resolves every configuration of the task from it, whatever
+directory `--cwd` names. A named file that cannot be read fails the
+resolution: the task's layers are never rediscovered in its place. A daemon
 serving several workspaces thus applies each task's own workspace
-configuration, and the same `host` values to all of them.
+configuration, and the same `host` values to all of them. (approval: pending:
+the inputs file, `AH_TASK_CONFIG`, and the database layers carried as
+documents.)
 
 A task resolves once, at launch. A running task keeps that resolution, except
-where a key's section says it is re-read.
+where a key's section says it is re-read. The daemon's later reads of the
+task (the telemetry its processes export through the relay, its campaign
+span, a relaunch) use the inputs its launch recorded; a task whose recorded
+inputs are gone, because the daemon that launched it exited, has them
+gathered again. (approval: pending: gathering again after the daemon exits.)
 
 #### Reporting
 
