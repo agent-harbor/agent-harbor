@@ -116,6 +116,9 @@ One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Wo
 - **Push:** shows each push ([Push](#push)), and closes a shown notification on a retract.
 - **Click:** focuses an open window of the app or opens one at the push's `url`.
 - **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
+  ☐ Proposed 2026-12-07 (moved from the plan's PHN-M1, approval pending): it registers a
+  Background Sync for the queue where the browser has one (Chromium), so the notes go up even
+  with the app closed; Safari has none, and the next launch uploads them.
 
 Reference: [W3C, Service Workers](https://www.w3.org/TR/service-workers/).
 
@@ -203,6 +206,19 @@ a same-origin navigation, so the `SameSite=Strict` cookie is sent.
 - Real phones verify what emulation can't: the vendor push path, the install, and iOS audio when
   the screen locks.
 
+☐ Proposed 2026-12-07 (moved from the plan's PHN-M6 and the test rules, approval pending):
+
+- **A phone in the development loop.** A phone connected over USB to a developer's machine runs
+  the current build with no gated step: a development hub serves the CSR build from disk,
+  `adb reverse` forwards its port to the phone, and Playwright drives Chrome on the phone through
+  the forwarded adb server (`just phone-dev`).
+- **The real origin in development.** `localhost-app.agent-harbor.com` reaches that hub through
+  `adb reverse`, behind a local TLS front that holds the name's certificate. The certificate is
+  issued through an ACME DNS-01 challenge, since the name resolves to the loopback address and
+  no HTTP challenge can reach it.
+- **The owner approves each change to a phone.** Nothing is installed on a phone, and none of
+  its settings is changed, without its owner's approval of that step.
+
 ## The Native Shell (P2)
 
 A later phase wraps the same WebUI in Capacitor. It adds:
@@ -260,6 +276,25 @@ From the operator's request that the terminal listen with the screen off (2026-1
 - **The screen is used for:** a pairing code, an error the terminal cannot report to the hub, and
   a deliberate wake.
 - **The service keeps the CPU awake** with a partial wake lock while it listens.
+
+☐ Proposed 2026-12-07 (moved from the plan's PHN-T1, PHN-T2 and PHN-T3, where it was built and
+tested; approval pending):
+
+- **Provisioning.** The phone's owner removes its screen lock and its accounts (the apps that own
+  an account are uninstalled), and the app is installed and made Device Owner over USB
+  (`dpm set-device-owner`). No factory reset is needed.
+- **What the Device Owner sets.** Lock Task for the app alone, keeping only the power menu, so a
+  person can still switch the phone off; the app as the persistent Home activity; the app exempt
+  from battery optimisation; system updates installed only in a nightly window (03:00 to 05:00
+  by default); and the restrictions that keep a person at the phone from booting past the app or
+  wiping it: no safe boot, no factory reset and no system error dialogs.
+- **Boot.** Nothing starts the microphone service at boot. Boot brings up Home, and Home starts
+  the service while it is visible.
+- **The self-test.** The app restarts its audio pipeline when no frame has arrived for 30 s, or
+  when the level has stayed below a silence floor for 10 minutes while listening. Open question:
+  the hub reports a terminal deaf after 5 minutes of flat level
+  ([Voice-Apps.md](Voice-Apps.md#voice-endpoints)), so the operator is alerted before the app
+  has tried its own restart; the app's window could be shorter than the hub's.
 
 ## Cross-References
 
