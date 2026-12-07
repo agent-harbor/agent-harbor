@@ -288,6 +288,13 @@ WebSocket per call. It asks the engine to prepare the call with its brief when
 the call starts ringing, relays the call's audio between the surface and the
 engine after the answer, and turns the engine's events into the call's event
 stream ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)).
+The engine offers its talkers by id, its default first, and prepares a call with
+the talker the hub's `prepare` names, or else its default. Which talkers it runs,
+and the models in each, are the engine's configuration. The default is the
+cascaded talker. A speech-to-speech talker stays selectable by id for
+experiments, marked experimental, and is not the default of the product's calls
+([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)).
+The hub names no talker, so the engine's default applies.
 The surfaces never reach the engine directly. The hub authenticates each
 connection with a bearer token, which the engine checks in constant time; the
 token is a server secret, set only in the environment (`AH_VOICE_ENGINE_TOKEN`,
@@ -299,9 +306,9 @@ calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by ZK (call-surfaces
 question 1, D2); its bearer token: approved 2026-11-30 by ZK (call-surfaces q4)._
 
-The engine carries **one call at a time**. It refuses a call while another is in progress, and it
-refuses a call when its talker is shared or in use (the talker already serves another client), so
-two conversations never share one talker's session.
+The engine carries **one call at a time**. It refuses to prepare a call while another is staged,
+ringing or in progress, and it refuses a call when its talker is shared or in use (the talker
+already serves another client), so two conversations never share one talker's session.
 
 **The prepared opening.** The call's first words are made before it is answered.
 
@@ -365,12 +372,13 @@ talker, a brain and a conductor, and measured it:
   before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
 - The live responder may instead be a **cascaded talker**: a speech-to-text service, a chat model
   and a text-to-speech service in sequence (for example Whisper → Qwen → Kokoro), behind the same
-  talker interface ([Realtime-Subset Talker Protocol](#realtime-subset-talker-protocol)). Its reply
-  is text before it is speech. The cascaded talker is the **default talker of the product's calls**
-  (`[voice.call] talker`, [Configuration](#configuration)); a speech-to-speech talker stays
-  selectable per call, marked experimental. Which models fill each talker is configuration. Why: in
-  the staged calls of the voice prototypes, the cascade answered best, and the speech-to-speech
-  talker still left noticeable gaps.
+  talker interface ([Realtime-Subset Talker Protocol](#realtime-subset-talker-protocol)): the same
+  events, cancel and inserted items. Its text exists before its audio, so its words can be checked
+  before the user hears them. The cascaded talker is the **default talker of the product's calls**;
+  a speech-to-speech talker stays selectable for experiments, marked experimental, and is not the
+  default ([the call engine](#persistent-voice-call-contract)). Which models fill each stage is the
+  engine's configuration. Why: in the operator's calls, the speech-to-speech talker's replies
+  still had noticeable gaps, where the cascade's did not.
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -1205,7 +1213,6 @@ first_reply_budget_s = 3              # the live responder's first audible reply
 opening_deadline_ms = 1000            # the prepared opening, after the user answers
 turn_end_silence_ms = 600             # a call's VAD turn end; dictation uses [voice.realtime]
 talker_context_tokens = 0             # 0: the talker backend's own budget (about 4000 for MiniCPM-o 4.5)
-talker = "cascade"                    # "cascade" (speech-to-text → chat model → TTS) | "speech_to_speech" (experimental); selectable per call
 max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides
