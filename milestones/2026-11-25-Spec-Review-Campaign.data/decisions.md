@@ -1,4 +1,4 @@
-<!-- cspell:ignore thier CPATH uninjectable -->
+<!-- cspell:ignore thier CPATH uninjectable Homeostate bootevt -->
 
 <!-- cspell:words Qubes decentralised dockable -->
 
@@ -430,3 +430,14 @@ turns the new files into review bundles afterwards.
 - 2026-12-04 — Q-1033: `os=` and `role:` recipient selectors resolve within the sender's workspace or campaign.
 - 2026-12-04 — Q-1029: every shell-recorder event line carries its producer id and a sequence number, mapped to a CTFS thread.
 - 2026-12-04 — Q-1030: a shell recording ends at the root script's exit; late events get a bounded drain, then are dropped and counted.
+- 2026-12-04 — Q-1034: a lost Homeostate dispatch response is reconciled by re-sending under the same Idempotency-Key before `response_lost`.
+- 2026-12-04 — Q-1035: a bare `Acknowledge` never satisfies `expect_response=true`.
+- 2026-12-04 — Q-1036: PgBouncer authenticates socket clients by peer and TCP clients by SCRAM via `auth_query`.
+- 2026-12-04 — Q-1037: an Aztec ChainSnapshot carries queued transactions, unsealed L1-to-L2 messages and registered contracts.
+- 2026-12-07 — Q-1040: rejected as a reviewer error; every IOCTL replays from the recording (pure-consume, hard-fail on a consume failure), so no per-code replay policy is needed.
+- 2026-12-07 — Q-1038: the standalone load balancer's multi-host backend transport is specified first, then enforced by the module.
+- 2026-12-07 — Q-1039: `bootevt.bin` gets a version bump, keeps bit flags with exactly one class bit per slot, and binds its sidecar to the run.
+- 2026-12-07 — Q-1041: reprobuild's binary cache spec gains a multi-tenant authorization section (branch-scoped write namespaces), modelled on existing Nix caches.
+- 2026-12-07 — Q-1043: early CPU-identity reader threads are matched on replay by recorded creation provenance, with no refusal.
+- 2026-12-07 — Q-1044: a turn owner's creator chain is released by running the nearest runnable ancestor.
+- 2026-12-07 — Q-1045: writes in flight at process exit are published at the exit barrier.
