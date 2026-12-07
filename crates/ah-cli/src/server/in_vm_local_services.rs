@@ -4924,6 +4924,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxySilence(_)
         | RestSessionEvent::InvestigationVerdict(_)
         | RestSessionEvent::SessionAwaitingInputKind(_)
+        | RestSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | RestSessionEvent::SessionResumedKind(_)
         | RestSessionEvent::SessionActivityObservation(_)
         | RestSessionEvent::SessionGitCommitAttributed(_)
         | RestSessionEvent::SessionPullRequestAttributed(_)
@@ -4939,7 +4941,12 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         // The derived prevented-halts level (PHM-AREQ1), never written to an AHR.
         | RestSessionEvent::PreventedHalts(_)
         | RestSessionEvent::RunnerReport(_)
-        | RestSessionEvent::SessionAccountHandoff(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionAccountHandoff(_)
+        // A command handed to a person and its return (ICH1 D0).
+        | RestSessionEvent::CommandHandedToPerson(_)
+        | RestSessionEvent::CommandReturned(_)
+        // A supervision record (Agent Session Supervision §10.1).
+        | RestSessionEvent::SessionSupervision(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,

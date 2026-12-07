@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration
 status: proposed
-last_updated: 2026-12-04
+last_updated: 2026-12-06
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -549,12 +549,75 @@ implemented:
   `crates/ah-cli/src/agent/start.rs` (`apply_agent_config`), and Claude Code's
   adapter appends rule 1's `--add-dir` (`AgentLaunchConfig::agent_config_args`).
 
+SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
+
+- `crates/ah-agents/src/agent_config/tools.rs`: the neutral tool
+  vocabulary's one mapping per agent, shared by subagents, permission rules
+  and hook matchers: the native tool names of each neutral tool or why there
+  are none (`native_tool`), permission keys where they group tools
+  (`permission_keys`), MCP tool spellings, the native-to-neutral reverse
+  (`neutral_tool_for`), read-only switches, and a subagent's restriction under
+  the never-wider rule (`ToolRequest`, `restrict`). The neutral names and
+  their parser stay in `ah_config_types::agent_config::validate`, which the
+  configuration validator needs;
+- `crates/ah-agents/src/agent_config/subagents.rs`: the subagents emitter
+  (each recorded definition form, the delivery locations and Claude Code's
+  single `--agents` launch argument); `DeliveryPlanner::pass_arguments`
+  delivers a rule-1 value carried inline by the launch;
+- `crates/ah-agents/src/agent_config/model_tiers.rs`: the one model-tier
+  resolver commands and subagents share, and a report line per
+  `model-tiers` value after every emitter ran;
+- the shipped model-tier defaults, `ah-lib/agent-config/model-tiers.toml`,
+  checked by `ah_config_types::agent_config::defaults` and merged into the
+  built-in defaults layer by `crates/ah-cli/src/config.rs`;
+- the configuration facet's `subagents` records, their `Subagent` native form
+  (`SubagentFile` and `ToolRestriction`) and features, and the commands
+  records' `subagent` feature (a command run in its subagent), in
+  `SUBAGENT_RECORDS` beside `COMMAND_RECORDS`.
+
+SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
+approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
+`config_facet_records.rs` beside it hold an entry for every launcher agent and
+every key of the schema (`CONFIG_KEYS`), the upkeep check
+(`config_facet_check_plan`, `config_facet_diff`) and its proposal; the
+translator reads the facet through its target (`TargetAgent::facet`), and the
+Extensions translator reads its skill and MCP facets from it
+(`extension_piece_support`).
+
+SAC-M7 (session settings) adds `crates/ah-agents/src/agent_config/session_settings.rs`
+(the emitter: model and effort, `env`, context exclusion, the behaviour
+switches and the user-scope `ui.theme`, `ui.notifications`,
+`ui.status-line`), its facet records in
+`crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs`
+(the Session form; they replace SAC-M10's seeded entries of those agent and
+key pairs, and the emitter reads them through `TargetAgent::facet`),
+the launcher-owned variable table in
+`crates/ah-config-types/src/agent_config/launcher_env.rs`, rule 1 without a
+file in `delivery.rs` (launch arguments, process variables, the default
+model), `keyed_files.rs` (session values merged key by key into a managed
+home's settings file and put back at teardown; Copilot, Grok and Qwen
+adapters merge them into their own rewrite of the file), and
+`agent_config_args` in the Codex, Copilot, Grok,
+Muse, Antigravity CLI and Amp adapters; the Claude adapter merges the
+session's `--settings` document into its own
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
+SAC-M3 (instructions and scoped rules) is implemented, awaiting approval:
+`crates/ah-agents/src/agent_config/instructions.rs` delivers the
+instructions through the fallback chain of
+[Instructions-and-Rules.md § Delivery](Instructions-and-Rules.md#delivery)
+(the native file, the `lite` system prompt, the first user turn) and
+translates `agents-md`; `rules.rs` beside it renders each rule form and folds
+`always` rules into the instructions. Both read support, form and `apply`
+values only from the configuration facet's `instructions`,
+`instructions.agents-md` and `rules` records. The delivery plan carries the
+system-prompt and first-turn text, which the launch hands to the agent
+(`crates/ah-cli/src/agent_config_launch.rs`).
+
 ☐ The rest extends:
 
-- the translator, with one module per concept (SAC-M3..M7);
-- the configuration facet (SAC-AREQ5):
-  `crates/ah-scenario-format/src/agent_question/config_facet.rs`, beside
-  `screen_facts.rs`, populated for every agent and key (SAC-M10);
+- the translator, with one module per concept (SAC-M5 and SAC-M6);
+- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
   specificity resolution in `agent_config::resolve`, and the native merge and
@@ -577,7 +640,46 @@ SAC-M2: `sac_m2_command_golden_per_agent`,
 `sac_m2_unwrapped_launch_tears_down_its_delivery`,
 `sac_m2_required_command_fails_launch` and
 `sac_m2_preview_reports_without_writing`
-(`crates/ah-cli/tests/agent_config_sac_m2.rs`). The later milestones name
-theirs, including the proposed SAC-M10 (configuration facet), SAC-M11
+(`crates/ah-cli/tests/agent_config_sac_m2.rs`).
+
+SAC-M4: `sac_m4_tool_mapping_round_trip`,
+`sac_m4_subagent_never_wider_than_requested`,
+`sac_m4_model_tiers_resolve_per_agent`,
+`sac_m4_shipped_model_tiers_resolve_for_subagents_and_commands`,
+`sac_m4_subagent_fields_follow_the_facet` and
+`sac_m4_subagent_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m4.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/subagents/`);
+`sac_m4_subagent_reaches_the_launched_agent` and
+`sac_m4_shipped_model_tiers_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m4.rs`);
+`shipped_model_tiers_are_the_lowest_layer`
+(`crates/config-core/tests/builtin_model_tiers.rs`).
+
+SAC-M7: `sac_m7_effort_mapping_per_agent`,
+`sac_m7_env_refuses_launcher_owned_names`,
+`sac_m7_commit_attribution_none_for_claude` and
+`sac_m7_session_settings_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m7.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/session_settings/`), and the
+launch-level `sac_m7_commit_attribution_none_for_claude`,
+`sac_m7_gemini_session_settings_file_lives_with_the_session` and
+`sac_m7_launch_refuses_a_launcher_owned_variable`
+(`crates/ah-cli/tests/agent_config_sac_m7.rs`).
+
+SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
+`sac_m10_facet_entry_for_every_agent_and_concept`,
+`sac_m10_translator_refuses_what_facet_does_not_support`,
+`sac_m10_upkeep_facet_diff_for_synthetic_version` and
+`sac_m10_unknown_version_reads_unverified`.
+
+SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/rules/`):
+`sac_m3_rules_apply_mapping_per_agent`,
+`sac_m3_agents_md_read_by_gemini_and_claude`,
+`sac_m3_instructions_fall_back_to_the_first_turn` and
+`sac_m3_agents_md_report_agrees_with_the_facet`.
+
+The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
 native pass-through).

@@ -362,6 +362,8 @@ fn sample_resume(session_id: &str) -> ResumeAgentRequest {
         prompt: "go on".to_string(),
         cwd: None,
         prompt_snapshot: None,
+        credential_env: Vec::new(),
+        credential_reference: None,
     }
 }
 

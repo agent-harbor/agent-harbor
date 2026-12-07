@@ -868,6 +868,7 @@ async fn create_task(
             "webui",
         )),
         sub_session_launch: None,
+        completion_criteria: None,
     };
     let client = RestClient::from_url(&server.replica.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

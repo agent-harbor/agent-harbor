@@ -1001,6 +1001,7 @@ mod tests {
                 current_chars: Some(request.prompt.len()),
                 over_limit_by: None,
                 remaining_chars: None,
+                origin_queued: false,
             })
         }
 
@@ -1988,6 +1989,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

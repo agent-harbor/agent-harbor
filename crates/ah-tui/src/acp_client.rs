@@ -2619,10 +2619,16 @@ fn spawn_task_event_forwarder_with_client(
         "task-event forwarder: routing through DaemonSessionClient"
     );
 
+    // The session's account handoff is numbered in this stream
+    // (`ah_server::producer_account_handoff`).
+    let mut account_handoff =
+        ah_server::producer_account_handoff::ProducerAccountHandoff::from_environment(&session_id);
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             if let Some(session_event) = task_event_to_session_event(&session_id, &event) {
-                if let Err(err) = client.send(session_event).await {
+                if let Err(err) =
+                    client.send_with_account_handoff(&mut account_handoff, session_event).await
+                {
                     // M9 client owns reconnect-with-resume internally;
                     // a hard error here is rare and we keep draining the
                     // channel so the producer side doesn't stall.
@@ -3356,6 +3362,8 @@ fn spawn_command_trace_forwarder_with_client(
         session_id = %session_id,
         "command-trace forwarder: routing through DaemonSessionClient"
     );
+    let mut account_handoff =
+        ah_server::producer_account_handoff::ProducerAccountHandoff::from_environment(&session_id);
     tokio::spawn(async move {
         loop {
             match event_rx.recv().await {
@@ -3363,7 +3371,10 @@ fn spawn_command_trace_forwarder_with_client(
                     if let Some(session_event) =
                         task_event_to_session_event(&session_id, &core_event)
                     {
-                        if let Err(err) = client.send(session_event).await {
+                        if let Err(err) = client
+                            .send_with_account_handoff(&mut account_handoff, session_event)
+                            .await
+                        {
                             tracing::warn!(
                                 error = %err,
                                 "DaemonSessionClient::send failed (command trace forwarder)"

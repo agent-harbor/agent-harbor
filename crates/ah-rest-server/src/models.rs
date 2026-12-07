@@ -333,6 +333,13 @@ pub struct InternalSession {
     /// reach. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// What completes the session (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md` TCC-AREQ1): stored with the session
+    /// so every turn, every relaunch and a restarted server evaluate the same
+    /// criteria. `None` when the creator declared none. Not part of the public
+    /// `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -550,6 +557,9 @@ struct PersistedSessionRuntimeParts {
     extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// The session's completion criteria
+    /// ([`InternalSession::completion_criteria`]).
+    completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -608,6 +618,11 @@ const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 /// session's, and a direct launch's, which the CLI writes on the row it
 /// registers (`specs/Manager-Agent.md` FM-AREQ8).
 pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+
+/// The key the persisted record stores the session's completion criteria
+/// under ([`InternalSession::completion_criteria`],
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1).
+pub const PERSISTED_COMPLETION_CRITERIA_KEY: &str = "completion_criteria";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -755,6 +770,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(criteria) = internal.completion_criteria.as_ref() {
+            map.insert(
+                PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
+                serde_json::to_value(criteria).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
                 PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
@@ -816,6 +837,20 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 })
                 .ok()
         });
+    // Criteria that do not read back (a record written by a newer server) are
+    // logged and read as none: the session then settles as SS-15 settles a
+    // session without criteria, which never publishes `completed` for a
+    // supervised one.
+    let completion_criteria = value
+        .get(PERSISTED_COMPLETION_CRITERIA_KEY)
+        .filter(|criteria| !criteria.is_null())
+        .and_then(|criteria| {
+            serde_json::from_value::<ah_rest_api_contract::CompletionCriteria>(criteria.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored completion criteria do not read back; ignored");
+                })
+                .ok()
+        });
     // A handle that does not read back is logged, not dropped silently: the
     // workspace it names stays held until an operator removes it.
     let provisioned_workspace_cleanup = value
@@ -865,6 +900,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         allowed_tools,
         extensions_request,
         manager_request,
+        completion_criteria,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
@@ -2155,6 +2191,7 @@ impl SessionStore for InMemorySessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -2921,53 +2958,10 @@ pub struct DatabaseSessionStore {
     /// recording ([`Self::record_account_handoff`]), so an unchanged handoff
     /// is not written again. Shared with the stores built over the same
     /// runtime state; an entry goes when its session ends.
-    account_handoffs: Arc<std::sync::Mutex<HashMap<String, SwitchOsAccountHandoff>>>,
+    account_handoffs: ah_rest_api_contract::AccountHandoffWrites,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
-}
-
-/// When appending an event refreshes the session's account handoff in its
-/// recording ([`DatabaseSessionStore::record_account_handoff`]; FM2 Spec
-/// Changes record 20: written at start and whenever it changes).
-///
-/// The handoff lives on the session's row, which several processes write (the
-/// launch records its binding and repository policy, the proxy switches
-/// accounts, a data-source read joins the governing set), so the store reads
-/// the row at the events where a change can have happened and writes the
-/// handoff only when it differs:
-///
-/// - **after** an account-bearing lifecycle event (`SessionStarted`,
-///   `SessionResumed`, `SessionAccountSwitched`,
-///   `SessionLeadershipMigrated`): the binding it announces is on the row;
-/// - **before** a user input, a tool result and a turn's completion: what
-///   changed during the turn (a launch's policy, a data source the tool read)
-///   is recorded ahead of the content it let into the transcript, so a seed's
-///   cut, which ends at an agent message after them, holds it.
-///
-/// A session's end forgets the process's copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AccountHandoffRefresh {
-    Before,
-    After,
-    Forget,
-    None,
-}
-
-impl AccountHandoffRefresh {
-    fn of(event: &SessionEvent) -> Self {
-        match event {
-            SessionEvent::SessionStarted(_)
-            | SessionEvent::SessionResumed(_)
-            | SessionEvent::SessionAccountSwitched(_)
-            | SessionEvent::SessionLeadershipMigrated(_) => Self::After,
-            SessionEvent::UserInput(_)
-            | SessionEvent::ToolResult(_)
-            | SessionEvent::TurnComplete(_) => Self::Before,
-            SessionEvent::SessionEnded(_) => Self::Forget,
-            _ => Self::None,
-        }
-    }
 }
 
 /// Test-support seam into the window between writing a session's row and
@@ -3269,7 +3263,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
-            account_handoffs: Arc::default(),
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3337,7 +3331,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
-            account_handoffs: Arc::default(),
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3382,7 +3376,7 @@ impl DatabaseSessionStore {
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
-            account_handoffs: Arc::clone(&self.account_handoffs),
+            account_handoffs: self.account_handoffs.clone(),
             #[cfg(feature = "test-support")]
             insert_probe: self.insert_probe.clone(),
         }
@@ -4022,6 +4016,7 @@ impl DatabaseSessionStore {
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
+            completion_criteria: persisted.completion_criteria,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -4075,6 +4070,9 @@ impl DatabaseSessionStore {
         // enforces (`specs/Manager-Agent.md` FM-AREQ8).
         if persisted.manager_request.is_some() {
             cached.manager_request = persisted.manager_request;
+        }
+        if persisted.completion_criteria.is_some() {
+            cached.completion_criteria = persisted.completion_criteria;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -4512,8 +4510,12 @@ impl DatabaseSessionStore {
     /// session's row, where every writer of the affinity records it. Returns
     /// whether a handoff was written.
     ///
-    /// A session with no recorded affinity has no handoff to write. A failure
-    /// to read the row or to append is logged and writes nothing; the next
+    /// A session whose row holds no account (no associated account,
+    /// unrestricted, no exposure) gets the empty handoff: a recording without
+    /// one can be neither seeded from nor migrated (FM2 Spec Changes record
+    /// 22), so every session's recording carries one from its first refresh.
+    /// A session with no row has nothing to read and gets none. A failure to
+    /// read the row or to append is logged and writes nothing; the next
     /// refresh tries again.
     pub async fn record_account_handoff(&self, session_id: &str) -> bool {
         let cached = self.sessions.read().await.get(session_id).cloned();
@@ -4525,8 +4527,8 @@ impl DatabaseSessionStore {
             .account_affinity(session_id)
             .await
         {
-            Ok(Some(affinity)) if !affinity.is_empty() => affinity,
-            Ok(_) => return false,
+            Ok(Some(affinity)) => affinity,
+            Ok(None) => return false,
             Err(error) => {
                 warn!(
                     session_id,
@@ -4535,19 +4537,14 @@ impl DatabaseSessionStore {
                 return false;
             }
         };
-        let handoff = SwitchOsAccountHandoff::from_affinity(&affinity);
-        let unchanged = self
-            .account_handoffs
-            .lock()
-            .map(|written| written.get(session_id) == Some(&handoff))
-            .unwrap_or(false);
-        if unchanged {
-            return false;
-        }
-        let event = SessionEvent::session_account_handoff(
-            &handoff,
+        // The one rule both writers apply (`ah_rest_api_contract::account_handoff`).
+        let Some((event, handoff)) = self.account_handoffs.changed(
+            session_id,
+            &affinity,
             u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
-        );
+        ) else {
+            return false;
+        };
         if let Err(error) = self.push_event(session_id, event).await {
             warn!(
                 session_id,
@@ -4555,18 +4552,14 @@ impl DatabaseSessionStore {
             );
             return false;
         }
-        if let Ok(mut written) = self.account_handoffs.lock() {
-            written.insert(session_id.to_string(), handoff);
-        }
+        self.account_handoffs.written(session_id, handoff);
         true
     }
 
     /// Drop the session's entry in [`Self::account_handoffs`] (its session
     /// ended).
     fn forget_account_handoff(&self, session_id: &str) {
-        if let Ok(mut written) = self.account_handoffs.lock() {
-            written.remove(session_id);
-        }
+        self.account_handoffs.forget(session_id);
     }
 
     /// Publish `event`, the `seq`-th event of `session_id` in this store's
@@ -4603,7 +4596,46 @@ impl DatabaseSessionStore {
             return;
         };
         let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        self.seed_topic_prevented_halts(&topic, session_id, seq).await;
         topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// Seed `topic`'s prevented-halts level (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1) from the session's events this store holds before `seq`,
+    /// when the topic does not know it: a topic entered mid-session (after an
+    /// eviction or a restart, or by the roster or a follower) learns the
+    /// level of the whole session here, before its next event, so no
+    /// follower reads history for it
+    /// ([`crate::active_session::ActiveSession::seed_prevented_halts`]).
+    ///
+    /// Called under the session's append lock, before the event at `seq` is
+    /// published, so the store's events cache holds exactly the session's
+    /// events before it (its length numbers the appended event). A
+    /// producer-numbered (direct) session's uploads are not in that cache,
+    /// so its topic is never seeded from it.
+    async fn seed_topic_prevented_halts(
+        &self,
+        topic: &crate::active_session::ActiveSession,
+        session_id: &str,
+        seq: usize,
+    ) {
+        if seq <= 1
+            || topic.numbering() == Some(crate::active_session::Numbering::Producer)
+            || topic.knows_prevented_halts()
+        {
+            return;
+        }
+        let halts = {
+            // Folded under the cache's read lock rather than copying the
+            // events out: once per topic entry, and readers are not blocked.
+            let events = self.events.read().await;
+            let Some(before) = events.get(session_id).and_then(|events| events.get(..seq - 1))
+            else {
+                return;
+            };
+            crate::active_session::TopicPreventedHalts::of_history(session_id, before)
+        };
+        topic.seed_prevented_halts(seq as u64, halts);
     }
 
     /// The topic of `session_id`, entered from its cached row if it has none
@@ -4809,6 +4841,7 @@ impl DatabaseSessionStore {
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            self.seed_topic_prevented_halts(topic, session_id, seq).await;
             topic.publish_as(seq as u64, event.clone(), size_hint);
         }
 
@@ -5532,6 +5565,7 @@ impl DatabaseSessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         cost: None,
@@ -7064,18 +7098,21 @@ impl SessionStore for DatabaseSessionStore {
         let event = self.with_session_account(session_id, event).await;
         // FM2 Spec Changes record 20: the recording carries the session's
         // account handoff, written at start and whenever it changes
-        // (`AccountHandoffRefresh`).
-        let refresh = AccountHandoffRefresh::of(&event);
-        if refresh == AccountHandoffRefresh::Before {
+        // (`ah_rest_api_contract::AccountHandoffRefresh`).
+        let refresh = ah_rest_api_contract::AccountHandoffRefresh::of(&event);
+        if refresh == ah_rest_api_contract::AccountHandoffRefresh::Before {
             self.record_account_handoff(session_id).await;
         }
         self.push_event(session_id, event.clone()).await?;
         match refresh {
-            AccountHandoffRefresh::After => {
+            ah_rest_api_contract::AccountHandoffRefresh::After => {
                 self.record_account_handoff(session_id).await;
             }
-            AccountHandoffRefresh::Forget => self.forget_account_handoff(session_id),
-            AccountHandoffRefresh::Before | AccountHandoffRefresh::None => {}
+            ah_rest_api_contract::AccountHandoffRefresh::Forget => {
+                self.forget_account_handoff(session_id)
+            }
+            ah_rest_api_contract::AccountHandoffRefresh::Before
+            | ah_rest_api_contract::AccountHandoffRefresh::None => {}
         }
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
@@ -8367,6 +8404,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10282,6 +10320,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let launch_params = TaskLaunchParamsRecord {
             id: 0,

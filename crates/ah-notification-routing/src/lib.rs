@@ -33,6 +33,7 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_injection;
 pub mod agent_session_anti_halting;
+pub mod agent_session_completion;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
@@ -95,6 +96,10 @@ pub use agent_session_anti_halting::{
     proxy_silence_correlation_id, proxy_silence_event, proxy_silence_kind, proxy_silence_summary,
     register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
     stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
+};
+pub use agent_session_completion::{
+    COMPLETION_CRITERIA_SOURCE, COMPLETION_UNMET, completion_unmet_event, completion_unmet_kind,
+    register_completion_unmet_producer,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

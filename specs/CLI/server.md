@@ -2087,7 +2087,7 @@ EXIT STATUS
 
 ### ah agent list-background
 
-The four commands in this section drive a command Agent Harbor **took over**: one that
+The five commands in this section drive a command Agent Harbor **took over**: one that
 stopped making progress while an agent waited on it, so the tool call was released with
 exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
 (`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
@@ -2106,7 +2106,7 @@ were terminated with it.
 
 **Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
 exports into every process it launches, so inside a session these work with no flag at
-all; otherwise — for the three commands that name a process — whichever recorder on this
+all; otherwise — for the four commands that name a process — whichever recorder on this
 host holds that id, refused when more than one does.
 
 **Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
@@ -2122,7 +2122,9 @@ DESCRIPTION
   List the commands Agent Harbor has taken over in a session: the id every other command
   here takes, the root pid, the status, how long it has been in the background and how
   long until it is auto-terminated without interaction
-  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
+  person (`ah agent ask-user`), that it is with a person, its inbox item, and that it is
+  not auto-terminated — and the command line. The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
 OPTIONS
@@ -2228,11 +2230,12 @@ EXIT STATUS
   reported, never hidden.
 ```
 
-### Proposed: handing a command to a person (`ah agent ask-user`)
+### ah agent ask-user
 
-Proposed (2026-12-03; not built, so its heading does not yet name the command for
-`cli_doc_flag_parity`, which holds every `ah …` heading to the binary;
-[Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
+the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
+agent" — and `ah agent monitor`'s report of the command coming back, so the requirement
+stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]
@@ -2241,7 +2244,8 @@ DESCRIPTION
   Hand a backgrounded command to a person: it becomes an `interactive_command` item in
   the inbox, showing the command's terminal, and its auto-termination timer is suspended
   while the item waits. Returns at once; it does not wait for the person. The agent keeps
-  working or ends its turn.
+  working or ends its turn. The output names the inbox item, and
+  `ah agent list-background` shows the command as with a person until it is back.
 
   When the person is done (the command exits, or they choose "Hand back to the agent"),
   `ah agent monitor` reports it with the command's last output and exit status, and the
@@ -2251,18 +2255,31 @@ DESCRIPTION
   confirmation, or a choice that is the user's to make. Never type a secret with
   `send-keys`.
 
+  Only a command taken over on a pseudo-terminal can be handed over: a person answers a
+  `sudo` or `ssh` prompt on a terminal, and the inbox card shows that terminal.
+
 OPTIONS
   --session <ID>               The session whose recorder owns the process. Defaults to
                                `AH_SESSION_ID`, else whichever recorder on this host holds
                                the id.
   --reason <TEXT>              Why a person is needed, one line; the inbox card's first
-                               line. Default: the command's last output line.
-  --json                       Output as JSON: the resolved id and the inbox item's id.
+                               line. A reason with a line break, or a blank one, is
+                               refused before the recorder is asked. Default: the
+                               command's last output line, or "The agent asked for a
+                               person" when it printed none.
+  --json                       Output as JSON: the session, the resolved command id and
+                               the inbox item's id (`<session_id>@<handed_over_at_ms>`).
 
 EXIT STATUS
-  Non-zero when no session has the id, when more than one does, when the recorder
-  refuses (the command has ended, or was taken over without a terminal), or when the
-  command is already with a person.
+  0 once the command is with a person. Non-zero, with a message of its own that says what
+  to do instead, when:
+    - no session has the id (or the named session has no command with it);
+    - more than one session (or more than one command of the session) has an id that
+      starts with it;
+    - the command has ended;
+    - it has no terminal: it was taken over without one, only registered, or on pipes;
+    - it is already with a person (the message names the open item);
+    - `--reason` is not one line.
 ```
 
 ### ah sandbox

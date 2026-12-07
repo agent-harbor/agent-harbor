@@ -19,7 +19,10 @@ against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (abo
 **649 ms across eight filesystem operations.** A `git worktree` of the same
 repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So on a copy-on-write provider, do not ration concurrency for the disk's sake.
+So on a copy-on-write provider, do not ration concurrency for the sake of the
+branches. What each session then writes is its own and adds up: thirty branches that
+each build a 4 GiB target need 120 GiB, so budget disk for the work's output, not
+for the snapshots.
 `ah branch create` reports the provider it chose and the working copy it gave you
 (`provider` and `working_copy` under `--json`); a provider without copy-on-write,
 such as Git, gives a `worktree` even when you asked for `cow-overlay`, and then
@@ -102,18 +105,12 @@ defect.
 Prefer `ah session new`: it leaves the agent choice with configuration instead of
 hard-coding your preference into a script.
 
-Direct launchers used to carry three defects, now fixed:
+A direct launcher's session is a daemon session like any other:
 
-- `ah <agent> --detach` without `--non-interactive` or `--no-viewer` used to die
-  setting up a terminal. A launch with no terminal now records headless
-  (issue `2026-10-12-a-detached-launch-without-no-viewer-dies-setting-up-a-terminal-it-cannot-have`,
-  fixed in `e13746a5d0`).
-- An interactive CLI-launched session could not be prompted, attached or viewed.
-  These now reach it through the per-user daemon
-  (issue `2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`,
-  fixed in `1b11fd05ba`).
-- Its logs and terminal stream (`ah session logs`, `view`, the terminal SSE) were
-  empty. The recorder now streams them to the daemon
+- `ah <agent> --detach` with no terminal for a viewer records headless.
+- Prompt, attach and view reach an interactive direct-launched session through the
+  per-user daemon.
+- Its logs and terminal stream come from the daemon
   ([Observing Runs § Logs](Observing-Runs.md#logs)).
 
 ## Driving a session
@@ -121,17 +118,17 @@ Direct launchers used to carry three defects, now fixed:
 `ah session prompt` is a conversation: small steps, and look at the result before
 the next one.
 
-| Want                  | Command                                                                                                                       |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Say something         | `ah session prompt <id> "…"`                                                                                                  |
-| Current state         | `ah session show <id>`                                                                                                        |
-| What it did, in prose | `ah session report <id>`                                                                                                      |
-| Ordered events        | `ah session timeline <id>`                                                                                                    |
-| Raw output            | `ah session logs <id> --tail 50` (empty for CLI-launched sessions today; see [Observing Runs § Logs](Observing-Runs.md#logs)) |
-| What it changed       | `ah session diff <id>`                                                                                                        |
-| What it spawned       | `ah session children <id>`                                                                                                    |
-| Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                                                                 |
-| Interrupt it          | `ah session stop <id>`                                                                                                        |
+| Want                  | Command                                                                            |
+| --------------------- | ---------------------------------------------------------------------------------- |
+| Say something         | `ah session prompt <id> "…"`                                                       |
+| Current state         | `ah session show <id>`                                                             |
+| What it did, in prose | `ah session report <id>`                                                           |
+| Ordered events        | `ah session timeline <id>`                                                         |
+| Raw output            | `ah session logs <id> --tail 50` ([Observing Runs § Logs](Observing-Runs.md#logs)) |
+| What it changed       | `ah session diff <id>`                                                             |
+| What it spawned       | `ah session children <id>`                                                         |
+| Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                      |
+| Stop it (resumable)   | `ah session stop <id>`; `ah session resume <id>` continues it                      |
 
 `<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
 `<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the

@@ -82,7 +82,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
 
@@ -142,6 +142,17 @@ pub trait LocalSessions: Send + Sync {
         &self,
         _session_id: &str,
         _request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Send a person's decision on a sudo or egress request the session's
+    /// launcher parked down to its recorder, as this machine's own decision
+    /// route does (the `gateDecision` request). The default serves none.
+    async fn gate_decision(
+        &self,
+        _session_id: &str,
+        _decision: ah_rest_server::daemon_channel::GateDecisionRelay,
     ) -> DaemonDiffAnswer {
         not_served()
     }
@@ -362,6 +373,15 @@ pub struct DirectUpstreamConfig {
     /// at a slow hub's 24 s per request. A capped session goes on in the
     /// next pass, which then starts without waiting for the poll.
     pub upload_batches_per_pass: usize,
+    /// The longest a prompt relayed down the reverse stream waits for its
+    /// delivery before its answer goes back (G1 f4): past it, the server is
+    /// told the prompt is still being delivered (`delivery_uncertain`,
+    /// `originQueued`), and the delivery goes on. Under the server's own
+    /// 30 s wait for an answer, with room to spare.
+    pub relayed_prompt_answer_budget: Duration,
+    /// The most relayed prompts this daemon delivers at once (G1 f4); one
+    /// more is refused `429 origin_busy` with nothing started.
+    pub relayed_prompts_max_in_flight: usize,
     /// How many times a session the server lost is registered again.
     pub max_reregistrations: u32,
     /// The longest one request to a server may take.
@@ -394,6 +414,8 @@ impl Default for DirectUpstreamConfig {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
             upload_batches_per_pass: 4,
+            relayed_prompt_answer_budget: Duration::from_secs(10),
+            relayed_prompts_max_in_flight: 64,
             max_reregistrations: 3,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
@@ -428,7 +450,16 @@ pub struct OutboxState {
     /// ([`OutboxState::is_registered`]).
     #[serde(default)]
     pub registered: bool,
+    /// An upload given up because the server's acknowledged number did not
+    /// match the finalize's ([`FINALIZE_SEQ_MISMATCH`]) was taken up again
+    /// once, at a daemon start ((b) B4): it is never taken up again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rearmed: bool,
 }
+
+/// The reason a finalize is refused when the server holds another number of
+/// records than the daemon's finalize names (the `409` body's `error`).
+const FINALIZE_SEQ_MISMATCH: &str = "final_event_seq does not match server acknowledged_seq";
 
 impl OutboxState {
     fn settled(&self) -> bool {
@@ -570,8 +601,24 @@ fn ensure_outbox(recordings_dir: &Path, session_id: &str, server: &str) -> std::
     Ok(true)
 }
 
+/// Take up again, once, an upload given up because the server refused its
+/// finalize for holding another number of records ([`FINALIZE_SEQ_MISMATCH`]):
+/// before (b) B4 no finalize recovered from it. Whether `state` was changed.
+fn rearm_finalize_mismatch(state: &mut OutboxState) -> bool {
+    let given_up_on_mismatch = state.abandoned.as_deref().is_some_and(|reason| {
+        reason.starts_with("finalize refused") && reason.contains(FINALIZE_SEQ_MISMATCH)
+    });
+    if !given_up_on_mismatch || state.rearmed || state.finalized {
+        return false;
+    }
+    state.abandoned = None;
+    state.rearmed = true;
+    true
+}
+
 /// Every `(session, server)` with an outbox under `recordings_dir` that still
-/// owes something.
+/// owes something; an upload given up on a finalize's count mismatch is
+/// taken up again once ([`rearm_finalize_mismatch`]).
 fn scan_owed(recordings_dir: &Path) -> Vec<(String, String)> {
     let mut owed = Vec::new();
     let Ok(sessions) = std::fs::read_dir(recordings_dir) else {
@@ -592,7 +639,27 @@ fn scan_owed(recordings_dir: &Path) -> Vec<(String, String)> {
             let Some(server) = decode_server_name(stem) else {
                 continue;
             };
-            if read_outbox(recordings_dir, &session_id, &server).is_some_and(|s| !s.settled()) {
+            let Some(mut state) = read_outbox(recordings_dir, &session_id, &server) else {
+                continue;
+            };
+            if rearm_finalize_mismatch(&mut state) {
+                // Taken up again once ((b) B4): the finalize recovers from
+                // the server's number now.
+                match write_outbox(recordings_dir, &session_id, &server, &state) {
+                    Ok(()) => info!(
+                        event = "upstream_session_rearmed",
+                        session_id = %session_id,
+                        server = %server,
+                        acked = state.acked,
+                        "an upload given up on a finalize the server's count refused is taken up again once"
+                    ),
+                    Err(error) => {
+                        warn!(session_id = %session_id, server = %server, error = %error, "cannot persist the upload state");
+                        continue;
+                    }
+                }
+            }
+            if !state.settled() {
                 owed.push((session_id.clone(), server));
             }
         }
@@ -625,6 +692,9 @@ struct Inner {
     /// accepted the session's registration yet: the first accepted one logs
     /// the wait (`upstream_session_owed_registered`).
     owed_at: Mutex<HashMap<(String, String), Instant>>,
+    /// The prompts relayed down the reverse streams still being delivered
+    /// (G1 f4).
+    relayed_prompts: Arc<RelayedPrompts>,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -742,6 +812,10 @@ impl DirectUpstream {
         local: Arc<dyn LocalSessions>,
         config: DirectUpstreamConfig,
     ) -> Self {
+        let relayed_prompts = Arc::new(RelayedPrompts::new(
+            config.relayed_prompt_answer_budget,
+            config.relayed_prompts_max_in_flight,
+        ));
         let this = Self {
             inner: Arc::new(Inner {
                 pool,
@@ -753,6 +827,7 @@ impl DirectUpstream {
                 wakes: std::sync::atomic::AtomicU64::new(0),
                 owed: std::sync::atomic::AtomicU64::new(0),
                 owed_at: Mutex::new(HashMap::new()),
+                relayed_prompts,
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -883,6 +958,11 @@ impl DirectUpstream {
         self.inner.owed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// How many relayed prompts are being delivered now (G1 f4).
+    pub fn relayed_prompts_in_flight(&self) -> usize {
+        self.inner.relayed_prompts.len()
+    }
+
     /// The session's recording grew.
     pub fn events_written(&self, _session_id: &str) {
         self.inner.wake_workers();
@@ -1011,6 +1091,11 @@ enum Pass {
     /// sorted after it from the server for as long as it lasted (issue
     /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
     RetrySession,
+    /// A request of this session took longer than the request timeout ((b)
+    /// B1): retried as [`Pass::RetrySession`], so a slow answer about one
+    /// session holds no other back; but a second one in a row in the same
+    /// pass means the server is slow for everyone, and the pass stops.
+    TimedOut,
     /// The session's upload stopped with records still owed: it sent
     /// [`DirectUpstreamConfig::upload_batches_per_pass`] appends, or another
     /// session became owed meanwhile ([`Inner::owed`]). It goes on in the
@@ -1022,12 +1107,16 @@ enum Pass {
     },
 }
 
-/// How to retry a request that failed with `err`. A `5xx` answer the server
+/// How to retry a request that failed with `err`. A request that timed out is
+/// [`Pass::TimedOut`] ((b) B1). A `5xx` answer the server
 /// itself gave about this session is [`Pass::RetrySession`]. Anything else is
 /// about the server ([`Pass::Retry`]): a connection that failed or timed out,
 /// an answer this daemon could not read, and `502`, `503` and `504`, which a
 /// server or the proxy in front of it gives for every request alike.
 fn retry_after(err: &RestClientError) -> Pass {
+    if timed_out(err) {
+        return Pass::TimedOut;
+    }
     match status_of(err) {
         Some(
             reqwest::StatusCode::BAD_GATEWAY
@@ -1070,6 +1159,29 @@ struct Sent {
     /// The wait before [`Self::retry_at`], doubling with each answer of the
     /// streak up to the configured `max_backoff`.
     retry_backoff: Duration,
+    /// Refusals of the bounded class ([`Refusal::Bounded`]) this session got
+    /// on this connection ((b) B3): it is given up at
+    /// [`BOUNDED_REFUSALS`].
+    bounded_refusals: u32,
+    /// A finalize of this session was refused for the server's count on
+    /// this connection, and the upload resumed from the server's number
+    /// ((b) B4): a second such refusal gives it up.
+    finalize_resynced: bool,
+    /// A server-asked wait before the next request of this session (a
+    /// `429`'s `retryAfterSeconds`), used for [`Self::retry_at`] once.
+    asked_wait: Option<Duration>,
+}
+
+/// Wait before this session's next request: the wait the server asked for,
+/// else its own backoff, doubling up to `max_backoff`
+/// ([`Pass::RetrySession`], [`Pass::TimedOut`]). The other sessions, and the
+/// server's next pass, do not wait for it.
+fn defer_session(entry: &mut Sent, config: &DirectUpstreamConfig) {
+    entry.retry_backoff = (entry.retry_backoff * 2)
+        .max(Duration::from_millis(500))
+        .min(config.max_backoff);
+    let wait = entry.asked_wait.take().unwrap_or(entry.retry_backoff);
+    entry.retry_at = Some(Instant::now() + wait);
 }
 
 /// Forget what was sent on a connection that ended or was replaced, so
@@ -1079,6 +1191,8 @@ struct Sent {
 fn forget_connection(sent: &mut HashMap<String, Sent>) {
     for entry in sent.values_mut() {
         entry.registration = None;
+        entry.bounded_refusals = 0;
+        entry.finalize_resynced = false;
     }
 }
 
@@ -1265,11 +1379,149 @@ fn status_of(err: &RestClientError) -> Option<reqwest::StatusCode> {
     }
 }
 
-/// Retrying cannot change these answers.
-fn is_refusal(err: &RestClientError) -> bool {
-    status_of(err).is_some_and(|status| {
-        status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED
+/// Whether `err` is the request's timeout: this daemon's own
+/// ([`with_timeout`]) or the HTTP client's.
+fn timed_out(err: &RestClientError) -> bool {
+    match err {
+        RestClientError::Timeout => true,
+        RestClientError::Http(err) => err.is_timeout(),
+        _ => false,
+    }
+}
+
+/// What kind of request was refused ([`refusal_of`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Registration,
+    Append,
+    Finalize,
+}
+
+/// How a client error (`4xx`, not `401`) is answered ((b) B3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Retrying cannot change it: the upload to this server is given up.
+    Permanent,
+    /// The server is busy or the request too large for now (`408`, `425`,
+    /// `429`, `413`): retried for this session after a wait, never given up.
+    Transient,
+    /// Anything else (an unknown `400`, a proxy's or an extractor's
+    /// rejection, a server of another version): retried up to
+    /// [`BOUNDED_REFUSALS`] times per connection, then given up.
+    Bounded,
+}
+
+/// How many refusals of the bounded class a session gets per connection
+/// before its upload to that server is given up ((b) B3).
+const BOUNDED_REFUSALS: u32 = 3;
+
+/// How `err`, the answer to a `kind` request, is treated; `None` when it is
+/// no refusal (a `5xx`, a timeout, a transport error, a `401`).
+///
+/// Permanent: a `403` to any request (the server does not take this machine's
+/// upload of the session), a registration's `409` (the session is another
+/// device's), and a registration's `400` whose problem detail is one of the
+/// server's own validation rules
+/// ([`ah_rest_api_contract::direct_sessions::DIRECT_REGISTRATION_REFUSALS`]):
+/// this daemon sends only what passes them, so such a refusal is a rule this
+/// daemon and that server disagree on, and retrying cannot change it. A
+/// `400` with any other detail (a JSON or middleware rejection, an older
+/// server's wording) is bounded: version skew lands there, which is safe.
+fn refusal_of(err: &RestClientError, kind: RequestKind) -> Option<Refusal> {
+    let RestClientError::ServerError { status, details } = err else {
+        return None;
+    };
+    if !status.is_client_error() || *status == reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    Some(match *status {
+        reqwest::StatusCode::REQUEST_TIMEOUT
+        | reqwest::StatusCode::TOO_EARLY
+        | reqwest::StatusCode::TOO_MANY_REQUESTS
+        | reqwest::StatusCode::PAYLOAD_TOO_LARGE => Refusal::Transient,
+        // Not allowed: the server does not take this machine's upload of
+        // the session, whatever the request (an authorization answer).
+        reqwest::StatusCode::FORBIDDEN => Refusal::Permanent,
+        reqwest::StatusCode::CONFLICT if kind == RequestKind::Registration => Refusal::Permanent,
+        reqwest::StatusCode::BAD_REQUEST
+            if kind == RequestKind::Registration
+                && ah_rest_api_contract::direct_sessions::is_direct_registration_refusal(
+                    &details.detail,
+                ) =>
+        {
+            Refusal::Permanent
+        }
+        _ => Refusal::Bounded,
     })
+}
+
+/// A wait the server asked for in a `429`'s body (`retryAfterSeconds`).
+fn asked_wait(err: &RestClientError) -> Option<Duration> {
+    let RestClientError::ServerError { details, .. } = err else {
+        return None;
+    };
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    body.get("retryAfterSeconds")?.as_u64().map(Duration::from_secs)
+}
+
+/// The server's acknowledged number when it refused a finalize for holding
+/// another number of records ([`FINALIZE_SEQ_MISMATCH`], `409`, its body
+/// `{"error", "acknowledged_seq", "received_final_event_seq"}`).
+fn finalize_count_mismatch(err: &RestClientError) -> Option<u64> {
+    let RestClientError::ServerError { status, details } = err else {
+        return None;
+    };
+    if *status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    (body.get("error")?.as_str()? == FINALIZE_SEQ_MISMATCH)
+        .then(|| body.get("acknowledged_seq")?.as_u64())
+        .flatten()
+}
+
+/// What a pass does with a refusal of class `refusal` of this session's
+/// `kind` request ((b) B3): `None` when the upload is given up (the caller
+/// gives it up with its reason), else how the pass goes on.
+fn after_refusal(
+    refusal: Refusal,
+    sent: &mut Sent,
+    err: &RestClientError,
+    session_id: &str,
+    server: &str,
+    what: &'static str,
+) -> Option<Pass> {
+    match refusal {
+        Refusal::Permanent => None,
+        Refusal::Transient => {
+            sent.asked_wait = asked_wait(err);
+            debug!(
+                event = "upstream_request_deferred",
+                session_id = %session_id,
+                server = %server,
+                request = what,
+                error = %scrubbed_error(err),
+                "the server is busy for this session's request; retrying it later"
+            );
+            Some(Pass::RetrySession)
+        }
+        Refusal::Bounded => {
+            sent.bounded_refusals += 1;
+            if sent.bounded_refusals >= BOUNDED_REFUSALS {
+                return None;
+            }
+            warn!(
+                event = "upstream_request_refused",
+                session_id = %session_id,
+                server = %server,
+                request = what,
+                refusals = sent.bounded_refusals,
+                error = %scrubbed_error(err),
+                "the server refused this session's request; retrying it a bounded number of times"
+            );
+            Some(Pass::RetrySession)
+        }
+    }
 }
 
 /// Why a tracked session has no readable outbox for a server.
@@ -1479,6 +1731,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         // A failure of the whole bulk request ends the pass, as a failed
         // registration does: the backoff below waits before the next.
         let stop = failed;
+        // Sessions in a row whose request timed out ((b) B1): one is that
+        // session's, a second means the server is slow for every session.
+        let mut timed_out_in_a_row = 0_u32;
         for (session_id, step) in registrations.chain(uploads).filter(move |_| !stop) {
             let Some(outbox) = outbox_of(&inner, session_id, &server, &mut reported_not_owed)
             else {
@@ -1497,10 +1752,12 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             .await
             {
                 Pass::Done => {
+                    timed_out_in_a_row = 0;
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                 }
                 Pass::MoreOwed { newly_owed } => {
+                    timed_out_in_a_row = 0;
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                     more_owed = true;
@@ -1518,12 +1775,19 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                     break;
                 }
                 Pass::RetrySession => {
-                    entry.retry_backoff = (entry.retry_backoff * 2)
-                        .max(Duration::from_millis(500))
-                        .min(inner.config.max_backoff);
-                    // The session waits out its own window; the others, and
-                    // the server's next pass, do not wait for it.
-                    entry.retry_at = Some(Instant::now() + entry.retry_backoff);
+                    timed_out_in_a_row = 0;
+                    defer_session(entry, &inner.config);
+                }
+                Pass::TimedOut => {
+                    defer_session(entry, &inner.config);
+                    timed_out_in_a_row += 1;
+                    if timed_out_in_a_row >= 2 {
+                        // Slow for everyone: stop, as an unreachable server
+                        // does, and wait out the pass backoff.
+                        failed = true;
+                        stopped_at = Some(session_id.clone());
+                        break;
+                    }
                 }
             }
         }
@@ -1835,8 +2099,9 @@ enum BulkRoute {
     /// per-session registrations are used for the rest of the connection.
     Absent,
     /// The server called the request malformed (`400`, a bug of this daemon,
-    /// logged as an error): per-session for the rest of the connection only;
-    /// the route is tried again on the next one.
+    /// logged as an error), or a chunk of two timed out ((b) B2):
+    /// per-session for the rest of the connection only; the route is tried
+    /// again on the next one.
     Skipped,
     /// The server answered the whole request `403`: the credential is valid
     /// and not allowed to register. Nothing is sent to it on this connection
@@ -2049,6 +2314,31 @@ async fn register_in_bulk(
                 }
             }
             Err(err) => {
+                // A chunk that took longer than the request timeout is not
+                // sent whole again ((b) B2): the server is slow for this
+                // many sessions at once, so the connection's chunks are
+                // halved from now on, down to one session per request.
+                if timed_out(&err) {
+                    // Half of the chunk that timed out (not of the limit: a
+                    // chunk smaller than the limit would be sent whole again).
+                    let sent = end - at;
+                    let smaller = sent / 2;
+                    warn!(
+                        event = "upstream_bulk_registration_timed_out",
+                        server = %server,
+                        sessions = sent,
+                        next = smaller,
+                        "a bulk registration timed out; its sessions are registered in smaller chunks"
+                    );
+                    if smaller >= 2 {
+                        *route = BulkRoute::Available { limit: smaller };
+                    } else {
+                        // One session per request is the per-session route,
+                        // which retries each on its own ((b) B1).
+                        *route = BulkRoute::Skipped;
+                    }
+                    return Pass::Retry;
+                }
                 if let Some(smaller) = bulk_limit_of(&err) {
                     if smaller >= 1 && smaller < limit {
                         limit = smaller;
@@ -2344,7 +2634,27 @@ async fn pay_session(
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "registration").await;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if refusal_of(&err, RequestKind::Registration).is_some() => {
+                let refusal =
+                    refusal_of(&err, RequestKind::Registration).unwrap_or(Refusal::Bounded);
+                if let Some(pass) =
+                    after_refusal(refusal, sent, &err, session_id, server, "registration")
+                {
+                    return pass;
+                }
+                if refusal == Refusal::Permanent
+                    && status_of(&err) == Some(reqwest::StatusCode::BAD_REQUEST)
+                {
+                    // A rule this daemon and that server disagree on: a bug
+                    // to fix, not a refusal to retry ((b) B3).
+                    error!(
+                        event = "upstream_registration_rule_mismatch",
+                        session_id = %session_id,
+                        server = %server,
+                        error = %scrubbed_error(&err),
+                        "the server refused the session's registration by a rule this daemon's sanitized registration should pass"
+                    );
+                }
                 registration_refused(inner, server, session_id, outbox, scrubbed_error(&err));
                 return Pass::Done;
             }
@@ -2449,7 +2759,12 @@ async fn pay_session(
                 let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
                 return Pass::Done;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if refusal_of(&err, RequestKind::Append).is_some() => {
+                let refusal = refusal_of(&err, RequestKind::Append).unwrap_or(Refusal::Bounded);
+                if let Some(pass) = after_refusal(refusal, sent, &err, session_id, server, "append")
+                {
+                    return pass;
+                }
                 give_up(
                     inner,
                     server,
@@ -2512,7 +2827,48 @@ async fn pay_session(
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "finalize").await;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if finalize_count_mismatch(&err).is_some() && !sent.finalize_resynced => {
+                // The server holds another number of records than this
+                // finalize names ((b) B4): an append it applied after this
+                // daemon gave the request up, or one it lost. Fewer: resume
+                // the upload from its number (it keeps every record once, by
+                // ordinal) and finalize again. More: this file is shorter
+                // than what was sent (rewritten): give up, saying both.
+                sent.finalize_resynced = true;
+                let held = finalize_count_mismatch(&err).unwrap_or(0);
+                if held < total {
+                    warn!(
+                        event = "upstream_session_finalize_resynced",
+                        session_id = %session_id,
+                        server = %server,
+                        server_acked = held,
+                        local = total,
+                        "the server holds fewer records than the finalize named; resuming the upload from its number"
+                    );
+                    outbox.acked = held;
+                    let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
+                    return Pass::MoreOwed { newly_owed: false };
+                }
+                give_up(
+                    inner,
+                    server,
+                    session_id,
+                    outbox,
+                    format!(
+                        "finalize refused: {FINALIZE_SEQ_MISMATCH}: the server holds {held} records, \
+                         this recording {total}"
+                    ),
+                );
+            }
+            Err(err) if refusal_of(&err, RequestKind::Finalize).is_some() => {
+                let refusal = refusal_of(&err, RequestKind::Finalize).unwrap_or(Refusal::Bounded);
+                if finalize_count_mismatch(&err).is_none() {
+                    if let Some(pass) =
+                        after_refusal(refusal, sent, &err, session_id, server, "finalize")
+                    {
+                        return pass;
+                    }
+                }
                 give_up(
                     inner,
                     server,
@@ -2731,6 +3087,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
             &server,
         );
+        let relayed_prompts = inner.relayed_prompts.clone();
         drop(inner);
         // This stream's hold on its hub for this daemon, and whether it found
         // another entry already holding it.
@@ -2783,6 +3140,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 server: &server,
                 same_server: &same_server,
                 recordings_dir: &recordings_dir,
+                relayed_prompts: &relayed_prompts,
             };
             handle_request(request, &stream, &local, &inputs);
         };
@@ -2836,6 +3194,7 @@ struct StreamContext<'a> {
     server: &'a str,
     same_server: &'a [String],
     recordings_dir: &'a Path,
+    relayed_prompts: &'a Arc<RelayedPrompts>,
 }
 
 /// The catalog names that name the same server as `server` (the same
@@ -3010,19 +3369,41 @@ fn handle_request(
         DaemonChannelRequest::Prompt {
             id,
             session_id,
-            request,
+            mut request,
+            sent_at_ms,
         } => {
+            // The server always names the operation; one that predates that
+            // gets an id from its request, so its answer can name it too.
+            let operation_id =
+                request.operation_id.get_or_insert_with(|| format!("relay-{id}")).clone();
+            // When it arrived, beside when the server sent it (G1 f4): the
+            // reverse stream's carry time, the two hosts' clock skew included.
+            let received_at_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+            info!(
+                event = "upstream_relayed_prompt_arrived",
+                server = %stream.server,
+                request_id = %id,
+                operation_id = %operation_id,
+                session_id = %session_id,
+                sent_at_ms = ?sent_at_ms,
+                received_at_ms,
+                carry_ms_including_clock_skew =
+                    ?sent_at_ms.map(|sent| received_at_ms as i64 - sent as i64),
+                "a prompt relayed by the server arrived"
+            );
             // A delivery, not a read: not run as a relayed read, which only
             // shortens inspection waits. Only a session this machine sends to
             // this server, as for `sessionDeleted`: a server may write only to
             // what it was given, or any server in this machine's catalog could
             // drive any of its sessions.
             let local = local.clone();
+            let prompts = stream.relayed_prompts.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "prompt", async move {
-                prompt_for_server(sent_there, async move {
-                    local.prompt(&session_id, request).await
-                })
+                prompt_for_server(
+                    sent_there,
+                    relay_prompt(prompts, local, session_id, operation_id, request),
+                )
                 .await
             });
         }
@@ -3040,6 +3421,22 @@ fn handle_request(
             answer_json(client, device_id, id, "manager decision", async move {
                 prompt_for_server(sent_there, async move {
                     local.manager_decision(&session_id, request).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::GateDecision {
+            id,
+            session_id,
+            decision,
+        } => {
+            // A delivery, as a manager decision is, and only for a session
+            // this machine sends to this server. Never relayed further.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "gate decision", async move {
+                prompt_for_server(sent_there, async move {
+                    local.gate_decision(&session_id, decision).await
                 })
                 .await
             });
@@ -3142,13 +3539,177 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
-/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
-/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
-/// `stopManager`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `gateDecision`,
+/// `claimItem`, `releaseClaim` or `stopManager` (specs/REST-Service/API.md,
+/// daemon-channel kinds of those names): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
+/// The prompts relayed down the reverse streams that are still being
+/// delivered (G1 f4), by operation id, and the bounds on them.
+pub(crate) struct RelayedPrompts {
+    in_flight: Mutex<HashSet<String>>,
+    budget: Duration,
+    max_in_flight: usize,
+}
+
+/// How [`RelayedPrompts::admit`] took a relayed prompt.
+enum RelayAdmission {
+    /// Deliver it; the guard ends its entry however the delivery ends.
+    Deliver(InFlightPrompt),
+    /// The same operation is still being delivered: no second delivery.
+    AlreadyInFlight,
+    /// At [`RelayedPrompts::max_in_flight`]: nothing is started.
+    Busy,
+}
+
+/// An operation's entry in [`RelayedPrompts`], removed when this drops: on
+/// the delivery's success, its error, a panic and a cancellation alike.
+struct InFlightPrompt {
+    prompts: Arc<RelayedPrompts>,
+    operation_id: String,
+}
+
+impl Drop for InFlightPrompt {
+    fn drop(&mut self) {
+        lock(&self.prompts.in_flight).remove(&self.operation_id);
+    }
+}
+
+impl RelayedPrompts {
+    fn new(budget: Duration, max_in_flight: usize) -> Self {
+        Self {
+            in_flight: Mutex::new(HashSet::new()),
+            budget,
+            max_in_flight,
+        }
+    }
+
+    fn admit(self: &Arc<Self>, operation_id: &str) -> RelayAdmission {
+        let mut in_flight = lock(&self.in_flight);
+        if in_flight.contains(operation_id) {
+            return RelayAdmission::AlreadyInFlight;
+        }
+        if in_flight.len() >= self.max_in_flight {
+            return RelayAdmission::Busy;
+        }
+        in_flight.insert(operation_id.to_string());
+        RelayAdmission::Deliver(InFlightPrompt {
+            prompts: self.clone(),
+            operation_id: operation_id.to_string(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        lock(&self.in_flight).len()
+    }
+}
+
+/// How long a refused relayed prompt's sender waits before it retries
+/// ([`RelayAdmission::Busy`]).
+const RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS: u64 = 5;
+
+/// Deliver a relayed prompt, answering within the answer budget (G1 f4).
+///
+/// The delivery runs as a task of its own: the local delivery path (its
+/// admission, its journal, the wait for an earlier ordered input, a resume)
+/// took longer than the server's 30 s wait on a busy machine, and the
+/// server reported no answer though the prompt went on to be delivered. Past
+/// the budget the answer says the delivery is under way (`delivery_uncertain`,
+/// `originQueued`), and a retry with the same operation id gets the settled
+/// outcome from the journal. While the operation is still being delivered
+/// here, a retry gets the same answer without a second delivery. A daemon
+/// stopped before the delivery settles leaves what the journal holds: a
+/// prompt not yet in it is delivered by the next retry; one in it is
+/// delivered when its session's consumer registers or by the next retry; one
+/// in flight stays uncertain until an operator reconciles it.
+async fn relay_prompt(
+    prompts: Arc<RelayedPrompts>,
+    local: Arc<dyn LocalSessions>,
+    session_id: String,
+    operation_id: String,
+    request: SessionPromptRequest,
+) -> DaemonDiffAnswer {
+    let entry = match prompts.admit(&operation_id) {
+        RelayAdmission::Deliver(entry) => entry,
+        RelayAdmission::AlreadyInFlight => {
+            return still_delivering(&session_id, &operation_id, prompts.budget);
+        }
+        RelayAdmission::Busy => {
+            warn!(
+                event = "upstream_relayed_prompt_busy",
+                operation_id = %operation_id,
+                session_id = %session_id,
+                in_flight = prompts.len(),
+                "a relayed prompt was refused: as many are being delivered as this daemon takes"
+            );
+            return DaemonDiffAnswer {
+                status: 429,
+                body: serde_json::json!({
+                    "code": "origin_busy",
+                    "message": "the machine running this session is delivering as many relayed \
+                                prompts as it takes; nothing was sent, retry",
+                    "retryAfterSeconds": RELAYED_PROMPT_BUSY_RETRY_AFTER_SECS,
+                    "operationId": operation_id,
+                }),
+            };
+        }
+    };
+    let started = Instant::now();
+    let budget = prompts.budget;
+    let (task_session, task_operation) = (session_id.clone(), operation_id.clone());
+    let mut delivery = tokio::spawn(async move {
+        let _entry = entry;
+        let answer = local.prompt(&task_session, request).await;
+        let elapsed = started.elapsed();
+        info!(
+            event = "upstream_relayed_prompt_settled",
+            operation_id = %task_operation,
+            session_id = %task_session,
+            status = answer.status,
+            accepted = ?answer.body.get("accepted").and_then(serde_json::Value::as_bool),
+            elapsed_ms = elapsed.as_millis() as u64,
+            over_budget = elapsed > budget,
+            "a relayed prompt's delivery settled"
+        );
+        answer
+    });
+    match tokio::time::timeout(budget, &mut delivery).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(err)) => DaemonDiffAnswer {
+            status: 500,
+            body: serde_json::json!({
+                "code": "origin_delivery_failed",
+                "message": format!("the delivery ended without an answer: {err}"),
+                "operationId": operation_id,
+            }),
+        },
+        // The delivery goes on: dropping the handle does not cancel it.
+        Err(_) => still_delivering(&session_id, &operation_id, budget),
+    }
+}
+
+/// The answer for a relayed prompt still being delivered here (G1 f4): not
+/// accepted yet, the delivery uncertain, and the operation to ask about.
+fn still_delivering(session_id: &str, operation_id: &str, budget: Duration) -> DaemonDiffAnswer {
+    DaemonDiffAnswer {
+        status: 200,
+        body: serde_json::json!({
+            "sessionId": session_id,
+            "accepted": false,
+            "operationId": operation_id,
+            "deliveryState": "pending",
+            "stopReason": "delivery_uncertain",
+            "stopDetail": format!(
+                "the machine running this session is still delivering it (its answer budget is \
+                 {} s); retry with this operationId for the outcome",
+                budget.as_secs()
+            ),
+            "originQueued": true,
+        }),
+    }
+}
+
 async fn prompt_for_server(
     sent_there: bool,
     deliver: impl std::future::Future<Output = DaemonDiffAnswer>,
@@ -3777,6 +4338,37 @@ impl LocalSessions for AppStateLocalSessions {
             .map(axum::response::IntoResponse::into_response),
         )
         .await
+    }
+
+    /// A relayed gate decision is sent down to the session's recorder as
+    /// this machine's own decision route sends it (`404` when the request is
+    /// not parked here, `503` when its recorder cannot be reached), and is
+    /// never relayed further (specs/Sandboxing/Sudo-Broker.md § Approval
+    /// transport).
+    async fn gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        use axum::response::IntoResponse as _;
+        let gate = match decision.gate.as_str() {
+            "sudo" => ah_rest_api_contract::InboxSecurityGate::Sudo,
+            "egress" => ah_rest_api_contract::InboxSecurityGate::Egress,
+            _ => return not_served(),
+        };
+        let request_id = decision.request_id;
+        let decided = ah_rest_server::gate_decisions::decide_here(
+            &self.state,
+            session_id,
+            gate,
+            request_id,
+            decision.into(),
+        )
+        .await
+        .map(|()| {
+            axum::Json(serde_json::json!({"id": request_id, "resolved": true})).into_response()
+        });
+        json_answer(decided).await
     }
 
     /// A relayed Manager decision is answered as this machine's own

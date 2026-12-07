@@ -1,0 +1,76 @@
+#+TITLE: Claude Code 2.1.300+ =session-owner= records are not understood, so a metadata-only transcript is refused as unconvertible
+
+* Issue
+  :PROPERTIES:
+  :status: resolved 2026-12-06
+  :recorded: 2026-12-06
+  :observed_in: m4's FSA8 dry run and audit, 2026-12-05 (=ah= 0.6.21); code at agent-harbor =agents= a2baab89449b
+  :area: Claude Code record vocabulary (=ah_agents::session_watchers::claude_code::CLAUDE_RECORD_TYPES=), the import's converter version ([[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "=converter_version=")
+  :kind: defect
+  :severity: low
+  :END:
+
+* What happens
+
+  Claude Code 2.1.300, 2.1.312 and 2.1.322 write a top-level record
+  =type= =session-owner= with the fields =accountUuid=, =organizationUuid=
+  and =sessionId= (account metadata, no conversation). It is not in
+  =CLAUDE_RECORD_TYPES=, so the reader does not know it: the import carries
+  it raw with the reason =not-understood=, and the audit counts it as
+  unknown. On m4: 23 transcripts, 6,433 records (=ah session-file audit=
+  classes =type=session-owner= for 2.1.300, 2.1.312, 2.1.322 and one
+  =1.0.0=).
+
+  Carried raw it loses nothing, but it defeats the empty-session rule
+  ([[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]]
+  R2): a transcript of only Claude Code's own state records is an empty
+  session, which the import excludes as =empty=; one that also holds a
+  =session-owner= record has an unrecognized record, so its conversion is
+  refused ("parsed no conversation events ... all carried raw") and
+  =ah session import= reports it =unconvertible= on every run. m4 has one
+  (=mode=, =permission-mode=, =session-owner=, two =system= =local_command=,
+  =cost-state=).
+
+  The audit found two more types and one attachment kind new to the fleet
+  on m4: =isolation-latch= (2.1.300, one transcript, 450 records) and
+  =attachment= =skill_mention= (2.1.300 to 2.1.322, about 33 transcripts).
+
+* Expected
+
+  The comment on =CLAUDE_RECORD_TYPES= says a record type missing from it
+  makes a metadata-only transcript a refused read "and is then added here":
+  =session-owner= (and =isolation-latch=, once its fields are checked)
+  belongs in =CLAUDE_RECORD_TYPES= and in =CLAUDE_IGNORED_RECORD_TYPES= as
+  session metadata, as =atis-latch= and =cost-state= are.
+
+* Why this is not fixed in passing
+
+  Adding the type changes the frames of every session that holds one: its
+  raw records' =reason= goes from =not-understood= to =no-session-event=.
+  =CONVERTER_VERSION= says to raise the version when the frames a session
+  converts to change, "a changed payload" included, and raising it
+  re-converts and re-uploads every imported session on every host. The
+  2026-11-17 additions (=custom-title=, =tools-used=, a70ef20181c3) did not
+  raise it, but they landed the day the fleet's hourly import was enabled,
+  before an archive existed. With the hub's pool-timeout bursts open and the
+  hourly import paused until hub hff17 is verified (dotfiles 2c148ba), a
+  fleet-wide re-import is a decision for the operator: either raise the
+  version and re-import, or decide that a raw record's =reason= is not part
+  of what the version tracks and record that in §3 "=converter_version=".
+
+* Resolution
+
+  The operator, Zahary Karadjov, chose on 2026-12-06 (relayed by fsa-mgr)
+  to add the type without raising the version. Fleet-Session-Archive.md §3
+  "=converter_version=" now says when the version is raised and that the
+  reason stored with a record carried raw is diagnostic and not covered by
+  it, so learning a type the converter still carries raw changes no
+  version and re-uploads nothing (approved by ZK, 2026-12-06).
+  =session-owner= is in =CLAUDE_RECORD_TYPES= and in
+  =CLAUDE_IGNORED_RECORD_TYPES= as session metadata; the metadata-only
+  transcript is excluded as =empty=. Tests:
+  =session_owner_records_are_session_metadata= (ah-agents) and
+  =a_session_with_nothing_to_import_is_excluded_as_empty=
+  (=session_import_upload=, now with a =session-owner= record).
+  =isolation-latch= and the =skill_mention= attachment stay carried raw as
+  unknown; they make no session unconvertible on the fleet so far.

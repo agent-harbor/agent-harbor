@@ -203,6 +203,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -215,13 +216,33 @@ async fn open_db() -> (tempfile::TempDir, Arc<Database>) {
     (dir, Arc::new(db))
 }
 
-/// Seed a Running session and set its persisted status to Running (Live).
-async fn seed_live_session(store: &DatabaseSessionStore) -> String {
+/// Create a session and set its persisted status to Running (Live), without
+/// announcing its start: its recording holds no account handoff yet.
+async fn create_live_session(store: &DatabaseSessionStore) -> String {
     let ids = store.create_session(&make_request()).await.expect("create session");
     let session_id = ids.into_iter().next().expect("one session id");
     let mut internal = store.get_session(&session_id).await.unwrap().unwrap();
     internal.session.status = SessionStatus::Running;
     store.update_session(&session_id, &internal).await.unwrap();
+    session_id
+}
+
+/// Announce the session's start, as its launch does: the store then writes
+/// the session's account handoff into its recording (FM2 Spec Changes
+/// record 20), from the binding its row holds at that moment.
+async fn record_session_start(store: &DatabaseSessionStore, session_id: &str) {
+    store
+        .add_session_event(session_id, SessionEvent::session_started(1))
+        .await
+        .unwrap();
+}
+
+/// A Live session that has started: its recording carries the account
+/// handoff of its row, which a migration requires (FM2 Spec Changes record
+/// 22). The row here has no account, so the handoff is the empty one.
+async fn seed_live_session(store: &DatabaseSessionStore) -> String {
+    let session_id = create_live_session(store).await;
+    record_session_start(store, &session_id).await;
     session_id
 }
 
@@ -795,9 +816,10 @@ async fn e2e_switch_os_carries_associated_account_and_fails_closed_before_confir
     let creds = tempfile::tempdir().expect("credentials dir");
 
     // --- HostBound (a rotating token with no target lineage) -------------
-    let session_id = seed_live_session(&store).await;
-    seed_flushed_history(&store, &session_id, 3).await;
+    let session_id = create_live_session(&store).await;
     bind_corp_session(&db, &session_id).await;
+    record_session_start(&store, &session_id).await;
+    seed_flushed_history(&store, &session_id, 3).await;
     let host_bound = corp_registry(creds.path(), CredentialKind::RotatingToken).await;
     let request = |allow_account_switch: bool| SwitchOsRequest {
         session_id: session_id.clone(),
@@ -895,9 +917,10 @@ async fn e2e_switch_os_carries_associated_account_and_fails_closed_before_confir
     // --- A vault-synced account is preserved ------------------------------
     let synced_dir = tempfile::tempdir().expect("credentials dir");
     let synced = corp_registry(synced_dir.path(), CredentialKind::LongLivedIssuedToken).await;
-    let preserved_session = seed_live_session(&store).await;
-    seed_flushed_history(&store, &preserved_session, 2).await;
+    let preserved_session = create_live_session(&store).await;
     bind_corp_session(&db, &preserved_session).await;
+    record_session_start(&store, &preserved_session).await;
+    seed_flushed_history(&store, &preserved_session, 2).await;
     let outcome = orchestrator(&db, &store, Arc::new(AllowAllSwitchOsPolicy), provisioner)
         .with_account_portability(Arc::new(RegistryAccountPortability::new(synced)))
         .handle_switch_os(SwitchOsRequest {
@@ -982,13 +1005,10 @@ async fn the_recording_carries_the_account_handoff_from_start_and_on_change() {
         Arc::clone(&db),
         Arc::clone(&writers),
     ));
-    let session_id = seed_live_session(&store).await;
+    let session_id = create_live_session(&store).await;
     bind_corp_session(&db, &session_id).await;
 
-    store
-        .add_session_event(&session_id, SessionEvent::session_started(1))
-        .await
-        .unwrap();
+    record_session_start(&store, &session_id).await;
     // A tool reads a governed data source: the row's governing set grows.
     assert!(
         ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
@@ -1027,6 +1047,44 @@ async fn the_recording_carries_the_account_handoff_from_start_and_on_change() {
         ah_rest_api_contract::replay_account_handoff(&recorded),
         Some(grown),
         "replaying the recording reconstructs the current handoff"
+    );
+}
+
+/// FM2 Spec Changes record 20 (`specs/Credentials-Management.md`, "History
+/// exposure, in general": the exposure record never shrinks): a
+/// whole-affinity write that knows less than the row (a snapshot taken
+/// earlier, an inherited child affinity) does not shrink it, so the handoff
+/// the server writes into the recording afterwards still carries the full
+/// exposure: the exposed repository and the narrowed account allow-list.
+#[tokio::test]
+async fn the_handoff_after_a_smaller_affinity_write_carries_the_full_exposure() {
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_id = create_live_session(&store).await;
+    bind_corp_session(&db, &session_id).await;
+    // The same binding, no exposed repository and unrestricted allow-lists.
+    let mut smaller = SessionAccountAffinity::default();
+    smaller.bind(
+        "corp-account-a",
+        Some("anthropic".to_string()),
+        AccountLineageReason::Initial,
+        2,
+    );
+    assert!(
+        ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+            .record_account_affinity(&session_id, &smaller)
+            .await
+            .expect("the write lands")
+    );
+
+    record_session_start(&store, &session_id).await;
+    let events = store.get_session_events(&session_id).await.unwrap();
+    assert_eq!(
+        ah_rest_api_contract::replay_account_handoff(&events),
+        Some(corp_row_handoff()),
+        "the handoff carries the exposure the row held before the smaller write"
     );
 }
 
@@ -1100,4 +1158,216 @@ async fn switch_os_binds_the_handoff_the_flushed_recording_carries() {
         Some("corp-account-a"),
         "no alternate was bound"
     );
+}
+
+/// FM2 Spec Changes record 22 (`specs/Session-Leadership-Migration.md`
+/// § Migration Flow, step 6): a session whose held, flushed recording carries
+/// no account handoff (one written before recordings carried it) is refused
+/// at step 2, before anything is provisioned, with an error that says so, and
+/// its row is unchanged. The handoff is not taken from the row instead: the
+/// row here binds a vault-synced account that would migrate, so a fallback
+/// to it would succeed. The refusal is a `409 Conflict`, as the other
+/// step-2 account refusals are.
+#[tokio::test]
+async fn switch_os_refuses_a_session_whose_recording_carries_no_handoff() {
+    use ah_credentials::kind::CredentialKind;
+    use ah_rest_server::switch_os::RegistryAccountPortability;
+
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let creds = tempfile::tempdir().expect("credentials dir");
+    let synced = corp_registry(creds.path(), CredentialKind::LongLivedIssuedToken).await;
+
+    // No start was announced, and log frames are no refresh point: the held
+    // recording carries no handoff, while the row binds `corp-account-a`.
+    let session_id = create_live_session(&store).await;
+    bind_corp_session(&db, &session_id).await;
+    seed_flushed_history(&store, &session_id, 3).await;
+    assert!(
+        ah_rest_api_contract::replay_account_handoff(
+            &store.get_session_events(&session_id).await.unwrap()
+        )
+        .is_none(),
+        "the fixture's recording carries no handoff"
+    );
+    let row_before = ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+        .get(&session_id)
+        .await
+        .unwrap()
+        .expect("row");
+
+    let provisioner = RecordingProvisioner::fresh(true);
+    let refused = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    )
+    .with_account_portability(Arc::new(RegistryAccountPortability::new(synced)))
+    .handle_switch_os(SwitchOsRequest {
+        session_id: session_id.clone(),
+        source_executor: None,
+        target_os: OperatingSystem::Linux,
+        pinned_executor: None,
+        flushed_seq: 3,
+        fenced_snapshot_id: None,
+        allow_account_switch: true,
+        account_handoff: None,
+    })
+    .await
+    .expect_err("a recording without an account handoff is refused");
+    assert!(
+        matches!(
+            &refused,
+            SwitchOsError::RecordingCarriesNoAccountHandoff(id) if id == &session_id
+        ),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains(&session_id) && text.contains("carries no account handoff"),
+        "the refusal names the session and the missing handoff: {text}"
+    );
+    assert!(
+        matches!(
+            ah_rest_server::error::ServerError::from(refused),
+            ah_rest_server::error::ServerError::Conflict(_)
+        ),
+        "a 409, as the other step-2 account refusals"
+    );
+
+    assert!(
+        provisioner.provisioned().await.is_empty(),
+        "refused before step 3: nothing provisioned"
+    );
+    assert!(
+        provisioner.torn_down().await.is_empty(),
+        "nothing torn down"
+    );
+    assert_eq!(
+        store.get_session(&session_id).await.unwrap().unwrap().session.status,
+        SessionStatus::Running,
+        "the session stays Live on its executor"
+    );
+    let row_after = ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+        .get(&session_id)
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(
+        (
+            &row_after.associated_account,
+            &row_after.account_lineage,
+            &row_after.status
+        ),
+        (
+            &row_before.associated_account,
+            &row_before.account_lineage,
+            &row_before.status
+        ),
+        "the row is unchanged"
+    );
+    assert!(
+        !migration_event_present(&store, &session_id).await,
+        "no migration event"
+    );
+}
+
+/// FM2 Spec Changes record 22 makes the handoff load-bearing for every
+/// session: one with no account at all (no associated account,
+/// unrestricted, no exposure) still has its handoff written at start, the
+/// empty one, or it could be neither seeded from nor migrated. The
+/// `events.ahr` the server writes carries it ahead of the first user input,
+/// replaying it gives the empty handoff, and an unchanged handoff is not
+/// written again. Such a session then migrates.
+#[tokio::test]
+async fn an_account_less_session_records_the_empty_handoff_and_migrates() {
+    use ah_rest_server::ahr_events::{
+        AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
+    };
+
+    let (dir, db) = open_db().await;
+    let recordings = dir.path().join("recordings");
+    let writers = Arc::new(AhrEventWriterRegistry::new(
+        recordings.clone(),
+        ah_core::EventStoragePolicy::Hybrid,
+    ));
+    let store = Arc::new(DatabaseSessionStore::with_ahr_writers(
+        Arc::clone(&db),
+        Arc::clone(&writers),
+    ));
+    let session_id = create_live_session(&store).await;
+    let row = ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+        .account_affinity(&session_id)
+        .await
+        .unwrap()
+        .expect("the session has a row");
+    assert!(
+        row.is_empty(),
+        "the fixture's session has no account: {row:?}"
+    );
+
+    record_session_start(&store, &session_id).await;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::UserInput(ah_rest_api_contract::SessionUserInputEvent {
+                content: b"hello".to_vec(),
+                input_type: b"text".to_vec(),
+                user_id: None,
+                user_name: None,
+                timestamp: 2,
+            }),
+        )
+        .await
+        .unwrap();
+    store.add_session_event(&session_id, tool_result("call-1")).await.unwrap();
+    writers.flush_session(&session_id);
+
+    let recorded =
+        reconstruct_session_events(&events_ahr_path(&recordings, &session_id)).expect("read");
+    let kinds: Vec<&str> = recorded
+        .iter()
+        .map(|event| match event {
+            SessionEvent::SessionStarted(_) => "started",
+            SessionEvent::SessionAccountHandoff(_) => "handoff",
+            SessionEvent::UserInput(_) => "input",
+            SessionEvent::ToolResult(_) => "result",
+            _ => "other",
+        })
+        .filter(|kind| *kind != "other")
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["started", "handoff", "input", "result"],
+        "written once at start, ahead of the content"
+    );
+    assert_eq!(
+        ah_rest_api_contract::replay_account_handoff(&recorded),
+        Some(ah_rest_api_contract::SwitchOsAccountHandoff::default()),
+        "the empty handoff: no account, unrestricted, no exposure"
+    );
+
+    let held = store.get_session_events(&session_id).await.unwrap().len() as u64;
+    let provisioner = RecordingProvisioner::fresh(true);
+    let outcome = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    )
+    .handle_switch_os(SwitchOsRequest {
+        session_id: session_id.clone(),
+        source_executor: None,
+        target_os: OperatingSystem::Windows,
+        pinned_executor: None,
+        flushed_seq: held,
+        fenced_snapshot_id: None,
+        allow_account_switch: false,
+        account_handoff: None,
+    })
+    .await
+    .expect("an account-less session migrates");
+    assert_eq!(outcome.target_account, None, "no account to bind");
+    assert_eq!(provisioner.provisioned().await.len(), 1);
 }

@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::voice_rings::{Ring, RingEvent, RingOutcome, RingStore, TenantRingEvent};
+use crate::voice_rings::{CallOrigin, Ring, RingEvent, RingOutcome, RingStore, TenantRingEvent};
 
 /// How long connecting to the engine may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +128,10 @@ pub struct EngineCall {
     pub ring_id: String,
     pub call_id: String,
     pub surface_id: String,
+    /// The ring's title, which the relayed verdict names.
+    pub title: String,
+    /// Where the confirmed verdict goes back, when the caller named it.
+    pub origin: Option<CallOrigin>,
     log: Mutex<Vec<CallFrame>>,
     events: broadcast::Sender<CallFrame>,
     verdicts: Mutex<Vec<CallVerdict>>,
@@ -140,18 +144,17 @@ pub struct EngineCall {
 
 impl EngineCall {
     fn new(
-        tenant: String,
-        ring_id: String,
-        call_id: String,
-        surface_id: String,
+        answered: crate::voice_rings::AnsweredCall,
         control: Option<mpsc::Sender<Control>>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(QUEUE);
         Arc::new(Self {
-            tenant,
-            ring_id,
-            call_id,
-            surface_id,
+            tenant: answered.tenant,
+            ring_id: answered.ring_id,
+            call_id: answered.call_id,
+            surface_id: answered.surface.id,
+            title: answered.title,
+            origin: answered.origin,
             log: Mutex::new(Vec::new()),
             events,
             verdicts: Mutex::new(Vec::new()),
@@ -295,13 +298,15 @@ impl EngineCall {
     /// discards verdict `n` (WCALL-AREQ5). A change reaches the call's event
     /// stream and the engine (`verdict_answer`, which keeps it in the call's
     /// record); the same answer again is a no-op, so confirming twice tells
-    /// the engine once. Discard keeps the verdict's text.
+    /// the engine once. Discard keeps the verdict's text. Returns the verdict
+    /// and whether this answer changed it (the caller relays a verdict only
+    /// on the change to confirmed).
     pub async fn answer_verdict(
         &self,
         n: u64,
         action: VerdictAction,
         text: Option<String>,
-    ) -> Result<CallVerdict, VerdictAnswerError> {
+    ) -> Result<(CallVerdict, bool), VerdictAnswerError> {
         let (verdict, changed) = {
             let mut verdicts =
                 self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -346,7 +351,7 @@ impl EngineCall {
                 let _ = control.send(Control::Text(answer.to_string())).await;
             }
         }
-        Ok(verdict)
+        Ok((verdict, changed))
     }
 }
 
@@ -531,17 +536,11 @@ impl VoiceEngine {
             let _ = control.send(Control::Hangup("declined")).await;
             return;
         };
-        let call = EngineCall::new(
-            answered.tenant,
-            answered.ring_id,
-            answered.call_id.clone(),
-            answered.surface.id,
-            Some(control.clone()),
-        );
+        let call = EngineCall::new(answered, Some(control.clone()));
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(answered.call_id, Arc::clone(&call));
+            .insert(call.call_id.clone(), Arc::clone(&call));
         if control.send(Control::Bind(Arc::clone(&call))).await.is_err() {
             // The engine's connection ended while the call rang: the call
             // ends at once, and says why.

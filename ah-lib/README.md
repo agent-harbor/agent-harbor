@@ -13,6 +13,7 @@ ah-lib/
     fragments/      — Optional prompt fragments injected by commands
   skills/           — Skill files (e.g. Desktop-Automation.md)
   extensions/       — Built-in Extensions (e.g. figma-wireframing/: extra.toml + payload)
+  agent-config/     — Shared Agent Configuration defaults (model-tiers.toml: the fast/balanced/strongest models per agent)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
     manager/        — Overridable Manager decision prompts
       design/       — Per-target design campaign playbooks (logo, website)

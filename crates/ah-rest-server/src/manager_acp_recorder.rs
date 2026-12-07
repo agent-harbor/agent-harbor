@@ -195,6 +195,7 @@ impl StoreRecorder {
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
+            completion_criteria: None,
         };
         self.state
             .session_store
