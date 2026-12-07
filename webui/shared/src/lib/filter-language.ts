@@ -51,7 +51,12 @@ export type FilterQueryErrorCode =
    */
   | 'regex_unsupported'
   /** A `prefix*` of fewer than three letters or digits (the session search). */
-  | 'prefix_too_short';
+  | 'prefix_too_short'
+  /**
+   * An exclusion (`-word`) in a query with no term that selects: no positive
+   * text term, scope or filter (the session search).
+   */
+  | 'exclusion_only';
 
 // =============================================================================
 // Tokenizer
