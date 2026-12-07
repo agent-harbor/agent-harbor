@@ -15,7 +15,12 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ApiClient } from './client.js';
 import { ApiClientError } from './errors.js';
-import { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent, type VoiceRing } from './voice-rings.js';
+import {
+  VOICE_RING_SSE_EVENTS,
+  parseVoiceRingEvent,
+  readVoiceCallVerdict,
+  type VoiceRing,
+} from './voice-rings.js';
 
 interface Answer {
   status: number;
@@ -220,5 +225,46 @@ describe('the answered call routes', () => {
       body: undefined,
     });
     await expect(api.hangUpVoiceCall('call-1')).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it("answers a verdict (confirm, an edited confirm, discard) and reads the hub's verdict back", async () => {
+    const { api, sent } = client(
+      { status: 200, body: { verdict: { n: 1, state: 'confirmed', text: 'Hold.\n' } } },
+      { status: 200, body: { verdict: { n: 2, state: 'confirmed', text: 'Edited.' } } },
+      { status: 200, body: { verdict: { n: 1, state: 'discarded', text: 'Hold.\n' } } },
+      { status: 409, body: { error: 'the verdict is already decided', state: 'confirmed' } },
+    );
+    await expect(api.answerVoiceCallVerdict('call 1', 1, 'confirm')).resolves.toEqual({
+      n: 1,
+      state: 'confirmed',
+      text: 'Hold.\n',
+    });
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/calls/call%201/verdicts/1',
+      method: 'POST',
+      body: { action: 'confirm' },
+    });
+    await api.answerVoiceCallVerdict('call-1', 2, 'confirm', 'Edited.');
+    expect(sent(1).body).toEqual({ action: 'confirm', text: 'Edited.' });
+    await api.answerVoiceCallVerdict('call-1', 1, 'discard');
+    expect(sent(2).body).toEqual({ action: 'discard' });
+    await expect(api.answerVoiceCallVerdict('call-1', 1, 'discard')).rejects.toBeInstanceOf(
+      ApiClientError,
+    );
+  });
+});
+
+describe('readVoiceCallVerdict', () => {
+  it('reads a verdict, its error and confidence, and refuses what is not one', () => {
+    expect(readVoiceCallVerdict({ n: 1, state: 'failed', error: 'the brain timed out' })).toEqual({
+      n: 1,
+      state: 'failed',
+      error: 'the brain timed out',
+    });
+    expect(
+      readVoiceCallVerdict({ n: null, state: 'to_confirm', text: 'T', confidence: 'low' }),
+    ).toEqual({ n: null, state: 'to_confirm', text: 'T', confidence: 'low' });
+    expect(readVoiceCallVerdict({ state: 'to_confirm' })).toBeNull();
+    expect(readVoiceCallVerdict('nope')).toBeNull();
   });
 });

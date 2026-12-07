@@ -182,6 +182,7 @@ fn agent_start_acp_stdio_hands_the_caller_the_agents_stdio() {
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-stdio",
@@ -209,6 +210,126 @@ fn agent_start_acp_stdio_hands_the_caller_the_agents_stdio() {
     assert!(status.success(), "{status}: {}", stderr_of(dir.path()));
 }
 
+/// Whether `ah sandbox` can run here (it needs user namespaces and a
+/// delegated cgroup), probed with the real tool in a scratch directory.
+fn local_sandbox_available(dir: &Path) -> Result<(), String> {
+    let scratch = dir.join("probe");
+    std::fs::create_dir_all(&scratch).map_err(|error| format!("scratch: {error}"))?;
+    let output = isolated_ah(dir)
+        .args(["sandbox", "--", "true"])
+        .current_dir(&scratch)
+        .env("AH_CACHE_HOME", scratch.join("cache"))
+        .env("XDG_CACHE_HOME", scratch.join("cache"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .reliable_output()
+        .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string())
+    }
+}
+
+/// `--acp-stdio` in the local sandbox (`--sandbox`, type `local`): the
+/// launch re-runs itself inside the sandbox, and the caller's pipes must
+/// still be the agent's stdio there (`specs/CLI/server.md`, "ACP stdio",
+/// which refuses only a devcontainer or VM sandbox). Review finding on
+/// Inbox-Prioritization M15: this was unverified.
+#[test]
+fn agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    if let Err(reason) = local_sandbox_available(dir.path()) {
+        let reason = format!(
+            "the local sandbox cannot start on this host ({reason}). Runs on a Linux host with \
+             unprivileged user namespaces and a delegated cgroup."
+        );
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("workspace");
+    let status = Command::new("git").args(["init", "-q"]).current_dir(&ws).status().expect("git");
+    assert!(status.success());
+    // The echo agent, recording its parent's PID in the workspace (the one
+    // directory a sandboxed agent writes). Its parent is the bridge, which
+    // the local sandbox runs as the init (PID 1) of its own PID namespace:
+    // what shows the round trip below crossed the sandbox, and the case the
+    // bridge must start no group watchdog in (`specs/ACP.md` § Adapter
+    // Process Lifetime, "The ACP stdio bridge").
+    let parent_pid = ws.join("agent-parent-pid");
+    let agent = dir.path().join("acp-echo-ns");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'acp-echo 1.0.0'; exit 0;; esac\n\
+             echo \"$PPID\" > '{}'\nexec cat\n",
+            parent_pid.display()
+        ),
+    )
+    .expect("write the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+    }
+    // From a cleared environment, as a launch outside any agent session is:
+    // the bridge is then the sandbox's PID 1 (with an agent session's
+    // variables something else is, and the case is not reached).
+    let mut command = isolated_ah(dir.path());
+    command.env_clear();
+    for name in ["PATH", "USER", "LOGNAME", "XDG_RUNTIME_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let home = dir.path().join("home");
+    let child = command
+        .env("HOME", &home)
+        .env("_AH_TEST_HOME", &home)
+        .env("AH_HOME", home.join("ah"))
+        .env("AH_LEAK_GC_ENABLED", "0")
+        .env("AH_LOG_FILE", dir.path().join("ah.log"))
+        .current_dir(&ws)
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-stdio",
+            "--sandbox",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--acp-agent-cmd",
+        ])
+        .arg(&agent)
+        .arg("--cwd")
+        .arg(&ws)
+        .env("AH_REQUEST_CAPTURE", "0")
+        .spawn()
+        .expect("start ah agent start");
+    let (echoed, status) = round_trip(dir.path(), child);
+    assert_eq!(echoed, INITIALIZE, "{}", stderr_of(dir.path()));
+    assert!(status.success(), "{status}: {}", stderr_of(dir.path()));
+    // Linux only: elsewhere the local sandbox has no PID namespace, and the
+    // round trip is what is checked.
+    if cfg!(target_os = "linux") {
+        let parent = std::fs::read_to_string(&parent_pid).expect("the agent recorded its parent");
+        assert_eq!(
+            parent.trim(),
+            "1",
+            "the bridge is the sandbox's PID 1: {}",
+            stderr_of(dir.path())
+        );
+    }
+    Ok(())
+}
+
 /// `--acp-stdio` is refused for a launch it cannot serve, before anything
 /// starts: with a prompt or a model (the caller sends its own prompts and
 /// chooses its own models), or for an agent that is not an ACP one.
@@ -228,7 +349,13 @@ fn agent_start_refuses_acp_stdio_with_a_prompt_or_another_agent() {
         &["--agent", "codex"][..],
     ] {
         let output = isolated_ah(dir.path())
-            .args(["agent", "start", "--acp-stdio", "--non-interactive"])
+            .args([
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--acp-stdio",
+                "--non-interactive",
+            ])
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())

@@ -128,9 +128,11 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),
         person_credentials: Default::default(),
+        approval_front_end_challenges: Default::default(),
         approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
@@ -641,6 +643,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
+        SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
+        SessionEvent::CommandReturned(_) => "CommandReturned",
     }
 }
 

@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. NI-M6's AFTER half is done (2026-12-04): ledger precision 86.3% against 41.7% BEFORE; its misses are three open issues of 2026-12-04 (ledger sessions known-and-empty beside visible background work; working after the turn ended, "Goal paused" among them; native-question waiting_on_operator with awaiting_input false). NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-22
+  :last_updated: 2026-12-05
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
@@ -249,7 +249,7 @@
 *** Hand-off (2026-11-11, NI-M6 BEFORE)
     State: NI-M6's BEFORE half is recorded under NI-M6 (§ Before sample). The session that did NI-M3 and NI-M4 stopped there, at its context budget.
     Next, in this order:
-    - The ledger-sourced misses (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=). They bear on the AFTER half, which will read every session from the ledger.
+    - The ledger-sourced misses (issue 2026-11-11, closed by 45ac9ee5b9). They bear on the AFTER half, which will read every session from the ledger.
       Manager, 2026-11-11: this gates pin 21. No build ships where the new detector is less precise on the live fleet than today's rule (41.7% against 72.7% in the BEFORE sample).
       Method: use the six sessions checked in the issue. For each, find:
       - its recorder's build on its host (=ah --version=, or the store path from the hub's executor record);
@@ -345,7 +345,7 @@
    Finding: the ledger-sourced sessions are wrong 7 times in 12, and the hub
    shows every count 0 for the six checked that run monitors, shells,
    sub-agents or a pending wakeup on screen
-   (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=).
+   (issue 2026-11-11, closed by 45ac9ee5b9).
 
 *** Before sample (2026-11-11)
   Capture window (sampled screens): 2026-11-11T21:00:16Z to 2026-11-11T21:01:00Z
@@ -662,6 +662,14 @@
     - test_name: verify_ni_m6_hub_sample_precision_recall
       description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
       status: done (2026-12-04): precision 85.5% on all 76 awaiting sessions (ledger 86.3%, BEFORE 41.7%; today's rule BEFORE 72.7%); recall 63.7% (ledger 74.6%), measured on all 153 running sessions with a stable state and a usable screen; § After sample (2026-12-04). The misses are three open issues of 2026-12-04.
+
+*** Hand-off (2026-12-05, the ledger-sourced issue closed)
+    State: the last part of issue 2026-11-11 (ledger-sourced sessions report no background work their screens show) is fixed in 45ac9ee5b9; the issue file is deleted. The causes found in November were fixed then (c628f94e5b6, 759ce1a2707); what stayed open was that nothing lowered the ledger's classes once the session watcher stopped following the main transcript, so a watcher that failed closed left the ledger's last counts published.
+    Spec: Session-Activity-States.md T0, amended in its own commit: after a fail-closed the classes are unobservable while the agent runs and are never reported at the stale counts; once the agent has exited they are known and empty (T6), whichever comes first.
+    Code: =Signal::ClassesWithdrawn= (ah-agent-activity: sticky, drops the items and their deadlines, no later signal raises a withdrawn class until =AgentExited=); the watcher clears =main_transcript_followed= when it fails closed, and never sets it again once failed (ah-agents); the state feed withdraws once when the flag clears after it was set, and the passthrough recorder looks once more after the watcher's channel closes (ah-tui).
+    Review: one adversarial review; its blocker (the passthrough recorder almost never saw the flag clear: the channel closes a moment after) and its should-fix (the flag set again after a fail-closed) are fixed, with the exit case (T6). Not changed: a fail-close while draining the session's end also withdraws, which the exit then makes known and empty.
+    Evidence: ah-agent-activity 234/234; ah-tui lib 1093/1093; ah-agents lib all pass but 11 failures and one muse timeout that fail the same way on a clean tree (missing mock-agent / ah test binaries, live_anti_halting), and four timeouts under load not rerun on a clean tree, in code this change does not touch (two acp_session terminal tests, muse export, the minimax_code real-binary test); clippy -D warnings on ah-agent-activity, ah-agents, ah-tui, ah-cli. Red then green: the tracker, watcher and feed tests, and =test_ni_t0_a_watcher_that_fails_closed_withdraws_the_ledger{,_native}= (ah-cli runner_prepare_upgrade_lu_m6; a recording that counts a sub-agent publishes it unobservable after a second, unregistered session makes its watcher fail closed). The LU-M6 end-to-end files under load (high-mem-server at load 200+) failed with and without the change on agents that never started; the one native rollback test that failed only with the change passed alone (nixos-ci-bare-003).
+    Related, open: issues/2026-12-04-ledger-sessions-still-report-every-class-known-and-empty-while-their-screens-show-monitors-and-sub-agents.org (NI-M6's AFTER sample, on builds without this fix). A watcher that failed closed after following is one way to publish every class known and empty, and this fix ends it; whether it explains those six sessions is not verified, so that issue stays open.
 
 ** NI-M7: How an execution ends (operator decisions, 2026-11-12)
    :PROPERTIES:

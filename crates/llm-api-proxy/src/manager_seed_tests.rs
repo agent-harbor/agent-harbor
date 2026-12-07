@@ -212,6 +212,79 @@ fn a_step_whose_tool_is_not_offered_fails() {
     ));
 }
 
+/// Under Claude Code's `mid-conversation-tool-changes` and `inline-tools`
+/// betas, a tool can be offered or withdrawn mid-conversation by a
+/// system-role message, also one trailing the conversation (m4's step-0
+/// smoke, 2026-12-04: a step was failed as "not offered" while Claude Code
+/// sent Read). The step is played when the change offers the tool, and a
+/// failure names what the request did offer.
+#[test]
+fn tools_offered_mid_conversation_count() {
+    let change = |kind: &str, tool: Value| json!({"role": "system", "content": [{"type": kind, "tool": tool}]});
+    // The subscription shape: `tools` without Read; Bash added by definition
+    // mid-conversation; a trailing system message that adds Read by
+    // reference, then adds and withdraws Edit.
+    let mut added = request(vec![
+        prompt(),
+        change(
+            "tool_addition",
+            json!({"type": "tool_definition", "definition": {"name": "Bash", "input_schema": {}}}),
+        ),
+        step_message(0),
+        results(0, &[]),
+        json!({"role": "system", "content": [
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Read"}},
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Edit"}},
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "Edit"}}
+        ]}),
+    ]);
+    added["tools"] = json!([{"name": "DeferredToolPlaceholder", "defer_loading": true}]);
+    assert_eq!(decide(&script(), FRESH, &added), SeedDecision::Step(1));
+
+    // Bash withdrawn: step 1 fails at its Bash call, naming what was offered.
+    let mut withdrawn = request(vec![
+        prompt(),
+        step_message(0),
+        results(0, &[]),
+        change(
+            "tool_removal",
+            json!({"type": "tool_reference", "tool_name": "Bash"}),
+        ),
+    ]);
+    withdrawn["tools"] = tools();
+    match decide(&script(), FRESH, &withdrawn) {
+        SeedDecision::Fail(SeedFailure {
+            step: 1,
+            call: Some(1),
+            reason: SeedFailureReason::ToolNotOffered,
+            excerpt: Some(excerpt),
+            ..
+        }) => assert_eq!(excerpt, "The request offered: Read, Edit."),
+        other => panic!("expected the Bash call to fail, got {other:?}"),
+    }
+}
+
+/// A seeded start's first main-loop turn that carries no `tools` of its own,
+/// or an empty array, and offers every tool by a `tool_addition` in a
+/// system-role message (Claude Code's `inline-tools` shape). It is the main
+/// loop, so it gets step 1, not the fixed reply a side request gets.
+#[test]
+fn a_first_turn_offering_its_tools_only_inline_gets_step_one() {
+    let mut inline = request(vec![
+        prompt(),
+        json!({"role": "system", "content": [
+            {"type": "tool_addition", "tool": {"type": "tool_definition",
+                "definition": {"name": "Read", "input_schema": {}}}},
+            {"type": "tool_addition", "tool": {"type": "tool_definition",
+                "definition": {"name": "Bash", "input_schema": {}}}}
+        ]}),
+    ]);
+    inline.as_object_mut().expect("an object").remove("tools");
+    assert_eq!(decide(&script(), FRESH, &inline), SeedDecision::Step(0));
+    inline["tools"] = json!([]);
+    assert_eq!(decide(&script(), FRESH, &inline), SeedDecision::Step(0));
+}
+
 #[test]
 fn a_streamed_step_assembles_to_the_json_turn_and_is_stable() {
     let payload = request(vec![prompt()]);
@@ -332,6 +405,63 @@ fn a_script_without_steps_hands_off_at_once() {
     );
     assert_eq!(
         decide(&empty, HANDED_OFF, &request(vec![prompt()])),
+        SeedDecision::FixedReply
+    );
+}
+
+/// FM20 follow-up 4 (approved 2026-12-05): S's first main-loop request is
+/// known by its start prompt, so one that offers no tools fails the seed
+/// visibly instead of getting the fixed reply. Found by the m4 smoke of
+/// 2026-12-05, where a build that read only the top-level `tools` saw the
+/// first turn as a side request and S ended without a hand-off.
+#[test]
+fn a_tool_less_request_carrying_the_start_prompt_fails_the_seed() {
+    use ah_domain_types::manager_seed::SEED_START_PROMPT;
+    let first_turn = |content: Value| {
+        let mut payload = request(vec![json!({"role": "user", "content": content})]);
+        payload.as_object_mut().unwrap().remove("tools");
+        payload
+    };
+    let not_offered = SeedDecision::Fail(SeedFailure {
+        step: 0,
+        call: Some(0),
+        tool: Some("Read".into()),
+        reason: SeedFailureReason::ToolNotOffered,
+        excerpt: Some("The request offered no tools.".into()),
+    });
+    // The prompt as its own text block after Claude Code's reminders, with
+    // `tools` absent or empty, or as a string content.
+    let blocks = json!([
+        {"type": "text", "text": "<system-reminder>\nToday's date is 2026-12-05.\n</system-reminder>"},
+        {"type": "text", "text": SEED_START_PROMPT}
+    ]);
+    let mut payload = first_turn(blocks.clone());
+    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
+    payload["tools"] = json!([]);
+    assert_eq!(decide(&script(), FRESH, &payload), not_offered);
+    assert_eq!(
+        decide(&script(), FRESH, &first_turn(json!(SEED_START_PROMPT))),
+        not_offered
+    );
+    // A script with no steps needs no tool: the hand-off.
+    let mut empty = script();
+    empty.steps.clear();
+    assert_eq!(
+        decide(&empty, FRESH, &first_turn(blocks)),
+        SeedDecision::Handoff
+    );
+    // Side requests that quote the prompt stay side requests: Claude Code
+    // 2.1.322's title request wraps it (crates/ah-llm-cost/tests/fixtures/
+    // side-calls/claude-code/2.1.322/title.json), and a quota probe.
+    let title = format!(
+        "<session>\n{SEED_START_PROMPT}\n</session>\n\nWrite the title in the predominant \
+         language of the session."
+    );
+    let mut side = first_turn(json!([{"type": "text", "text": title}]));
+    side["tools"] = json!([]);
+    assert_eq!(decide(&script(), FRESH, &side), SeedDecision::FixedReply);
+    assert_eq!(
+        decide(&script(), FRESH, &first_turn(json!("quota"))),
         SeedDecision::FixedReply
     );
 }

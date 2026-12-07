@@ -3376,7 +3376,9 @@ a cost above the reservation without any further effect.
   settlement are each one database transaction (SQLite and PostgreSQL), in
   the server that holds the session's grant (=reserve_captcha_cover=,
   =crates/ah-rest-server/src/handlers/session_capabilities.rs=), so the
-  grant check and the reservation can be one call.
+  grant check and the reservation can be one call. A settlement names
+  its reservation and is applied once: a settlement sent again changes
+  nothing (=SpendLedger::settle= today applies a second call again).
 - [ ] The caps: the organization's =monthly-cap-minor= and its per-member
   =monthly-cap-per-user-minor= read from the org configuration's layer and
   the user's own =monthly-cap-minor= from the requesting user's layer, the
@@ -3401,6 +3403,9 @@ a cost above the reservation without any further effect.
   status: pending
 - test_name: captcha_reservation_applies_the_lower_of_the_member_and_the_user_cap
   description: An organization sets monthly-cap-per-user-minor below one user's own monthly-cap-minor and above another's; each user's solves stop at the lower of the two, and a per-member cap in a user layer is ignored and reported.
+  status: pending
+- test_name: captcha_settlement_sent_twice_is_applied_once
+  description: A daemon settles a reservation with a cost below the reservation, then sends the same settlement again; the organization's and the user's recorded spend equal one settlement, not two.
   status: pending
 - test_name: captcha_reservation_refuses_when_the_server_is_unreachable
   description: With the server stopped, a solve is refused with cap_unavailable and the provider is not called.

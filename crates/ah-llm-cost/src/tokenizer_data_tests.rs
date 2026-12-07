@@ -413,6 +413,30 @@ fn tokenizer_data_a_gemma_tokenizer_in_the_data_directory_fails_the_gating_check
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The data directory is a closed set (`specs/LLM-Request-Capture.md`
+/// "Tokenizer sources"): a file the note does not name fails the build,
+/// whatever its name. Expected to fail until the gate checks that; recorded in
+/// `issues/2026-12-06-the-tokenizer-data-gate-accepts-an-unlisted-file-under-a-generic-name.org`.
+/// The fix makes the check catch the file, so this test then reports an
+/// unexpected pass: remove the `should_panic` attribute with the fix.
+#[test]
+#[should_panic(expected = "an unlisted file must be caught")]
+fn tokenizer_data_an_unlisted_file_in_the_data_directory_fails_the_closed_set_check() {
+    let mut log = TestLog::new("tokenizer_data_unlisted_file");
+    let dir = scratch("unlisted");
+    std::fs::create_dir_all(dir.join("assets")).expect("create a directory");
+    std::fs::write(
+        dir.join("assets/vocab.bin"),
+        b"data no section of the note names",
+    )
+    .expect("place an unlisted file");
+    let result = check_tokenizer_data(&dir, &Sources::real());
+    let _ = std::fs::remove_dir_all(&dir);
+    let error = result.expect_err("an unlisted file must be caught");
+    log.line(&error);
+    assert!(error.contains("assets/vocab.bin"), "{error}");
+}
+
 #[test]
 fn tokenizer_data_the_build_contains_no_step_that_downloads_a_tokenizer() {
     let mut log = TestLog::new("tokenizer_data_no_download");

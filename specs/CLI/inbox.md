@@ -88,7 +88,10 @@ ah inbox list [OPTIONS]
 DESCRIPTION
   The inbox in selector order: one row per item with its position, kind, session
   (title, else id, with its host), its id and its one-line explanation; a
-  blocked question's text follows on its own line.
+  blocked question's text follows on its own line, then, for an item that
+  carries its session's consent to the Manager (`manager`), a `manager:` line
+  in the words of `ah session show` (`manager: may answer questions`). A
+  hub's fleet items do not carry it (HHP-M3); `ah session show` has it.
 
 OPTIONS
   --status <STATUS>          Only items of sessions in that lifecycle status

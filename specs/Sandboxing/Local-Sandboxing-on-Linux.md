@@ -1,4 +1,4 @@
-<!-- cspell:ignore RMODE -->
+<!-- cspell:ignore RMODE autofs cifs configfs devtmpfs efivarfs fusectl glusterfs mqueue nsfs pstore securityfs unbranchable -->
 <!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
 
 # Local Sandboxing on Linux
@@ -193,6 +193,178 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 ---
 
+### 5.5 Discard branches: writes the host would allow `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes
+> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved)
+> on Linux.
+
+Every posture applies it: static mode, dynamic mode and the REST
+`local-sandbox` jobs. §5.4.1's writable list and its default‑deny stay, but
+"read‑only" in them changes meaning for user‑writable paths, as listed under
+"What changes in this document" below.
+
+**Discovery.** Before it builds the mount namespace, the launcher, running as
+the launching user, reads its own `/proc/self/mountinfo` and keeps each mount
+that is:
+
+- mounted read‑write (no `ro` in the mount or superblock options);
+- not under a path the sandbox already handles: the workspace, a designated
+  writable host directory, `/tmp`, `/dev/shm`, a hidden path (§5.2, §5.4.1)
+  or an Agent Harbor endpoint directory;
+- of a local, disk‑backed filesystem type. Excluded: `proc`, `sysfs`,
+  `cgroup2`, `devtmpfs`, `devpts`, `mqueue`, `tracefs`, `debugfs`,
+  `securityfs`, `bpf`, `pstore`, `efivarfs`, `fusectl`, `configfs`,
+  `binfmt_misc`, `autofs`, `tmpfs` and `ramfs` (a host tmpfs other than
+  those the sandbox replaces is covered by an overlay on a private tmpfs,
+  below, not branched), `overlay` (already a copy‑on‑write view, covered by
+  an overlay), `nsfs`, and the network filesystems (`nfs`, `nfs4`, `cifs`,
+  `smb3`, `9p`, `ceph`, `glusterfs`, `fuse.sshfs`, `afs`), whose writes the
+  sandbox cannot branch and which get the overlay fallback;
+- **writable by the launching user**: the user can write the mount's root,
+  or the user owns it, or a bounded probe finds a directory in it that the
+  user can write. The probe is `faccessat(…, W_OK, AT_EACCESS)` as the
+  launching user on the mount root, on the user's own directories that lie
+  in the mount (`$HOME`, the XDG base directories, `$TMPDIR`), and on each
+  directory down to a fixed depth below the mount root (default 2), stopping
+  at mount boundaries. The first writable directory found is the mount's
+  **witness**. A mount with no witness is left as the host has it: the user
+  cannot write its top levels on the host either.
+
+The probe's depth is configuration (`sandbox.discard.probe-depth`). A
+user‑writable directory deeper than the probe in a mount with no witness
+higher up is the residue: it stays read‑only, and the launch log names the
+mount so the operator can raise the depth or designate the directory.
+
+**Branching.** For each discovered mount, the launcher picks the first
+mechanism that applies:
+
+1. **ZFS**, when the ZFS snapshot provider is in use and the mount is a ZFS
+   dataset: the privileged daemon snapshots the dataset and clones it as a
+   discard branch, for this sandbox, after checking that the launching user
+   may branch it (Privileged Daemon, "Discard branches of writable
+   datasets"). All of a launch's datasets are snapshotted in one atomic
+   `zfs snapshot` so they share one point in time.
+2. **Btrfs**, when the Btrfs provider is in use and the mount is a Btrfs
+   subvolume: a writable snapshot of the subvolume, through the same daemon
+   and the same check.
+3. **Overlay** for every other discovered mount: an overlayfs whose lower
+   layer is the host mount and whose upper and work directories are in the
+   sandbox's private state (a tmpfs capped at `--tmpfs-size` for small
+   mounts, or the session state directory on disk when
+   `sandbox.discard.overlay-upper = "disk"`). This generalizes the default
+   tool‑cache overlays of §5.4.1, which become this rule's instances.
+4. **AgentHarborFS** where overlayfs cannot stack on the lower filesystem.
+5. **None**: the mount stays read‑only, and the launch reports it
+   (Strategies §3.1).
+
+The branch (or overlay) is bound over the original mount point in the
+sandbox's mount namespace, before sealing, with `nosuid` and `nodev`, so
+paths stay where the developer expects them. Mounts nested inside a branched
+mount are re‑attached on top of it, each with its own treatment. Hidden paths
+and sealed endpoint directories are applied after the branches, so a branch
+never re‑exposes them, as §5.4.1 already requires for overlays.
+
+**Bounds.** `sandbox.discard.max-branched-datasets` caps the datasets and
+subvolumes one launch branches (default 16). Branching time and teardown grow
+linearly with the count; on a file‑backed test pool each clone and its
+teardown take a large fraction of a second. Past the cap, the remaining
+discovered mounts get the overlay. The daemon applies its own per‑principal
+cap on live discard branches (Privileged Daemon). A mount that holds many
+child datasets is branched per mounted child, never with `zfs snapshot -r`
+over children that are not mounted in the sandbox's view.
+
+**Space.** A clone costs nothing until written. Its snapshot pins the blocks
+that the host later frees on the source dataset while the sandbox lives, so
+a long session on a busy dataset holds space. The status of a sandbox shows
+the space each discard branch's snapshot holds (`used` of the snapshot plus
+the clone's `written`).
+
+**Teardown.** The sandbox's teardown destroys each clone, then its snapshot,
+through the daemon, after the mount namespace is gone. Destroy failures are
+retried by the orphan reclaim, never left to accumulate silently.
+
+**What changes in this document.** These earlier statements are superseded as follows:
+
+- §5.1 "Flip the majority of the tree to read‑only": the tree is sealed
+  read‑only, and every discovered user‑writable mount is then re‑opened
+  writable on its discard branch. Paths the user cannot write stay
+  read‑only.
+- §5.1 "Optionally use overlayfs…": overlays become one realization of
+  discard branches, not an option.
+- §5.4 "Provide a read‑only view…": a copy‑on‑write view of what the user can
+  write, and a read‑only view of the rest.
+- §5.4.1 "default‑deny for writes… nothing else is writable, including
+  `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`,
+  `/var/tmp`": default‑deny now means nothing else **reaches the host**.
+  Those paths, where the user can write them on the host, are writable on a
+  discard branch. `/nix/var` is not user‑writable on a multi‑user Nix
+  install, so it stays read‑only there.
+- §5.4.1's writable‑areas table gains a row: "Any other path the launching
+  user can write — no, discard branch (§5.5) — always".
+- §5.4.1 "Default tool‑cache overlays": kept as the overlay rule's
+  instances; a tool cache on a branched dataset is covered by the branch.
+- §5.4.1 "A path that cannot be overlaid … stays read‑only: failure is in the
+  safe direction": unchanged in effect, but reported (§5.5, case 5).
+- §5.4.1 "Host session IPC is hidden": unchanged, except that the private
+  tmpfs over the runtime directory is writable in static mode too.
+- §5.4.1 "Root‑run daemons are hidden", "The daemon's own endpoints are
+  hidden", "Agent Harbor endpoint directories are read‑only", the blacklist,
+  read‑only binds and sealing: unchanged; they are the security floor of
+  Strategies §3.1.
+- §5.2 Agent Harbor's protected configuration: unchanged, read‑only.
+- §29 session sandboxes: their read view (`DEFAULT_SESSION_READABLE_PATHS`)
+  shows only system paths that a user cannot write, so nothing in it is
+  branched. Their boundary is a hidden read view, not a writable illusion, and
+  that stays.
+- Dynamic mode (§5.4.1, last paragraph): it already leaves user‑writable host
+  paths writable **on the host**. Under §5.5 those writes go to discard
+  branches instead, except under the workspace and designated directories.
+  This changes what an interactive agent session keeps: its own state under
+  `$HOME` no longer persists unless that directory is designated, so Agent
+  Harbor designates the directories its agents need to keep (open question).
+
+**Open questions.**
+
+- **Decision needed (operator).** Dynamic mode today writes `$HOME` on the
+  host. Under §5.5: (a) Agent Harbor designates each agent's own state
+  directories (for example its configuration and session history under
+  `$HOME`) as writable host directories, and everything else is discarded
+  [recommended]; (b) dynamic mode keeps writing the host, and §5.5 applies to
+  static mode only.
+- **Decision needed (developer).** The probe depth default (2) and the
+  branch cap default (16): confirm, or set them from measurements on the
+  target hosts.
+
+**Tests that gate it.** Each fails on the current tree, where the write
+fails with `EROFS`, and passes after.
+
+- `t_static_sandbox_write_to_user_writable_home_lands_in_discard_branch`
+  (`crates/ah-cli/tests/`): a static sandbox writes a new file in `$HOME`
+  outside every designated directory. The write succeeds and the file is
+  readable inside. After exit the host has no such file. Negative controls:
+  a write to the workspace persists; a write to `/etc`, which the user
+  cannot write on the host, fails as on the host; `~/.ssh` stays hidden;
+  Agent Harbor's protected configuration stays read‑only.
+- `t_zfs_writable_dataset_is_branched_at_startup_and_destroyed_at_exit`, on
+  the ZFS test dataset only: the test creates a child dataset owned by the
+  user and mounts it, launches the sandbox, and writes in it. Inside, the
+  write succeeds. On the host, the dataset is unchanged and one clone and
+  one snapshot of it exist while the sandbox lives. After exit, neither
+  exists. Negative control: a sibling child dataset owned by an unused uid
+  with mode `0700` is not branched, and a write to it fails as on the host.
+- `t_branch_cap_falls_back_to_overlay`: with
+  `sandbox.discard.max-branched-datasets = 1` and two writable child
+  datasets, one is branched and the other overlaid; both accept writes and
+  neither reaches the host.
+- `t_rest_job_discard_branches_destroyed_on_delete`: a `local-sandbox` job
+  writes under `/var/tmp`, and after `DELETE` no branch or overlay state of
+  the job remains.
+- `t_unbranchable_user_writable_path_is_reported`: a user‑writable mount on a
+  filesystem no mechanism can cover stays read‑only, and the launch log and
+  the sandbox status name it.
+
 ## 6) Process & debugging requirements
 
 - **Debugging enabled by default**; must be confined to **in‑sandbox processes only**.
@@ -216,7 +388,17 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
-- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are the daemon's token-only session listener, the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are those of the session's necessary services (next item: its capture routes' upstreams and the daemon's token-only session listener), the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session: every sandboxed session can reach them, and the sandbox arranges it itself, with no per-launch opt-in. Each is reachable as exactly that service, never by opening the host's loopback in general:
+  - _The upstream LLM._ The agent's own LLM endpoint, as above, and, when the launch is captured, every upstream and custom backend of the capture wrapper's routes (`HOST=URL[,backend=URL]`): the wrapper runs inside the sandbox and connects to them itself. A route target on the host's loopback (a local LLM proxy, a test's scenario server) would be the sandbox's own empty loopback there, so `ah agent start` rewrites it to the slirp host address and names its port as a host-loopback exception (`sandbox_capture_route_access`). A target elsewhere is ordinary egress under the sandbox's network policy and is left as it is. A loopback `https` target is dialled at the slirp host address, so its certificate must hold for that address.
+  - _The REST server._ The session reaches the server only through the daemon's token-only session listener, which serves the same application and admits nothing but a session capability token or an SDK token: every call from inside is authenticated as the session, and an unauthenticated call is refused (`401`). The listener's port is named as a host-loopback exception (`sandbox_daemon_session_access`); the main REST port never is, because its other routes serve a caller without authentication. The session is given the listener's address as `AH_DAEMON_SESSION_URL` and as its `AH_SDK_BASE_URL` (`sandbox_sdk_base_url`); a launch's `AH_SDK_BASE_URL` on the host's loopback names this host's server and is replaced, and one naming another server is left as it is. The session's capability token (`AH_SESSION_TOKEN`) crosses the environment allowlist; a launch's own SDK token (`AH_SDK_TOKEN`) does not yet, so a session presents one only when it obtains it inside the sandbox.
+
+  Both reach the host through the slirp uplink, which every launch with an egress allowlist has (EG3); a launch with no uplink reaches neither. Nothing else on the host's loopback is opened for them.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+
+  _Telemetry is not a necessary service._ The configured OTLP collector is never reachable from the sandbox. Its port is never named as a host-loopback exception, and a remote collector is never added to the egress allowlist. Telemetry from inside the sandbox leaves only through the session listener, authenticated as the session, and the daemon exports it to the session's own collector ([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md) § "Exporter Lifecycle", "Telemetry from inside a sandbox"). For a launch whose sandbox reaches the session listener, `ah agent start` sets `AH_TELEMETRY_RELAY` to the listener's telemetry ingest, `…/api/v1/telemetry/otel/ingest` at the address the sandbox reaches it (`sandbox_telemetry_relay`). It also carries the session's `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`) and trace context (`AH_TRACEPARENT`, `AH_TRACESTATE`) across the environment allowlist, which otherwise drops them (`carry_session_telemetry`). None of these holds a secret, and the telemetry vendors' credentials still do not cross. An exporting process inside, the request-capture wrapper, sends OTLP/HTTP to the relay with the session's `AH_SESSION_TOKEN`. An unauthenticated call there is refused (`401`). A launch whose sandbox reaches no session listener carries none of these variables, and nothing inside exports.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 - **A remote LLM proxy is admitted at the address the host resolves.** In remote mode the device relay runs in the sandbox, and its one destination is the proxy. `ah` resolves the proxy's host with the host's own name service before the sandbox starts, because the sandbox's filtering resolver and slirp's DNS forwarder do not see names the host resolves otherwise (mDNS `.local`, `/etc/hosts` through `nscd`), and a name resolved without the filtering resolver never enters the allowlist. The relay dials that address (`--remote-proxy-dial`; a loopback address becomes `10.0.2.2` and the proxy's one host-loopback port), and the allowlist admits it, together with the name so the filtering resolver stays in place. The allowlist admits an address whole, so the address is narrowed to the proxy's port (`Sandbox::with_egress_port_restrictions`: an nftables `output` chain of its own that drops every other packet to it, failing the launch closed if it cannot be installed); the proxy host's other services stay out of reach. The uplink is IPv4 only, so an IPv6-only proxy fails the launch, and the address is resolved once per launch. No blanket loopback or outbound access is opened (decision Q93, [Remote-LLM-Proxy-Launch.md § The default Linux sandbox](../Remote-LLM-Proxy-Launch.md#the-default-linux-sandbox-decision-q93)).
 
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
@@ -1015,4 +1197,5 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs): Fork safety, setup helper and setup-log forwarding (§30).
 - [`crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs): Each deny-risky rule enforced in a real process, with process, thread, Node.js and Tokio creation still working (§10).
 - [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs): Delegated-agent filesystem isolation and egress allowlist through `LinuxSandboxProvisioner`.
+- [`crates/ah-cli/tests/sandbox_necessary_services.rs`](../../crates/ah-cli/tests/sandbox_necessary_services.rs): The necessary services (§7): from inside a sandbox restricted to an egress allowlist, a capture route's host-loopback upstream is reachable, the REST server is reachable as its session listener and refuses an unauthenticated call while answering the session's token, and the main REST port and an unrelated host-loopback port are not. A second cell checks telemetry: the capture wrapper's exporter, installed inside the sandbox, gets its LLM span to the session's collector on the host's loopback through the session listener's telemetry ingest. The span keeps the session's trace context and carries the session's `ah.session_id`. The ingest refuses an unauthenticated call, and the collector's port stays unreachable.
 - [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.

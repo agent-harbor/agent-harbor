@@ -164,8 +164,10 @@ and role".
 - **AUTH-42** Primary "Accept invitation" (busy "Accepting…"); secondary
   links "Sign in to accept" and, when the server asks, "Create an account to
   accept", stacked and centred, 14 px, ≥ 4.5:1.
-- **AUTH-43** Invalid link (no token): an error message saying the link is
-  incomplete and what to do; the Accept button hidden, not merely disabled.
+- **AUTH-43** Invalid link (no token, or a token the server does not know,
+  404, as a mistyped or revoked invitation's is): an error message saying the
+  link is incomplete or no longer valid and to ask the organization admin for a
+  new one; the Accept button hidden, not merely disabled.
 - **AUTH-44** Expired (410): error message with the server's reason ("ask the
   organization admin to send a new one"); no Accept button.
 - **AUTH-45** Success: success message and redirect; if the redirect is
@@ -177,6 +179,8 @@ and role".
   `alice@example.com`", which signs out and returns to this invitation with
   its token. When the server refuses an acceptance because of the account,
   the card shows this state, not a generic error.
+- **AUTH-47** Already accepted (`status` `accepted`): a message saying the
+  invitation has been used, with a "Sign in" link; no Accept button.
 
 ### 2.6 Email verification (`Pages/Auth/VerifyEmail`)
 
