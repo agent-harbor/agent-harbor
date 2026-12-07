@@ -683,7 +683,8 @@ pub fn session_query_help() -> String {
         "\nSERVED BY THE HUB TODAY (ah search --sessions)\n  \
          Plain words and URLs, and {} with one value. Every other operator parses, but the\n  \
          command refuses it (not_served, exit 2) until the hub reads the language;\n  \
-         it is never dropped or filtered on this side. ah session show --around\n  \
+         it is never dropped or filtered on this side. An exclusion (-word) is refused\n  \
+         too: the hub would read it as the word it excludes. ah session show --around\n  \
          takes plain words.\n",
         served.join(", ")
     ));

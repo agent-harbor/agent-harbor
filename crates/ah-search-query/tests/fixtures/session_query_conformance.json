@@ -185,11 +185,438 @@
       "query": "-draft",
       "terms": [
         {
-          "type": "text",
+          "type": "invalid",
           "start": 0,
           "end": 6,
+          "code": "exclusion_only",
+          "operator": "-",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "flaky -draft",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
           "kind": "word",
-          "text": "-draft"
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 12,
+          "kind": "word",
+          "text": "draft"
+        }
+      ]
+    },
+    {
+      "query": "flaky -\"wip commit\"",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 19,
+          "kind": "phrase",
+          "text": "wip commit"
+        }
+      ]
+    },
+    {
+      "query": "flaky -migrat*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 14,
+          "kind": "prefix",
+          "text": "migrat"
+        }
+      ]
+    },
+    {
+      "query": "flaky -OR",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 9,
+          "kind": "word",
+          "text": "OR"
+        }
+      ]
+    },
+    {
+      "query": "flaky -https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 54,
+          "kind": "url",
+          "text": "https://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "flaky -!urgent",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 14,
+          "kind": "word",
+          "text": "!urgent"
+        }
+      ]
+    },
+    {
+      "query": "agent:codex -draft",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "codex"
+          ],
+          "canonical": "agent:codex"
+        },
+        {
+          "type": "exclusion",
+          "start": 12,
+          "end": 18,
+          "kind": "word",
+          "text": "draft"
+        }
+      ]
+    },
+    {
+      "query": "title: -draft",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 6,
+          "key": "title",
+          "canonical": "title:"
+        },
+        {
+          "type": "exclusion",
+          "start": 7,
+          "end": 13,
+          "kind": "word",
+          "text": "draft"
+        }
+      ]
+    },
+    {
+      "query": "-draft -wip",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "exclusion_only",
+          "operator": "-",
+          "position": 0
+        },
+        {
+          "type": "invalid",
+          "start": 7,
+          "end": 11,
+          "code": "exclusion_only",
+          "operator": "-",
+          "position": 7
+        }
+      ]
+    },
+    {
+      "query": "-draft ?",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "exclusion_only",
+          "operator": "-",
+          "position": 0
+        },
+        {
+          "type": "pending",
+          "start": 7,
+          "end": 8
+        }
+      ]
+    },
+    {
+      "query": "-",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 1,
+          "code": "missing_value",
+          "operator": "-",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "flaky -",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 7,
+          "code": "missing_value",
+          "operator": "-",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "flaky --force",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 13,
+          "code": "invalid_value",
+          "operator": "--",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "flaky -fix.*test",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 16,
+          "code": "regex_unsupported",
+          "operator": ".*",
+          "position": 10
+        }
+      ]
+    },
+    {
+      "query": "flaky -ab*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 10,
+          "code": "prefix_too_short",
+          "operator": "*",
+          "position": 9
+        }
+      ]
+    },
+    {
+      "query": "flaky -\"\"",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 9,
+          "code": "missing_value",
+          "operator": "\"\"",
+          "position": 7
+        }
+      ]
+    },
+    {
+      "query": "flaky title:-draft",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 18,
+          "code": "negation_unsupported",
+          "operator": "-",
+          "position": 12
+        }
+      ]
+    },
+    {
+      "query": "flaky -title:draft",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 18,
+          "code": "negation_unsupported",
+          "operator": "-title:",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "flaky -colour:x",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "invalid",
+          "start": 6,
+          "end": 15,
+          "code": "unknown_key",
+          "operator": "-colour:",
+          "position": 6
+        }
+      ]
+    },
+    {
+      "query": "flaky -12:30",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 12,
+          "kind": "word",
+          "text": "12:30"
+        }
+      ]
+    },
+    {
+      "query": "flaky -café",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "flaky"
+        },
+        {
+          "type": "exclusion",
+          "start": 6,
+          "end": 11,
+          "kind": "word",
+          "text": "café"
+        }
+      ]
+    },
+    {
+      "query": "😀 -ünï.*",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 1,
+          "kind": "word",
+          "text": "😀"
+        },
+        {
+          "type": "invalid",
+          "start": 2,
+          "end": 8,
+          "code": "regex_unsupported",
+          "operator": ".*",
+          "position": 6
         }
       ]
     },
@@ -2100,8 +2527,8 @@
           "type": "invalid",
           "start": 0,
           "end": 48,
-          "code": "unknown_key",
-          "operator": "-https:",
+          "code": "exclusion_only",
+          "operator": "-",
           "position": 0
         }
       ]
