@@ -184,13 +184,31 @@ impl crate::connection::RoutedReads for RestoreBarrierStore {
 const COLUMNS: &str = "restore_id, restored_horizon, raised_at, inventory_progress, reconciled_at, \
                        approved_by, approval_note, approved_at, deletion_enabled";
 
+/// `restore_id`'s `inventory_progress` text, parsed. Text that does not parse
+/// is corruption of the restore's durable record (an exclusion carries who
+/// excluded the account and why), so it is an error, read or write: an empty
+/// map in its place would show nothing deferred, and a compare-and-set
+/// would then write it back holding only one account, erasing the record.
+fn parse_progress(
+    restore_id: &str,
+    text: &str,
+) -> crate::Result<BTreeMap<String, InventoryProgress>> {
+    serde_json::from_str(text).map_err(|error| {
+        crate::Error::Generic(format!(
+            "restore {restore_id}: inventory_progress is unreadable ({error}); refusing to \
+             read or rewrite it"
+        ))
+    })
+}
+
 fn row_to_barrier(row: &sqlx::any::AnyRow) -> crate::Result<RestoreBarrier> {
+    let restore_id: String = row.try_get("restore_id")?;
     let progress: String = row.try_get("inventory_progress")?;
     Ok(RestoreBarrier {
-        restore_id: row.try_get("restore_id")?,
+        inventory_progress: parse_progress(&restore_id, &progress)?,
+        restore_id,
         restored_horizon: row.try_get("restored_horizon")?,
         raised_at: row.try_get("raised_at")?,
-        inventory_progress: serde_json::from_str(&progress).unwrap_or_default(),
         reconciled_at: row.try_get("reconciled_at")?,
         approved_by: row.try_get("approved_by")?,
         approval_note: row.try_get("approval_note")?,
@@ -344,8 +362,7 @@ impl RestoreBarrierStore {
                     recorded = true;
                     break;
                 };
-                let mut progress: BTreeMap<String, InventoryProgress> =
-                    serde_json::from_str(&text).unwrap_or_default();
+                let mut progress = parse_progress(&barrier.restore_id, &text)?;
                 if approved
                     || matches!(
                         progress.get(account),
@@ -399,8 +416,7 @@ impl RestoreBarrierStore {
             if approved {
                 return Ok(Exclusion::Approved);
             }
-            let mut progress: BTreeMap<String, InventoryProgress> =
-                serde_json::from_str(&text).unwrap_or_default();
+            let mut progress = parse_progress(restore_id, &text)?;
             match progress.get(account) {
                 None => return Ok(Exclusion::UnknownAccount),
                 Some(InventoryProgress::Inventoried { .. }) => {
@@ -734,6 +750,47 @@ mod tests {
         assert!(
             matches!(progress["nomad-job"], InventoryProgress::Excluded { .. }),
             "the exclusion wins over the deferrals around it: {progress:?}"
+        );
+    }
+
+    /// Fails if unreadable `inventory_progress` text is taken for an empty
+    /// map: a reconciler write or an exclusion would then replace the text
+    /// with a map of one account, erasing the recorded exclusions. Each must
+    /// return an error and leave the text as it was, and so must reading the
+    /// row.
+    #[tokio::test]
+    async fn unreadable_progress_is_an_error_and_is_left_as_it_was() {
+        let (db, store) = store().await;
+        store.raise("r1", "latest").await.unwrap();
+        let corrupt = "{\"nomad-job\": {\"state\": \"excluded\", \"by\": \"ops\"";
+        sqlx::query("UPDATE restore_barriers SET inventory_progress = ? WHERE restore_id = 'r1'")
+            .bind(corrupt)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let text = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT inventory_progress FROM restore_barriers WHERE restore_id = 'r1'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+        };
+
+        assert!(
+            store.record_inventory("aws-ec2", InventoryOutcome::Inventoried).await.is_err(),
+            "a reconciler write over unreadable progress fails"
+        );
+        assert_eq!(text().await, corrupt, "and leaves the text as it was");
+        assert!(
+            store.exclude("r1", "nomad-job", "ops", None).await.is_err(),
+            "an exclusion over unreadable progress fails"
+        );
+        assert_eq!(text().await, corrupt, "and leaves the text as it was");
+        assert!(store.list().await.is_err(), "reading the row fails too");
+        assert!(
+            store.is_closed().await.unwrap(),
+            "and the barrier stays closed"
         );
     }
 }
