@@ -370,13 +370,17 @@ async fn checked_delivery(
     .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
     let item_listed = inbox.items.iter().any(|listed| listed.id == request.item_id);
     let Some(listed) = inbox.items.into_iter().find(|listed| {
+        // An item no session raised (a note) is never a session's decision.
+        let Some(session) = &listed.session else {
+            return false;
+        };
         listed.id == request.item_id
-            && listed.session.id == session_id
+            && session.id == session_id
             && listed.kind == request.kind
             && listed.request_id == request.request_id
             && !crate::inbox::status_ends_wait(
                 crate::inbox::inbox_kind(listed.kind),
-                &listed.session.status,
+                &session.status,
             )
     }) else {
         return Ok(Checked::NotWaiting {
@@ -433,8 +437,9 @@ async fn checked_delivery(
         | InboxItemKind::SecurityApproval
         | InboxItemKind::AreqApproval
         | InboxItemKind::InteractiveCommand
-        // Only the user confirms a call's verdict.
-        | InboxItemKind::CallVerdict => {
+        // Only the user confirms a call's verdict, or reviews a note.
+        | InboxItemKind::CallVerdict
+        | InboxItemKind::UnreviewedNote => {
             return Err(ServerError::BadRequest(
                 "the item is not a decision for the Manager".into(),
             ));

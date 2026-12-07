@@ -24,6 +24,7 @@ import {
   createStandInInboxCardServices,
   createStandInInboxPageServices,
   storyInboxPageItems,
+  storyNoteItem,
   type StandInInboxPageOptions,
 } from '../../../stand-ins/inbox';
 import { InboxPageView } from '../InboxPageView';
@@ -67,7 +68,7 @@ function renderPage(
 }
 
 const cards = () => screen.queryAllByTestId('inbox-page-card');
-const cardIds = () => cards().map(card => card.getAttribute('data-session-id'));
+const cardIds = () => cards().map(card => card.getAttribute('data-item-key'));
 
 afterEach(cleanup);
 
@@ -75,7 +76,7 @@ describe('inbox page', () => {
   it('winbox_areq1_lists_every_item_as_a_card_in_the_servers_order', async () => {
     renderPage({ items });
     await waitFor(() => expect(cards()).toHaveLength(items.length));
-    expect(cardIds()).toEqual(items.map(i => i.session.id));
+    expect(cardIds()).toEqual(items.map(i => i.session!.id));
     expect(screen.getByTestId('inbox-page-count').textContent).toBe(`${items.length} waiting`);
     // The browse page's card list: one listbox, its cards its options.
     const list = screen.getByTestId('inbox-page-list');
@@ -88,9 +89,9 @@ describe('inbox page', () => {
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     expect(screen.queryByTestId('inbox-page-item')).toBeNull();
     fireEvent.click(cards()[1]!);
-    expect(page.item()).toBe(b.session.id);
+    expect(page.item()).toBe(b.session!.id);
     const shown = await screen.findByTestId('inbox-page-item');
-    expect(shown.getAttribute('data-session-id')).toBe(b.session.id);
+    expect(shown.getAttribute('data-session-id')).toBe(b.session!.id);
     expect(cards()[1]!.getAttribute('aria-selected')).toBe('true');
   });
 
@@ -98,20 +99,20 @@ describe('inbox page', () => {
     const page = renderPage({ items });
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     const link = within(cards()[2]!).getByTestId('inbox-page-card-link') as HTMLAnchorElement;
-    expect(link.getAttribute('href')).toBe(`/tasks/${c.session.id}`);
+    expect(link.getAttribute('href')).toBe(`/tasks/${c.session!.id}`);
     const notCancelled = fireEvent.click(link);
     expect(notCancelled).toBe(false);
-    expect(page.item()).toBe(c.session.id);
+    expect(page.item()).toBe(c.session!.id);
     expect((await screen.findByTestId('inbox-page-item')).getAttribute('data-session-id')).toBe(
-      c.session.id,
+      c.session!.id,
     );
     expect(page.services.opened).toEqual([]);
   });
 
   it('winbox_areq1_open_session_opens_the_items_page', async () => {
-    const page = renderPage({ items }, a.session.id);
+    const page = renderPage({ items }, a.session!.id);
     fireEvent.click(await screen.findByTestId('inbox-page-open-session'));
-    expect(page.services.opened.map(i => i.session.id)).toEqual([a.session.id]);
+    expect(page.services.opened.map(i => i.session!.id)).toEqual([a.session!.id]);
   });
 
   it('winbox_areq2_keys_move_the_focus_and_enter_moves_into_the_cards_form', async () => {
@@ -119,7 +120,7 @@ describe('inbox page', () => {
     await waitFor(() => expect(cards().length).toBeGreaterThan(0));
     fireEvent.keyDown(document, { key: 'j' });
     fireEvent.keyDown(document, { key: 'ArrowDown' });
-    expect(page.item()).toBe(b.session.id);
+    expect(page.item()).toBe(b.session!.id);
     const list = screen.getByTestId('inbox-page-list');
     expect(list.getAttribute('aria-activedescendant')).toBe(cards()[1]!.id);
     // Enter outside the list is not the list's.
@@ -138,7 +139,7 @@ describe('inbox page', () => {
   });
 
   it('winbox_areq2_keys_typed_into_a_cards_form_are_the_forms', async () => {
-    const page = renderPage({ items: [a, b] }, a.session.id);
+    const page = renderPage({ items: [a, b] }, a.session!.id);
     const body = await screen.findAllByTestId('inbox-card-body');
     const field = await waitFor(() => {
       const found = body[0]!.querySelector('textarea, input[type="text"]');
@@ -148,7 +149,7 @@ describe('inbox page', () => {
     field.focus();
     fireEvent.keyDown(field, { key: 'j' });
     fireEvent.keyDown(field, { key: 'p' });
-    expect(page.item()).toBe(a.session.id);
+    expect(page.item()).toBe(a.session!.id);
     expect(screen.queryByTestId('inbox-card-peek')).toBeNull();
   });
 
@@ -164,7 +165,7 @@ describe('inbox page', () => {
 
   it('winbox_areq2_answering_a_question_in_its_card', async () => {
     const cardServices = createStandInInboxCardServices();
-    renderPage({ items: [a, c], cards: cardServices }, a.session.id);
+    renderPage({ items: [a, c], cards: cardServices }, a.session!.id);
     // `a` is a blocked question: the task page's question form.
     const field = await waitFor(() => {
       const found = cards()[0]!.querySelector('textarea');
@@ -175,10 +176,10 @@ describe('inbox page', () => {
     fireEvent.click(within(cards()[0]!).getByTestId('agent-question-submit'));
     await screen.findByTestId('inbox-card-answered');
     expect(cardServices.calls.answers).toEqual([
-      expect.objectContaining({ sessionId: a.session.id, answer: { text: 'Postgres' } }),
+      expect.objectContaining({ sessionId: a.session!.id, answer: { text: 'Postgres' } }),
     ]);
     // It keeps its slot.
-    expect(cardIds()).toEqual([a, c].map(i => i.session.id));
+    expect(cardIds()).toEqual([a, c].map(i => i.session!.id));
   });
 
   it('winbox_areq3_peek_reads_the_session_only_when_opened', async () => {
@@ -188,7 +189,7 @@ describe('inbox page', () => {
     expect(cardServices.calls.peeks).toEqual([]);
     fireEvent.click(within(cards()[1]!).getByTestId('inbox-card-peek-toggle'));
     const peek = await screen.findByTestId('inbox-card-peek');
-    expect(cardServices.calls.peeks).toEqual([b.session.id]);
+    expect(cardServices.calls.peeks).toEqual([b.session!.id]);
     fireEvent.keyDown(peek, { key: 'Escape' });
     expect(screen.queryByTestId('inbox-card-peek')).toBeNull();
   });
@@ -201,7 +202,7 @@ describe('inbox page', () => {
           [d, c, a, b],
         ],
       },
-      b.session.id,
+      b.session!.id,
       { left: false, right: true },
       40,
     );
@@ -209,16 +210,16 @@ describe('inbox page', () => {
     const apply = await screen.findByTestId('inbox-page-apply', {}, { timeout: 2000 });
     expect(apply.textContent).toBe('1 new · order changed');
     // Nothing moved while it waited.
-    expect(cardIds()).toEqual([a, b, c].map(i => i.session.id));
+    expect(cardIds()).toEqual([a, b, c].map(i => i.session!.id));
     fireEvent.click(apply);
-    expect(cardIds()).toEqual([d, c, a, b].map(i => i.session.id));
-    expect(page.item()).toBe(b.session.id);
+    expect(cardIds()).toEqual([d, c, a, b].map(i => i.session!.id));
+    expect(page.item()).toBe(b.session!.id);
     expect(
       screen
         .getByTestId('inbox-page-list')
         .querySelector('[aria-selected="true"]')!
         .getAttribute('data-session-id'),
-    ).toBe(b.session.id);
+    ).toBe(b.session!.id);
     expect(screen.queryByTestId('inbox-page-apply')).toBeNull();
   });
 
@@ -233,5 +234,48 @@ describe('inbox page', () => {
     const error = await screen.findByTestId('inbox-page-error');
     expect(within(error).getByText(/connection refused/)).toBeTruthy();
     expect(within(error).getByTestId('inbox-page-retry')).toBeTruthy();
+  });
+
+  // specs/Inbox-Prioritization.md § Inbox Items, `unreviewed_note`: one item
+  // per unreviewed note, no session; opening it opens the Notes page focused
+  // on the note.
+  describe('an unreviewed note', () => {
+    const NOTE = '0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f';
+    const withNote = () => [a, storyNoteItem(NOTE, 'rotate the deploy key')];
+
+    it('is a card named by its note, linking to the Notes page focused on it', async () => {
+      renderPage({ items: withNote() });
+      await waitFor(() => expect(cards()).toHaveLength(2));
+      expect(cardIds()).toEqual([a.session!.id, `note:${NOTE}`]);
+      const card = cards()[1]!;
+      expect(card.getAttribute('data-session-id')).toBeNull();
+      const link = within(card).getByTestId('inbox-page-card-link');
+      expect(link.textContent).toBe('Note · rotate the deploy key');
+      expect(link.getAttribute('href')).toBe(`/notes?note=${NOTE}`);
+      // No session, so no activity to peek at.
+      expect(within(card).queryByTestId('inbox-card-peek-toggle')).toBeNull();
+      expect(within(card).getByTestId('inbox-card-open-note').getAttribute('href')).toBe(
+        `/notes?note=${NOTE}`,
+      );
+    });
+
+    it('focused, shows how long it has waited and offers to review it', async () => {
+      const page = renderPage({ items: withNote() }, `note:${NOTE}`);
+      const shown = await screen.findByTestId('inbox-page-item');
+      expect(shown.getAttribute('data-item-key')).toBe(`note:${NOTE}`);
+      expect(shown.textContent).toContain('Note · rotate the deploy key');
+      expect(shown.textContent).toContain('2. in the inbox · waiting 2 hours');
+      // No session: no changes sidebar.
+      fireEvent.click(within(shown).getByTestId('inbox-page-open-session'));
+      expect(page.services.opened.map(i => i.id)).toEqual([`note:${NOTE}`]);
+    });
+
+    it("says when a note couldn't be transcribed", async () => {
+      renderPage({ items: [storyNoteItem(NOTE, null)] });
+      await waitFor(() => expect(cards()).toHaveLength(1));
+      expect(within(cards()[0]!).getByTestId('inbox-page-card-link').textContent).toBe(
+        "Note · couldn't transcribe",
+      );
+    });
   });
 });
