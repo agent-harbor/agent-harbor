@@ -94,7 +94,7 @@ manager's **draft answer** is shown on the item once it exists
 | AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 | Call verdict to confirm      | none (the call has ended)  | no            |
-| ☐ Unreviewed notes           | none (no agent waits)      | no            |
+| ☐ Unreviewed note            | none (no agent waits)      | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -208,40 +208,44 @@ user has not yet confirmed or discarded
 
 _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
-☐ Proposed 2026-12-06 (mobile-pwa, PHN-M5; approval pending): **unreviewed
-notes** (`unreviewed_notes`) is one item that stands for every rough note the
-user has not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes),
+☐ Proposed 2026-12-07 (mobile-pwa, PHN-M5, from the operator's decision of 2026-12-07: "one
+item per note. The priority at creation should be configurable. low by default is OK";
+approval pending): an **unreviewed note** (`unreviewed_note`) is a rough note the user has
+not yet reviewed ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes),
 "Listing").
 
-- **One item, not one per note.** A server lists it while the user has at
-  least one unreviewed note on it, and drops it when the last one is reviewed
-  or deleted. A new note changes its count, not its identity.
-- **It does not await input.** No agent waits on it, so it raises neither the
-  desktop app's "needs input" notification nor a push, and no
-  `SessionCacheExpiring`.
-- **It is ranked by the existing rules** ([Order](#order)) at level `low`,
-  with no cache or recency boost, and sorts with the async feedback requests
-  in rule 4. Its age for rule 6 is that of the oldest unreviewed note.
-- **Its identity is fixed**: `notes:unreviewed` on each server. It contains
-  no `@`, so it never reads as `<session>@<enteredAt>`. In a fleet's inbox the
-  pair (`server`, `id`) identifies it, so each hub that holds notes lists its
-  own.
-- **It belongs to no session.** Like a call verdict that no session raised, it
-  has no `session`, and every client shows an item without one.
-- **Only the user acts on it.** Opening it opens the Notes page
-  ([WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)).
-  It cannot be claimed and has no Manager to stop: the Manager's evaluation
-  scheduler skips it, and distilling runs on the user's request or schedule.
-- **Its content changes under the same id.** A note captured, reviewed or
-  deleted changes its count, and reviewing or deleting the oldest moves its
-  age. Each such change wakes the inbox stream, which names the item as
-  updated, so an open inbox shows the new count.
-- **Whose inbox.** The notes are the user's own, so the item is in the inbox
-  of the user who captured them, within the organization that holds them. A
-  read filtered to a project or scoped to a team does not list it.
-- **What it shows.** Its explanation is "N unreviewed notes" ("1 unreviewed
-  note") and how long the oldest has waited ("oldest 3 days"). The item
-  carries `notes` (`count`, `oldestCapturedAt`).
+- **One item per note.** A note's item enters the inbox when the hub stores the note, and
+  leaves when the note is reviewed or deleted, on any surface.
+- **Its priority is set at creation.** The item takes the level of
+  `[voice.notes] inbox_priority` (`low`, `normal` or `high`; default `low`) when the note is
+  stored, and keeps it: changing the setting affects the notes captured afterwards.
+- **It does not await input.** No agent waits on it, so it raises neither the desktop app's
+  "needs input" notification nor a push, and no `SessionCacheExpiring`.
+- **It is ranked by the existing rules** ([Order](#order)), with no cache or recency boost. It
+  sorts with the async feedback requests in rule 4, after the items whose agent is stopped,
+  and rule 6 puts the older notes first.
+- **Many notes.** The items are not grouped. At the default `low`, a busy day of notes sits
+  below every `normal` item, oldest first, so Next walks them in the order they were
+  captured, after the waits of the agents. The Notes page shows them all at once.
+- **Its identity** is `note:<note id>`, fixed by the hub that stores the note. A note id is
+  the capturing client's UUID, so the item id contains no `@` and never reads as
+  `<session>@<enteredAt>`. In a fleet's inbox the pair (`server`, `id`) identifies it.
+- **It belongs to no session.** Like a call verdict that no session raised, it has no
+  `session`, and every client shows an item without one.
+- **Only the user acts on it.** Opening it opens the Notes page focused on that note
+  (`/notes?note=<note id>`,
+  [WebUI-PRD.md → WNOTES-AREQ1](WebUI-PRD.md#wnotes-areq1-the-notes-page-lists-the-rough-notes)),
+  on the hub that holds it. It cannot be claimed and has no Manager to stop: the Manager's
+  evaluation scheduler skips it, and distilling runs on the user's request or schedule.
+- **Whose inbox.** Notes are the user's own, so the item is in the inbox of the user who
+  captured the note, within the organization that holds it. A read filtered to a project or
+  scoped to a team does not list it. A fleet's inbox
+  ([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon))
+  lists it: the daemon reads with a credential that acts for the user, and the merge keeps
+  the item although it has no session to open.
+- **What it shows.** Its explanation is "Note · <the start of its transcript>", or "Note ·
+  couldn't transcribe", and how long it has waited ("waiting 2 hours"). The item carries
+  `note` (`id`, `capturedAt`, `surface`, `excerpt`).
 
 ## Session Priority
 

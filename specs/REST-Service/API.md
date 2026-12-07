@@ -3022,7 +3022,7 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
-  `interactive_command`, `call_verdict` or (proposed) `unreviewed_notes`. A blocked question carries its text as
+  `interactive_command`, `call_verdict` or (proposed) `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
@@ -3109,31 +3109,28 @@ and `project_id` query filters.
   ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
   confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
-- ☐ Proposed 2026-12-06 (mobile-pwa, PHN-M5; approval pending): an
-  `unreviewed_notes` item stands for the caller's rough notes not yet
-  reviewed ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
-  A server lists it while `GET /api/v1/voice/notes?status=unreviewed` would
-  return at least one note for the caller, with `id` `notes:unreviewed` and
-  priority `low`. It carries `notes`: `count` and `oldestCapturedAt` (the
-  oldest unreviewed note's capture time, which is also its `enteredAt`).
-  - It has no `session`: `InboxItem.session` is optional, absent on this kind
-    and on a `call_verdict` no session raised, and every client handles its
-    absence.
-  - Its id has no `@`, so no session is read from it: `claim`, its release and
-    `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
+- ☐ Proposed 2026-12-07 (mobile-pwa, PHN-M5; approval pending): an `unreviewed_note` item is
+  one rough note of the caller's not yet reviewed
+  ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)). A server
+  lists one for each note `GET /api/v1/voice/notes?status=unreviewed` returns to the caller.
+  - Its `id` is `note:<note id>`; its `priority` is the one the hub's
+    `[voice.notes] inbox_priority` gave it when the note was stored (default `low`); its
+    `enteredAt` is the note's capture time.
+  - It carries `note`: `id`, `capturedAt`, `surface` and `excerpt` (the start of the
+    redacted transcript, at most 120 characters, or `null` when transcription failed).
+  - It has no `session`. Its id has no `@`, so no session is read from it: `claim`, its
+    release and `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
     skips it.
-  - It has no answer route: the client opens the Notes page, and the item
-    leaves when no unreviewed note remains.
-  - It is listed to the user whose notes they are, on a read with no filter or
-    with that user's `org_id`. A read with a `project_id` filter, or scoped to
-    a team, does not list it, and neither does a daemon's fleet credential.
-  - A note captured, reviewed or deleted wakes `GET /api/v1/inbox/events`.
-    When the item stays listed with a new `count` or `oldestCapturedAt`, the
-    `changed` frame names it in `updated`, with the reason `updated`, and a
-    reader reads the inbox again as on any `changed` frame.
+  - It has no answer route: the client opens `/notes?note=<note id>` on the hub that holds
+    it. It leaves when the note is reviewed or deleted.
+  - It is listed to the user who captured the note, on a read with no filter or with that
+    user's `org_id`, and to a daemon's fleet credential acting for that user. A read with a
+    `project_id` filter, or scoped to a team, does not list it.
+  - A note stored, reviewed or deleted wakes `GET /api/v1/inbox/events`, whose `changed`
+    frame names the item in `entered` or `left`.
 
-- `session` is optional (☐ proposed 2026-12-07 with `unreviewed_notes`,
-  approval pending): it is absent on an `unreviewed_notes` item and on a
+- `session` is optional (☐ proposed 2026-12-07 with `unreviewed_note`,
+  approval pending): it is absent on an `unreviewed_note` item and on a
   `call_verdict` that no session raised, and every client shows an item
   without one, naming it by its `explanation`.
 - `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
@@ -3144,13 +3141,13 @@ and `project_id` query filters.
   is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
   item waits and differs for the session's next wait. An item without a
-  `session` has an id with no `@` (`verdict:…`, `notes:unreviewed`).
+  `session` has an id with no `@` (`verdict:…`, `note:…`).
 - `boost` is present only while the item is boosted. `reasons` lists every
   reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
 - `enteredAt` is when the agent stopped, or when the feedback was requested;
-  on an `unreviewed_notes` item, the oldest unreviewed note's capture time.
+  on an `unreviewed_note` item, the note's capture time.
 - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
   LLM request id), `manager` (the session's `manager` block) and
@@ -3620,9 +3617,6 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   claim wakes the stream as a claim through the route does. `reasons` names the kinds of change
   (`entered`, `left`, `claim`, and `rank` for a change of order or of
   `nextChangeAt`). Empty lists are omitted.
-  ☐ Proposed 2026-12-07 (the `unreviewed_notes` kind, approval pending):
-  `updated` lists the items still listed whose content changed under the
-  same id, with the reason `updated`.
 - The server reads the caller's inbox when something that can change it
   happens (an event that changes what a session waits on, a session's status,
   a claim, `nextChangeAt`, a claim's lapse, and at the latest every 30 s),
