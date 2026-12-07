@@ -4502,15 +4502,34 @@ searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
   2026-12-06; follows from the operator decisions HSS-AREQ1 (OSS hub first)
   and the fleet hub HA move to PostgreSQL (FHA); fsa-mgr and hub-ha may
   object). On a single-owner hub PostgreSQL replaces SQLite, so refusing
-  import there would remove session import from the HA hub. Under
-  `DeploymentMode::SingleOwner` the content store serves bundle import
+  import there would remove session import from the HA hub. On a hub in
+  the single-owner PostgreSQL mode (`ServerConfig::with_single_owner_postgres`,
+  which sets `DeploymentMode::SingleUser`; the store reads it from its
+  database handle, `Database::is_single_owner_postgres`, so nothing else
+  is threaded to it) the content store serves bundle import
   (`import_target`, `upsert_imported_session`, `bundle_session_ids`) and
   the sync state (`sync_state`, `apply_envelope_page`, `store_sync_read`),
   with the same results as the SQLite store: the same cases run against
   both stores, and their hits and order agree. Every statement still names
   the tenant and the owner and runs in a transaction signed for both, as
-  FSA12 requires. Under `DeploymentMode::MultiTenant` they keep answering
-  `InvalidArgument`, for the reason above.
+  FSA12 requires. On any other PostgreSQL database (a multi-tenant server,
+  `DeploymentMode::MultiTenant`) they keep answering `InvalidArgument`, for
+  the reason above.
+  - **How.** The sync state's statements are the SQLite store's own
+    (`chat_history::sync`, `status`), made portable: numbered placeholders,
+    and every `ON CONFLICT` target led by `org_id, owner_user_id`, the
+    PostgreSQL keys. The chat records are the member's `conversations`
+    rows, so a chat write on such a hub resolves its stored session by the
+    account rule of
+    [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §6.4 and
+    keeps its account row, label and sync row, as `upsert_session` does on
+    SQLite. A listing envelope is kept as an unsealed `AHZ1` frame, since
+    nothing is sealed on PostgreSQL ("At rest" below). Each operation holds
+    a transaction-scoped advisory lock of the member, the counterpart of
+    SQLite's `BEGIN IMMEDIATE`, so a listing page and a read of one member
+    never interleave. The open-time duplicate merge and seeding do not run
+    there: every write keeps its session's sync row, and a chat stored
+    without one is linked by its next listing and read.
   - **At rest.** On such a hub the rows are not page-encrypted the way
     `history.sqlite` is. The protection at rest is the encrypted volume
     (LUKS2) under the data directory, the WAL and the backup staging, plus
