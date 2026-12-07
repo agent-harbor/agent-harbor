@@ -33,15 +33,15 @@ pub use recovery_attempt::{
 pub use recovery_evidence::{
     AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,
     PanicEvidence, ProcessTermination, RecoveryEvidence, RecoveryEvidenceClass,
-    RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT, TerminalObservation,
-    TerminationObservation, TerminationSignal, ZERO_EXIT_WITHOUT_PROOF_REASON,
-    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST, classify_termination,
+    RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT,
+    StaleContinuationTarget, TerminalObservation, TerminationObservation, TerminationSignal,
+    ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST, classify_termination,
 };
 pub use recovery_instruction::{
-    InstructionAttribution, RECOVERY_INSTRUCTION_TEMPLATE_VERSION,
-    RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction, RecoveryInstructionError,
-    RecoveryInstructionIdentity, RecoveryInstructionTemplate, RecoveryInstructionTemplateRef,
-    RestartCaptureSummary, SystemComponent,
+    DroppedRecoveryInstruction, InstructionAttribution, InstructionDropReason,
+    RECOVERY_INSTRUCTION_TEMPLATE_VERSION, RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction,
+    RecoveryInstructionError, RecoveryInstructionIdentity, RecoveryInstructionTemplate,
+    RecoveryInstructionTemplateRef, RestartCaptureSummary, SystemComponent,
 };
 pub use runner_report::{
     RUNNER_HEARTBEAT_INTERVAL, RUNNER_MISSED_HEARTBEATS_BEFORE_STALE, RUNNER_REPORT_MAX_BYTES,

@@ -54,6 +54,9 @@ mod effect_namespace_upgrade;
 #[path = "support/m3_instruction_delivery_and_races.rs"]
 mod m3_instruction_delivery_and_races;
 
+#[path = "support/m3_recovery_evidence.rs"]
+mod m3_recovery_evidence;
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +799,24 @@ fn crash_instruction(
         }),
     )
     .expect("a crash instruction")
+}
+
+/// Store the evidence of [`crash_instruction`] in `session_id`'s
+/// recovery-evidence ledger, as the supervisor must before it persists an
+/// instruction that refers to it (Agent Session Supervision §5
+/// "Persistence"). A repeated call replays the same record.
+async fn record_crash_evidence(store: &SessionObligationStore, session_id: &str) -> Result<()> {
+    let instruction = crash_instruction(session_id, 1, None);
+    store
+        .record_recovery_evidence(&ah_local_db::NewRecoveryEvidence {
+            evidence_record_id: format!("crash-evidence:{session_id}"),
+            session_id: session_id.to_string(),
+            execution_epoch: 0,
+            source: "test-supervisor".to_string(),
+            evidence: instruction.evidence().clone(),
+        })
+        .await?;
+    Ok(())
 }
 
 fn digest(hex: char) -> String {
@@ -3584,6 +3605,7 @@ async fn test_session_supervision_claim_compare_and_swap() -> Result<()> {
                     .await
                     .is_err()
             );
+            record_crash_evidence(&store, &session_id).await?;
             let attempt = store
                 .record_recovery_attempt(
                     &session_id,
