@@ -154,3 +154,56 @@ pub async fn decide_here(
         ))
     })
 }
+
+/// Decide the request `gate`/`request_id` of `session_id`'s launcher where
+/// the session runs: on this server ([`decide_here`]), or, on a hub for a
+/// session a daemon runs, by relaying the decision to that daemon over its
+/// reverse stream and answering what it answers: its `404` and `503`, and
+/// `503` naming any other status it gives. A daemon that does not answer in
+/// time is `503` too, though the decision may have reached it.
+pub async fn decide(
+    state: &AppState,
+    tenant_ctx: &ah_local_db::TenantContext,
+    session_id: &str,
+    gate: InboxSecurityGate,
+    request_id: u64,
+    decision: GateDecisionPayload,
+) -> ServerResult<()> {
+    let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, session_id).await?
+    else {
+        return decide_here(state, session_id, gate, request_id, decision).await;
+    };
+    let answer = state
+        .daemon_channels
+        .request_gate_decision(
+            tenant_ctx.org_id().as_str(),
+            &direct.origin_device_id,
+            session_id,
+            crate::daemon_channel::GateDecisionRelay::from(&decision),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::ServiceUnavailable(format!(
+                "session {session_id}'s daemon did not take the decision ({}): {error}; it may \
+                 have been delivered, and a retry of a delivered one answers 404",
+                crate::handlers::direct_sessions::origin_error_code(&error)
+            ))
+        })?;
+    let message = || {
+        ["detail", "message"]
+            .iter()
+            .find_map(|field| answer.body.get(field).and_then(serde_json::Value::as_str))
+            .unwrap_or("the session's daemon refused the decision")
+            .to_string()
+    };
+    match answer.status {
+        200..=299 => Ok(()),
+        404 => Err(ServerError::NotFound(message())),
+        503 => Err(ServerError::ServiceUnavailable(message())),
+        status => Err(ServerError::ServiceUnavailable(format!(
+            "session {session_id}'s daemon answered {status}: {}",
+            message()
+        ))),
+    }
+}

@@ -251,9 +251,8 @@ pub fn answer_selection(parked: &ParkedQuestion, answer: &str) -> Option<Blockin
 }
 
 /// The option of a permission gate `options` that `answer` chooses, by the
-/// rules of [`answer_selection`], for a gate whose options have no ids: a
-/// native TUI tool-approval dialog the recorder recognized, answered by
-/// driving its label. `None` when the answer chooses no option (rule 4), and
+/// rules of [`answer_selection`], for a gate answered by driving its label: a
+/// native TUI tool-approval dialog the recorder recognized. `None` when the answer chooses no option (rule 4), and
 /// when it refuses a gate that offers no reject option: a dialog cannot be
 /// cancelled the way an RPC can, so the operator decides it.
 pub fn gate_option_for<'a>(

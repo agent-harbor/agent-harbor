@@ -1,4 +1,4 @@
-<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota runquotad RUNQUOTA -->
 
 ## AH Configuration
 
@@ -400,9 +400,13 @@ Precedence order for **ordinary preferences** (highest to lowest):
 13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
-    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
-    Never a file; every configured layer overrides it and may pin over it, and
-    `ah config <key> --explain` reports it as the `built-in` layer.
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions))
+    and the model tiers that ship in ah-lib
+    (`agent-config.model-tiers`, from `ah-lib://agent-config/model-tiers.toml`,
+    which may set nothing else; [Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+    Both are read through the ah-lib overlay chain the trusted layers select.
+    Never a configuration file; every configured layer overrides it and may pin
+    over it, and `ah config <key> --explain` reports it as the `built-in` layer.
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -3699,6 +3703,28 @@ Starting-point selection and warm-cache policy
 (string, nil UUID default), and a `followers` array whose entries carry `name`,
 `os`, `tags`, `transports`, and `workspace-dir` (path).
 
+### `[fleet-balance]` Section
+
+Settings of the fleet balance model (`FleetBalanceConfig`,
+`crates/ah-config-types/src/fleet_balance.rs`;
+[Fleet-Balance/Balance-Model.md](Fleet-Balance/Balance-Model.md)). The daemon
+reads them from the host layers only (system, user, environment). One daemon
+serves every repository on the host, and the balance is per organization, not
+per workspace. It is a top-level table, and not `[fleet.balance]`, because
+`fleet` is the `[[fleet]]` array of tables
+(decided 2026-11-27, agent-upgrades).
+
+| Key                                  | Type   | Default | Purpose                                                                                    |
+| ------------------------------------ | ------ | ------- | ------------------------------------------------------------------------------------------ |
+| `fleet-balance.burn-prior.five-hour` | number | `0.10`  | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
+| `fleet-balance.burn-prior.weekly`    | number | `0.02`  | The same for a weekly window                                                               |
+
+A value that is not a positive number is reported, naming its key, and the
+default applies. Other window kinds have no prior, and an account whose only
+windows are of those kinds counts as `unknown`. The other `fleet.balance.*` keys
+the Fleet Balance specs name move here as they are wired
+(`issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org`).
+
 ### `[remote]` Section
 
 SSH remote-session target (`RemoteConfig`, `crates/ah-cli/src/config.rs`), mirroring
@@ -4871,10 +4897,11 @@ toggle; with any of them the proxy shields in `strict` mode even when `mode` is
 `off`, and a launch whose LLM traffic would not pass through the proxy is refused.
 Every launch path derives the patterns from the session's own Extension selection
 and hands them to the session's proxy: the local launch and a task the REST server
-launches itself do so; as of 2026-11-30 a task an image starting point hands off,
-a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
-Extension set refuse such connectors instead, until their hand-off delivers the
-selection
+launches itself do so, including (since 2026-12-04) one an image starting point hands
+to a remote REST access point, which delivers the selection; a task an image starting
+point may run in a delegated cloud VM, a launch on a remote executor
+(`--sandbox-type devcontainer` or `vm`) and a role's Extension set refuse such
+connectors instead, until their hand-off delivers the selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the
@@ -5423,6 +5450,155 @@ Behavior:
 - Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+#### Sandbox host integrations
+
+`[status:approved]` Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by rq-reform-mgr).
+Proposed 2026-12-01, restated 2026-12-04 as a generic mechanism.
+
+A **host integration** carries one host service into a sandbox: a resource
+governor, a build cache, a license server, any service a project's dev
+environment or build system talks to through a Unix socket. Agent Harbor
+requires none. With no integration configured, which is the default, a sandbox
+carries no host socket and keeps its present cgroup layout. An operator opts in
+per host, by configuration alone. Agent Harbor knows the service only through
+the settings below, so a different service of the same kind is wired in by
+writing those settings, with no change to Agent Harbor.
+
+Two tables, because one host can run CI sandbox jobs and agent sessions, and
+an operator may give them different services or different endpoints of one
+service:
+
+```toml
+[sandbox.integrations.<name>]       # every sandbox that is not a REST sandbox job
+[sandbox-jobs.integrations.<name>]  # REST sandbox jobs (CI runners) only
+```
+
+The keys of one integration (all optional except `socket`, none with a
+default unless stated):
+
+```toml
+[sandbox-jobs.integrations.governor]
+socket = "/run/governor/jobs.sock"  # the host socket to carry
+directory = "/run/governor"         # where it appears inside (default /run/ah-integrations/<name>)
+socket-name = "governor.sock"       # its file name there (default: the host file's name)
+required = false                    # true: a missing socket fails the launch (default false)
+delegate-cgroup = "governor"        # the name of a delegated cgroup subtree (Linux)
+container-admission = ["/opt/governor/bin/admit"]   # sandbox jobs only: admits each container (Linux)
+env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_CGROUP = "{cgroup}" }
+```
+
+- **`socket`** is the host socket that is carried in, and nothing else
+  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusapproved);
+  [Local-Sandboxing-on-macOS § 11](Sandboxing/Local-Sandboxing-on-macOS.md)).
+- **`directory`** and **`socket-name`** place it inside. The directory is
+  created by the sandbox, owned by the workload and sealed.
+- **`required`**: a configured socket that is missing at launch is reported
+  and not carried, and the launch proceeds without it, unless `required` is
+  set.
+- **`delegate-cgroup`** delegates a cgroup subtree of that name to the
+  service's clients, and splits the sandbox's own limits so that work placed
+  there is not capped by them
+  ([§ 21](Sandboxing/Local-Sandboxing-on-Linux.md#21-cgroups-v2-layout)). At
+  most one integration of a launch may set it.
+- **`container-admission`** (only in `[sandbox-jobs.integrations]`, and only
+  with `delegate-cgroup`) names a program that admits each container a job's
+  Docker-compatible service starts: it places the container in the delegated
+  subtree, or refuses and leaves it within the job's bounds
+  ([Local-Sandboxing-on-Linux § 23.1](Sandboxing/Local-Sandboxing-on-Linux.md)).
+  Unset, no container is admitted individually.
+- **`env`** sets variables in the workload's environment. A value may use
+  these placeholders, filled per launch:
+  - `{socket}`: the socket's path inside the sandbox;
+  - `{directory}`: its directory inside;
+  - `{uid}` and `{gid}`: the workload's uid and primary gid, **as numbers**,
+    as the sandbox's identity map shows them inside;
+  - `{cgroup}`: the delegated subtree's path inside, under the sandbox's own
+    cgroupfs mount (only with `delegate-cgroup`).
+- **`preset`** names a configuration shortcut for a well-known service
+  (below). The preset fills keys the table does not set; a key the table sets
+  wins.
+
+**Which table a launch reads.** A REST sandbox job reads only
+`[sandbox-jobs.integrations]`. Every other sandbox (agent sessions,
+`ah sandbox` run by hand, nested sandboxes) reads only
+`[sandbox.integrations]`. The daemon that runs the jobs resolves its table and
+hands the result to each job's launcher in its pinned environment, which a
+request cannot override: it is applied after the request's `env`, and a
+request may not name a variable a configured integration sets
+([Direct-Sandbox-Launch](REST-Service/Direct-Sandbox-Launch.md#host-integrations-in-a-sandbox-job-statusapproved)).
+
+**Scope.** Every key of both tables is **daemon-wide**. Keys are read from
+the system and managed layers only, never from a user, workspace or database
+layer, the environment, a flag or a REST request
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)). A socket a
+caller could choose is a socket a caller could plant, and an `env` value a
+caller could choose could redirect a client to one.
+
+**Two daemons on one host.** A CI sandbox daemon and a user's daemon for
+agent sessions both read the same system layer. They still get each table's
+own integrations, because each table is read by different launches, not by
+different daemons.
+
+##### The `runquota` preset
+
+RunQuota is a host resource
+governor: builds ask its daemon for a CPU and memory lease before they run.
+The preset is a shortcut for wiring it in. It is used only when an
+integration names it:
+
+```toml
+[sandbox.integrations.runquota]
+preset = "runquota"
+socket = "/run/runquota/runquotad.sock"    # the daemon's shared socket
+
+[sandbox-jobs.integrations.runquota]
+preset = "runquota"
+socket = "/run/runquota/class-ci.sock"     # a class socket, so the jobs get class `ci`
+class = "ci"                               # only where no class socket is served
+```
+
+It fills:
+
+- `directory = "/run/runquota"`, `socket-name = "runquotad.sock"`;
+- on Linux, `delegate-cgroup = "runquota"` and, in
+  `[sandbox-jobs.integrations]`, `container-admission` = Agent Harbor's
+  built-in RunQuota holder (`ah-oci-runtime runquota-hold`);
+- `env`: `RUNQUOTA_SOCKET = "{socket}"`; on Linux also
+  `RUNQUOTA_ENDPOINT_OWNER_UID = "{uid}"`, `RUNQUOTA_ENDPOINT_GROUP = "{gid}"`,
+  `RUNQUOTA_CGROUP_ROOT = "{cgroup}"` and `RUNQUOTA_AGENT_SESSION_SCOPE = "job"`;
+  `RUNQUOTA_CLASS` from the preset's own key `class`, when set.
+
+Two rules of the preset:
+
+- **No class for agent sessions.** In `[sandbox.integrations]` a `class`, or
+  a socket whose name is a class socket's (`class-*.sock`), is refused at
+  load and reported: it would give every agent session that class.
+- **No session.** The preset sets no `RUNQUOTA_SESSION`. A runner exists
+  before its job is assigned, so the job's first step names its session.
+
+**Tests.** All in `crates/ah-cli/tests/sandbox_integrations_linux.rs` unless
+stated. The generic tests use a socket server that the test starts and owns,
+and a busy-loop consumer that the test places in cgroups itself. They need no
+RunQuota. Each fails before the change:
+
+- `t_ah_sandbox_integration_socket_is_carried_sealed_and_templated`: with one
+  `[sandbox.integrations]` entry, the workload reaches the test's server
+  through `{socket}`, its `env` values carry the filled placeholders, and the
+  directory cannot be unlinked, renamed or bound over. Negative control,
+  `t_ah_sandbox_without_integrations_carries_nothing`: with no entry, no
+  directory exists inside and no variable is set.
+- `t_ah_sandbox_session_and_job_integrations_stay_apart`: with a different
+  test server in each table, an `ah sandbox` launch reaches only the first
+  and a sandbox job only the second.
+- `t_ah_sandbox_integration_missing_socket_follows_required`: a missing
+  socket proceeds without it, and with `required = true` fails the launch.
+- `t_ah_config_integration_keys_are_daemon_wide`: an `integrations` key in a
+  user or workspace layer is ignored and reported.
+- Preset, against a test-owned `runquotad` that serves `class-ci.sock`:
+  `t_ah_sandbox_runquota_preset_session_has_no_class_while_a_job_has_ci`.
+  An `ah sandbox` launch's lease has no class, and a sandbox job's lease has
+  class `ci`. With it, `t_ah_config_runquota_preset_refuses_a_class_for_sessions`.
 
 #### Host-relative resource defaults
 

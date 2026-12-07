@@ -232,6 +232,16 @@
   =milestone_spec_approval= (2026-11-12); =review_is_a_workflow=
   (2026-11-24); =session_migration_cli test_r7_*= (2026-11-18).
 
+* Observed again: =account_limits_bindings.rs= is still unformatted (2026-12-06)
+
+  While merging =origin/agents= @ =6814049473= into =halt-leaves= (merge
+  =f8527298b3=), =cargo fmt --check= on the merged crates failed only on
+  =crates/ah-rest-api-contract/tests/account_limits_bindings.rs= (8 hunks).
+  That file is byte-identical to =origin/agents=, and its last change there
+  is =8dc48c8471= (=wip(ews10): snapshot of slices 1+2 written, unverified=).
+  Earlier, in the M7 D5 review, =cargo fmt= had also rewritten this file,
+  and the rewrite was reverted so the commit stayed in scope.
+
 * Already recorded, not repeated here
 
   - 503 "the session index is still opening" in =data_access_step_up= (13),

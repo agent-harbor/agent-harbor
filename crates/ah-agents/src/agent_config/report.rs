@@ -13,6 +13,7 @@
 //! printed by `ah <agent> --show-agent-config`, recorded with the session,
 //! and printed by `ah agent-config preview` without launching anything.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,12 @@ pub struct LaunchReport {
     pub agent_version: Option<String>,
     /// One line per item or setting, in a stable order.
     pub lines: Vec<ReportLine>,
+    /// The model tiers the delivered items used, by tier: `subagent <name>`,
+    /// `command <native name>`. Recorded by the emitters and read by the
+    /// model-tier lines (`super::model_tiers::report_model_tiers`); not part
+    /// of the report's text or JSON.
+    #[serde(skip)]
+    tier_uses: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl LaunchReport {
@@ -104,7 +111,19 @@ impl LaunchReport {
             agent: agent.into(),
             agent_version,
             lines: Vec::new(),
+            tier_uses: BTreeMap::new(),
         }
+    }
+
+    /// Record that `item` (`subagent <name>`, `command /<name>`) was
+    /// delivered with the model of `tier`.
+    pub fn use_model_tier(&mut self, tier: &str, item: impl Into<String>) {
+        self.tier_uses.entry(tier.to_string()).or_default().insert(item.into());
+    }
+
+    /// The items that used `tier`, in name order, or `None` when none did.
+    pub fn model_tier_uses(&self, tier: &str) -> Option<Vec<String>> {
+        self.tier_uses.get(tier).map(|items| items.iter().cloned().collect())
     }
 
     /// Add a line.

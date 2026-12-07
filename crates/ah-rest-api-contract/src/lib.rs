@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_handoff;
 pub mod account_limits;
 pub mod account_picker;
 pub mod account_switch;
@@ -71,6 +72,7 @@ pub mod workflow_graph;
 pub mod workflow_run;
 pub mod workspace_index;
 
+pub use account_handoff::{AccountHandoffRefresh, AccountHandoffWrites};
 pub use account_limits::*;
 pub use account_picker::*;
 pub use account_switch::*;
@@ -162,6 +164,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             routes::stop_session,
             routes::stream_session_lifecycle,
             routes::get_inbox,
+            routes::get_prevented_halt_leaves,
         ),
         components(schemas(
             SessionLifecycleEvent,
@@ -280,9 +283,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionEndedEvent,
             SessionProxyCredentialRotatedEvent,
             SessionProxyRateLimitAbsorbedEvent,
+            SessionProxyRateLimitAbsorbedReasonEvent,
+            ProxyHoldReason,
+            SessionResumedKindEvent,
             SessionDispatcherRestartedEvent,
             SessionAntiHaltingResumeConfirmedEvent,
             SessionPreventedHaltsEvent,
+            SessionPreventedHaltLeafCount,
             SessionLeadershipMigratedEvent,
             SessionWaitingForRateLimitResetEvent,
             SessionRateLimitWaitCompletedEvent,
@@ -294,6 +301,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionApprovalRequiredEvent,
+            SessionHandedOverCommand,
+            SessionCommandHandedToPersonEvent,
+            CommandReturnOutcome,
+            SessionCommandReturnedEvent,
+            SessionSupervisionEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -510,6 +522,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackType,
             FeedbackStatus,
             CreateFeedbackRequest,
+            FeedbackReframes,
             FeedbackOption,
             FeedbackQuestion,
             FeedbackQuestionOption,
@@ -831,6 +844,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AnalyticsCounter,
             AnalyticsSample,
             AnalyticsRollup,
+            // Session-Analytics M7 — the prevented-halt leaf names
+            PreventedHaltLeafTable,
+            PreventedHaltLeafName,
+            PreventedHaltLeafGroup,
             CreateSessionMomentRequest,
             SessionSeekRequest,
             SessionSeekResponse,

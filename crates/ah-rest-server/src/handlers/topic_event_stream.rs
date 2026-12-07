@@ -33,6 +33,18 @@
 //! [`producer_history`]. Only a history-only topic, or a store that keeps
 //! no topics, is left to the caller's legacy stream, which reads the whole
 //! history once.
+//!
+//! The session's prevented-halts level (`specs/Prevented-Halts-Metric.md`
+//! PHM-AREQ1, § "Publication of the leaves") rides the same stream when the
+//! caller asks for it ([`FollowHalts`]): one publication goes out once the
+//! follow has caught up, and a fresh one after each live event that changes
+//! the level, whether or not `?kinds=` keeps the event. The topic owns the
+//! level (it folds every event it publishes, and is seeded with the
+//! session's earlier events when it is entered mid-session), so a follower
+//! resuming after a cursor is published the whole session's level without
+//! reading the history before its cursor. The publications carry no id: they
+//! are derived state, never part of the timeline, so `Last-Event-ID` keeps
+//! naming the timeline cursor.
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
@@ -588,6 +600,9 @@ pub(crate) enum Frame {
         after: Option<EventId>,
         legacy: Option<EventId>,
     },
+    /// A derived publication (the prevented-halts level), its data the
+    /// event's public JSON. Sent as a `session` event with no id.
+    Derived { data: Bytes },
 }
 
 impl Frame {
@@ -598,6 +613,9 @@ impl Frame {
                 .event(SESSION_SSE_EVENT)
                 .id(id.to_string())
                 .data(String::from_utf8_lossy(&data)),
+            Frame::Derived { data } => {
+                Event::default().event(SESSION_SSE_EVENT).data(String::from_utf8_lossy(&data))
+            }
             Frame::Lagged { after, legacy } => {
                 let after = legacy.or(after);
                 let data = serde_json::json!({ "after": after.map(|id| id.to_string()) });
@@ -634,6 +652,184 @@ fn lagged_frame(after: Option<EventId>) -> Frame {
     }
 }
 
+/// A follower's own fold of the session's prevented-halts level
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1), the one computation
+/// [`ah_analytics::SessionPreventedHalts`], kept only while the topic does not
+/// know the level and the follower has passed every event from the session's
+/// first ([`HaltsSource::Own`]).
+///
+/// Events read to catch up (history pages, the ring's backlog) are folded
+/// quietly, and the level they reach is published once, when the follow has
+/// caught up. Each live event is folded as it arrives and a publication
+/// follows it whenever the level changed. An event folded twice changes
+/// nothing: the fold's dedup keeps each episode, and each refinement, counted
+/// once.
+struct HaltsFold {
+    halts: ah_analytics::SessionPreventedHalts,
+    /// A level reached quietly and not yet published. Starts `true`, so the
+    /// follow publishes the level once it has caught up even when it is zero.
+    pending: bool,
+    /// The newest timestamp folded, which stamps a quiet publication.
+    timestamp: u64,
+}
+
+impl HaltsFold {
+    /// A fold for `session_id`, with nothing folded yet.
+    fn new(session_id: &str) -> Self {
+        Self {
+            halts: ah_analytics::SessionPreventedHalts::new(session_id),
+            pending: true,
+            timestamp: 0,
+        }
+    }
+
+    /// Fold `event` without publishing; the level is published when the
+    /// follow has caught up ([`Self::take_pending`]).
+    fn fold_quietly(&mut self, event: &SessionEvent) {
+        self.timestamp = self.timestamp.max(event.timestamp());
+        if self.halts.fold(event) {
+            self.pending = true;
+        }
+    }
+
+    /// Fold a live `event`; the publication to send after it when the level
+    /// changed.
+    fn publish_after(&mut self, event: &SessionEvent) -> Option<SessionEvent> {
+        self.timestamp = self.timestamp.max(event.timestamp());
+        self.halts.publish_after(event)
+    }
+
+    /// The publication of a level reached quietly, once.
+    fn take_pending(&mut self) -> Option<SessionEvent> {
+        std::mem::take(&mut self.pending).then(|| self.halts.publication(self.timestamp))
+    }
+}
+
+/// Where a follow takes the session's prevented-halts level from.
+enum HaltsSource {
+    /// The topic, which folds every event it publishes
+    /// ([`crate::active_session::TopicPreventedHalts`]): the level its
+    /// subscription snapshot carries, then the level each live event carries
+    /// when it changed it.
+    Topic,
+    /// The follower's own fold: the topic does not know the level (it was
+    /// entered mid-session and not yet seeded), but this follow has passed
+    /// the session from its first event, so what it folded is the whole
+    /// session's level.
+    Own(Box<HaltsFold>),
+    /// Neither yet: a follow resumed after a cursor while the topic does not
+    /// know the level. It asks the topic each time it has caught up
+    /// ([`ActiveSession::prevented_halts_at`]) and takes the topic's level as
+    /// soon as the topic knows it.
+    Unknown,
+}
+
+/// The session's prevented-halts level a follow publishes
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): once caught up, before the
+/// live tail, and after each live event that changes it. The topic owns the
+/// level, so the follow reads no history for it, whatever its cursor or
+/// `?kinds=`.
+///
+/// Consistency: the level published once caught up must be the level of the
+/// events the follower has been sent. The topic hands it out with the
+/// subscription, under the same lock as the ring snapshot and the channel
+/// registration ([`Subscription::prevented_halts`]), so it is the level after
+/// the last event of the catch-up, and every later event reaches the follow
+/// live with the level after it. Taking the topic's level when the follow
+/// gets there instead would count events still queued for it. The one other
+/// way in, [`ActiveSession::prevented_halts_at`], hands the level out only
+/// when the topic's latest event is the follow's last.
+pub(crate) struct FollowHalts {
+    session_id: String,
+    source: HaltsSource,
+    /// The topic's level to publish once caught up ([`HaltsSource::Topic`]).
+    pending: Option<SessionEvent>,
+}
+
+impl FollowHalts {
+    /// The level of `session_id`'s follow, nothing known yet.
+    pub(crate) fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            source: HaltsSource::Unknown,
+            pending: None,
+        }
+    }
+
+    /// A subscription was taken after `after` (the cursor it was taken with):
+    /// take the topic's level when it carries one; otherwise fold from the
+    /// session's first event when the follow starts there, or keep the own
+    /// fold a follow resuming after a lag has carried up to `after`.
+    fn subscribed(&mut self, subscription: &mut Subscription, after: Option<EventId>) {
+        if let Some(level) = subscription.prevented_halts.take() {
+            self.source = HaltsSource::Topic;
+            self.pending = Some(level);
+            return;
+        }
+        self.pending = None;
+        if matches!(self.source, HaltsSource::Own(_)) {
+            return;
+        }
+        self.source = if after.is_none() {
+            HaltsSource::Own(Box::new(HaltsFold::new(&self.session_id)))
+        } else {
+            HaltsSource::Unknown
+        };
+    }
+
+    /// An event the catch-up passed (sent or filtered out).
+    fn caught_up_event(&mut self, event: &SessionEvent) {
+        if let HaltsSource::Own(fold) = &mut self.source {
+            fold.fold_quietly(event);
+        }
+    }
+
+    /// The follow has caught up to `last` (the last id it passed): the level
+    /// to publish now, once.
+    fn caught_up(&mut self, topic: &ActiveSession, last: Option<EventId>) -> Option<SessionEvent> {
+        match &mut self.source {
+            HaltsSource::Topic => self.pending.take(),
+            HaltsSource::Own(fold) => fold.take_pending(),
+            HaltsSource::Unknown => {
+                let level = topic.prevented_halts_at(last)?;
+                self.source = HaltsSource::Topic;
+                Some(level)
+            }
+        }
+    }
+
+    /// A live `event` the follow passed (sent or filtered out): the level to
+    /// publish after it, when it changed.
+    fn after_live(&mut self, event: &EncodedEvent) -> Option<SessionEvent> {
+        match &mut self.source {
+            HaltsSource::Topic => event.prevented_halts_after().cloned(),
+            HaltsSource::Own(fold) => fold.publish_after(event.event()),
+            HaltsSource::Unknown => {
+                // The topic was seeded and this event changed its level: the
+                // level after it is the whole session's.
+                let level = event.prevented_halts_after().cloned()?;
+                self.source = HaltsSource::Topic;
+                Some(level)
+            }
+        }
+    }
+}
+
+/// Record an event the catch-up passed in `halts`, when the follow publishes
+/// the level.
+fn fold_quietly(halts: &mut Option<FollowHalts>, event: &SessionEvent) {
+    if let Some(halts) = halts {
+        halts.caught_up_event(event);
+    }
+}
+
+/// The frame of a derived publication.
+fn derived_frame(event: &SessionEvent, policy: RedactionPolicy) -> Frame {
+    Frame::Derived {
+        data: encode(event, policy),
+    }
+}
+
 /// A subscription and the frames to send before its live events: the first
 /// page of the history gap, and the rest of the gap to page through before
 /// the ring's backlog, or the backlog itself when there is no gap.
@@ -660,16 +856,22 @@ async fn catch_up(
     after: Option<EventId>,
     cursor: &StreamCursor,
     policy: RedactionPolicy,
+    halts: &mut Option<FollowHalts>,
 ) -> Option<CaughtUp> {
     let mut subscription = topic.subscribe(after);
     if subscription.history_only.is_some() {
         return None;
     }
+    let mut subscribed_after = after;
     if subscription.cursor_ahead {
         // An id the topic never published (another hub's, or a stale one):
         // replay the session from its start rather than skip what the
         // follower may lack.
         subscription = topic.subscribe(None);
+        subscribed_after = None;
+    }
+    if let Some(halts) = halts.as_mut() {
+        halts.subscribed(&mut subscription, subscribed_after);
     }
     let after = subscription.history.map_or(after, |gap| gap.after);
     let backlog = std::mem::take(&mut subscription.backlog);
@@ -692,13 +894,14 @@ async fn catch_up(
                 &mut subscription,
                 &mut paging,
                 &mut frames,
+                halts,
             )
             .await;
             if !read {
                 return None;
             }
         }
-        None => push_backlog(&mut frames, backlog, cursor, policy),
+        None => push_backlog(&mut frames, backlog, cursor, policy, halts),
     }
     Some(CaughtUp {
         subscription,
@@ -712,8 +915,10 @@ fn push_backlog(
     backlog: Vec<Arc<EncodedEvent>>,
     cursor: &StreamCursor,
     policy: RedactionPolicy,
+    halts: &mut Option<FollowHalts>,
 ) {
     for event in backlog {
+        fold_quietly(halts, event.event());
         if cursor.keeps(event.event()) {
             frames.push_back(published_frame(&event, policy));
         }
@@ -725,6 +930,10 @@ fn push_backlog(
 /// last page come the ring's backlog and the end of paging. `false` when the
 /// history can no longer be numbered like the topic (which then serves its
 /// followers from history only).
+// One parameter past clippy's limit: the follow's state is threaded through
+// by reference from both its owners (`catch_up` and `Follow::next`), which
+// hold it in different shapes.
+#[allow(clippy::too_many_arguments)]
 async fn next_page(
     history: &HistoryReader,
     topic: &ActiveSession,
@@ -733,6 +942,7 @@ async fn next_page(
     subscription: &mut Subscription,
     paging: &mut Option<Paging>,
     frames: &mut VecDeque<Frame>,
+    halts: &mut Option<FollowHalts>,
 ) -> bool {
     let Some(gap) = paging.as_mut() else {
         return true;
@@ -757,6 +967,7 @@ async fn next_page(
         }
         gap.after = Some(id);
         subscription.mark_delivered(id);
+        fold_quietly(halts, &event);
         if cursor.keeps(&event) {
             frames.push_back(frame(id, encode(&event, policy)));
         }
@@ -766,7 +977,7 @@ async fn next_page(
             if let Some(through) = gap.through {
                 subscription.mark_delivered(through);
             }
-            push_backlog(frames, gap.backlog, cursor, policy);
+            push_backlog(frames, gap.backlog, cursor, policy, halts);
         }
     }
     true
@@ -784,6 +995,8 @@ struct Follow {
     frames: VecDeque<Frame>,
     /// The history gap still to page through, before the live events.
     paging: Option<Paging>,
+    /// The prevented-halts level the follow publishes, when it does.
+    halts: Option<FollowHalts>,
 }
 
 impl Follow {
@@ -804,6 +1017,7 @@ impl Follow {
                     subscription,
                     &mut self.paging,
                     &mut self.frames,
+                    &mut self.halts,
                 )
                 .await;
                 if !read {
@@ -816,8 +1030,24 @@ impl Follow {
                 }
                 continue;
             }
+            // Caught up: publish the level of what the catch-up passed,
+            // before the next live event.
+            let last = self.subscription.as_ref()?.last_id();
+            if let Some(publication) =
+                self.halts.as_mut().and_then(|halts| halts.caught_up(&self.topic, last))
+            {
+                return Some(derived_frame(&publication, self.policy));
+            }
             match self.subscription.as_mut()?.recv().await? {
                 Delivery::Event(event) => {
+                    // Whether or not `?kinds=` keeps the event: a follower
+                    // that filters the source events out still needs the
+                    // level.
+                    if let Some(publication) =
+                        self.halts.as_mut().and_then(|halts| halts.after_live(&event))
+                    {
+                        self.frames.push_back(derived_frame(&publication, self.policy));
+                    }
                     if self.cursor.keeps(event.event()) {
                         return Some(published_frame(&event, self.policy));
                     }
@@ -832,6 +1062,7 @@ impl Follow {
                         after,
                         &self.cursor,
                         self.policy,
+                        &mut self.halts,
                     ))
                     .await;
                     match resumed {
@@ -876,18 +1107,22 @@ impl Follow {
 /// topic has no ranged read), so the caller awaits this inside the response
 /// stream, never before it answers (M2f: a recorder's stream stalled behind
 /// that read).
+///
+/// The stream also publishes the session's prevented-halts level, which it
+/// takes from the topic ([`FollowHalts`]): it reads no history for it.
 pub(crate) async fn follow_session_topic(
     state: &AppState,
     topic: Arc<ActiveSession>,
     cursor: StreamCursor,
     policy: RedactionPolicy,
 ) -> Option<SessionSseStream> {
-    let frames = follow_topic(
+    let frames = follow_topic_publishing(
         topic,
         state_history(state),
         state_positions(state),
         cursor,
         policy,
+        true,
     )
     .await?;
     Some(Box::pin(frames.map(Frame::into_event)))
@@ -924,6 +1159,9 @@ fn warmth_stream(topic: &ActiveSession) -> SessionSseStream {
 
 /// [`topic_event_stream`]'s frames over `topic`, reading history with
 /// `history`.
+// The follow without the prevented-halts level, which only the tests take:
+// production follows go through `follow_session_topic`.
+#[cfg(test)]
 pub(crate) async fn follow_topic(
     topic: Arc<ActiveSession>,
     history: HistoryReader,
@@ -931,12 +1169,35 @@ pub(crate) async fn follow_topic(
     cursor: StreamCursor,
     policy: RedactionPolicy,
 ) -> Option<futures::stream::BoxStream<'static, Frame>> {
+    follow_topic_publishing(topic, history, positions, cursor, policy, false).await
+}
+
+/// [`topic_event_stream`]'s frames over `topic`, reading history with
+/// `history`, and the prevented-halts level's publications when
+/// `publish_halts` is set ([`FollowHalts`]).
+pub(crate) async fn follow_topic_publishing(
+    topic: Arc<ActiveSession>,
+    history: HistoryReader,
+    positions: PositionReader,
+    cursor: StreamCursor,
+    policy: RedactionPolicy,
+    publish_halts: bool,
+) -> Option<futures::stream::BoxStream<'static, Frame>> {
     let session_id = topic.id().to_string();
+    let mut halts = publish_halts.then(|| FollowHalts::new(session_id.clone()));
     let CaughtUp {
         subscription,
         frames,
         paging,
-    } = Box::pin(catch_up(&history, &topic, cursor.after, &cursor, policy)).await?;
+    } = Box::pin(catch_up(
+        &history,
+        &topic,
+        cursor.after,
+        &cursor,
+        policy,
+        &mut halts,
+    ))
+    .await?;
     tracing::debug!(
         session_id = %session_id,
         after = ?cursor.after,
@@ -952,6 +1213,7 @@ pub(crate) async fn follow_topic(
         subscription: Some(subscription),
         frames,
         paging,
+        halts,
     };
     Some(Box::pin(stream::unfold(follow, |mut follow| async move {
         let frame = follow.next().await?;

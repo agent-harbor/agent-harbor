@@ -206,7 +206,11 @@ fn every_process_states_the_sandbox() {
         let ours = launcher_part(args);
         let at = ours.iter().position(|a| a == "--allow-network").expect("network allowed");
         assert_eq!(ours[at + 1], "true");
-        assert!(ours.windows(2).any(|w| w == ["--sandbox-type", "local"]));
+        assert!(ours.windows(2).any(|w| w == ["--sandbox-profile", "local"]));
+        assert!(
+            !ours.contains(&"--sandbox-type".to_string()),
+            "the deprecated spelling"
+        );
         assert!(!ours.contains(&"--no-sandbox".to_string()));
     }
     assert_eq!(
@@ -248,4 +252,46 @@ fn the_ledger_says_whether_the_seed_handed_off() {
         SeedOutcome::Unfinished
     );
     assert_eq!(seed_outcome("", S), SeedOutcome::Unfinished);
+}
+
+/// S and the operator's fork run this `ah` all the way down. A recorded launch
+/// re-runs itself as `$AH_BIN` when that is set, so an `AH_BIN` the
+/// launching shell inherited (on m4, a tmux global naming 0.6.17) made S's
+/// inner launch an older `ah` whose feed spec drops the seed script: S's
+/// first turn got the feed's fixed reply and S exited without a hand-off
+/// (smokes 4 and 5, 2026-12-05).
+#[test]
+fn every_process_runs_this_ah_whatever_ah_bin_says() {
+    let plan = plan(
+        &seed(false),
+        Path::new("/home/op/dotfiles"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let ah = Path::new("/nix/store/new-ah/bin/ah");
+    for launch in [&plan.baseline, &plan.fork] {
+        let command = command(ah, launch);
+        let ah_bin = command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new("AH_BIN"))
+            .and_then(|(_, value)| value);
+        assert_eq!(ah_bin, Some(ah.as_os_str()), "{:?}", launch.args.first());
+    }
+}
+
+/// Under a Nix package the running executable is `.ah-wrapped` and the
+/// package's `ah` is its wrapper: S and its fork run the wrapper. Without
+/// one, the running executable.
+#[test]
+fn this_build_ah_is_the_package_wrapper_when_there_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapped = dir.path().join(".ah-wrapped");
+    std::fs::write(&wrapped, b"").unwrap();
+    assert_eq!(this_build_ah(&wrapped), wrapped);
+    let wrapper = dir.path().join(if cfg!(windows) { "ah.exe" } else { "ah" });
+    std::fs::write(&wrapper, b"").unwrap();
+    assert_eq!(this_build_ah(&wrapped), wrapper);
 }

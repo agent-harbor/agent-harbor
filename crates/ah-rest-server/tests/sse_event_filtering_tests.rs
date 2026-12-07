@@ -627,6 +627,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
         SessionEvent::SessionActivityObservation(_) => "SessionActivityObservation",
         SessionEvent::SessionAwaitingInputKind(_) => "SessionAwaitingInputKind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "ProxyRateLimitAbsorbedReason",
+        SessionEvent::SessionResumedKind(_) => "SessionResumedKind",
         SessionEvent::SessionGitCommitAttributed(_) => "SessionGitCommitAttributed",
         SessionEvent::SessionPullRequestAttributed(_) => "SessionPullRequestAttributed",
         SessionEvent::SessionRepoInventorySample(_) => "SessionRepoInventorySample",
@@ -643,6 +645,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
+        SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
+        SessionEvent::CommandReturned(_) => "CommandReturned",
+        SessionEvent::SessionSupervision(_) => "SessionSupervision",
     }
 }
 

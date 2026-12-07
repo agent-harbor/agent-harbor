@@ -1706,6 +1706,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1721,6 +1723,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -1929,6 +1934,12 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
         }
+        SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            format!("Proxy absorbed rate limit (reason: {:?})", event.reason)
+        }
+        SessionEvent::SessionResumedKind(event) => {
+            format!("Session resumed after wait kind: {:?}", event.kind)
+        }
         // Badge attribution labels carry counts only: never a repository
         // name, a commit message or a fingerprint.
         SessionEvent::SessionGitCommitAttributed(event) => format!(
@@ -1963,7 +1974,24 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionSupervision(event) => {
+            format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
+        }
         SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
+        SessionEvent::CommandHandedToPerson(event) => format!(
+            "Command {} handed to a person: {}",
+            String::from_utf8_lossy(&event.command.id),
+            String::from_utf8_lossy(&event.command.reason)
+        ),
+        SessionEvent::CommandReturned(event) => format!(
+            "Command {} returned: {}",
+            String::from_utf8_lossy(&event.command_id),
+            match event.outcome {
+                ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed back",
+                ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+            }
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -12161,6 +12189,7 @@ fn session_prompt_delivery_response(
         current_chars: None,
         over_limit_by: None,
         remaining_chars: None,
+        origin_queued: false,
     }
 }
 
@@ -12323,6 +12352,35 @@ async fn admit_prompt(
 /// carries an operation id, so a `503` names the operation a retry must
 /// repeat; after `origin_no_answer` the prompt may or may not have been
 /// delivered, and the origin's journal answers that retry.
+/// How the origin answered a relayed prompt, for
+/// `ah_hub_direct_prompt_relays_total{outcome}` (G1 f4).
+fn direct_prompt_relay_outcome(
+    status: axum::http::StatusCode,
+    body: &serde_json::Value,
+) -> &'static str {
+    if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        return "busy";
+    }
+    if !status.is_success() || !body.is_object() {
+        return if status.is_success() {
+            "error"
+        } else {
+            "refused"
+        };
+    }
+    if body["accepted"].as_bool() == Some(true) {
+        "answered"
+    } else if body["originQueued"].as_bool() == Some(true) {
+        "queued"
+    } else {
+        "refused"
+    }
+}
+
+fn count_direct_prompt_relay(outcome: &'static str) {
+    ah_hub_metrics::hub().direct_prompt_relays_total.with(&[outcome]).inc();
+}
+
 async fn relay_direct_session_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -12346,6 +12404,7 @@ async fn relay_direct_session_prompt(
     let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
+            count_direct_prompt_relay("error");
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -12359,6 +12418,7 @@ async fn relay_direct_session_prompt(
     };
     let status = axum::http::StatusCode::from_u16(answer.status)
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    count_direct_prompt_relay(direct_prompt_relay_outcome(status, &answer.body));
     if status.is_success() {
         // Passed through as the origin sent it, so fields this server does
         // not know survive. An answer that is not a JSON object cannot be a
@@ -12452,6 +12512,7 @@ async fn deliver_admitted_prompt(
             current_chars: Some(0),
             over_limit_by: Some(message_chars.saturating_sub(MAX_CONTEXT_CHARS)),
             remaining_chars: Some(0),
+            origin_queued: false,
         }));
     }
     if !is_stable_retry {
@@ -12471,6 +12532,7 @@ async fn deliver_admitted_prompt(
                 current_chars: Some(current_context),
                 over_limit_by: Some(over_by),
                 remaining_chars: Some(remaining),
+                origin_queued: false,
             }));
         }
     }
@@ -15103,6 +15165,11 @@ pub(crate) async fn build_session_event_sse(
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
+            // `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the follow also
+            // publishes the session's prevented-halts level, which it takes
+            // from the topic (`topic_event_stream::FollowHalts`), so a
+            // follower resuming after a cursor reads no history for it
+            // (HHP-M4: a reconnect is served from the ring).
             match super::topic_event_stream::follow_session_topic(
                 &state,
                 topic,

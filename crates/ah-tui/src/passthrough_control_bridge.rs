@@ -109,6 +109,10 @@ pub struct BridgeReports {
     pub spool: Option<ah_session_supervision::runner_reports::RunnerReportSpool>,
     /// Heartbeats and the end record's report, in order.
     pub reports: mpsc::UnboundedReceiver<ah_domain_types::session_supervision::RunnerReport>,
+    /// The daemon's own task-manager sockets, for the runner of a supervised
+    /// launch to reconnect to once the socket it was handed is gone
+    /// ([`RecorderControlLink::spawn_supervised`]); empty otherwise.
+    pub daemon_sockets: Vec<PathBuf>,
 }
 
 /// The recording's native-TUI question pipe and where its events go.
@@ -179,11 +183,15 @@ pub async fn run(config: BridgeConfig) {
         Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
         None => (mpsc::unbounded_channel().0, None),
     };
-    let (spool, reports) = match config.reports {
-        Some(BridgeReports { spool, reports }) => (spool, Some(reports)),
-        None => (None, None),
+    let (spool, reports, daemon_sockets) = match config.reports {
+        Some(BridgeReports {
+            spool,
+            reports,
+            daemon_sockets,
+        }) => (spool, Some(reports), daemon_sockets),
+        None => (None, None, Vec::new()),
     };
-    let link = Arc::new(RecorderControlLink::spawn_reporting(
+    let link = Arc::new(RecorderControlLink::spawn_supervised(
         LinkConfig {
             socket: config.task_manager_socket.clone(),
             session_id: config.session_id.clone(),
@@ -201,6 +209,7 @@ pub async fn run(config: BridgeConfig) {
             interrupt: interrupt_tx,
         },
         spool,
+        daemon_sockets,
     ));
     // The runner's reports go out until it drops their sender; the end is
     // awaited (bounded) before the link closes.
