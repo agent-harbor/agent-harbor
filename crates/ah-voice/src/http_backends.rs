@@ -57,14 +57,16 @@ const MANIFEST_SCHEMA: &str = "agent-harbor.inference-node.manifest.v1";
 
 /// Where a backend's key comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum KeySource {
+pub(crate) enum KeySource {
     None,
     Env(String),
     File(PathBuf),
 }
 
 impl KeySource {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         match (&def.api_key_env, &def.api_key_file) {
             (Some(_), Some(_)) => Err("set api_key_env or api_key_file, not both".into()),
             (Some(var), None) => Ok(Self::Env(var.clone())),
@@ -76,7 +78,7 @@ impl KeySource {
     /// Reads the key at request time, so a rotated key file takes effect
     /// without a restart. A named source that is missing or empty is an
     /// error, never "no key".
-    fn read(&self) -> Result<Option<String>> {
+    pub(crate) fn read(&self) -> Result<Option<String>> {
         let key = match self {
             Self::None => return Ok(None),
             Self::Env(var) => {
@@ -95,14 +97,16 @@ impl KeySource {
 
 /// What both backends share: the server, its key and a client.
 #[derive(Debug)]
-struct Server {
-    base: String,
-    key: KeySource,
+pub(crate) struct Server {
+    pub(crate) base: String,
+    pub(crate) key: KeySource,
     client: reqwest::Client,
 }
 
 impl Server {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         let url = def
             .url
             .as_deref()
@@ -123,7 +127,10 @@ impl Server {
         })
     }
 
-    fn request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    pub(crate) fn request(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
         Ok(match self.key.read()? {
             Some(key) => builder.bearer_auth(key),
             None => builder,
@@ -131,7 +138,7 @@ impl Server {
     }
 
     /// The manifest's entry for `capability`, if the server publishes one.
-    async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
+    pub(crate) async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
         let req = self.request(self.client.get(format!("{}/v1/node", self.base))).ok()?;
         let manifest: serde_json::Value =
             req.send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
@@ -159,14 +166,14 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
 
 /// What configuration set that a manifest can also report (IN-AREQ5).
 #[derive(Debug, Clone, Default)]
-struct Configured {
-    model: Option<String>,
-    protocol: Option<String>,
-    limits: BTreeMap<String, LimitValue>,
+pub(crate) struct Configured {
+    pub(crate) model: Option<String>,
+    pub(crate) protocol: Option<String>,
+    pub(crate) limits: BTreeMap<String, LimitValue>,
 }
 
 impl Configured {
-    fn from_definition(def: &VoiceBackendDefinition) -> Self {
+    pub(crate) fn from_definition(def: &VoiceBackendDefinition) -> Self {
         Self {
             model: def.model.clone(),
             protocol: def.protocol.clone(),
@@ -177,7 +184,7 @@ impl Configured {
 
 /// One field on which configuration and a manifest disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Disagreement {
+pub(crate) struct Disagreement {
     field: String,
     configured: String,
     discovered: String,
@@ -198,7 +205,7 @@ impl Disagreement {
 
     /// Logs it. Discovery runs once per backend, so each disagreement is
     /// reported once (IN-AREQ5).
-    fn warn(&self, backend: &str) {
+    pub(crate) fn warn(&self, backend: &str) {
         tracing::warn!(
             backend = %backend,
             field = %self.field,
@@ -212,7 +219,7 @@ impl Disagreement {
 /// Compares a manifest capability with configuration. Returns the model to
 /// fill in when configuration has none (the manifest's alias), and every
 /// disagreement.
-fn reconcile(
+pub(crate) fn reconcile(
     cap: &serde_json::Value,
     configured: &Configured,
     speaks: &str,
