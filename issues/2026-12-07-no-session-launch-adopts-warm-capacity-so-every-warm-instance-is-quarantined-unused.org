@@ -1,0 +1,42 @@
+#+TITLE: No session launch adopts warm capacity, so every warm instance is quarantined unused
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor hub-ha-replica-m20-wip @ 91b0a06b7a6d (read, not run), 2026-12-07
+  :area: crates/ah-cli/src/agent/prewarm.rs (CloudWarmPool), crates/ah-cli/src/agent/cloud_vm_session_launcher.rs, crates/ah-cli/src/agent/reconciler.rs; Durable-Execution-State-and-HA M7 (predictive warm pool)
+  :END:
+
+* Observed
+
+  M7's pre-warmer creates a warm instance ahead of a scheduled task's fire:
+  =CloudWarmPool::warm= creates an idle VM tagged =ah-owner= and
+  =ah-warm-pool=<warm key>=. Nothing else reads the =ah-warm-pool= tag. The
+  cloud-VM session launcher creates a new instance for the session when the
+  task fires, and does not look for a warm instance to take over. The warm
+  instance has no lease, so the reconciler's inventory records it as an
+  unknown resource, quarantines it and deletes it after the quarantine
+  threshold.
+
+  So every warm instance is paid for from its create until the quarantine
+  deletes it, and no session starts on it: the warm pool shortens no cold
+  start.
+
+* Expected
+
+  Durable-Execution-State-and-HA § 7 names predictive pre-warm as "warm
+  capacity before pods go pending, hiding cold-start latency". A session
+  whose scheduled task was warmed takes the warm instance: the launcher
+  finds the instance by its warm key, gives it the session's lease, and
+  creates nothing. The reconciler then sees a leased resource.
+
+* Next
+
+  No milestone owns this: M7 is marked completed, and its deliverables
+  cover warming, not adoption. It needs an owning milestone and a spec for
+  adoption: which session may take which warm instance (tenant, image,
+  placement), how the lease is written atomically with the take-over, and
+  what happens to a warm instance no session takes. Until then, operators
+  should leave pre-warm off (=AH_PREWARM_ENABLED=0=) where its cost
+  matters.

@@ -2052,6 +2052,52 @@ autoscalers for node count and (b) an AH **session-placement / warm-pool
 policy** inside the server scheduler. The warm-pool/predictive part is
 later work; durable leases + active-active HA come first.
 
+**Each fire is warmed at most once (FHA-M8).** The pre-warm job is one of
+FHA-AREQ8's singletons: in `db-claimed` mode it runs under the `prewarm`
+singleton lease, and its claims are fenced on the term it holds. The lease
+alone does not dedupe. Across a handover the old holder can still be inside
+a create while the new holder ticks, and a provider call already in flight
+carries no term a provider can check. So the dedupe is a key in the
+database, never "list the cloud, create when nothing is found", which two
+warmers can both pass at once.
+
+- **The key** is the scheduled task's fire: `<scheduled_task_id>-<fire_at as
+Unix seconds>`. The task belongs to one tenant, whose id the claim
+  records. A later fire of the same task is a new key.
+- **Claim before create.** Before any provider call the pre-warmer inserts
+  the key into `prewarm_claims` (one row per key; the insert does nothing
+  when the row exists). Only the call whose insert created the row asks
+  the provider for capacity; every other warmer, on any replica, skips the
+  fire. With peers the insert runs in the transaction that first checks the
+  job's lease at the holder's term, so a replica that lost the job claims
+  nothing.
+- **The create is retry-safe.** The warm instance is named
+  deterministically from the key and tagged `ah-owner=<deployment>` and
+  `ah-warm-pool=<key>`. Before creating, the warmer looks the key up by tag
+  and returns an instance it finds, so a retry adopts what an earlier,
+  ambiguous create made, and on providers where a name collision is
+  idempotent a repeated create targets the same instance.
+- **A create that failed** (the provider answered with an error) deletes its
+  claim, so a later tick inside the lead window warms the fire again,
+  through the lookup above.
+- **A create that never finished** (the warmer died or lost the job between
+  its claim and the provider's answer) leaves its claim, and no warmer
+  warms that fire again. That costs one fire its warm-up: the task still
+  launches on demand when it fires. A claim does not expire, because
+  reclaiming one while its create may still be in flight is the race this
+  rule exists to prevent. An operator sees such a claim as a
+  `prewarm_claims` row with no `ah-warm-pool` instance for its key in the
+  provider's inventory. The pre-warm pass does not look for it, because
+  that would cost a provider call for every claimed fire on every tick.
+- **Claims are pruned** by the pre-warm job once they are more than 7 days
+  old, long after their fire has passed.
+- **The reconciler** treats a warm instance like any other owned resource
+  without a lease: an unknown resource, quarantined and deleted under the
+  rules above, whether or not its key is claimed. No session launch adopts
+  warm capacity yet, so until one does, a warm instance is created only to
+  be quarantined and deleted: it costs money and shortens no cold start. A
+  warm instance whose claim was lost or pruned is no different.
+
 ## 8. What is in this (open-source) repository
 
 This repository is the **AGPL-3.0 standard server / CLI / dashboard**. It
