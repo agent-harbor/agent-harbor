@@ -29,10 +29,6 @@ pub(crate) struct TakenOver {
     /// The hand-over while the command is **with a person**
     /// (`ah agent ask-user`); `None` while it is the agent's.
     pub(crate) with_person: Option<HandoverItem>,
-    /// Whether the agent acted on the command: it sent keys while the
-    /// command was its own. Such a command is terminated at its deadline
-    /// rather than handed to a person (unless a secret prompt is on screen).
-    pub(crate) agent_acted: bool,
     /// Whether the command has been with a person (handed over by the agent
     /// or the watchdog). It is then not handed over again at a deadline.
     pub(crate) been_with_person: bool,
@@ -55,7 +51,6 @@ impl TakenOver {
             containment,
             terminal,
             with_person: None,
-            agent_acted: false,
             been_with_person: false,
             bytes_at_hand_back: None,
             screen_checked_at: None,
