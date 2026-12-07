@@ -26,7 +26,7 @@ _Approved 2026-11-21 by ZK._
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
   phrase ([Closing phrases](#closing-phrases)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
-- Read-back latency measured, from the end of input to the read-back shown and to its first audible sample.
+- Read-back latency measured, from the true end of speech to the read-back shown and to its first audible sample.
 
 ## Non-Goals
 
@@ -250,33 +250,27 @@ What is measured so far, in the voice prototypes:
 The share confirmed with no correction and the rounds to OK are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
-- read-back latency: from the end of input to the read-back shown, and to its first audible
+- read-back latency: from the true end of speech to the read-back shown, and to its first audible
   sample: the first 20 ms of its audio with an RMS above 300, as in VUC-R2. With voice-tts this
-  is its first audio sample (VUC-R1), with a per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
-  context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
-  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
+  is its first audio sample (VUC-R1), with a per-stage breakdown. It counts from the true end of
+  speech, what the user experiences, so it includes the wait for the end of input, whatever the
+  context's end rule is (a key release, a closing phrase, a turn end or a silence); that wait is
+  also reported on its own (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
-  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
+  from the true end of speech, a 0.6 s turn end included. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 
 The bars a build must meet before it ships, as starting points that evidence may revise:
 
 - **Read-back latency:** the read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s, and its first audible
-  sample p50 ≤ 2.5 s and p90 ≤ 4.0 s, after the end of input. The per-stage breakdown is reported,
-  with no bar per stage.
+  sample p50 ≤ 2.5 s and p90 ≤ 4.0 s, after the true end of speech. The turn-end wait and the rest
+  of the per-stage breakdown are reported, with no bar per stage. _Approved 2026-12-07 by ZK
+  (read-back latency from end of speech)._
 - **The model fallback for answers** ([Answering a Read-Back](#answering-a-read-back)), on answers
   no pattern matches: at least 80 % interpreted right (a correction, a confirmation or a cancel), at
   most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
   1.5 s. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
-
-_☐ Conflict, not resolved here: where the latency bar counts from. VUC-R1's pre-registered bar,
-and its measurement above, count from the true end of speech, so they include the wait for the
-end of input: the 1.29 s shown median is about the 0.64 s turn end plus 0.64 s of STT. The
-read-back budget above counts from the moment input ends and measures that wait separately
-(VUC-R2, VUC-R6), and the bar is written here "after the end of input", as the budget counts.
-Under the budget's reading the measured times are about 0.6 s shorter. Which point the bar
-counts from awaits the operator._
 
 ## Configuration
 

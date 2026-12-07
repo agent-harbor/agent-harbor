@@ -157,8 +157,8 @@ corrected text, never free text from the model: a record whose span is not in th
 overlaps another record is rejected, and nothing outside the records' spans changes, so a word the
 model drops, repeats or moves is not a change the pass can make. A correction's corrected text must be a spelling of its original span: its letters and
 digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
-candidate term whose spoken form matches the span. It runs only when a model server is configured
-for it (`contextual_pass_url`); see "Strategy 4 live" below.
+candidate term whose spoken form matches the span. It reaches its model the way Agent Harbor runs
+any LLM call; see "Strategy 4 live" below.
 
 **Which strategies are live.** All four strategies are live for the real-use week: their
 corrections are applied, in the order above, and the read-back shows the corrected text. Every
@@ -173,21 +173,41 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
 
 **Strategy 4 live.** The contextual pass needs three things to run in the read-back's path:
 
-- **A model server:** an OpenAI-compatible chat endpoint named by `contextual_pass_url`, on an
-  executor the configuration names. With none configured, strategy 4 does not run, and the log
-  records it as skipped for each utterance.
+- **A model, through Agent Harbor's normal LLM path:** one call per utterance, made as Agent
+  Harbor makes any LLM call of its own, as the conversation-kind router does
+  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  The account or subscription is chosen automatically by the
+  [Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy), and
+  the call is counted against the user's usage and listed in the LLM request viewer like any
+  request. The model is the **`fast` tier** of the user's default agent,
+  `agent-config.model-tiers.fast.<agent>`
+  ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
+  whose defaults ship in `ah-lib://agent-config/model-tiers.toml` and differ per agent (for example
+  Claude Code `haiku`, Gemini CLI `gemini-3.1-flash-lite`). An agent with no `fast` model (Codex and
+  OpenCode today) needs one configured; until it has one, strategy 4 is skipped and logged
+  (`no_model`), never run on a larger model in its place
+  ([Model-Selection.md](Model-Selection.md)).
+- **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
+  `contextual_pass_provider` may pin one `[[llm-provider]]` entry
+  ([Configuration.md](Configuration.md)) instead of the automatic choice. An inference node is pinned
+  this way, through the LLM row of
+  [Inference-Node.md → External inference stacks](Inference-Node.md#external-inference-stacks).
 - **Redaction:** it receives only text, never audio, and that text and its context pass first through
   the redaction of [Real-Use Data Collection](#real-use-data-collection) (the secret scanner and the
-  context exclusion list), whether or not collection is enabled.
+  context exclusion list), whether or not collection is enabled. This matters more here than for a
+  local strategy: a subscription model is remote, so whatever redaction misses leaves the machine.
 - **A latency budget:** the read-back waits for it at most `contextual_pass_budget_ms` (800 ms, the
   bar's p90 allowance). Past the budget, the read-back is shown with strategies 1-3's corrections
   only, and strategy 4's late corrections are logged as rejected (`late`).
 
-_Approved 2026-12-07 by ZK (VUC correction: all live, logged)._
+_Approved 2026-12-07 by ZK (VUC correction: all live, logged). The model path (the first two
+items), from the operator's decision of 2026-12-07 that strategy 4 runs "in the same way agent
+harbor runs any LLM - though an automatically chosen account/subscription": ☐ Proposed, its text
+pending his review._
 
 **The correction log.** Every correction a strategy makes, applied or not, is logged with its
 strategy, its original span and text, its corrected text, whether it was applied or rejected and why
-(`overlap`, `not_a_spelling`, `adds_content`, `late`, `failed`), and its latency. The read-back shows
+(`overlap`, `not_a_spelling`, `adds_content`, `late`, `no_model`, `failed`), and its latency. The read-back shows
 the corrected text; the original stays recoverable from the log. The log is kept on the machine that
 transcribed the utterance, in a `voice-corrections/` directory beside the collection directory,
 under the same directory modes, redaction and `retention_days` as
@@ -380,8 +400,9 @@ max_edit_distance = 2
 phonetic_matching = true
 context_disambiguation = true    # strategy 2
 compound_terms = true            # strategy 3
-contextual_pass = true           # strategy 4; runs only with contextual_pass_url set
-contextual_pass_url = ""         # strategy 4's OpenAI-compatible chat endpoint; "" = strategy 4 skipped
+contextual_pass = true           # strategy 4, through Agent Harbor's normal LLM path (Strategy 4 live)
+contextual_pass_model = "fast"   # a model tier (agent-config.model-tiers) or a model name
+contextual_pass_provider = ""    # an [[llm-provider]] entry to pin; "" = the automatic account choice
 contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
 log = true                       # the correction log (The correction log)
 
