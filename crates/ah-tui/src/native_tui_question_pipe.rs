@@ -1227,16 +1227,20 @@ mod tests {
     /// panel.
     ///
     /// The text parks are decided from the full proposed command, so the test
-    /// has to be able to put one on the screen. Only the panel's own line is
-    /// substituted — not the `Bash(…)` header and not the agent's reason —
-    /// because the panel is what the recognizer reads the command out of, and
-    /// a substitution that rewrote the whole screen would no longer be the
-    /// captured one.
+    /// has to be able to put one on the screen. The command is substituted in
+    /// the panel's own line and in the `Bash(…)` tool-call line above it, and
+    /// nowhere else (not in the agent's reason), so the screen stays the
+    /// captured one. Both lines, because on this 2.1.272 layout nothing marks
+    /// where the command ends and the description begins: the recognizer
+    /// reads the panel's first row as the whole command only when the
+    /// tool-call line shows the same command on one row.
     fn claude_safety_frame_proposing(command: &str) -> Vec<u8> {
         let frame = include_str!(
             "../../ah-scenario-format/tests/golden-screens/claude_safety_272_rm_critical_path.screen"
         );
-        let replaced = frame.replace("\n   rm -rf /\n", &format!("\n   {command}\n"));
+        let replaced = frame
+            .replace("\n   rm -rf /\n", &format!("\n   {command}\n"))
+            .replace("Bash(rm -rf /)", &format!("Bash({command})"));
         assert_ne!(
             replaced, frame,
             "the captured screen must still carry the command panel this substitutes into"
