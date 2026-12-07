@@ -2,8 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress (FSKit cases added 2026-12-07; the FUSE-T case remains, see Progress)
+  :status: resolved
   :recorded: 2026-11-30
+  :resolved: 2026-12-07
+  :resolved_by: 331be8b743 (FSKit cases); the FUSE-T case is covered by a unit test, see Resolution
   :observed_in: agent-harbor @ tui-session-run (TUI Workspace Tools M2, uncommitted), by reading the tests; the Linux hosts that run this suite cannot run FSKit.
   :area: =crates/ah-cli/tests/session_run_snapshot.rs=; =crates/ah-cli/src/run_sessions.rs= (=agentharborfs_transport=); =crates/ah-cli/src/agent/start.rs= (=record_agentharborfs_launch_workspace=, =acp_workspace_record=)
   :END:
@@ -114,6 +116,24 @@
   above: m3 has no FUSE-T, and its macFUSE system extension is not loaded,
   so no FUSE transport can run there. The pin to a test-owned mount is
   needed because of
+  =issues/2026-12-07-a-direct-fskit-launch-with-no-shared-mount-fails-because-the-mount-it-creates-cannot-be-handed-off.org=.
+
+* Resolution
+
+  2026-12-07, operator's decision (relayed by ah-fleet-mgmt): FUSE on macOS
+  (FUSE-T, macFUSE) is an experimental backend, used only for differential
+  diagnosis and performance comparisons, not by end users, and its test
+  coverage may be more limited. No FUSE-T end-to-end case is required. The
+  accepted coverage for it is the unit test
+  =run_sessions::tests::an_agentharborfs_cleanup_token_names_the_transport_recorded=
+  in =crates/ah-cli/src/run_sessions.rs=, which maps an =agentharborfs:fuse:=
+  token, and the =agentharborfs-fuse= selector with no token, to =fuse= with
+  =os= set to ="macos"= (FUSE-T included).
+
+  With that, the FSKit end-to-end cases added in 331be8b743 cover this issue,
+  and it is closed. The related remaining defect, a direct FSKit launch with
+  no shared mount failing because the mount it creates cannot be handed off,
+  is an existing AgentHarborFS defect outside M2, filed separately as
   =issues/2026-12-07-a-direct-fskit-launch-with-no-shared-mount-fails-because-the-mount-it-creates-cannot-be-handed-off.org=.
 
 * Cross-references
