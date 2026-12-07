@@ -970,6 +970,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1380,6 +1381,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        completion_criteria: None,
                     },
                     events: vec![],
                     logs: vec![],

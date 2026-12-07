@@ -1449,6 +1449,15 @@ pub struct ServerConfig {
     /// blocked as an ambiguous effect otherwise.
     pub operation_execution_lease: std::time::Duration,
 
+    /// How recently a remote proxy of an organization must have polled for
+    /// context asks for the hub to count it as polling
+    /// ([`crate::context_asks::ContextAskBroker::proxy_polling`]): past it a
+    /// viewer's context breakdown is `503 holder_unreachable` at once instead
+    /// of waiting out an ask no one will take. Defaults to
+    /// [`crate::context_asks::POLLER_FRESH`]; tests that stop a proxy set it
+    /// short so the refusal comes within seconds.
+    pub context_poller_fresh: std::time::Duration,
+
     /// The workflow commands and integration actions operations may invoke,
     /// and the wait-event buffer's limits (`[operations]`; see
     /// [`crate::operation_registry`]).
@@ -1874,6 +1883,7 @@ impl Default for ServerConfig {
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            context_poller_fresh: crate::context_asks::POLLER_FRESH,
             operations: crate::operation_registry::OperationsConfig::default(),
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]

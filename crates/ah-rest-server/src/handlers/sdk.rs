@@ -1682,6 +1682,7 @@ async fn admit_sub_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
 
     // ADMISSION (`specs/Execution-Profiles.md` § "Admission"): the session is
@@ -3818,6 +3819,7 @@ async fn record_ask_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
     state
         .session_store

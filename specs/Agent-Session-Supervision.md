@@ -1318,6 +1318,15 @@ in the recovery decision, which starts nothing.
   through an authorized terminal action (SS-2 items 2 and 3). Nothing turns
   such a close into a committed terminal action yet, as for SS-11 (Outstanding
   Tasks of milestone M3).
+- **Unless the task declared completion criteria.** A session whose task
+  declared completion criteria
+  ([Task-Completion-Criteria.md](Task-Completion-Criteria.md)) has them
+  evaluated at that exit before this wait is published. A met verdict is the
+  authorized terminal action `complete`, decided in advance by the task's
+  creator: AH commits it and publishes `completed` (TCC-AREQ6). A verdict of
+  not met, or a validator that cannot run, publishes this wait under its own
+  request and reason (TCC-AREQ7, TCC-AREQ8). _Amendment (2026-12-05,
+  implemented): the first production caller of `commit_terminal`._
 - **Supervised sessions only.** It applies to a session with a managed
   obligation (§1). An unsupervised session's exit 0 stays `completed`
   ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
@@ -2141,7 +2150,12 @@ durable acceptance event identity, result/history durability evidence, stale
 claim/input decision, and prior-publisher fencing or absence decision. An
 authorized cancellation, abandonment, or deletion retains the equivalent
 session/epoch binding, authorization acceptance, durable event, staleness, and
-publisher-fencing decisions. Restored supervisors validate these bindings when
+publisher-fencing decisions.
+The authorized terminal actions are `cancel`, `abandon`, `delete` and
+`complete`. `complete` is the task creator's decision, exercised when the
+task's completion criteria are met
+([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ6,
+2026-12-05), and it is the only one that publishes `completed`. Restored supervisors validate these bindings when
 deserializing the record and reject stale, cross-session, mismatched,
 non-durable, superseded, or unfenced terminal evidence.
 

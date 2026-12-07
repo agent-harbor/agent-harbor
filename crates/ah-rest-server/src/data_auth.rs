@@ -2351,6 +2351,20 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether a session capability token is admitted on `method` `path` at the
+/// session listener at all: a data endpoint, or one of the session's tool,
+/// browser, ledger, telemetry or Manager routes. Task and session creation
+/// are not among them, so nothing inside a sandbox can create a task with a
+/// session token (Task-Completion-Criteria.md TCC-AREQ9).
+pub fn session_token_route(method: &Method, path: &str) -> bool {
+    data_endpoint_sources(method, path).is_some()
+        || is_session_tool_route(method, path)
+        || is_session_browser_route(path)
+        || is_session_ledger_route(path)
+        || is_session_telemetry_route(path)
+        || is_session_manager_route(method, path)
+}
+
 /// The outermost layer of the session listener: only a session capability
 /// token (on a data endpoint) or an SDK token gets through. Everything else,
 /// including requests with no credential, a malformed one, a REST credential
@@ -2368,13 +2382,7 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.method(), req.uri().path()).is_none()
-                && !is_session_tool_route(req.method(), req.uri().path())
-                && !is_session_browser_route(req.uri().path())
-                && !is_session_ledger_route(req.uri().path())
-                && !is_session_telemetry_route(req.uri().path())
-                && !is_session_manager_route(req.method(), req.uri().path())
-            {
+            if !session_token_route(req.method(), req.uri().path()) {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )

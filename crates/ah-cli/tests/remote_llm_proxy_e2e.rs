@@ -102,6 +102,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const PUBLIC_NAME: &str = "localhost";
 const PROVIDER_HOST: &str = "api.anthropic.com";
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The hub's context poller-freshness window in the context breakdown test:
+/// short, so a stopped proxy is refused within seconds.
+const CONTEXT_POLLER_FRESH: Duration = Duration::from_secs(2);
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(240);
 const PLACEHOLDER: &str = "ah-proxy-managed";
 /// The fake key of the proxy host's default Claude account: the "real"
@@ -353,6 +356,13 @@ impl Server {
 
     /// [`Server::start`], with the proxy's service token minted with `scopes`.
     async fn start_with_scopes(scopes: &[&str]) -> Self {
+        Self::start_with_poller_fresh(scopes, ah_rest_server::context_asks::POLLER_FRESH).await
+    }
+
+    /// [`Server::start_with_scopes`], with the hub counting a proxy as
+    /// polling for `context_poller_fresh` after its last context poll ended
+    /// (`ServerConfig::context_poller_fresh`).
+    async fn start_with_poller_fresh(scopes: &[&str], context_poller_fresh: Duration) -> Self {
         let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
         let bob_key = format!("bob-key-{}", uuid::Uuid::new_v4().simple());
         let config = ServerConfig {
@@ -367,6 +377,7 @@ impl Server {
                 bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
                 ..AcpConfig::default()
             },
+            context_poller_fresh,
             ..ServerConfig::default()
         };
         let harness =
@@ -912,6 +923,20 @@ impl Device {
             }
         }
         std::fs::write(self.ah_home.join("config.toml"), text).expect("config");
+    }
+
+    /// Name the status row's widgets in the user file
+    /// (`[tui.status-bar] template`, read from `AH_HOME/config.toml` alone):
+    /// written ahead of what [`Device::write_config`] wrote, so `[llm-proxy]`
+    /// still ends the file for [`Device::append_llm_proxy`].
+    fn write_status_template(&self, template: &str) {
+        let path = self.ah_home.join("config.toml");
+        let rest = std::fs::read_to_string(&path).expect("config");
+        std::fs::write(
+            &path,
+            format!("[tui.status-bar]\ntemplate = \"{template}\"\n\n{rest}"),
+        )
+        .expect("status-row template");
     }
 
     /// Append `lines` to the `[llm-proxy]` section [`Device::write_config`]
@@ -5545,6 +5570,10 @@ struct LiveExtras {
     fleet_burn: Vec<FleetBurn>,
     /// The script typed into the live view ([`LiveView::script`]).
     script: Vec<LiveStep>,
+    /// The device user's status-row template (`[tui.status-bar] template`,
+    /// `specs/Session-Viewer-Status-Bar.md` § Configuration), when the
+    /// script reads a widget the default templates leave out.
+    status_template: Option<&'static str>,
 }
 
 /// [`usage_session_for`] with `extras`: the fleet's observations seeded into
@@ -5574,6 +5603,9 @@ async fn usage_session_with(
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
     device.write_config(&server, Some(&proxy.url()), None);
+    if let Some(template) = extras.status_template {
+        device.write_status_template(template);
+    }
     let script = device.dir.path().join("usage-script.json");
     usage_script_for(turns, &script);
     let recording = device.dir.path().join("session.ahr");
@@ -6245,7 +6277,15 @@ async fn e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub()
     let test = "e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub";
     let mut log = TestLog::new(test);
     let work = tempfile::tempdir().expect("work");
-    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    // The hub stops counting a stopped proxy as polling two seconds after its
+    // last poll ended, not the production 45, so the 503 below comes within
+    // seconds of the stop (a waiting long poll counts as polling, so a short
+    // window refuses no ask while the proxy runs).
+    let server = Server::start_with_poller_fresh(
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        CONTEXT_POLLER_FRESH,
+    )
+    .await;
     let mut provider = Provider::start_with(work.path(), Some(replay_for(BREAKDOWN_TURNS))).await;
     // A revoked device token closes its capture sessions within a second.
     let mut proxy = Proxy::start_with_args(
@@ -6590,9 +6630,35 @@ async fn e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub()
 
     // ---- no proxy polling is 503 ----
     proxy.stop();
-    // The hub treats a proxy as polling for 45 seconds after its last poll.
-    sleep(Duration::from_secs(47)).await;
-    let (status, body) = breakdown_get(&server, &session, "", owner.clone()).await;
+    // Wait for the event: the hub answers 503 once the stopped proxy's last
+    // poll is a window old. Its poll ends when the stop drops the connection,
+    // or at the latest when the poll's own 25 s wait runs out; each try is
+    // cut off after a window, since an ask queued before the refusal waits
+    // for a proxy that will not come.
+    let stopped_at = std::time::Instant::now();
+    let deadline = stopped_at
+        + CONTEXT_POLLER_FRESH * 2
+        + Duration::from_secs(llm_api_proxy::context_breakdown::hub::POLL_WAIT_SECS)
+        + Duration::from_secs(5);
+    let (status, body) = loop {
+        let tried = tokio::time::timeout(
+            CONTEXT_POLLER_FRESH,
+            breakdown_get(&server, &session, "", owner.clone()),
+        )
+        .await;
+        match tried {
+            Ok((503, body)) => break (503, body),
+            Ok(other) if std::time::Instant::now() >= deadline => break other,
+            Err(_) if std::time::Instant::now() >= deadline => {
+                break (0, json!({"error": "no answer within the deadline"}));
+            }
+            _ => sleep(Duration::from_millis(250)).await,
+        }
+    };
+    log.line(format!(
+        "the stopped proxy's answer came {:?} after the stop",
+        stopped_at.elapsed()
+    ));
     log.check(
         status == 503 && body["code"] == "holder_unreachable",
         format!("with no proxy polling the answer is 503 holder_unreachable: {status} {body}"),
@@ -7182,6 +7248,33 @@ async fn e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted() {
     let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
     let owner = Some(format!("ApiKey {}", server.owner_key));
 
+    // An ordinary session, for the vacuity guard. It opens FIRST: a new
+    // binding is held to its account's bound (`new_binding_bound`: the
+    // configured cap, or min(cap, 2) while the account's gate has no limit
+    // data, as here), and a hint naming an account already at that bound is
+    // not honoured, so opened after the governed and the pinned sessions it
+    // would spill to the other account (a4ea62df8e) and the guard's switch
+    // would name its own account. The pinned session is named, which the
+    // bound does not measure, and the governed one is the second binding,
+    // within it.
+    let (status, free) = open_session_with(
+        &proxy,
+        &token,
+        // Started on the account the switch leaves by the device's hint (the
+        // scored selection could otherwise put it on either account), and not
+        // named.
+        json!({
+            "ah_session_id": "e2e-switch-free", "agent": "claude",
+            "associated_account": HOST_CLAUDE_ACCOUNT
+        }),
+    )
+    .await;
+    log.check(
+        status == 201 && free["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the ordinary session opens on the account its hint names: {status} {free}"),
+    );
+    let free_capture = free["capture_session_id"].as_str().expect("id").to_string();
+
     // A pinned session: named at launch.
     let (status, pinned) = open_session_with(
         &proxy,
@@ -7211,20 +7304,6 @@ async fn e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted() {
         format!("the governed session opens on the permitted account: {status} {governed}"),
     );
     let governed_capture = governed["capture_session_id"].as_str().expect("id").to_string();
-    // An ordinary session, for the vacuity guard.
-    let (_, free) = open_session_with(
-        &proxy,
-        &token,
-        // Started on the account the switch leaves by the device's hint (the
-        // scored selection would otherwise balance it away from the two
-        // sessions already on that account), and not named.
-        json!({
-            "ah_session_id": "e2e-switch-free", "agent": "claude",
-            "associated_account": HOST_CLAUDE_ACCOUNT
-        }),
-    )
-    .await;
-    let free_capture = free["capture_session_id"].as_str().expect("id").to_string();
 
     // Wait until the hub knows the sessions and the proxy polls (the guard
     // is the first switch, which must succeed).
@@ -7501,12 +7580,20 @@ const FLEET_ACCOUNT_ID: &str = "claude:host-claude";
 const FLEET_ALTERNATE_ID: &str = "claude:host-claude-team";
 
 /// The words of `text` that follow `⟳ ` on its status row: `1h40m`,
-/// `resets 2h`.
+/// `resets 2h`. The segment ends at the next widget's separator: `•` inside
+/// a group, or the two or more blank columns before a docked widget or the
+/// next group (`specs/Session-Viewer-Status-Bar.md`, the status row's
+/// template: "Adjacent widgets in a group are separated by `•`").
 fn runway_words(screen: &str) -> Option<String> {
-    screen
-        .lines()
-        .find_map(|line| line.split_once('\u{27f3}'))
-        .map(|(_, rest)| rest.trim_start().split("  ").next().unwrap_or("").trim().to_string())
+    screen.lines().find_map(|line| line.split_once('\u{27f3}')).map(|(_, rest)| {
+        let rest = rest.trim_start();
+        let end = [rest.find('\u{2022}'), rest.find("  ")]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    })
 }
 
 /// The minutes in a duration the account limits page words (`1h40m`, `2h`,
@@ -7601,6 +7688,16 @@ async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
                     wait_for: HOST_TEAM_ACCOUNT.to_string(),
                 },
             ],
+            // The runway is not in the default templates (SVSB-AREQ17,
+            // operator 2026-12-02); a template may name it, as here. This
+            // is the live view's default (`StatusView::NativeLive`) with
+            // `{runway}` added, at the highest priority so a narrow terminal
+            // keeps it.
+            status_template: Some(
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {runway:99} \
+                 {halts:70} {changes:65} {shared:60}",
+            ),
         },
     )
     .await;

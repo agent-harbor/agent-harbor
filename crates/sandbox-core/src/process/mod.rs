@@ -60,6 +60,9 @@ pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
 mod fs_policy;
+/// The setup helper's part of a nested-sandbox cgroup delegation.
+mod nested_cgroup;
+pub use nested_cgroup::NestedCgroupPlacement;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
 pub mod hosts_only;
@@ -188,6 +191,10 @@ struct LaunchOptions {
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
+    /// Place the workload in a delegated cgroup subtree with its own cgroup
+    /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
+    /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
+    nested_cgroup: Option<NestedCgroupPlacement>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1297,6 +1304,21 @@ impl ProcessManager {
         }
     }
 
+    /// Let the workload start sandboxes of its own
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.2). The setup
+    /// helper enters `placement.job` before it unshares, adds a cgroup
+    /// namespace (rooted there) to the unshare, moves into
+    /// `placement.workload` before it forks the namespace init, and the init
+    /// mounts a writable `cgroup2` at `/sys/fs/cgroup` once the tree is
+    /// sealed. The caller must not attach the launcher to the sandbox's
+    /// cgroup. The launch is refused without a user, mount and PID namespace
+    /// and the full sandbox tree, and with the minimal `/dev` or the
+    /// deny-risky filter, which would leave a nested sandbox unable to start.
+    pub fn with_nested_cgroup_delegation(mut self, placement: NestedCgroupPlacement) -> Self {
+        self.launch_options.nested_cgroup = Some(placement);
+        self
+    }
+
     /// Restrict name resolution to a synthesized `/etc/hosts` that maps each
     /// of `names` (and `localhost`) to the loopback address.
     ///
@@ -1653,6 +1675,10 @@ impl ProcessManager {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
         }
 
+        if self.launch_options.nested_cgroup.is_some() {
+            self.check_nested_delegation_preconditions()?;
+        }
+
         // A read-only bind is asked for to replace what the workload sees at a
         // path (a recording stub over `/usr/bin/rm`, see
         // specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
@@ -1719,6 +1745,40 @@ impl ProcessManager {
         }
 
         Ok(prepared)
+    }
+
+    /// Refuse a nested-sandbox delegation the rest of the launch would make
+    /// useless or unsafe (§31.1), naming what is missing.
+    fn check_nested_delegation_preconditions(&self) -> Result<()> {
+        let refuse = |why: &str| {
+            Err(Error::Config(format!(
+                "a sandbox that allows nesting {why}"
+            )))
+        };
+        let ns = self.namespace_config.as_ref();
+        if !ns.is_some_and(|c| c.user_ns && c.mount_ns && c.pid_ns) {
+            return refuse(
+                "needs a user, mount and PID namespace: the cgroup namespace it delegates is \
+                 owned by the sandbox's user namespace, and its cgroup2 is mounted in its \
+                 mount namespace",
+            );
+        }
+        if self.mount_namespace_scope != MountNamespaceScope::Sandbox {
+            return refuse("needs the full sandbox mount tree");
+        }
+        if self.launch_options.minimal_dev {
+            return refuse(
+                "cannot use the minimal /dev, which has no /dev/net/tun for a nested \
+                 sandbox's network",
+            );
+        }
+        if self.launch_options.deny_risky_syscalls {
+            return refuse(
+                "cannot install the deny-risky seccomp filter, which denies the unshare(2) \
+                 every nested sandbox needs",
+            );
+        }
+        Ok(())
     }
 
     /// Compile the deny-risky seccomp filter into cBPF instructions.
@@ -2451,6 +2511,13 @@ impl ProcessManager {
         if config.net_ns {
             flags |= CloneFlags::CLONE_NEWNET;
         }
+        // A sandbox that allows nesting gets a cgroup namespace rooted at the
+        // delegated `job/` cgroup, which the setup helper entered before this
+        // call (`nested_cgroup`). Unshared together with the user namespace,
+        // it is owned by it, so the sandbox init may mount a cgroup2 in it.
+        if self.launch_options.nested_cgroup.is_some() {
+            flags |= CloneFlags::CLONE_NEWCGROUP;
+        }
 
         if !flags.is_empty() {
             unshare(flags).map_err(|e| {
@@ -2960,6 +3027,12 @@ impl ProcessManager {
         // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
         // it mounts is read-only, or a bind that copies the sealed flags.
         self.protect_agent_harbor_config(&prepared.protected_config)?;
+
+        // A sandbox that allows nesting: its delegated cgroup2 goes in after
+        // the sealing, so it is the one writable mount of `/sys` (§31.2).
+        if self.launch_options.nested_cgroup.is_some() {
+            nested_cgroup::mount_delegated_cgroupfs()?;
+        }
 
         Ok(())
     }
@@ -4593,6 +4666,72 @@ mod tests {
             with_ns()
                 .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
                 .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// A sandbox that allows nesting (Local-Sandboxing-on-Linux §31.1) is
+    /// refused before anything forks when the rest of the launch would make
+    /// the delegation useless: no user, mount and PID namespace, a partial
+    /// mount tree, the minimal `/dev` (no `/dev/net/tun`), the deny-risky
+    /// filter (no `unshare`). Control: the full sandbox is accepted.
+    #[test]
+    fn nested_delegation_refuses_launches_that_could_not_nest() {
+        let placement = NestedCgroupPlacement {
+            job: "/sys/fs/cgroup/sbx-test/job".into(),
+            workload: "/sys/fs/cgroup/sbx-test/job/workload".into(),
+        };
+        let full_ns = || NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            ..NamespaceConfig::default()
+        };
+        let nested =
+            |manager: ProcessManager| manager.with_nested_cgroup_delegation(placement.clone());
+        let refused = |manager: ProcessManager, why: &str| {
+            matches!(
+                manager.prepare_launch(),
+                Err(Error::Config(m)) if m.contains("allows nesting") && m.contains(why)
+            )
+        };
+        assert!(refused(
+            nested(ProcessManager::new()),
+            "user, mount and PID"
+        ));
+        assert!(refused(
+            nested(
+                ProcessManager::new().with_namespace_config(NamespaceConfig {
+                    pid_ns: false,
+                    ..full_ns()
+                })
+            ),
+            "user, mount and PID"
+        ));
+        assert!(refused(
+            nested(
+                ProcessManager::new()
+                    .with_namespace_config(full_ns())
+                    .with_mount_namespace_scope(MountNamespaceScope::PathPreservingViewOnly)
+            ),
+            "full sandbox mount tree"
+        ));
+        assert!(refused(
+            nested(ProcessManager::new().with_namespace_config(full_ns()).with_minimal_dev()),
+            "/dev/net/tun"
+        ));
+        #[cfg(feature = "seccomp")]
+        assert!(refused(
+            nested(
+                ProcessManager::new()
+                    .with_namespace_config(full_ns())
+                    .with_risky_syscalls_denied(true)
+            ),
+            "unshare(2)"
+        ));
+        assert!(
+            nested(ProcessManager::new().with_namespace_config(full_ns()))
                 .prepare_launch()
                 .is_ok()
         );

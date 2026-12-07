@@ -54,6 +54,9 @@ mod effect_namespace_upgrade;
 #[path = "support/m3_instruction_delivery_and_races.rs"]
 mod m3_instruction_delivery_and_races;
 
+#[path = "support/m3_recovery_evidence.rs"]
+mod m3_recovery_evidence;
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +799,24 @@ fn crash_instruction(
         }),
     )
     .expect("a crash instruction")
+}
+
+/// Store the evidence of [`crash_instruction`] in `session_id`'s
+/// recovery-evidence ledger, as the supervisor must before it persists an
+/// instruction that refers to it (Agent Session Supervision §5
+/// "Persistence"). A repeated call replays the same record.
+async fn record_crash_evidence(store: &SessionObligationStore, session_id: &str) -> Result<()> {
+    let instruction = crash_instruction(session_id, 1, None);
+    store
+        .record_recovery_evidence(&ah_local_db::NewRecoveryEvidence {
+            evidence_record_id: format!("crash-evidence:{session_id}"),
+            session_id: session_id.to_string(),
+            execution_epoch: 0,
+            source: "test-supervisor".to_string(),
+            evidence: instruction.evidence().clone(),
+        })
+        .await?;
+    Ok(())
 }
 
 fn digest(hex: char) -> String {
@@ -3178,6 +3199,93 @@ async fn test_session_supervision_allocation_fence_one_shot_and_terminal_exclusi
     result.with_context(|| log.hint())
 }
 
+/// Task-Completion-Criteria.md TCC-AREQ6: a launch that published no live
+/// identity (macOS and Windows until M4m/M4w) leaves its consumed fence
+/// outstanding, so `commit_terminal` refuses the authorized action
+/// `complete` that a met completion check carries. The executor, which
+/// reaped the launcher, resolves the session's own outstanding fence without
+/// the admission record (`resolve_current_launch_fence_absent`); the commit
+/// then wins. The resolution is bound to the fence's epoch, and a session
+/// with no outstanding fence has nothing to resolve.
+#[tokio::test]
+async fn test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion() -> Result<()> {
+    let log = TestLog::new("test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let activation = TestActivation::new()?;
+            let session_id = unique(&format!("tcc-fence-{backend}"));
+            let launch_admission = activation.bind(admission(
+                &session_id,
+                nonterminal_state(
+                    &session_id,
+                    0,
+                    DesiredProgress::Progressing,
+                    ObservedExecution::Absent,
+                ),
+            ));
+            let receipt = pin_start_payloads(&store, &activation, &launch_admission).await?;
+            store
+                .authorize_first_allocation(&launch_admission, Some(&receipt), |effect_id| async move {
+                    Ok((
+                        AllocatedStart {
+                            execution_id: effect_id,
+                            executor_id: "tcc-fence-executor".to_string(),
+                            vm_id: None,
+                            container_id: None,
+                        },
+                        (),
+                    ))
+                })
+                .await?;
+            let (_, fence) = store.issue_launch_fence(&launch_admission).await?;
+            store.consume_launch_fence(&launch_admission, &fence).await?;
+            let complete = authorized_terminal_state(
+                &session_id,
+                0,
+                ObservedExecution::Absent,
+                TerminalActionKind::Complete,
+            );
+            assert!(
+                !store.commit_terminal(&complete, 0).await?,
+                "{backend}: the outstanding fence refuses `complete`, as it refuses any terminal record"
+            );
+
+            let wrong_epoch =
+                LaunchFenceAbsenceProof::new(fence.execution_epoch() + 1, "executor-reaped-launcher", "check:1")?;
+            assert!(
+                store
+                    .resolve_current_launch_fence_absent(&session_id, &wrong_epoch)
+                    .await
+                    .is_err(),
+                "{backend}: a proof for another epoch resolves nothing"
+            );
+            let proof =
+                LaunchFenceAbsenceProof::new(fence.execution_epoch(), "executor-reaped-launcher", "check:1")?;
+            let resolved = store
+                .resolve_current_launch_fence_absent(&session_id, &proof)
+                .await?
+                .expect("the outstanding fence is resolved");
+            assert!(!resolved.launch_fence.as_ref().expect("fence").is_outstanding());
+            assert_eq!(
+                store.resolve_current_launch_fence_absent(&session_id, &proof).await?,
+                None,
+                "{backend}: a resolved fence leaves nothing to resolve"
+            );
+            assert!(
+                store.commit_terminal(&complete, 0).await?,
+                "{backend}: with the fence resolved, `complete` commits"
+            );
+            let terminal = store.get(&session_id).await?.expect("obligation");
+            assert_eq!(terminal.desired_progress(), DesiredProgress::Terminal);
+            log.record(format!("{backend}: an outstanding fence was resolved for `complete`"));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
 #[tokio::test]
 async fn test_session_supervision_launch_fence_one_shot_and_terminal_exclusion() -> Result<()> {
     let log = TestLog::new("test_session_supervision_launch_fence_one_shot_and_terminal_exclusion");
@@ -3584,6 +3692,7 @@ async fn test_session_supervision_claim_compare_and_swap() -> Result<()> {
                     .await
                     .is_err()
             );
+            record_crash_evidence(&store, &session_id).await?;
             let attempt = store
                 .record_recovery_attempt(
                     &session_id,

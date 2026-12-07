@@ -550,6 +550,7 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let response = client.create_task(&request).await?;
     let session_id = response.session_ids.first().context("task returned no session")?.clone();

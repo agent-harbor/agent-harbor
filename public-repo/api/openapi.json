@@ -8720,6 +8720,139 @@
           "killed"
         ]
       },
+      "CompletionCriteria": {
+        "type": "object",
+        "description": "What completes a task's sessions (TCC-AREQ2): required paths, relative to\nthe workspace, and an optional validator command. At least one of the two\nis present.",
+        "properties": {
+          "limits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionLimits",
+                "description": "How much of the validator's report is kept and shown (TCC-AREQ8).\nEach limit defaults when absent."
+              }
+            ]
+          },
+          "maxAttempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many \"not met\" verdicts are sent back to the agent before the\nsession is handed to the manager (TCC-AREQ8). Default\n[`DEFAULT_MAX_ATTEMPTS`].",
+            "minimum": 0
+          },
+          "onExhausted": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExhaustedOutcome",
+                "description": "What an exit settles as once the criteria can no longer be met\nautomatically: the attempts are spent, the validator cannot run, or the\nfollow-up turn cannot be delivered (TCC-AREQ8). Default\n[`ExhaustedOutcome::Wait`]."
+              }
+            ]
+          },
+          "requiredPaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Paths that must exist: relative to the workspace, or absolute inside\none of the task's writable sandbox paths (`sandbox.rw-paths`), which\nthe server checks against the request. A path that resolves outside\nthe directory it is declared in through a symbolic link counts as\nmissing."
+          },
+          "validator": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionValidator",
+                "description": "The command that judges the work, run once every required path exists."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompletionLimits": {
+        "type": "object",
+        "description": "The per-task bounds on a validator's report (TCC-AREQ7, TCC-AREQ8).",
+        "properties": {
+          "followUpChars": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Characters of the report a follow-up turn quotes. Default\n[`DEFAULT_FOLLOW_UP_CHARS`].",
+            "minimum": 0
+          },
+          "notificationChars": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Characters of the `completion.unmet` summary. Default\n[`DEFAULT_NOTIFICATION_CHARS`].",
+            "minimum": 0
+          },
+          "outputBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Bytes kept of each of the validator's output streams. Default\n[`DEFAULT_OUTPUT_BYTES`].",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompletionValidator": {
+        "type": "object",
+        "description": "The validator of a [`CompletionCriteria`] (TCC-AREQ2, TCC-AREQ9).",
+        "required": [
+          "argv"
+        ],
+        "properties": {
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The program and its arguments, executed directly, never through a\nshell."
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The working directory, relative to the workspace. Default `.`."
+          },
+          "env": {
+            "type": "object",
+            "description": "Extra environment variables. Names starting with\n[`RESERVED_ENV_PREFIX`] are refused.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "timeoutSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds the validator may run before it is killed. Default\n[`DEFAULT_VALIDATOR_TIMEOUT_SECS`].",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "ComposerAutocompleteItem": {
         "type": "object",
         "description": "One completion.",
@@ -11340,6 +11473,17 @@
             "type": "boolean",
             "description": "Whether to allow sharing the desktop session with other agents."
           },
+          "completionCriteria": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionCriteria",
+                "description": "What completes this session, as [`CreateTaskRequest::completion_criteria`]\n(`specs/Task-Completion-Criteria.md`). An interactive session is\nevaluated at each turn end and told through its notification channel\nwhen the criteria are not met."
+              }
+            ]
+          },
           "continuesFrom": {
             "type": [
               "string",
@@ -11582,6 +11726,17 @@
               {
                 "$ref": "#/components/schemas/TaskBudget",
                 "description": "The task's spend ceiling (M27). `None` = uncapped.\n\nSet HERE and nowhere else: spend is an infrastructure decision like the\nfleet or the model, and no SDK route raises it. A Manager that wants more\nasks the user through `feedback.ask`."
+              }
+            ]
+          },
+          "completionCriteria": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionCriteria",
+                "description": "What completes this task's sessions (`specs/Task-Completion-Criteria.md`):\nfiles that must exist in the workspace and a validator command that\njudges them. Evaluated each time the agent hands control back; a met\nverdict publishes `completed`, a not-met one is sent to the agent as a\n`completion.unmet` notification and the agent continues. `None`: the\nsessions settle as they always did. Validated by\n[`crate::CompletionCriteria::validate`]."
               }
             ]
           },
@@ -14428,6 +14583,14 @@
             "minimum": 0
           }
         }
+      },
+      "ExhaustedOutcome": {
+        "type": "string",
+        "description": "What an exit settles as once a task's criteria can no longer be met\nautomatically (TCC-AREQ8).",
+        "enum": [
+          "wait",
+          "fail"
+        ]
       },
       "ExplorationState": {
         "type": "string",
