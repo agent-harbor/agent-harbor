@@ -304,3 +304,52 @@ voice = "af_heart"
         .to_string();
     assert!(err.contains("needs `url`"), "{err}");
 }
+
+/// IN-AREQ5 (operator, 2026-12-07, (a)): an entry may name the node's control
+/// URL. Discovery reads `/v1/node` there and the requests go to the port the
+/// manifest gives the capability, not to the control port.
+#[tokio::test]
+async fn a_control_url_entry_reaches_the_engine_on_the_manifest_port() {
+    // The engine: answers the audio requests, serves no manifest.
+    let (engine, engine_seen) = start(Seen::default()).await;
+    let engine_port: u16 = engine.rsplit(':').next().unwrap().parse().unwrap();
+    // The control port: serves only the manifest pointing at the engine.
+    let manifest = serde_json::json!({
+        "schema": "agent-harbor.inference-node.manifest.v1",
+        "capabilities": [
+            {"capability": "stt", "protocol": "openai-audio-transcriptions", "port": engine_port, "path": "/v1", "limits": {}},
+            {"capability": "tts", "protocol": "openai-audio-speech", "port": engine_port, "path": "/v1", "limits": {}}
+        ]
+    });
+    let control_state: Shared = Arc::new(Mutex::new(Seen {
+        manifest: Some(manifest),
+        ..Default::default()
+    }));
+    let control_app = axum::Router::new()
+        .route("/v1/node", axum::routing::get(self::manifest))
+        .with_state(control_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, control_app).await.unwrap() });
+
+    let asr = OpenAiAudioAsrBackend::from_backend_definition(&definition("via-control", &control))
+        .unwrap();
+    let wav = wav(5, 16_000);
+    asr.transcribe(AudioInput::wav(wav), AsrOptions::default()).await.unwrap();
+    let mut def = definition("tts-via-control", &control);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    tts.synthesize("hello", TtsOptions::default()).await.unwrap();
+
+    let seen = engine_seen.lock().unwrap();
+    let paths: Vec<&str> = seen.requests.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["/v1/audio/transcriptions", "/v1/audio/speech"],
+        "both requests reached the engine"
+    );
+    assert!(
+        control_state.lock().unwrap().requests.is_empty(),
+        "nothing but the manifest went to the control port"
+    );
+}

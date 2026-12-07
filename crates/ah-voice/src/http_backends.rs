@@ -100,6 +100,10 @@ impl KeySource {
 pub(crate) struct Server {
     pub(crate) base: String,
     pub(crate) key: KeySource,
+    /// Where requests go when the configured URL is a node's control URL:
+    /// the same scheme and host on the port the manifest gives the
+    /// capability (IN-AREQ5). Unset, requests go to `base`.
+    engine_base: RwLock<Option<String>>,
     client: reqwest::Client,
 }
 
@@ -124,7 +128,32 @@ impl Server {
             base: url.trim_end_matches('/').to_string(),
             key: KeySource::from_definition(def)?,
             client,
+            engine_base: RwLock::new(None),
         })
+    }
+
+    /// The base URL requests go to.
+    pub(crate) fn endpoint(&self) -> String {
+        self.engine_base
+            .read()
+            .expect("not poisoned")
+            .clone()
+            .unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Points requests at `port` on the configured scheme and host, when the
+    /// manifest found at the configured URL gives the capability a port
+    /// other than the configured one (the configured URL is then the node's
+    /// control URL).
+    pub(crate) fn follow_manifest_port(&self, cap: &serde_json::Value) {
+        let Some(port) = cap["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            return;
+        };
+        if let Some(engine) = with_port(&self.base, port) {
+            if engine != self.base {
+                *self.engine_base.write().expect("not poisoned") = Some(engine);
+            }
+        }
     }
 
     pub(crate) fn request(
@@ -151,6 +180,13 @@ impl Server {
             .find(|c| c["capability"] == capability)
             .cloned()
     }
+}
+
+/// `base` with its port replaced by `port`.
+pub(crate) fn with_port(base: &str, port: u16) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn http_error(what: &str, e: impl std::fmt::Display) -> VoiceError {
@@ -328,6 +364,7 @@ impl OpenAiAudioAsrBackend {
                 let Some(cap) = self.server.manifest_capability("stt").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) =
                     reconcile(&cap, &self.configured, "openai-audio-transcriptions");
                 *self.discovered_model.write().expect("not poisoned") = model;
@@ -438,7 +475,7 @@ impl AsrBackend for OpenAiAudioAsrBackend {
         if let Some(prompt) = options.prompt.or_else(|| self.prompt.clone()) {
             form = form.text("prompt", prompt);
         }
-        let url = format!("{}/v1/audio/transcriptions", self.server.base);
+        let url = format!("{}/v1/audio/transcriptions", self.server.endpoint());
         let started = std::time::Instant::now();
         let response = self
             .server
@@ -518,6 +555,7 @@ impl OpenAiAudioTtsBackend {
                 let Some(cap) = self.server.manifest_capability("tts").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) = reconcile(&cap, &self.configured, "openai-audio-speech");
                 *self.discovered_model.write().expect("not poisoned") = model;
                 let voices = reconcile_list(
@@ -589,7 +627,7 @@ impl TtsBackend for OpenAiAudioTtsBackend {
         if let Some(model) = self.model() {
             body["model"] = serde_json::Value::String(model);
         }
-        let url = format!("{}/v1/audio/speech", self.server.base);
+        let url = format!("{}/v1/audio/speech", self.server.endpoint());
         let response = self
             .server
             .request(self.server.client.post(&url).json(&body))?
