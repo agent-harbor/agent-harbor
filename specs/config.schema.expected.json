@@ -1,5 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2019-09/schema",
+  "definitions": {
+    "KeymapValue": {
+      "anyOf": [
+        {
+          "description": "One key or chord.",
+          "type": "string"
+        },
+        {
+          "description": "Several keys or chords for one action.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/definitions/KeymapValue"
+          },
+          "description": "A group of bindings.",
+          "type": "object"
+        }
+      ],
+      "description": "One value of an agent's key bindings: a key, a list of keys, or a table of further bindings (Codex's `tui.keymap` groups its actions in tables)."
+    }
+  },
   "description": "The root configuration schema",
   "properties": {
     "agent-config": {
@@ -7,6 +32,152 @@
       "default": null,
       "description": "`[agent-config]`: configuration that every third-party agent Agent Harbor launches shares, declared once and translated into each agent's native form at launch. See `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped.",
       "properties": {
+        "additional-directories": {
+          "description": "Directories outside the workspace the agent may read and edit. Security-critical.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "agent-sandbox": {
+          "additionalProperties": false,
+          "description": "The agent's own sandbox for its shell tool (`specs/Shared-Agent-Configuration/Agent-Sandbox.md`). Security-critical and monotonic.",
+          "properties": {
+            "allowed-domains": {
+              "description": "Host globs reachable with `network = \"allow-list\"`.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "auto-allow-shell": {
+              "description": "While sandboxed, shell commands run without the agent asking.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "denied-domains": {
+              "description": "Host globs never reachable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "denied-paths": {
+              "description": "Globs neither readable nor writable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "enabled": {
+              "description": "The agent confines its shell tool.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "filesystem": {
+              "anyOf": [
+                {
+                  "description": "Where the agent's sandboxed commands may write.",
+                  "oneOf": [
+                    {
+                      "description": "Nowhere.",
+                      "enum": [
+                        "read-only"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The workspace (and `writable-paths`).",
+                      "enum": [
+                        "workspace-write"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Anywhere.",
+                      "enum": [
+                        "full-access"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where sandboxed commands may write. Default `workspace-write`."
+            },
+            "network": {
+              "anyOf": [
+                {
+                  "description": "The egress of the agent's sandboxed commands.",
+                  "oneOf": [
+                    {
+                      "description": "None.",
+                      "enum": [
+                        "off"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Only `allowed-domains`.",
+                      "enum": [
+                        "allow-list"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Any host.",
+                      "enum": [
+                        "on"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Egress of sandboxed commands. Default `off`."
+            },
+            "strict": {
+              "description": "Fail the launch when a narrowing field cannot be expressed in the launched agent. Default `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writable-paths": {
+              "description": "Writable beyond the workspace (absolute or `~/` paths).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "agents": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -60,8 +231,55 @@
                 ],
                 "description": "Overrides `agent-config.effort` for the agent."
               },
+              "fallback-models": {
+                "description": "Up to three of the agent's model names, tried in order when the model is overloaded. Per-agent form only: model names are one agent's.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "keymap": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "description": "One key or chord.",
+                      "type": "string"
+                    },
+                    {
+                      "description": "Several keys or chords for one action.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "additionalProperties": {
+                        "$ref": "#/definitions/KeymapValue"
+                      },
+                      "description": "A group of bindings.",
+                      "type": "object"
+                    }
+                  ],
+                  "description": "One value of an agent's key bindings: a key, a list of keys, or a table of further bindings (Codex's `tui.keymap` groups its actions in tables)."
+                },
+                "description": "Key bindings in the agent's own action names. Per-agent form only. Read from the user's own layers only.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "model": {
                 "description": "Default model for the agent when the launch names none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "secondary-model": {
+                "description": "The smaller model the agent uses for side tasks (titles, summaries). Per-agent form only.",
                 "type": [
                   "string",
                   "null"
@@ -73,8 +291,22 @@
           "description": "Per-agent session settings, keyed by the `--agent` spelling.",
           "type": "object"
         },
+        "ask-user": {
+          "description": "Whether the agent may stop to ask the user a question.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "auto-memory": {
           "description": "Whether the agent keeps its own memory between sessions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checkpointing": {
+          "description": "The agent's own file checkpoints behind its undo or rewind command (`specs/Shared-Agent-Configuration/Session-Settings.md` § Session behaviour).",
           "type": [
             "boolean",
             "null"
@@ -194,6 +426,28 @@
           ],
           "description": "Whether the agent adds itself to the commits it makes."
         },
+        "compaction": {
+          "additionalProperties": false,
+          "description": "Automatic compaction of the conversation.",
+          "properties": {
+            "auto": {
+              "description": "Automatic compaction on or off.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "The share of the context window (above 0, at most 1) at which the agent compacts.",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "context": {
           "additionalProperties": false,
           "description": "Files the agent must not read or index, and whether it honours `.gitignore`.",
@@ -208,6 +462,13 @@
                 "null"
               ]
             },
+            "read-other-agents": {
+              "description": "Whether the agent reads other agents' instruction, rule and skill files (`.claude/`, `~/.codex/`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "respect-gitignore": {
               "description": "Whether the agent skips git-ignored files when searching.",
               "type": [
@@ -217,6 +478,32 @@
             }
           },
           "type": "object"
+        },
+        "context-window": {
+          "description": "The context size (tokens) the agent assumes for a model it does not know.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dangerous-command-guard": {
+          "description": "Extra confirmation before destructive shell commands. Security-critical and monotonic: `false` from a repository or workspace layer needs consent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "disabled-tools": {
+          "description": "Neutral tool names removed from the agent: never offered to the model.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "effort": {
           "anyOf": [
@@ -272,6 +559,13 @@
           },
           "description": "Variables set in the agent process's environment. Security-critical.",
           "type": "object"
+        },
+        "headless-timeout": {
+          "description": "Wall-clock limit of a non-interactive run: a whole number followed by `s`, `m` or `h` (`\"30m\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hooks": {
           "description": "Lifecycle hooks (`specs/Shared-Agent-Configuration/Hooks.md`), concatenated across layers. Security-critical.",
@@ -510,6 +804,94 @@
           },
           "type": "object"
         },
+        "lsp": {
+          "additionalProperties": false,
+          "description": "Language servers (`specs/Shared-Agent-Configuration/LSP.md`).",
+          "properties": {
+            "enabled": {
+              "description": "Language-server support on or off (`false` turns off the agent's own built-in servers too).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "servers": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "description": "`agent-config.lsp.servers.<name>`: a language server.",
+                "properties": {
+                  "agents": {
+                    "description": "Deliver only to these agents. Absent: every agent.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "command": {
+                    "description": "The command (argv). Required in a definition.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "`false` removes a server a lower layer declared. Default `true`.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "env": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Its environment.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "languages": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "The files it serves: file extension (`.rs`) to language id (`rust`). Required in a definition.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "required": {
+                    "description": "Fail the launch when the server cannot be delivered. Default `false`.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "description": "Language servers, by name. A server is a command the agent runs, so a definition from a repository or workspace layer needs consent.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "max-turns": {
+          "description": "Model steps the agent takes for one user message before it stops.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "mcp-servers": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -657,6 +1039,69 @@
           },
           "type": "object"
         },
+        "output-style": {
+          "description": "The agent's response style by name: `default`, `explanatory`, `learning`, or one of `output-styles`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output-styles": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.output-styles.<name>`: a custom output style.",
+            "properties": {
+              "agents": {
+                "description": "Deliver only to these agents. Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "description": {
+                "description": "One line naming the style. Required in a definition.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "description": "`false` removes a style a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "keep-coding-instructions": {
+                "description": "Whether the agent keeps its coding instructions under the style.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "description": "The style's instructions. Exactly one of `prompt` and `prompt-file`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt-file": {
+                "description": "The style's instructions, from a file reference.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Custom output styles, by name.",
+          "type": "object"
+        },
         "permissions": {
           "additionalProperties": false,
           "description": "Permission rules and approval mode (`specs/Shared-Agent-Configuration/Permissions.md`). Security-critical and monotonic.",
@@ -748,6 +1193,13 @@
             }
           },
           "type": "object"
+        },
+        "prompt-history": {
+          "description": "Whether the agent keeps the user's prompt history between sessions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "rules": {
           "additionalProperties": {
@@ -856,6 +1308,38 @@
           "description": "Scoped instruction rules, by name.",
           "type": "object"
         },
+        "session-retention-days": {
+          "description": "Days the agent keeps its own saved sessions (at least 1).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session-titles": {
+          "description": "Whether the agent titles sessions with a model call.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shell": {
+          "description": "The shell the agent's shell tool runs. Security-critical.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shell-timeout-secs": {
+          "description": "Default timeout of one shell tool call, in seconds.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "skills": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -887,6 +1371,13 @@
           },
           "description": "Skills, by name (a directory holding `SKILL.md`).",
           "type": "object"
+        },
+        "subagent-delegation": {
+          "description": "Whether the agent may spawn subagents.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "subagents": {
           "additionalProperties": {
@@ -1062,12 +1553,114 @@
             "null"
           ]
         },
+        "tool-environment": {
+          "additionalProperties": false,
+          "description": "The environment of the agent's tool subprocesses. Security-critical.",
+          "properties": {
+            "exclude": {
+              "description": "Variable-name globs removed from what they inherit.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "inherit": {
+              "anyOf": [
+                {
+                  "description": "What the agent's tool subprocesses inherit of its environment.",
+                  "oneOf": [
+                    {
+                      "description": "Every variable.",
+                      "enum": [
+                        "all"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "A core set (`HOME`, `PATH`, `USER`, …).",
+                      "enum": [
+                        "core"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Nothing.",
+                      "enum": [
+                        "none"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the tool subprocesses inherit."
+            }
+          },
+          "type": "object"
+        },
         "ui": {
           "additionalProperties": false,
           "description": "The agent's terminal presentation. Read from the user's own layers only.",
           "properties": {
+            "editor": {
+              "description": "The external editor (argv) the agent opens for a long prompt or a diff.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "notifications": {
               "description": "Whether the agent rings the terminal or posts desktop notifications.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "screen": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.screen`.",
+                  "oneOf": [
+                    {
+                      "description": "In the terminal's scrollback.",
+                      "enum": [
+                        "inline"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "On the alternate screen.",
+                      "enum": [
+                        "fullscreen"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the agent draws on the alternate screen."
+            },
+            "show-costs": {
+              "description": "Show the session's cost.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "show-thinking": {
+              "description": "Show the model's reasoning or its summaries in the transcript.",
               "type": [
                 "boolean",
                 "null"
@@ -1116,9 +1709,71 @@
                 }
               ],
               "description": "The colour theme, mapped to the agent's nearest theme."
+            },
+            "tips": {
+              "description": "Tips and hints while the agent works.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "transcript-detail": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.transcript-detail`.",
+                  "oneOf": [
+                    {
+                      "description": "The least.",
+                      "enum": [
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The agent's middle level.",
+                      "enum": [
+                        "medium"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Everything.",
+                      "enum": [
+                        "high"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How much of each tool call the transcript shows."
+            },
+            "vim-mode": {
+              "description": "Vim editing in the agent's prompt.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "type": "object"
+        },
+        "web-fetch": {
+          "description": "The agent's web fetch tool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "web-search": {
+          "description": "The agent's web search tool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"

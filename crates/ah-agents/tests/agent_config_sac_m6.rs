@@ -25,6 +25,12 @@
 //! must not be recaptured to make a launch change pass: they are the
 //! regression guard of "an absent `approval-mode` keeps today's launch flags
 //! exactly".
+//!
+//! SAC-M11 removed two launch-mode defaults by the operator's ruling of
+//! 2026-12-06 (a launch mode never sets a value): Grok's headless
+//! `--max-turns 2` and Muse's `exec` `--no-foreign-personal-context`. Those
+//! two lines were deleted from `grok.golden` and `muse.golden` by hand;
+//! nothing else in the captured argv changed.
 
 use std::fs;
 use std::io::Write as _;

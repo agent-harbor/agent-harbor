@@ -54,6 +54,7 @@
 //! the translator renders; they replace the seeded records of those pairs, so
 //! the table still holds one record per agent and key.
 
+pub mod promoted;
 pub mod session_settings;
 
 use ah_domain_types::AgentSoftware;
@@ -236,6 +237,12 @@ pub enum NativeForm {
         /// in seconds (`Hooks.md` § Timeouts). An event not listed has no cap.
         timeout_caps: &'static [(&'static str, u32)],
     },
+    /// A shape of the keys SAC-M11 promoted that a [`NativeForm::Session`]
+    /// form cannot state: a number and its conversion, a string, a list, a
+    /// tool removal, the tool environment, a key table, the agent's own
+    /// sandbox, language servers, output-style files
+    /// ([`promoted::PromotedForm`]).
+    Promoted(promoted::PromotedForm),
 }
 
 /// Where an agent reads the hook shim's registration
@@ -374,6 +381,7 @@ impl NativeForm {
         match self {
             NativeForm::Native { at, .. } | NativeForm::Hooks { at, .. } => Some(at),
             NativeForm::Session(form) => Some(form.at()),
+            NativeForm::Promoted(form) => Some(form.at()),
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }
@@ -2069,6 +2077,8 @@ pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
     PERMISSION_RECORDS,
     session_settings::SESSION_SETTINGS_FACETS,
     session_settings::LAUNCHER_FACETS,
+    promoted::PROMOTED_FACETS,
+    promoted::UNMEASURED_FACETS,
     super::config_facet_records::RECORDS,
 ]);
 
@@ -2158,9 +2168,10 @@ macro_rules! key {
 /// or a key a launcher agent has no record for, fails
 /// `sac_m10_facet_entry_for_every_agent_and_concept`.
 ///
-/// ☐ The keys SAC-M11 promotes (`agent-sandbox`, `checkpointing`, `lsp`, …)
-/// and SAC-M12's agent-specific keys, `native` and `native-files.<id>` join
-/// this list with their schema keys.
+/// The keys SAC-M11 promoted (`agent-sandbox`, `checkpointing`, `lsp.*`, …)
+/// are listed with their records in [`promoted`]. ☐ SAC-M12's
+/// agent-specific keys, `native` and `native-files.<id>` join this list with
+/// their schema keys.
 pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!(COMMANDS),
     ConfigKey {
@@ -2202,6 +2213,59 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!("ui.theme"),
     key!("ui.notifications"),
     key!("ui.status-line"),
+    // SAC-M11: the keys promoted from the agent-specific survey
+    // ([`promoted`]).
+    key!(promoted::CHECKPOINTING),
+    key!(promoted::COMPACTION_AUTO),
+    key!(promoted::COMPACTION_THRESHOLD),
+    key!(promoted::CONTEXT_WINDOW),
+    key!(promoted::MAX_TURNS),
+    key!(promoted::HEADLESS_TIMEOUT),
+    key!(promoted::SESSION_RETENTION_DAYS),
+    key!(promoted::PROMPT_HISTORY),
+    key!(promoted::SESSION_TITLES),
+    key!(promoted::ASK_USER),
+    key!(promoted::OUTPUT_STYLE),
+    key!(promoted::OUTPUT_STYLES),
+    key!(promoted::READ_OTHER_AGENTS),
+    key!(promoted::DISABLED_TOOLS),
+    key!(promoted::SUBAGENT_DELEGATION),
+    key!(promoted::WEB_SEARCH),
+    key!(promoted::WEB_FETCH),
+    key!(promoted::SHELL),
+    key!(promoted::SHELL_TIMEOUT_SECS),
+    ConfigKey {
+        key: promoted::TOOL_ENVIRONMENT,
+        covers: &["tool-environment.inherit", "tool-environment.exclude"],
+    },
+    key!(promoted::ADDITIONAL_DIRECTORIES),
+    key!(promoted::DANGEROUS_COMMAND_GUARD),
+    ConfigKey {
+        key: promoted::AGENT_SANDBOX,
+        covers: &[
+            "agent-sandbox.enabled",
+            "agent-sandbox.filesystem",
+            "agent-sandbox.writable-paths",
+            "agent-sandbox.denied-paths",
+            "agent-sandbox.network",
+            "agent-sandbox.allowed-domains",
+            "agent-sandbox.denied-domains",
+            "agent-sandbox.auto-allow-shell",
+            "agent-sandbox.strict",
+        ],
+    },
+    key!(promoted::LSP_ENABLED),
+    key!(promoted::LSP_SERVERS),
+    key!(promoted::UI_VIM_MODE),
+    key!(promoted::UI_EDITOR),
+    key!(promoted::UI_SCREEN),
+    key!(promoted::UI_SHOW_THINKING),
+    key!(promoted::UI_TRANSCRIPT_DETAIL),
+    key!(promoted::UI_SHOW_COSTS),
+    key!(promoted::UI_TIPS),
+    key!("agents.<agent>.fallback-models"),
+    key!("agents.<agent>.secondary-model"),
+    key!("agents.<agent>.keymap"),
 ];
 
 /// What the upkeep check observed for one key of a release
@@ -2474,6 +2538,8 @@ mod tests {
         let measured: Vec<&ConfigFacetEntry> = session_settings::SESSION_SETTINGS_FACETS
             .iter()
             .chain(session_settings::LAUNCHER_FACETS)
+            .chain(promoted::PROMOTED_FACETS)
+            .chain(promoted::UNMEASURED_FACETS)
             .collect();
         assert!(!measured.is_empty());
         for entry in &measured {
@@ -2550,11 +2616,11 @@ mod tests {
     #[test]
     fn a_key_without_a_record_is_unverified_in_every_agent() {
         for &agent in AgentSoftware::all() {
-            // Keys no schema declares yet (SAC-M11 and SAC-M12 add them).
+            // Keys no schema declares yet (SAC-M12 adds them).
             for key in [
                 "no-such-key",
-                "agent-sandbox",
                 "agents.codex.model-verbosity",
+                "agents.claude.native",
             ] {
                 let facet = config_facet(agent, Some("99.0.0"), key);
                 assert!(!facet.support.delivers(), "{agent:?} {key}: {facet:?}");
