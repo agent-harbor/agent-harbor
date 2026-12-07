@@ -189,6 +189,39 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
   time (approved 2026-12-04 by ZK); where the OS exposes no lock state (Linux without logind's
   `LockedHint`), `locked` is `null` (unknown), never `false` (approved
   2026-12-04 by ZK).
+
+  It reports on every change, within 1 s of the OS announcing it or of a
+  poll noticing it, and every 20 s. A change is the lock state changing,
+  the idle time becoming known or unknown, or input arriving after 20 s or
+  more without any; the idle time growing is not one, since the 20 s
+  report carries it. Each platform's sources, read for the
+  login session ah-background runs in; a source that cannot answer leaves
+  its field unknown (`null`):
+  - **Linux, logind** (`org.freedesktop.login1`, the session's
+    `LockedHint`, `IdleHint` and `IdleSinceHint`; its `Id` is the session
+    id). While `IdleHint` is false the idle time is 0. A session whose
+    `Type` is `wayland` reports idle as unknown.
+  - **Linux, `org.freedesktop.ScreenSaver`** on the session bus, for each
+    field logind leaves unknown. An active screensaver (`GetActive`,
+    `ActiveChanged`) reports `locked: true`; an inactive one reports
+    `locked: null`, never `false`, because a desktop can blank its screen
+    without locking it, while an active screensaver means nobody is
+    watching, so away is right either way. The idle time is
+    `GetSessionIdleTime` where the desktop implements it, never on a
+    Wayland session (approved 2026-12-07 by ZK, notif-routing question 11).
+  - **macOS:** the lock is `CGSSessionScreenIsLocked` in
+    `CGSessionCopyCurrentDictionary` (absent while unlocked); the idle time
+    is `CGEventSourceSecondsSinceLastEventType` over the combined session
+    state and any input event; the session id is the dictionary's
+    `kCGSSessionIDKey`.
+  - **Windows:** the lock is the session's `SessionFlags` from
+    `WTSQuerySessionInformationW` (`WTSSessionInfoEx`), unknown when it
+    says `WTS_SESSIONSTATE_UNKNOWN`; the idle time is `GetLastInputInfo`
+    against `GetTickCount`; the session id is the process's
+    (`ProcessIdToSessionId`).
+
+  _Approved 2026-12-07 by ZK (notif-routing A.12 back-ends)._
+
 - **Camera presence** (off by default). A device may tell whether the
   person at it is in front of the screen, from its camera. The operator
   turns it on per device, in that device's own settings, and chooses one of

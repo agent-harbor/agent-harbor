@@ -819,7 +819,7 @@
 ** A.12: OS lock and idle from ah-background
    :PROPERTIES:
    :status: in_progress
-   :next_steps: the tracker rule (2026-12-01), the ah-os-attention crate with its logind back-end, and the hub's acceptance of last_input_at null (2026-12-06) are on agents; the ah-background owner (BPP) adopts the crate for the reporting deliverable. The macOS, Windows and org.freedesktop.ScreenSaver back-ends remain; the ScreenSaver mapping awaits notif-routing question 11.
+   :next_steps: the tracker rule (2026-12-01), the ah-os-attention crate with its logind back-end, and the hub's acceptance of last_input_at null (2026-12-06) are on agents; the ah-background owner (BPP) adopts the crate for the reporting deliverable. The ScreenSaver, macOS and Windows back-ends follow the spec's sources (approved 2026-12-07); their real-session test needs an unlocked desktop session on each OS.
    :depends_on: A.10a
    :external_prereqs: the ah-background owner's agreement (Slint Tray and Launcher plan; Auto-Daemonization.md § Tier 1), sought by voice-mgr
    :complexity: medium
@@ -832,8 +832,8 @@
    question 2).
 
 *** Deliverables
-    - [ ] =crates/ah-os-attention=: an =OsAttention= trait (lock state, idle seconds, a change stream) with back-ends for logind (=LockedHint=, =IdleHint=, =IdleSinceHint=) and =org.freedesktop.ScreenSaver=, macOS (=com.apple.screenIsLocked= notifications, =CGEventSourceSecondsSinceLastEventType=) and Windows (=WTSRegisterSessionNotification=, =GetLastInputInfo=); Wayland idle reported as unknown
-    - [ ] ah-background reports =surface: background= on every change and every 20 s, and hands its OS session id to the desktop app, to a local (non-SSH) TUI and to the WebUI served by the local daemon
+    - [ ] =crates/ah-os-attention=: an =OsAttention= trait (lock state, idle seconds, session id, a change stream) with a back-end for each source in UI-Introspection-and-Steering-Broker.md § Client Attention Reports (the ah-background bullet): logind, =org.freedesktop.ScreenSaver=, macOS and Windows
+    - [ ] ah-background's background report and session-id hand-off, as UI-Introspection-and-Steering-Broker.md § Client Attention Reports (the ah-background bullet) specifies
     - [X] The tracker applies a background report's lock and idle only to clients reporting the same =os_session_id=
 
 *** Verification
