@@ -5069,7 +5069,8 @@
     - [ ] A built-in Extension of one service wrapping that vendor's own MCP server, as the proof.
     - [X] Extension-crate half of the wrapped-MCP gate: the `tools_digest` field, the per-tool `schema_digest`, `tool_digest`/`tools_digest`, and `ToolMap::assess` (changed and new tools held back, unchanged tools keep working); tests in `crates/ah-extensions/tests/gate_mcp_digest.rs`.
     - [X] Gateway-side state in `crates/ah-cli/src/extensions/wrapped_mcp.rs` (`WrappedTools`: assessment of the latest `tools/list`, a tool resolves to its operation or is held, nothing passes before the first list, a drift is reported once) and the approved-call replay: `ApprovedCallPlan.upstream_tools`/`upstream_tool()` send the vendor's tool name and refuse an operation the wrapped server's map does not resolve (`crates/ah-extensions/src/approved_call.rs`, `crates/ah-rest-server/src/handlers/proposals.rs`).
-    - [ ] Gateway hook in `gateway.rs`: `filtered()` keeps a wrapped tool only when `WrappedTools` advertises it, `on_tool_call` judges the mapped operation (a call before any list is refused), and the drift is reported through a new `ProposalSink` method. Reviewed by saas-connectors (2026-12-05); it is built on their branch after slice 8 lands, which changes `Interceptor::new`, the session type and `ToolsListFilter::new`.
+    - [X] Gateway hook in `gateway.rs` (built on saas-connectors' slice 8): `filtered()` keeps a wrapped tool only when `WrappedTools` advertises it, `on_tool_call` judges the mapped operation (a call before any list is refused), a paginated list is withheld, and a drift is reported once through `ProposalSink::report_drift` and appended to `wrapped-tool-drift.jsonl` in the session's state directory.
+    - [ ] Deliver the drift report to the session's owner: `ProposalSink::report_drift` defaults to the `ah_audit` log and the state-directory file, because no daemon endpoint for a gateway notice exists yet; a REST endpoint (or an inbox item) and a `RestProposalSink` override complete it.
     - [ ] Auto-updated classification resources (spec: DSC § "Auto-updated classification resources", approved 2026-12-06): the bundle format and its validator (records checked by `validate_gate`, never looser than the Extension's own tier, read-only only with `risk = "read"`); the fetcher (background interval, rate-limited fetch on an unknown tool digest with a short bound, mirror setting, no user identifier in the request); signature verification against the keys shipped in the binary, version and expiry rules, rollback and revoke handling, offline behaviour; `ah resources status` and `ah resources rollback`; a bundle shipped inside the binary; signing in CI and publishing to `https://downloads.agent-harbor.com/resources/` after one reviewer's approval; the unknown-digest fetch in the gateway (M9's gateway hook leaves it returning "no newer bundle"). Tests with a local bundle server and corrupted, expired, replayed, revoked and loosening bundles.
     - [ ] Later, each with its own validator and approval: the same mechanism carrying credential-matrix rows, OAuth profile endpoints and the version probe's scenario files (not yet specified).
 
@@ -5081,11 +5082,11 @@
     - test_name: test_wrapped_stdio_mcp_hides_unmapped_tools_and_holds_writes
       file: crates/ah-cli/tests/gate_wrapped_mcp.rs
       description: A real vendor-shaped stdio MCP fixture behind the real gateway: unmapped tools absent from tools/list and refused, a write held as a proposal, an approval executing it in the call's sandbox with the executor credential only.
-      status: pending, not written yet
+      status: passing (2026-12-07, home-pc)
     - test_name: test_wrapped_stdio_mcp_digest_drift_is_unmapped
       file: crates/ah-cli/tests/gate_wrapped_mcp.rs
       description: The fixture adds a tool and changes a schema after install: both are unmapped, the drift is reported once, an Extension update re-pins.
-      status: pending, not written yet
+      status: passing (2026-12-07, home-pc)
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
