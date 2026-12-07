@@ -3082,7 +3082,7 @@ and `project_id` query filters.
     PTY stream that carries the command's terminal), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
-    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
     `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
