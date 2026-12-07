@@ -4672,7 +4672,7 @@
 
     - test_name: session_connector_record_store_on_sqlite, session_connector_record_store_on_postgres
       file: crates/ah-local-db/tests/session_connector_records.rs
-      description: Slice E2a, the record's immutability (TPWI rule 5, decision 21; D6). On the real migrated schema of both backends: a record is written once and reads back as written; a second insert for the session (other trust class and bindings, and from another organization) answers AlreadyRegistered and leaves the first unchanged; of eight concurrent first inserts exactly one is written; the database refuses an unknown trust class; reads are scoped to the organization; the record survives reopening the database. `migration_policy` pins the new migration
+      description: Slice E2a, the record's immutability (TPWI rule 5, decision 21; D6). On the real migrated schema of both backends: a record is written once and reads back as written; a second insert for the session (other trust class and bindings) answers AlreadyRegistered and leaves the first unchanged (since slice E2b's re-key, another organization's insert of the same session id is its own row); of eight concurrent first inserts exactly one is written; the database refuses an unknown trust class; reads are scoped to the organization; the record survives reopening the database. `migration_policy` pins the new migration
       status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-local-db -E 'binary(session_connector_records) | binary(migration_policy)'` 8/8, log e2a-localdb.log)
       negative_control: The first insert of each session succeeds, so the refusal is not a store that refuses every write
     - test_name: a_third_party_sessions_approved_call_is_not_sent
@@ -4702,6 +4702,67 @@
       file: crates/ah-credentials/src/connector_binding.rs
       description: Slice E2a. ConnectorBindingSpec's serde form (field names, snake_case kind), round trip, unknown fields refused
       status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 2/2, log e2a-cred.log)
+    - test_name: session_connector_record_store_on_sqlite
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1 additions (TPWI rule 5, decision 21), on SQLite: a token registers its session once in the organization it was minted for and is then unknown; a fresh token for a registered session answers AlreadyRegistered, changes nothing and is spent; a token for one session registers nothing for another and is spent; another organization's token for the same session id does not take the owner's record; of eight concurrent presentations of one token exactly one registers
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the token read instead of deleted (log rv-e2b-red-erase.log) and with the organization taken from the request (log rv-e2b-red-org.log)
+    - test_name: session_connector_record_store_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1 additions, the same on PostgreSQL
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red under the same two mutations
+    - test_name: the_rekey_migration_keeps_the_records_on_sqlite
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1. The real migration files applied in order to a SQLite database holding only E2a's table: the re-keying migration keeps every record column for column, then admits another organization's record of the same session id and refuses a second in the same organization; its down migration keeps every record and restores the session-only key
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the re-key reverted (log rv-e2b-red-rekey.log)
+    - test_name: the_rekey_migration_keeps_the_records_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2b-1. The same on PostgreSQL, in a schema of the test's own
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-local-db --test session_connector_records --test migration_policy` 10/10, log rv-e2b-localdb.log); red with the re-key reverted (log rv-e2b-red-rekey.log)
+    - test_name: a_registration_with_the_sessions_own_or_any_other_credential_is_refused
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (TPWI rule 5), over the real server and every middleware layer. The session's AhSessionToken (403), a REST credential, no credential and a guessed token write nothing; the token the server minted registers (the one variable changed)
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_token_registers_once_and_the_record_never_changes
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (decision 21). The minted token registers once; presented again 401 and the record unchanged; a fresh token for the registered session 409, record unchanged, and spent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_token_for_one_session_cannot_register_another
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1. A token minted for one session registers nothing for another, and the attempt spends it
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: another_organization_cannot_take_a_sessions_record
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (the E2a review finding). Another organization's token for the same session id lands in that organization only; the owner's registration and its approved calls' read are unaffected
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: the_server_keeps_no_token_in_the_clear_and_erases_a_spent_one
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1 (decision 21). Only the token's hash is stored, with its organization and session, and the row is erased when spent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: a_body_that_does_not_parse_spends_nothing_and_tells_nothing
+      file: crates/ah-rest-server/tests/session_connector_registration.rs
+      description: Slice E2b-1. An unparsable body answers the same 400 for the session's token and a forged one, writes nothing, and the token then registers
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --test session_connector_registration` 6/6, log rv-e2b-rest.log)
+    - test_name: test_a_launch_is_handed_its_sessions_single_use_registration_token
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Slice E2b-1 (decision 21). The executor hands the launch a token for its own session and this server over the launch-secrets descriptor, in neither its environment, its arguments nor the durable supervision record; the token registers once
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --lib -E 'test(/managed_launch::/)'` 19/19, log rv-e2b-rs-lib.log)
+      negative_control: test_an_executor_without_a_registration_url_hands_no_token
+    - test_name: test_an_executor_without_a_registration_url_hands_no_token
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Slice E2b-1. An executor with no registration URL mints no token and hands no descriptor
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-rest-server --lib -E 'test(/managed_launch::/)'` 19/19, log rv-e2b-rs-lib.log)
+    - test_name: a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1, launch point 1 through the real `ah agent start`. Under a grant a launch with no token is refused naming session_registration_token_missing and never reaches its spawn point (the AH_TEST_HOLD_BEFORE_SPAWN_UNTIL seam, before the agent and the LLM proxy); without the grant the same launch starts the agent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log rv-e2b-launch.log); red with the refusal disabled (log rv-e2b-red-launch.log)
+    - test_name: a_launch_registers_its_record_with_its_token_before_the_agent_starts
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1. A launch handed a token has registered its record (trusted-local, or third-party under a grant) when it reaches its spawn point, and the token is spent
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log rv-e2b-launch.log); red with the registration moved after the seam (log rv-e2b-red-launch-order.log)
+    - test_name: a_launch_whose_registration_fails_is_refused_under_a_grant_only
+      file: crates/ah-cli/tests/session_registration_launch.rs
+      description: Slice E2b-1. Under a grant an unreachable server or a refused token refuses the launch naming session_registration_failed before its spawn point; without a grant the failure does not stop the launch
+      status: passing 2026-12-07 (gpu-server-002, `just test-rust-package-focused ah-cli --test session_registration_launch` 3/3, log rv-e2b-launch.log); red with the registration moved after the seam (log rv-e2b-red-launch-order.log)
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -5129,6 +5190,50 @@
         (G); the service handover (G) and `_v2` confinement (I); lifting any
         refusal (I).
 
+    - Slice E2b (2026-12-06): the launcher's registration channel, decided as
+      option (a) by TPWI connector hosts rule 5's first bullet and decision 21
+      (platform 67f4d8f, approved 2026-12-06 by ZK). Split at review
+      (2026-12-07): E2b-1 is the token, the route and launch point 1
+      (`ah agent start`); E2b-2 is launch point 2 (`execute_agent`).
+      - *Token.* `session_connector_record::mint_registration_token`: `ahsrt_`
+        and 256 bits from the OS random source, hex-encoded; the server keeps
+        only its SHA-256, with the organization and the session it was minted
+        for, in `session_registration_tokens` (migration
+        `20261206000100_session_registration_tokens`, both backends; primary
+        key `(org_id, session_id)`, the hash unique; minting again replaces an
+        unspent token; class U in `ah-migrate` and the boot check). The same
+        migration re-keys `session_connector_records` to `(org_id,
+        session_id)`, so another organization's record of a session id is its
+        own row (the E2a review finding), keeping every existing row.
+      - *Hand-over.* The REST server's `TaskExecutor`, on a server that is not
+        multi-tenant and has a URL its sessions reach it at, mints a token for
+        every session it launches locally and adds it to the launch secrets
+        (`LaunchSecrets::session_registration`, an inherited descriptor; never
+        the environment, argv, a file or the supervision record). The
+        launcher process holds it apart from the other launch secrets; it
+        passes to a re-run of the launcher or from the recorder to the
+        launcher only while unspent, and leaves each process that hands it on.
+      - *Route.* `POST /api/v1/sessions/{id}/connector-record`
+        (REST-Service/API.md § "Register a session's connector record"):
+        tenant-exempt, reads no principal, authenticated by the token in its
+        body alone; a session capability token is refused (`403`) by the
+        data-endpoint layer. `SessionRegistrationTokenStore::register` deletes
+        the token (`DELETE … RETURNING`, so of concurrent presentations only one
+        finds it) and inserts the record in the token's organization, for the
+        token's session only, in one transaction; any presentation spends the
+        token. `201`/`401`/`409`/`400` (an unparsable body, nothing spent)/`404`
+        (multi-tenant).
+      - *Launch point 1.* `ah agent start` (`start_session_registration.rs`):
+        under a third-party grant a launch that holds no token is refused
+        (`session_registration_token_missing`) right after the launch's other
+        pure refusals; after every re-run and before the agent is spawned the
+        launcher spends its token, and under a grant a failed registration
+        refuses the launch (`session_registration_failed`). Without a grant a
+        failure is logged and the launch goes on.
+      - *Not done here (E2b-2).* `execute_agent` is not wired, so a launch
+        through it under a grant holds no token and is refused by its
+        launcher.
+
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
@@ -5136,7 +5241,8 @@
     - [X] Slice D: `third_party_native_minimal_v2` (the connector listener's port beside the provider broker's), its own conformance probe and artifact, the grant router's rule selecting it only for an approved connector call of a session whose frozen binding list is not empty (refused, never fallen back, without a passing `_v2` artifact), and the policy floor's per-confinement pin (Implementation Details, Verification). Done 2026-12-04 (independent review: with `select_third_party_confinement` forced to `_v1`, four router tests fail; with the connector port's Landlock grant removed, `t_third_party_native_profile_v2_conformance_linux` fails under AH_REQUIRE_LANDLOCK_FIXTURE=1 because the connector port is PermissionDenied; restored, sandbox-third-party-profile 20/20, ah-sandbox 80/80 and ah-config-types 430/430 pass). No approved call runs under it until slice I.
     - [X] Slice E1: the connector binding code moved out of `ah-cli` (specs and kind in `ah-credentials`/`ah-extensions`, the vault load and the OAuth refresh core in `ah-credentials`), and `ConnectorBindingSpec` carries a kind, executor credentials binding only in an approved call's table (Implementation Details, Verification). Done 2026-12-05 (independent review: the moved code is the removed code apart from the kind plumbing, every error message unchanged, llm-api-proxy untouched; before E1 the approved-call executor bound only the plan's `[[executor_credentials]]`, so `ApprovedCall` refusing session credentials changes no path; with `BindingTable::accepts` forced true, `an_executor_credential_binds_only_in_an_approved_calls_table` fails ("a session's table bound an executor credential", log rv-e1-red-cbv.log); restored byte-identical, connector_broker_vault 2/2, connector_approved_call 2/2, connector_broker_launch 4/4, the ah-cli lib set 57/57 and ah-credentials 920/920 pass; ah-extensions 369/370, its one failure `test_accounting_operations_practice_wraps_the_skill` being pre-existing drift between ah-lib's standalone and packaged accounting-operations skill, which E1 does not touch). Behaviour preserved, the same tests before and after the move (logs e1-base-* and e1-after-*, gpu-server-002): ah-cli lib `service_oauth::|service_credentials::|connector_broker_launch::|extensions_launch::|connector_call::` 57/57 and 57/57; `--test connector_broker_vault` 1/1 and 2/2 (the new test); `--test connector_gateway_cli` 9/9 and 9/9; `--test tpwi_m17_policy_floor` 6/6 and 6/6; `--test connector_approved_call` 2/2 and 2/2; `--test connector_broker_launch` 4/4 and 4/4; llm-api-proxy `--test connector_egress_broker` 7/7 and 7/7.
     - [X] Slice E2a: the insert-only session connector record (store, wire form, server read), `ApprovedCallPlan::session`, a third-party session's approved call not sent naming rule 9 (and refused by `connector-call`), and D7's two arms (Implementation Details, Verification). Done 2026-12-06 (independent review: no route or launch point calls `register_session_connector_record`; `ApprovedCallPlan::session` has no serde default; the D7 marker is read from the server's own environment; an unreadable record refuses the approval. With `launcher_broker_refusal` forced to None, `a_third_party_sessions_approved_call_is_not_sent` and `an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant` fail, 3 of 5 pass (log rv-e2a-red-cac.log); with the store's insert turned into an upsert, both `session_connector_record_store_on_*` fail ("a second registration must be refused", log rv-e2a-red-localdb.log); restored byte-identical, gpu-server-002: ah-local-db `session_connector_records | migration_policy` 8/8 (rv-e2a-localdb.log), ah-cli `--test connector_approved_call` 5/5 (rv-e2a-cac.log), ah-cli lib `connector_call::` 4/4 (rv-e2a-cli-lib.log), ah-rest-server `--test connector_proposals` 45/45 (rv-e2a-rs-proposals2.log), ah-extensions `approved_call::|connector_binding::` 10/10 (rv-e2a-ext.log), ah-migrate 7/7 (rv-e2a-migrate.log), ah-rest-server `hosted_rls_boot` unserved-table tests 2/2 (rv-e2a-rlsboot.log)).
-    - [ ] Slice E2b, BLOCKED on an operator decision: the launcher's registration channel (Implementation Details, slice E2a, options a/b/c and the executor daemon's fleet route), then the route and both launch points (`ah agent start`, `execute_agent`) registering before the agent starts, a launch that cannot register refused, and the refusal of a registration made with the session's credentials. The route must also refuse a registration whose session is not the registering organization's: the table's key is `session_id` alone, so another organization's first registration of a session id would leave the owning organization's `load` with no record, which a trusted-local server reads as a trusted session (E2a review, 2026-12-06).
+    - [X] Slice E2b-1: the launcher's registration channel of platform TPWI connector hosts rule 5 and decision 21 (platform 67f4d8f, approved 2026-12-06 by ZK, relayed by fm-mgr) for launch point 1: the single-use registration token (minted per session by the placing REST server's executor, kept only as its hash, handed to the launcher over the launch secrets), the route `POST /api/v1/sessions/{id}/connector-record` (token only, spent on any presentation, org from the token, refusing the session's own credentials), the records re-keyed to `(org_id, session_id)` (the E2a review finding), and `ah agent start` registering after every re-run and before its agent, a launch under a grant with no token or a failed registration refused (Implementation Details, Verification). Done 2026-12-07 (independent review: with the launcher's missing-token refusal disabled, `a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts` fails, the launch running on to the proxy's `ahr_raw_body_capture_forbidden` (log rv-e2b-red-launch.log); with the registration moved after the spawn-point seam, the registration test reads Unregistered at the spawn point and a refused launch reaches it (log rv-e2b-red-launch-order.log); with the token read instead of deleted, both `session_connector_record_store_on_*` fail ("the token is spent", log rv-e2b-red-erase.log); with the record's organization taken from the request's tenant instead of the token, both fail (log rv-e2b-red-org.log); with the re-key reverted in both migrations and the insert, all four `session_connector_records` tests fail (log rv-e2b-red-rekey.log); each restored byte-identical (sha256 checked). Green on gpu-server-002: ah-local-db `session_connector_records` and `migration_policy` 10/10 (rv-e2b-localdb.log), ah-rest-server `--test session_connector_registration` 6/6 (rv-e2b-rest.log), ah-cli `--test session_registration_launch` 3/3 (rv-e2b-launch.log), ah-rest-server lib `managed_launch::` 19/19 (rv-e2b-rs-lib.log). The review added the spawn-point assertions to the launch tests, the 403 and unparsable-body checks to the route tests and the re-key migration tests. ah-proc-contain's two failing workspace scans (`every_secret_looking_environment_name_is_scrubbed_or_explained`, `every_server_secret_read_goes_through_the_snapshot`) name only variables in files E2b does not touch and are pre-existing.)
+    - [ ] Slice E2b-2: launch point 2, the executor daemon's `execute_agent`, which today hands its launch no token, so a launch through it under a grant is refused by its launcher: the hub's placement minting the token, a sealed reference to it delivered through the SVID-authenticated channel (the durable queue must hold no secret), the executor handing it to the `ah agent start` it spawns, and the fleet-certificate registration route (Implementation Details, slice E2b).
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
 
 ** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP

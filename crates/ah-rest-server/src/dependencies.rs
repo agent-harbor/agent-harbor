@@ -250,11 +250,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
 /// on a multi-tenant server, and the session connector records
 /// (`20261205001000_session_connector_records`), which only the approved-call
-/// executor of connector proposals reads. The feed log itself has hosted
+/// executor of connector proposals reads, with their registration tokens
+/// (`20261206000100_session_registration_tokens`), whose route answers 404 on
+/// a multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 57] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -300,6 +302,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 57] = [
     "connector_proposals",
     "connector_proposal_effects",
     "session_connector_records",
+    "session_registration_tokens",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
@@ -5786,7 +5789,18 @@ impl DefaultServerDependencies {
                 ),
             )
             .with_handoff_feedback_relay(feedback_relay)
-            .with_side_effects(Arc::clone(&side_effects));
+            .with_side_effects(Arc::clone(&side_effects))
+            // M8 E2b: every locally launched session's launcher is handed a
+            // single-use token to register its connector record with this
+            // server, at the URL a session on this host reaches it by
+            // (platform TPWI connector hosts rule 5, decision 21). A
+            // multi-tenant server keeps no records (the route answers 404),
+            // so it mints none.
+            .with_session_registration_url(
+                (config.deployment_mode != crate::config::DeploymentMode::MultiTenant)
+                    .then(|| crate::sdk_auth::sdk_base_url_for_config(&config))
+                    .flatten(),
+            );
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =

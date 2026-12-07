@@ -2694,6 +2694,12 @@ pub struct TaskExecutor {
     /// session listener) for every session this executor launches locally.
     /// `None` for executors built without a token issuer (tests, embedders).
     session_capabilities: Option<crate::data_auth::SessionCapabilities>,
+    /// The base URL (`…/api/v1`) at which the launchers of the sessions this
+    /// executor places reach this server to register their session connector
+    /// record ([`Self::with_session_registration_url`]). `None`: no
+    /// registration token is minted, so a launch under a third-party grant is
+    /// refused by its launcher.
+    session_registration_url: Option<String>,
     /// Whether the proxy -> AHR tool-event bridge is enabled
     /// (Agent-Test-Matrix-Completion M4).
     ///
@@ -2854,6 +2860,16 @@ impl TaskExecutor {
         capabilities: crate::data_auth::SessionCapabilities,
     ) -> Self {
         self.session_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Hand every session this executor launches a single-use registration
+    /// token for its connector record, to be presented at `url` (this
+    /// server's `…/api/v1` base) by the session's launcher before the agent
+    /// starts (platform TPWI connector hosts rule 5, decision 21;
+    /// [`crate::session_connector_record`]). `None` mints none.
+    pub fn with_session_registration_url(mut self, url: Option<String>) -> Self {
+        self.session_registration_url = url;
         self
     }
 
@@ -3307,6 +3323,7 @@ impl TaskExecutor {
             expected_events_socket_path,
             agent_env_overrides: Vec::new(),
             session_capabilities: None,
+            session_registration_url: None,
             enable_proxy_ahr_tool_bridge: false,
             proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
             // Fail-closed default: an empty in-memory source refuses every paid
@@ -3764,6 +3781,7 @@ impl TaskExecutor {
             expected_events_socket_path: self.expected_events_socket_path.clone(),
             agent_env_overrides: self.agent_env_overrides.clone(),
             session_capabilities: self.session_capabilities.clone(),
+            session_registration_url: self.session_registration_url.clone(),
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
@@ -5817,6 +5835,42 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// `secrets` with `session`'s single-use registration token added, when
+    /// this executor hands one out ([`Self::with_session_registration_url`]):
+    /// minted here, in the session's organization, for this launch's launcher
+    /// to register the session's connector record with before the agent starts
+    /// (platform TPWI connector hosts rule 5, decision 21). The token reaches
+    /// the launcher only over the launch-secrets descriptor; this server keeps
+    /// only its hash ([`crate::session_connector_record::mint_registration_token`]).
+    ///
+    /// # Errors
+    ///
+    /// The session's organization is not a valid tenant id, or the token
+    /// cannot be minted.
+    async fn with_session_registration(
+        &self,
+        session: &Session,
+        mut secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+    ) -> Result<ah_proc_contain::launch_secrets::LaunchSecrets> {
+        let Some(server_url) = self.session_registration_url.clone() else {
+            return Ok(secrets);
+        };
+        let tenant = tenant_context_for_launch(session)?;
+        let token = crate::session_connector_record::mint_registration_token(
+            &self.db,
+            tenant.org_id().as_str(),
+            &session.id,
+        )
+        .await
+        .context("minting the session's registration token")?;
+        secrets.session_registration = Some(ah_proc_contain::launch_secrets::SessionRegistration {
+            session_id: session.id.clone(),
+            server_url,
+            token,
+        });
+        Ok(secrets)
+    }
+
     /// The configuration scope a session's Extensions resolve in: its own
     /// configuration scopes (WA1), its team's and its workspace's DB layers on
     /// top of the organization's. An unreadable scope falls back to the
@@ -7688,6 +7742,10 @@ impl TaskExecutor {
                 &env_vars,
             )
             .await;
+        let launch_secrets = self
+            .with_session_registration(&internal_session.session, launch_secrets)
+            .await
+            .with_context(|| format!("refusing to launch session {session_id}"))?;
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         // The only start of the agent launcher: the redacted launch capsule is
         // committed and the one-shot launch fence consumed before the process

@@ -39,8 +39,9 @@
 //! M8 slice E2a adds the session connector record (platform
 //! `Third-Party-Web-Integration.md` § "Department SaaS connector hosts through
 //! the out-of-uid broker", rules 5 and 9, decisions 21 and 22): a record
-//! registered through the server's own registration function (the launcher's
-//! channel to it is not built), the real insert-only store, and the server's
+//! registered with a registration token the server minted for the session, as
+//! the session's launcher registers it (M8 slice E2b), the real insert-only
+//! store, and the server's
 //! grant marker set in this process's environment as an executor sets it for
 //! a server under a third-party grant. No new stand-in: the refused calls
 //! are shown not to start the connector's server or reach the mock SaaS API.
@@ -73,7 +74,7 @@ use ah_rest_server::handlers::proposals::{
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::session_connector_record::{
-    Registration, register_session_connector_record, session_connector_record,
+    Registration, mint_registration_token, register_with_token, session_connector_record,
 };
 use ah_rest_server::state::AppState;
 use ah_vault::{ServiceCredentialKind, Vault};
@@ -692,18 +693,17 @@ async fn an_approved_write_uses_the_executor_write_credential() {
     }
 }
 
-/// Register `record` as the fixture session's connector record, as a
-/// launcher's registration will (M8 slice E2a: the store and the server's
-/// registration function; the launcher's channel to it is not built).
+/// Register `record` as the fixture session's connector record, as its
+/// launcher does: with a registration token the server minted for the session
+/// in its organization (slice E2b; the launcher's own channel is
+/// `session_registration_launch.rs`'s).
 async fn register(fx: &Fixture, record: &SessionConnectorRecord) -> Registration {
-    register_session_connector_record(
-        &fx.state.db,
-        &ah_local_db::TenantContext::default(),
-        SESSION,
-        record,
-    )
-    .await
-    .expect("the record is stored")
+    let token = mint_registration_token(&fx.state.db, ah_local_db::DEFAULT_TENANT_ID, SESSION)
+        .await
+        .expect("a registration token");
+    register_with_token(&fx.state.db, SESSION, &token, record)
+        .await
+        .expect("the registration is answered")
 }
 
 /// The fixture session's frozen binding list: the connector's session and
@@ -779,7 +779,7 @@ async fn a_third_party_sessions_approved_call_is_not_sent() {
     };
     assert_eq!(
         register(&fx, &trusted).await,
-        Registration::Refused,
+        Registration::AlreadyRegistered,
         "a second registration is refused"
     );
     assert_eq!(

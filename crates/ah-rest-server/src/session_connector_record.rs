@@ -9,66 +9,111 @@
 //! connector hosts (M8)", items 3 and 6; M8 decisions D6 and D7).
 //!
 //! The record is kept in its own insert-only table
-//! (`ah_local_db::SessionConnectorRecordStore`, migration
-//! `20261205001000_session_connector_records`) rather than in the session's
+//! (`ah_local_db::SessionConnectorRecordStore`, migrations
+//! `20261205001000_session_connector_records` and
+//! `20261206000100_session_registration_tokens`) rather than in the session's
 //! runtime document: every read-modify-write of a session
 //! (`SessionStore::update_session`) rewrites that document from the copy it
 //! read, so a record registered between the read and the write would be lost.
-//! The table's primary key makes the record immutable: a second registration
-//! is refused and nothing updates or deletes it.
+//! The table's primary key, the organization and the session, makes the record
+//! immutable: a second registration is refused and nothing updates or deletes
+//! it.
 //!
-//! **Built here (M8 slice E2a):** the record, [`register_session_connector_record`]
-//! and [`approved_call_session`], which `handlers::proposals::stdio_target`
-//! reads into every approved call's plan. **Not built:** the channel a
-//! launcher registers through. Rule 5 requires it to be the launcher's own
-//! authenticated channel, never the session's; how a launcher is told apart
-//! from the session's processes, which share its uid, awaits an operator
-//! decision, so no route calls [`register_session_connector_record`] yet and
-//! no session has a record. Until then every session is "unregistered", which
-//! decision 22 resolves by where the server runs: refused on a server under a
-//! third-party grant, today's behaviour on a trusted-local one.
+//! **The registration** (decision 21). The server that places a session
+//! mints its registration token ([`mint_registration_token`]) and hands it to
+//! the session's launcher over the launch secrets
+//! (`ah_proc_contain::launch_secrets::SessionRegistration`); the launcher
+//! presents it on `POST /api/v1/sessions/{id}/connector-record`
+//! (`handlers::session_connector_records`), which [`register_with_token`]
+//! serves. The token is 256 random bits; the server keeps only its SHA-256,
+//! with the session and the organization it was minted for, and the
+//! registration that presents it erases it in the transaction that writes the
+//! record. The record is written in the token's organization, for the token's
+//! session only, so neither the request nor another organization chooses where
+//! it lands. Nothing else writes a record: the session's own requests, the
+//! connector tool gateway and proposals have no route to it.
 
 use ah_extensions::approved_call::{
     ApprovedCallSession, SessionConnectorRecord, SessionTrustClassId,
 };
 use ah_local_db::{
-    Database, RecordInsert, SessionConnectorRecordRow, SessionConnectorRecordStore, TenantContext,
+    Database, SessionConnectorRecordContent, SessionConnectorRecordStore,
+    SessionRegistrationTokenStore, TenantContext, TokenRegistration,
 };
 
-/// What [`register_session_connector_record`] did.
+/// The prefix of every registration token, so a leak scan can recognise one.
+const REGISTRATION_TOKEN_PREFIX: &str = "ahsrt_";
+
+/// What [`register_with_token`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registration {
-    /// The record was stored.
+    /// The token was spent and the record stored.
     Registered,
-    /// The session already has a record, which is unchanged: the second
-    /// registration is refused (rule 5).
-    Refused,
+    /// The token was spent; the session already has a record, which is
+    /// unchanged: the second registration is refused (rule 5).
+    AlreadyRegistered,
+    /// The token is unknown, spent, or was minted for another session:
+    /// nothing is written.
+    InvalidToken,
 }
 
-/// Store `record` as `session_id`'s connector record in the tenant's
-/// organization, unless the session already has one.
+/// The SHA-256 of `token`, hex-encoded: the only form of a registration token
+/// the server keeps.
+fn registration_token_hash(token: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+/// Mint `session_id`'s registration token in `org_id`, the organization the
+/// session runs in: 256 random bits, of which only the hash is stored. A
+/// token minted earlier for the session and not yet spent is replaced. The
+/// caller hands the returned token to the session's launcher over the launch
+/// secrets and keeps no copy.
 ///
 /// # Errors
 ///
-/// The record cannot be encoded or the database refuses the write.
-pub async fn register_session_connector_record(
+/// The operating system's random source or the database fails.
+pub async fn mint_registration_token(
     db: &Database,
-    tenant: &TenantContext,
+    org_id: &str,
     session_id: &str,
+) -> anyhow::Result<String> {
+    use rand::RngCore as _;
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut secret)?;
+    let token = format!("{REGISTRATION_TOKEN_PREFIX}{}", hex::encode(secret));
+    SessionRegistrationTokenStore::for_database(db)
+        .issue(org_id, session_id, &registration_token_hash(&token))
+        .await?;
+    Ok(token)
+}
+
+/// Spend `token` on a registration of `session_id` with `record`.
+///
+/// # Errors
+///
+/// The record cannot be encoded or the database fails.
+pub async fn register_with_token(
+    db: &Database,
+    session_id: &str,
+    token: &str,
     record: &SessionConnectorRecord,
 ) -> anyhow::Result<Registration> {
-    let bindings = serde_json::to_string(&record.frozen_bindings)?;
-    let row = SessionConnectorRecordRow {
-        session_id: session_id.to_string(),
-        org_id: tenant.org_id().as_str().to_string(),
+    let content = SessionConnectorRecordContent {
         trust_class: record.trust_class.id().to_string(),
         third_party_grant: record.third_party_grant,
-        bindings,
+        bindings: serde_json::to_string(&record.frozen_bindings)?,
     };
     Ok(
-        match SessionConnectorRecordStore::for_database(db).insert(&row).await? {
-            RecordInsert::Inserted => Registration::Registered,
-            RecordInsert::AlreadyRegistered => Registration::Refused,
+        match SessionRegistrationTokenStore::for_database(db)
+            .register(&registration_token_hash(token), session_id, &content)
+            .await?
+        {
+            TokenRegistration::Registered { .. } => Registration::Registered,
+            TokenRegistration::AlreadyRegistered { .. } => Registration::AlreadyRegistered,
+            TokenRegistration::NotThisSession | TokenRegistration::UnknownToken => {
+                Registration::InvalidToken
+            }
         },
     )
 }

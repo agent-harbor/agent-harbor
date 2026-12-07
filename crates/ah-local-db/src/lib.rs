@@ -613,7 +613,8 @@ pub use safety_action_store::{
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
 pub use session_connector_records::{
-    RecordInsert, SessionConnectorRecordRow, SessionConnectorRecordStore,
+    RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
+    SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,
 };
 /// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
 /// continuation, and executor-assignment persistence.

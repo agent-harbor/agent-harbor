@@ -103,6 +103,7 @@ pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
 pub mod session_capabilities;
+pub mod session_connector_records;
 pub mod session_continuation;
 pub mod session_import;
 pub mod session_lifecycle;

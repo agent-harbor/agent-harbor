@@ -9825,6 +9825,8 @@ impl AgentStartArgs {
         // a third-party session's credentialed connector (decision F3). See
         // `refuse_remote_executor_shield_patterns`.
         self.refuse_remote_executor_shield_patterns()?;
+        // M8 E2b: under a third-party grant, no registration token, no launch.
+        self.refuse_unregistrable_third_party_launch()?;
 
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
@@ -9910,6 +9912,8 @@ impl AgentStartArgs {
         // (`super::launch_wait::LAUNCH_WORKTREE`). Nothing else would: unlike
         // a ZFS clone, a Git worktree has no owner-liveness reaper.
         let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
+        // M8 E2b: after every re-run, before any process of the session.
+        self.register_session_connector_record().await?;
         hold_before_spawn_for_tests().await;
 
         // Invariant: an isolated working-copy request must never silently run in
@@ -22369,6 +22373,10 @@ mod launch_transcript;
 // The Extension selection a Direct API `agent start` delivers to its server.
 #[path = "start_direct_remote_extensions.rs"]
 mod direct_remote_extensions;
+
+// The launcher's registration of the session's connector record (M8 E2b).
+#[path = "start_session_registration.rs"]
+mod session_registration;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

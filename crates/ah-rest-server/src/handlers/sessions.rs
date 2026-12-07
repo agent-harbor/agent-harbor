@@ -112,12 +112,16 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // Its handler authorizes it itself — single-user servers only, and only
     // the session's recorded origin may register it again
     // (`handlers::direct_sessions`).
+    // A launcher's registration of its session's connector record (M8 E2b)
+    // is authorized by its registration token, which names the session and
+    // its organization (`handlers::session_connector_records`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
             | "/api/v1/sessions/:id/direct"
+            | "/api/v1/sessions/:id/connector-record"
     ) {
         return false;
     }

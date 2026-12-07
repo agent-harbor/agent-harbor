@@ -186,6 +186,36 @@ impl SessionConnectorRecord {
     }
 }
 
+/// The route a launcher registers its session's connector record on, under
+/// the REST server's `/api/v1` base: `POST /sessions/{id}/connector-record`
+/// (platform TPWI connector hosts rule 5, decision 21).
+pub fn session_connector_record_route(session_id: &str) -> String {
+    format!("/sessions/{session_id}/connector-record")
+}
+
+/// The body of `POST /api/v1/sessions/{id}/connector-record`: the session's
+/// single-use registration token, which alone authenticates the request, and
+/// the record (platform TPWI connector hosts rule 5, decision 21). The server
+/// takes the session's organization from the token, never from the request.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConnectorRecordRegistration {
+    /// The registration token the server that placed the session minted for
+    /// it and handed to the launcher over the launch secrets.
+    pub registration_token: String,
+    /// The record to keep.
+    pub record: SessionConnectorRecord,
+}
+
+impl std::fmt::Debug for SessionConnectorRecordRegistration {
+    /// The record, never the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConnectorRecordRegistration")
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the server knows of an approved call's requesting session, from its
 /// own session connector record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -640,6 +640,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // SDS5: the WebUI's one-time login exchange authenticates the caller
         // by the single-use code it redeems (`crate::data_auth::ui_login`).
         || path == crate::data_auth::UI_LOGIN_PATH
+        // M8 E2b: a launcher's registration of its session's connector record
+        // authenticates its own caller by the single-use registration token in
+        // its body (`handlers::session_connector_records`).
+        || crate::handlers::session_connector_records::is_registration_path(path)
         // Self-Hosted-Fleet §3.9: the WebUI password sign-in authenticates its
         // own caller (the password, through its throttle).
         || path == crate::webui_password::PASSWORD_SESSION_PATH

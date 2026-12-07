@@ -801,10 +801,11 @@ impl PtyRecorder {
         let mut env_vars = config.env_vars.clone();
         // The PTY child starts with every descriptor above stderr closed, so what
         // the server handed this recorder reaches it through a one-shot socket
-        // (`ah_proc_contain::launch_secrets`).
+        // (`ah_proc_contain::launch_secrets`). The session's registration token
+        // goes with them and leaves this recorder, which never spends it.
         #[cfg(unix)]
-        if let Some(values) = ah_proc_contain::launch_secrets::held() {
-            match ah_proc_contain::launch_secrets::serve_once(values.clone()) {
+        if let Some(values) = ah_proc_contain::launch_secrets::handed_on() {
+            match ah_proc_contain::launch_secrets::serve_once(values) {
                 Ok(socket) => env_vars.push((
                     ah_proc_contain::launch_secrets::SOCKET_ENV.to_string(),
                     socket.to_string_lossy().into_owned(),

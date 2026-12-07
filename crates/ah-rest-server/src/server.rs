@@ -2394,6 +2394,13 @@ impl Server {
                 post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
             )
             .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            // M8 E2b: a session's launcher registers the session's connector
+            // record, authenticated by the single-use registration token in
+            // its body alone (tenant-exempt; 404 on a multi-tenant server).
+            .route(
+                handlers::session_connector_records::ROUTE,
+                post(handlers::session_connector_records::register_session_connector_record),
+            )
             .route(
                 "/proposals/:id/approve",
                 post(handlers::proposals::approve_proposal),
