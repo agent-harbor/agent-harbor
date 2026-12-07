@@ -3504,6 +3504,101 @@ mod tests {
         assert_eq!(recognized.auto_deny_in, None);
     }
 
+    /// A command the screen does not show whole is reported as no command,
+    /// never as the part that is visible.
+    ///
+    /// The gate parks on a delivery wrapper or an escaping shape anywhere in
+    /// the **full** proposed command, and on a command it could not read
+    /// whole. An excerpt defeats both: the wrapper on the row the recognizer
+    /// did not read is never judged, and nothing says the text is partial.
+    /// Claude Code 2.1.322 draws a multi-line command, and a long one it
+    /// wraps, as rows behind its `│ ` gutter with no mark telling a wrapped
+    /// row from a new line (measured on its tool-permission panel, which
+    /// shares this panel's frame), so a command on more than one row cannot
+    /// be read back exactly. The screens below are reconstructions on the
+    /// measured frames; the 2.1.272 multi-line layout is unmeasured, which is
+    /// the reason the recognizer must not claim to read it.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn safety_prompt_reports_no_command_it_cannot_read_whole() {
+        let rule = "╌".repeat(80);
+        let filled_token = "a".repeat(77);
+        let tail = concat!(
+            " Dangerous rm operation on critical path: /\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " ❯ 1. Yes\n",
+            "   2. No\n",
+        );
+        let cases = [
+            (
+                "2.1.300 frame, a two-line command behind the gutter",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ rm -rf /tmp/x\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame, a filled first row whose break hides the next word",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ {filled_token}\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame whose closing rule is off the screen",
+                format!(" Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{tail}"),
+            ),
+            (
+                "2.1.272 layout, a two-line command with no description",
+                format!(
+                    "● Bash(rm -rf /tmp/x\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   ssh host rm -rf /\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a tool-call line that continues on the next row",
+                format!("● Bash(echo $(date)\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ];
+        for (label, text) in cases {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command, None,
+                "{label}: only part of the command is on the screen"
+            );
+        }
+
+        // Vacuity guard: the same frames with a one-row command still read it,
+        // so the cases above fail on the multi-row command and nothing else.
+        for (label, text) in [
+            (
+                "2.1.300 frame",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.272 layout",
+                format!(
+                    "● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   S1 catalogue candidate\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a one-row tool-call line",
+                format!("● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ] {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command.as_deref(),
+                Some("rm -rf /tmp/x"),
+                "{label}"
+            );
+        }
+    }
+
     /// The reason-line parser, which is the discriminator the whole
     /// recognizer rests on.
     #[test]
