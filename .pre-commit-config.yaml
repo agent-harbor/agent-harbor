@@ -104,7 +104,10 @@ repos:
         # excluding its directory would also admit unreviewed executable bytes.
         # The generated OpenAPI schema is checked by path and by equality with
         # the generator's current output (verify-large-file-guard).
-        exclude: (^third_party/detours-rs/|^yarn\.lock$)
+        # handlers/sessions.rs is hand-written source past 1 MiB (hotfix hff27,
+        # 2026-12-07); admitted by its exact path only. Splitting it below the
+        # guard is tracked in issues/ (split handlers/sessions.rs).
+        exclude: (^third_party/detours-rs/|^yarn\.lock$|^crates/ah-rest-server/src/handlers/sessions\.rs$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
 
