@@ -26,7 +26,7 @@ pub(crate) struct TakenOver {
     /// The process's terminal, when the takeover allocated a PTY for it;
     /// `None` for a tree taken over without an interactive terminal.
     pub(crate) terminal: Option<TerminalSession>,
-    /// The open inbox item while the command is **with a person**
+    /// The hand-over while the command is **with a person**
     /// (`ah agent ask-user`); `None` while it is the agent's.
     pub(crate) with_person: Option<HandoverItem>,
 }

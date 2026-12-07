@@ -2123,7 +2123,7 @@ DESCRIPTION
   here takes, the root pid, the status, how long it has been in the background and how
   long until it is auto-terminated without interaction
   (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
-  person (`ah agent ask-user`), that it is with a person, its inbox item, and that it is
+  person (`ah agent ask-user`), that it is with a person, since when (UTC), and that it is
   not auto-terminated — and the command line. The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
@@ -2132,7 +2132,11 @@ OPTIONS
                                neither the flag nor the variable, every session recording
                                on this host is listed.
   --json                       Output as JSON: one object per session, each with its
-                               `processes` array.
+                               `processes` array. A command with a person has
+                               `with_person_since_ms`, the time it was handed over in
+                               milliseconds since the Unix epoch; its
+                               `auto_terminate_in_secs` is the full timeout it gets
+                               back.
 
 EXIT STATUS
   0 with a listing, which may be empty. Non-zero when a session was named and no recorder
@@ -2244,8 +2248,10 @@ DESCRIPTION
   Hand a backgrounded command to a person: it becomes an `interactive_command` item in
   the inbox, showing the command's terminal, and its auto-termination timer is suspended
   while the item waits. Returns at once; it does not wait for the person. The agent keeps
-  working or ends its turn. The output names the inbox item, and
-  `ah agent list-background` shows the command as with a person until it is back.
+  working or ends its turn. The output names the session, the command and the time of the
+  hand-over, not an inbox item id: the inbox gives the item its id, which is not always
+  derived from that time. `ah agent list-background` shows the command as with a person
+  until it is back.
 
   When the person is done (the command exits, or they choose "Hand back to the agent"),
   `ah agent monitor` reports it with the command's last output and exit status, and the
@@ -2267,8 +2273,9 @@ OPTIONS
                                refused before the recorder is asked. Default: the
                                command's last output line, or "The agent asked for a
                                person" when it printed none.
-  --json                       Output as JSON: the session, the resolved command id and
-                               the inbox item's id (`<session_id>@<handed_over_at_ms>`).
+  --json                       Output as JSON: `session_id`, `id` (the resolved command
+                               id) and `handed_over_at_ms` (the time of the hand-over,
+                               in milliseconds since the Unix epoch).
 
 EXIT STATUS
   0 once the command is with a person. Non-zero, with a message of its own that says what
@@ -2278,7 +2285,8 @@ EXIT STATUS
       starts with it;
     - the command has ended;
     - it has no terminal: it was taken over without one, only registered, or on pipes;
-    - it is already with a person (the message names the open item);
+    - it is already with a person (the message names the command, its session and the
+      time it was handed over);
     - `--reason` is not one line.
 ```
 
