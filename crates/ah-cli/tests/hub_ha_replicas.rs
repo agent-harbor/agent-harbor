@@ -1356,9 +1356,14 @@ fn restore_barrier(
         .stdin(std::process::Stdio::null())
         .output()
         .context("run ah server restore-barrier")?;
+    // stdout (what `status` prints) and stderr (refusals, errors) together.
     Ok((
         output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
     ))
 }
 
@@ -1369,6 +1374,12 @@ fn restore_barrier(
 /// hook's reruns are idempotent at the same horizon and refused at another;
 /// another restore is refused while one is closed; `status` reports a closed
 /// barrier with exit 4; and approval is refused before reconciliation.
+///
+/// Exclusion: with an account deferred, `status` shows the deferral's reason
+/// and the `exclude` command; `exclude` is refused for another restore id, an
+/// account the reconciler never recorded and an approved row, is a no-op for
+/// an inventoried account, and once it lands the restore can be reconciled
+/// and approved.
 ///
 /// The hook runs as the database manager's service user, whose home is not
 /// writable: `raise` and `status` run here with a read-only home, and must
@@ -1512,6 +1523,81 @@ async fn raise_works_on_a_backup_from_before_the_barrier_table() -> Result<()> {
             code == 3,
             "approval before reconciliation is refused: {code} {stderr}"
         );
+
+        // The reconciler's records, as a pass writes them: one account
+        // inventoried, Nomad on its default endpoint deferred.
+        use ah_local_db::restore_barriers::InventoryOutcome;
+        let barrier = ah_local_db::RestoreBarrierStore::new(&pool);
+        let refused = "inventory failed: connection refused at http://127.0.0.1:4646";
+        barrier.record_inventory("aws-ec2", InventoryOutcome::Inventoried).await?;
+        barrier
+            .record_inventory("nomad-job", InventoryOutcome::Deferred { reason: refused })
+            .await?;
+        let accounts = ["aws-ec2".to_string(), "nomad-job".to_string()];
+        ensure!(
+            barrier.mark_reconciled(&accounts).await?.is_empty(),
+            "deferred: unreconciled"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(
+            code == 4
+                && out.contains(refused)
+                && out.contains(
+                    "ah server restore-barrier exclude --restore-id restore-1 --account nomad-job"
+                ),
+            "status shows the deferral's reason and the remedy: {code} {out}"
+        );
+        let exclude = |restore: &'static str, account: &'static str| {
+            [
+                "exclude",
+                "--restore-id",
+                restore,
+                "--account",
+                account,
+                "--operator",
+                "ops",
+                "--note",
+                "no Nomad in this deployment",
+            ]
+        };
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-9", "nomad-job"))?;
+        ensure!(code == 3, "another restore id is refused: {code} {out}");
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "gcp-compute"))?;
+        ensure!(
+            code == 3 && out.contains("gcp-compute"),
+            "an account the reconciler never recorded is refused: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "aws-ec2"))?;
+        ensure!(
+            code == 0 && out.contains("already-inventoried"),
+            "an inventoried account is a no-op: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "nomad-job"))?;
+        ensure!(
+            code == 0 && out.contains("excluded"),
+            "the exclusion lands: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &["status"])?;
+        ensure!(
+            code == 4 && out.contains("nomad-job: excluded by ops"),
+            "status shows the exclusion: {code} {out}"
+        );
+        // The reconciler's next pass: the exclusion counts.
+        ensure!(
+            barrier.mark_reconciled(&accounts).await? == ["restore-1".to_string()],
+            "the excluded account counts toward reconciled"
+        );
+        let (code, out) = restore_barrier(
+            &cluster,
+            &home,
+            &["approve", "--restore-id", "restore-1", "--operator", "ops"],
+        )?;
+        ensure!(
+            code == 0,
+            "the reconciled restore is approved: {code} {out}"
+        );
+        let (code, out) = restore_barrier(&cluster, &home, &exclude("restore-1", "nomad-job"))?;
+        ensure!(code == 3, "an approved row is refused: {code} {out}");
         Ok(())
     }
     .await;

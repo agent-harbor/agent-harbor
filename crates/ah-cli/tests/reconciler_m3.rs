@@ -2021,9 +2021,10 @@ async fn restore_barrier_holds_a_replica_started_mid_restore() {
     );
     let row = barrier.list().await.unwrap().remove(0);
     assert!(
-        row.inventory_progress
-            .get("aws-ec2")
-            .is_some_and(|progress| progress.inventoried),
+        row.inventory_progress.get("aws-ec2").is_some_and(|progress| matches!(
+            progress,
+            ah_local_db::restore_barriers::InventoryProgress::Inventoried { .. }
+        )),
         "the pass recorded the account's inventory: {row:?}"
     );
     assert!(

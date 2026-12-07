@@ -948,7 +948,13 @@ mod tests {
             Some(OpState::Queued)
         );
 
-        barrier.record_inventory("aws-ec2", true).await.unwrap();
+        barrier
+            .record_inventory(
+                "aws-ec2",
+                crate::restore_barriers::InventoryOutcome::Inventoried,
+            )
+            .await
+            .unwrap();
         barrier.mark_reconciled(&["aws-ec2".to_string()]).await.unwrap();
         barrier.approve("r1", "ops", None).await.unwrap();
         let delete = store.claim_next("worker", 60).await.unwrap().expect("approved: claimable");

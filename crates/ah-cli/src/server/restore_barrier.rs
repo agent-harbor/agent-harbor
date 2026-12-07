@@ -14,6 +14,9 @@
 //!   time is the restore's recovery target as given, read by PostgreSQL.
 //! - `status` reports the rows; exit 4 while the barrier is closed. For an
 //!   operator or a script after the restore, never inside the hook.
+//! - `exclude` records an account the reconciler cannot inventory, and the
+//!   operator knows holds nothing of the deployment, as excluded on the
+//!   closed row, so it counts toward reconciled.
 //! - `approve` is the operator's step 5, refused until the restore is
 //!   reconciled.
 
@@ -32,10 +35,13 @@ macro_rules! out {
         let _ = writeln!(std::io::stdout().lock(), $($arg)*);
     }};
 }
-use ah_local_db::restore_barriers::{Approval, Raise};
+use ah_local_db::restore_barriers::{
+    Approval, Exclusion, InventoryProgress, Raise, RestoreBarrier,
+};
 
 /// Exit status of a refusal (`raise` over another restore or at another
-/// horizon; `approve` of a row that is not closed and reconciled).
+/// horizon; `exclude` outside the closed row or of an unrecorded account;
+/// `approve` of a row that is not closed and reconciled).
 pub const REFUSED_EXIT: i32 = 3;
 /// Exit status of `status` while the barrier is closed.
 pub const CLOSED_EXIT: i32 = 4;
@@ -73,6 +79,23 @@ enum RestoreBarrierCommand {
     },
     /// The barrier's rows; exit 4 while the barrier is closed.
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exclude an account the reconciler cannot inventory, and that holds
+    /// nothing of this deployment, from the restore's reconciliation.
+    Exclude {
+        #[arg(long)]
+        restore_id: String,
+        /// The account, as `status` lists it (the orchestrator id, such as
+        /// `nomad-job`).
+        #[arg(long)]
+        account: String,
+        /// Who excludes it; recorded on the row.
+        #[arg(long)]
+        operator: String,
+        #[arg(long)]
+        note: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -182,27 +205,9 @@ impl RestoreBarrierArgs {
                     out!("restore barrier: open (no restore recorded)");
                 } else {
                     for row in &rows {
-                        let inventoried = row
-                            .inventory_progress
-                            .values()
-                            .filter(|progress| progress.inventoried)
-                            .count();
-                        out!(
-                            "{}  horizon {}  inventoried {}/{}  {}  {}",
-                            row.restore_id,
-                            row.restored_horizon,
-                            inventoried,
-                            row.inventory_progress.len(),
-                            if row.reconciled_at.is_some() {
-                                "reconciled"
-                            } else {
-                                "reconciling"
-                            },
-                            match (&row.approved_by, &row.approved_at) {
-                                (Some(by), Some(at)) => format!("approved by {by} at {at}"),
-                                _ => "not approved".to_string(),
-                            }
-                        );
+                        for line in status_lines(row) {
+                            out!("{line}");
+                        }
                     }
                 }
                 if closed {
@@ -213,6 +218,60 @@ impl RestoreBarrierArgs {
                     .into());
                 }
                 Ok(())
+            }
+            RestoreBarrierCommand::Exclude {
+                restore_id,
+                account,
+                operator,
+                note,
+                json,
+            } => {
+                let refused = |message: String| -> Result<()> {
+                    Err(RestoreBarrierExit {
+                        code: REFUSED_EXIT,
+                        message,
+                    }
+                    .into())
+                };
+                match store.exclude(restore_id, account, operator, note.as_deref()).await? {
+                    Exclusion::Excluded => {
+                        // The audit record; the row is the durable one.
+                        warn!(
+                            target: "ah_audit",
+                            event = "restore_barrier_account_excluded",
+                            restore_id,
+                            account,
+                            operator,
+                            note = note.as_deref().unwrap_or_default(),
+                            "restore account excluded from reconciliation"
+                        );
+                        print_outcome(*json, "excluded", restore_id);
+                        Ok(())
+                    }
+                    Exclusion::AlreadyExcluded => {
+                        print_outcome(*json, "already-excluded", restore_id);
+                        Ok(())
+                    }
+                    Exclusion::AlreadyInventoried => {
+                        info!(
+                            restore_id,
+                            account, "the account was inventoried; nothing to exclude"
+                        );
+                        print_outcome(*json, "already-inventoried", restore_id);
+                        Ok(())
+                    }
+                    Exclusion::NotClosed => refused(format!(
+                        "no closed restore {restore_id} is recorded; nothing changed"
+                    )),
+                    Exclusion::Approved => refused(format!(
+                        "restore {restore_id} is already approved; nothing changed"
+                    )),
+                    Exclusion::UnknownAccount => refused(format!(
+                        "the reconciler has not recorded account {account} under restore \
+                         {restore_id} (`ah server restore-barrier status` lists the accounts); \
+                         nothing changed"
+                    )),
+                }
             }
             RestoreBarrierCommand::Approve {
                 restore_id,
@@ -243,7 +302,8 @@ impl RestoreBarrierArgs {
                         }
                         _ => format!(
                             "restore {restore_id} is not reconciled yet: every provider account \
-                             must be inventoried first (see `ah server restore-barrier status`)"
+                             must be inventoried or excluded first (see `ah server \
+                             restore-barrier status`)"
                         ),
                     },
                 }
@@ -251,6 +311,49 @@ impl RestoreBarrierArgs {
             },
         }
     }
+}
+
+/// `status`'s text for one row: a summary line, then one line per account
+/// with its state. A deferred account's line carries the reason and the
+/// `exclude` command that lets the restore proceed when the operator knows
+/// the deployment has nothing there.
+fn status_lines(row: &RestoreBarrier) -> Vec<String> {
+    let count = |counts: fn(&InventoryProgress) -> bool| {
+        row.inventory_progress.values().filter(|progress| counts(progress)).count()
+    };
+    let mut lines = vec![format!(
+        "{}  horizon {}  accounts: {} inventoried, {} excluded, {} deferred  {}  {}",
+        row.restore_id,
+        row.restored_horizon,
+        count(|p| matches!(p, InventoryProgress::Inventoried { .. })),
+        count(|p| matches!(p, InventoryProgress::Excluded { .. })),
+        count(|p| matches!(p, InventoryProgress::Deferred { .. })),
+        if row.reconciled_at.is_some() {
+            "reconciled"
+        } else {
+            "reconciling"
+        },
+        match (&row.approved_by, &row.approved_at) {
+            (Some(by), Some(at)) => format!("approved by {by} at {at}"),
+            _ => "not approved".to_string(),
+        }
+    )];
+    for (account, progress) in &row.inventory_progress {
+        lines.push(match progress {
+            InventoryProgress::Inventoried { at } => format!("  {account}: inventoried at {at}"),
+            InventoryProgress::Deferred { at, reason } => format!(
+                "  {account}: deferred at {at}: {reason}; if this deployment has nothing in \
+                 {account}, exclude it: ah server restore-barrier exclude --restore-id {} \
+                 --account {account} --operator <you> [--note <why>]",
+                row.restore_id
+            ),
+            InventoryProgress::Excluded { at, by, note } => format!(
+                "  {account}: excluded by {by} at {at}{}",
+                note.as_deref().map(|note| format!(" ({note})")).unwrap_or_default()
+            ),
+        });
+    }
+    lines
 }
 
 fn print_outcome(json: bool, outcome: &str, restore_id: &str) {

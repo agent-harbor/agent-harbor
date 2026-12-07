@@ -58,7 +58,7 @@
 //! constrained to be **>= `reattach_window`** (§6) so the reaper can never
 //! destroy an executor the presence subsystem still considers reattachable.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -206,6 +206,10 @@ pub struct RestoreRunbookReport {
     /// Orchestrators whose inventory returned "state unknown" (exit 47) — the
     /// runbook cannot complete while any account is un-inventoried.
     pub deferred_orchestrators: Vec<String>,
+    /// Why each of [`Self::deferred_orchestrators`] was deferred, by
+    /// orchestrator: the adapter's or the lease store's error (M20 records it
+    /// on the restore barrier's row, where `status` shows it).
+    pub deferral_reasons: BTreeMap<String, String>,
     /// Every tagged-but-unleased resource and its disposition.
     pub findings: Vec<RestoreFinding>,
     /// Leases reconstructed (adopted) from proven ownership this pass.
@@ -498,9 +502,28 @@ impl Reconciler {
         );
         let runbook = self.run_restore_runbook_with(&RestoreMode::new(horizon)).await;
         let accounts: Vec<String> = self.orchestrators.keys().cloned().collect();
+        let restore_ids: Vec<&str> = closed.iter().map(|row| row.restore_id.as_str()).collect();
         for account in &accounts {
-            let inventoried = !runbook.deferred_orchestrators.contains(account);
-            if let Err(error) = barrier.record_inventory(account, inventoried).await {
+            let outcome = if runbook.deferred_orchestrators.contains(account) {
+                let reason = runbook
+                    .deferral_reasons
+                    .get(account)
+                    .map_or("inventory deferred", String::as_str);
+                // Every pass, so the hub's log shows what holds the restore.
+                warn!(
+                    account,
+                    reason,
+                    restores = ?restore_ids,
+                    "M20: an account could not be inventoried; the restore stays unreconciled \
+                     until it is, or until an operator who knows the deployment has nothing \
+                     there excludes it (`ah server restore-barrier exclude --restore-id <id> \
+                     --account <account> --operator <name>`)"
+                );
+                ah_local_db::restore_barriers::InventoryOutcome::Deferred { reason }
+            } else {
+                ah_local_db::restore_barriers::InventoryOutcome::Inventoried
+            };
+            if let Err(error) = barrier.record_inventory(account, outcome).await {
                 warn!(account, %error, "M20: recording a restore's inventory progress failed");
             }
         }
@@ -714,6 +737,9 @@ impl Reconciler {
                         error = %e,
                         "M8d: restore-runbook inventory failed; cannot complete reconciliation while an account is un-inventoried"
                     );
+                    report
+                        .deferral_reasons
+                        .insert(orchestrator_id.clone(), format!("inventory failed: {e}"));
                     report.deferred_orchestrators.push(orchestrator_id.clone());
                     all_inventoried = false;
                     continue;
@@ -725,6 +751,9 @@ impl Reconciler {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(orchestrator = %orchestrator_id, error = %e, "M8d: restore-runbook lease list failed");
+                    report
+                        .deferral_reasons
+                        .insert(orchestrator_id.clone(), format!("lease list failed: {e}"));
                     report.deferred_orchestrators.push(orchestrator_id.clone());
                     all_inventoried = false;
                     continue;
