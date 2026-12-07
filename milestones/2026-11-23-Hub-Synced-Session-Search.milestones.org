@@ -210,11 +210,23 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   (=session-search-query.ts=) is for completion only and is kept in step by
   the shared conformance fixtures
   (=crates/ah-search-query/tests/fixtures/session_query_conformance.json=,
-  140 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
+  162 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
   and the vitest suite =session-search-query.test.ts=); one key catalogue
   feeds the parser and the =?= menu so help and completion cannot drift.
   Approved by the operator on 2026-12-03 (no WebAssembly).
 - [X] Bad queries return an error naming the operator and position.
+- [X] =-term= is an exclusion, per session (operator decision 2026-12-05,
+  spec "Exclusion" under "Text operators"): the parser, its AST
+  (=TermKind::Exclusion=, =SessionQuery::excluded=), the WebUI's reading,
+  the conformance fixtures, =--help-query= and the agents' guide. The CLI
+  refuses it as =not_served= and the box leaves it out of =q= until the hub
+  evaluates it (the next deliverable).
+- [ ] Backend, after SDS30: the hub evaluates exclusions. An FTS5 =NOT=
+  within the query's column scope and a session-level anti-join
+  (=session_id NOT IN (SELECT session_id FROM <index> WHERE <index> MATCH
+  word)=), so a session that holds the term anywhere is dropped with all its
+  hits; paging by keyset cursors, so the exclusion stays correct across
+  pages. Then =HubCapabilities= serves it in the CLI and the box sends it.
 *** Implementation Notes
 - 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
   SDS30). The deliverables ticked above are the language, the parser and the
@@ -280,7 +292,19 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   and fragment, beside words, beside a filter, as a scope's term, and the near
   misses =https:=, =https:/x=, =https://=, =url:https://…=, =-https://…=).
   Run by the HSS3 review (below): the Rust tests and vitest pass.
+- 2026-12-05, operator decision (relayed by session-search-mgr): =-word= is
+  an exclusion, per session, evaluated on the hub (FTS5 =NOT= within a
+  column scope, a session-level anti-join, keyset cursors). Recorded in the
+  spec as approved, replacing the Proposed literal-word rule. The parser
+  part landed now; the design details it needed are marked as such in the
+  spec, and one is ☐ Proposed for the operator: a query of exclusions alone
+  is the error =exclusion_only=. =-https://…= is now the URL's exclusion
+  instead of the unknown key =-https:=. 22 fixture cases added (162 in
+  all). The hub's evaluation waits for SDS30 (deliverable above).
 *** Verification
+- test_name: exclusion drops whole sessions across pages
+  description: Against a seeded index, =flaky -draft= finds no session holding =draft= anywhere (title, handle or a turn other than the matching one), each paging through keyset cursors returns the same set as one page, and =-"phrase"=, =-prefix*= and =-URL= drop what the positive term would find.
+  status: pending
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
   status: pending

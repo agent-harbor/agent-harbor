@@ -247,6 +247,7 @@ fn time_keys_and_relative_forms() {
 #[test]
 fn text_operators_are_the_stores() {
     let q = query(r#"flaky "exact phrase" pre* OR NOT -draft (a"#);
+    assert_eq!(q.excluded, [word("draft")]);
     assert_eq!(
         q.text,
         [
@@ -261,7 +262,6 @@ fn text_operators_are_the_stores() {
             },
             word("OR"),
             word("NOT"),
-            word("-draft"),
             word("(a"),
         ]
     );
@@ -459,4 +459,100 @@ fn url_shaped_terms_are_literal_text() {
     );
     let parsed = parse(pr);
     assert!(matches!(&parsed.terms[0].kind, TermKind::Text(text) if text.kind == TextKind::Url));
+}
+
+/// `-` before a text term excludes it (`specs/Hub-Synced-Session-Search.md`,
+/// "Exclusion"): the term after the `-` is read exactly as a positive term
+/// (word, phrase, prefix, URL) and is held in `excluded`, never in `text`.
+#[test]
+fn a_leading_minus_excludes_the_text_term_after_it() {
+    let pr = "https://github.com/example-org/ledger/pull/4242";
+    let q = query(&format!(
+        r#"flaky -draft -"wip commit" -migrat* -OR -{pr} -draft"#
+    ));
+    assert_eq!(q.text, [word("flaky")]);
+    assert_eq!(
+        q.excluded,
+        [
+            word("draft"),
+            TextTerm {
+                kind: TextKind::Phrase,
+                text: "wip commit".into()
+            },
+            TextTerm {
+                kind: TextKind::Prefix,
+                text: "migrat".into()
+            },
+            word("OR"),
+            TextTerm {
+                kind: TextKind::Url,
+                text: pr.into()
+            },
+        ],
+        "a repeated exclusion is held once"
+    );
+    // A filter or a scope alone is something to narrow.
+    assert_eq!(query("agent:codex -draft").excluded, [word("draft")]);
+    assert_eq!(query("title: -draft").excluded, [word("draft")]);
+    // `-key:` keeps its meaning: a negated filter, not an exclusion.
+    let q = query("flaky -host:home-pc -@codex");
+    assert!(q.excluded.is_empty());
+    assert_eq!(
+        q.filters,
+        [
+            filter("host", true, &["home-pc"]),
+            filter("agent", true, &["codex"])
+        ]
+    );
+    let parsed = parse("x -draft");
+    assert!(matches!(&parsed.terms[1].kind, TermKind::Exclusion(text) if text == &word("draft")));
+}
+
+#[test]
+fn exclusion_errors_name_the_operator_and_its_position() {
+    // Nothing selects: every exclusion is refused at its `-`.
+    assert_eq!(
+        errors("-draft -wip"),
+        [
+            err(ErrorCode::ExclusionOnly, "-", 0, 0, 6),
+            err(ErrorCode::ExclusionOnly, "-", 7, 7, 11),
+        ]
+    );
+    assert_eq!(
+        errors("-draft ?"),
+        [err(ErrorCode::ExclusionOnly, "-", 0, 0, 6)]
+    );
+    // A bare `-`, and a doubled one.
+    assert_eq!(errors("x -"), [err(ErrorCode::MissingValue, "-", 2, 2, 3)]);
+    assert_eq!(
+        errors("x --force"),
+        [err(ErrorCode::InvalidValue, "--", 2, 2, 9)]
+    );
+    // The excluded term's own errors, at their place in the query.
+    assert_eq!(
+        errors("x -fix.*test"),
+        [err(ErrorCode::RegexUnsupported, ".*", 6, 2, 12)]
+    );
+    assert_eq!(
+        errors("x -ab*"),
+        [err(ErrorCode::PrefixTooShort, "*", 5, 2, 6)]
+    );
+    assert_eq!(
+        errors(r#"x -"""#),
+        [err(ErrorCode::MissingValue, "\"\"", 3, 2, 5)]
+    );
+    // A scope's term cannot be excluded, nor a scope negated.
+    assert_eq!(
+        errors("x title:-draft"),
+        [err(ErrorCode::NegationUnsupported, "-", 8, 2, 14)]
+    );
+    assert_eq!(
+        errors("x -title:draft"),
+        [err(ErrorCode::NegationUnsupported, "-title:", 2, 2, 14)]
+    );
+    // An unknown key stays an unknown key, negated or not.
+    assert_eq!(
+        errors("x -colour:red"),
+        [err(ErrorCode::UnknownKey, "-colour:", 2, 2, 13)]
+    );
 }

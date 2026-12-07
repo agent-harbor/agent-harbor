@@ -185,6 +185,13 @@ does not change.
   query cancels the request of an older one.
 - The hub's parse is authoritative. Until the backend work after SDS30 lands,
   the hub reads `q` as free text.
+- _Design detail, 2026-12-05:_ until then an exclusion (`-draft`) is left
+  out of `q`, as a term with an error is. Today's hub reads `q` as plain
+  words, so `-draft` sent there would search for `draft`, the opposite of
+  what was asked; left out, the search finds more than was asked, never the
+  opposite. The term is not underlined, since it is valid. When the hub reads
+  the language, the box sends it like any other term
+  (`planSearch` in `webui/shared/src/lib/session-search-results.ts`).
 
 ### The hits
 
@@ -236,9 +243,12 @@ does not change.
 session-search-mgr): the
 rules this section records for what HSS-AREQ6 to HSS-AREQ8 and the plan left
 open are authoritative requirements, each marked "approved 2026-12-03 by the
-operator". One rule is not decided and stays ☐ Proposed: the free-text
-`-word` rule under "Text operators" (whether a leading `-` on a word can
-exclude, which waits on whether the hub can run exclusion efficiently). The
+operator". ✓ Approved 2026-12-05 by the operator (relayed by
+session-search-mgr): `-word` is an exclusion, per session ("Exclusion" under
+"Text operators"), replacing the rule left ☐ Proposed on 2026-12-03 that a
+leading `-` on a word was a literal word. The details that subsection settles
+under that rule are marked as design details; the one that needs an
+operator's choice (a query of exclusions alone) is marked ☐ Proposed. The
 section was proposed by the HSS2 implementation on 2026-12-02. Implemented:
 the parser and the key catalogue (`crates/ah-search-query`) and the WebUI's
 completion over the same catalogue
@@ -290,8 +300,9 @@ Everything else that differs:
 | Time bounds          | `after:`, `before:`, each at most once                                                | Also `since:`, the same lower bound as `after:`; `after:` with `since:` is `single_value_key`                                                                                                             |
 | Lower-cased values   | `provider:` and the enumerations                                                      | Also `agent:`, `host:`, `tool:` (the catalogue's `lowercase`)                                                                                                                                             |
 | Free text            | Passed to the store unchanged; no syntax of its own                                   | Words, `"phrases"` and `prefix*` (`prefix_too_short` under 3 letters or digits); a word with an inner quote or an empty phrase is an error                                                                |
+| `-` before free text | Part of the free text: `-draft` is the store's literal word `-draft`                  | An exclusion: `-draft`, `-"a phrase"`, `-prefix*`, `-https://…` drop every session the term matches anywhere ("Exclusion"); exclusions alone are `exclusion_only`                                         |
 | Regular expressions  | Free text                                                                             | `regex_unsupported`, and the keys `regex:`, `regexp:`, `re:` get it instead of `unknown_key`                                                                                                              |
-| URL-shaped terms     | `https://…` is the unknown key `https` (an error)                                     | Literal free text ("URLs are text")                                                                                                                                                                       |
+| URL-shaped terms     | `https://…` is the unknown key `https` (an error)                                     | Literal free text ("URLs are text"); `-https://…` is its exclusion                                                                                                                                        |
 | `pr:` values         | No such key                                                                           | Checked: `123`, `owner/repo#123` or a pull request URL, else `invalid_value`                                                                                                                              |
 | Error shape          | `code`, `message`, and the term's `start`/`end` in UTF-16                             | Also `operator` and its `position`; on the wire and in the CLI in characters (the WebUI keeps UTF-16)                                                                                                     |
 | Who parses           | The WebUI only; the history route takes structured parameters                         | The Rust crate for the hub and the CLI (authoritative); the WebUI for completion                                                                                                                          |
@@ -309,6 +320,9 @@ the query). Each term is one of:
   (`title:flaky`, `title:"flaky test"`).
 - **Filter.** An optional `-`, a key and `:`, and the key's value (`agent:codex`,
   `-host:home-pc`). A sigil stands for its key (below); `?key:` is `key:`.
+- **Exclusion.** `-` and a text term that is not a filter (`-draft`,
+  `-"wip commit"`, `-deploy*`, `-https://…`): see "Exclusion" under "Text
+  operators".
 - **Text.** Anything else: a word, a `"phrase"`, a `prefix*` or a URL.
 
 A term is a scope or a filter when it is an optional `-`, a key (an ASCII
@@ -328,9 +342,13 @@ canonical form is the term itself (`https://github.com/o/r/pull/1`,
 `https://example.com/a?b=1#c`). The same shape after a scope key is that
 scope's literal term (`content:https://…`). Near misses stay what they were:
 `https:` alone, `https:/x` and `https://` are the unknown key `https`;
-`-https://…` and `?https://…` are not URL-shaped (they start with `-` or
-`?`) and are the unknown key too; `url:https://…` is the `url:` filter with
-that value. `is_url_shaped` in `crates/ah-search-query` and `isUrlShaped` in
+`?https://…` is not URL-shaped (it starts with `?`) and is the unknown key
+too; `url:https://…` is the `url:` filter with that value. `-https://…` is
+the exclusion of that URL ("Exclusion" under "Text operators"; _design
+detail, 2026-12-05, amending the manager's 2026-12-03 decision above, which
+listed `-https://…` among the near misses_: until then it was the unknown
+key `-https:`, because a `-` on text had no meaning; an exclusion reads the term after its `-` as a
+positive term, and a positive URL is text). `is_url_shaped` in `crates/ah-search-query` and `isUrlShaped` in
 `session-search-query.ts` implement it, and the conformance fixtures hold the
 cases.
 
@@ -455,7 +473,9 @@ the shared language.
 ### Text operators
 
 The text operators are exactly those the FTS5 store runs
-([Encrypted-Chat-History-Database.md → "Query operators the FTS5 store supports"](Encrypted-Chat-History-Database.md#-dropping-the-blind-indices-sds30)):
+([Encrypted-Chat-History-Database.md → "Query operators the FTS5 store supports"](Encrypted-Chat-History-Database.md#-dropping-the-blind-indices-sds30)),
+and the exclusion, which the hub evaluates over the store ("Exclusion"
+below, approved 2026-12-05):
 
 | Written        | Means                                                                                                   |
 | -------------- | ------------------------------------------------------------------------------------------------------- |
@@ -463,18 +483,84 @@ The text operators are exactly those the FTS5 store runs
 | `"flaky test"` | A phrase; inside quotes `\"` and `\\` are escapes, and an unclosed quote runs to the end of the query   |
 | `flak*`        | A prefix of at least 3 letters or digits; a shorter one is a `prefix_too_short` error                   |
 | `archive`      | A term of 3 or more characters also matches inside words (identifiers, paths) through the trigram index |
+| `-draft`       | An exclusion: drops every session that `draft` matches anywhere ("Exclusion" below)                     |
 
-- ☐ Proposed (not decided 2026-12-03; the operator asked whether the hub
-  can run exclusion efficiently): **Not offered:** `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-`
-  on a word. The store does not run them (SDS30 decided this for the store,
-  and the plan follows it), so they are not operators of this language: they
-  are words, read literally, as the store reads them. `-draft` is the word
-  `draft`, not an exclusion. `-key:value` is a different thing: the shared
-  language's negated filter, which keeps its meaning.
+- **Not offered:** `OR`, `AND`, `NOT`, `NEAR` and parentheses. The store
+  does not run them (SDS30 decided this for the store, and the plan follows
+  it), so they are not operators of this language: they are words, read
+  literally, as the store reads them. `-key:value` is a different thing from
+  an exclusion: the shared language's negated filter, which keeps its
+  meaning.
 - A word with a `"` inside it (`foo"bar`), or text after a phrase's closing
   quote (`"foo"bar`), is an `invalid_value` error: quote a phrase as a whole.
 - An empty phrase (`""`) is a `missing_value` error.
 - Typo tolerance is a suggestion only, never a match (SDS30's table).
+
+#### Exclusion
+
+✓ Approved 2026-12-05 by the operator (relayed by session-search-mgr):
+**`-word` is an exclusion, per session.** A query with `-word` drops every
+session that contains the word anywhere, with all its hits. The hub
+evaluates it: an FTS5 `NOT` within the column scope the query searches, and
+a session-level anti-join (`session_id NOT IN (SELECT session_id FROM
+<index> WHERE <index> MATCH word)`), with keyset cursors for paging so the
+exclusion stays correct across pages. The parser and its AST implement it
+now; the hub's evaluation is backend work after SDS30 (the plan's HSS2
+deliverables).
+
+The rest of this subsection is _design detail, 2026-12-05_, written by the
+implementation under that rule; none of it is the operator's words.
+
+- **Which terms take `-`.** Every free-text term: a word (`-draft`), a
+  phrase (`-"wip commit"`), a prefix (`-deploy*`) and a URL
+  (`-https://github.com/o/r/pull/1`). The term after the `-` is read exactly
+  as the same term without it (the rules above and "Regular expressions are
+  rejected" apply to it), and it matches as it would: stemmed, as a phrase,
+  as a prefix, and, from 3 characters, inside words through the trigram
+  index. So `draft` and `-draft` split the sessions in two: a session the
+  query `draft` would find is one `-draft` drops.
+- **What is dropped.** A session that the excluded term matches anywhere in
+  it (title, handle, turns), with all its hits, whatever scope keys the
+  query names: a scope narrows where the positive text matches, not what an
+  exclusion looks at. An issue or a milestone is dropped when the term
+  matches anywhere in it. Excluded terms combine with OR: `-a -b` drops a
+  session holding either. A repeated exclusion is one.
+- **`-key:` is unchanged.** `-` before a key is the shared language's
+  negated filter (`-host:home-pc`), and a sigil keeps its meaning
+  (`-@codex` is `-agent:codex`). `-` before something that reads as a key
+  is still a key: `-colour:x` is `unknown_key`, `-title:x` is
+  `negation_unsupported` (scopes cannot be negated, approved 2026-12-03),
+  and `-regexp:x` is `regex_unsupported`. `-12:30` is not a key, so it is
+  the exclusion of `12:30`.
+- **A scope's term cannot be excluded.** `title:-draft` is
+  `negation_unsupported` with the operator `-` at its position: an exclusion
+  drops a session that holds the term anywhere, so it is written outside the
+  scope (`title: -draft` or `title:flaky -draft`).
+- **Edge cases.** A bare `-` is `missing_value` (operator `-`). `--force`
+  is `invalid_value` (operator `--`): one `-` excludes, and text that starts
+  with `-` is quoted to be searched for (`"--force"`). `-OR`, `-NOT` and the
+  other literal words are the exclusion of that word. A regex-shaped
+  excluded term is `regex_unsupported` at the construct (`-fix.*test`,
+  operator `.*`), as the term would be without the `-`; `-"a|b"` is the
+  exclusion of that phrase. `-ab*` is `prefix_too_short` at the `*`.
+- **In the AST.** An exclusion is its own term kind (`TermKind::Exclusion`
+  in the crate, `type: 'exclusion'` in the WebUI and the conformance
+  fixtures) holding the text term without the `-`, and the structured query
+  lists them in `excluded`, never in `text`. Its canonical form is the term
+  as typed (`-draft`), so it round-trips.
+- ☐ Proposed (the operator's decision does not settle it): **a query of
+  exclusions alone is an error.** An exclusion narrows what the rest of the
+  query selects; it selects nothing itself. A query whose only terms are
+  exclusions (pending `?` terms aside), such as `-draft`, is the error
+  `exclusion_only`, reported on each exclusion at its `-`. A query with an
+  exclusion and any positive text term, scope key or filter is valid:
+  `flaky -draft`, `agent:codex -draft`, `title: -draft`. Why: `-draft` alone
+  means "every session but those", a scan of the whole index whose answer is
+  rarely what was meant, and lifting the error later breaks no query, where
+  adding it later would. The other reading, which the operator may choose
+  instead: an exclusion alone lists the newest sessions without the term, as
+  a scope key alone lists the newest items of its scope (HSS8), paged by the
+  same keyset cursors.
 
 ### Regular expressions are rejected
 
@@ -514,29 +600,30 @@ constructs, checked left to right:
 Every error has one shape, in the hub's responses, the CLI's machine-readable
 output and the WebUI:
 
-| Field          | Meaning                                                                                                                                                              |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `code`         | One of the codes below                                                                                                                                               |
-| `operator`     | The construct at fault as typed: `foo:` for an unknown key, `-role:` for a negation, `.*` or `/…/` for a regular expression, `*` for a short prefix, `"` for a quote |
-| `position`     | Where the operator starts                                                                                                                                            |
-| `start`, `end` | The whole term, for underlining                                                                                                                                      |
-| `message`      | One line for people                                                                                                                                                  |
+| Field          | Meaning                                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `code`         | One of the codes below                                                                                                                                                                     |
+| `operator`     | The construct at fault as typed: `foo:` for an unknown key, `-role:` for a negation, `.*` or `/…/` for a regular expression, `*` for a short prefix, `"` for a quote, `-` for an exclusion |
+| `position`     | Where the operator starts                                                                                                                                                                  |
+| `start`, `end` | The whole term, for underlining                                                                                                                                                            |
+| `message`      | One line for people                                                                                                                                                                        |
 
 Positions are zero-based offsets counted in Unicode scalar values (characters)
 on the wire and in the CLI; `end` is exclusive. The WebUI counts the same
 positions in UTF-16 code units, as the DOM does; the Rust API also exposes
 byte offsets.
 
-| Code                   | When                                                                   |
-| ---------------------- | ---------------------------------------------------------------------- |
-| `unknown_key`          | `key:` names no key of the catalogue                                   |
-| `invalid_value`        | A value its key does not accept; a stray or inner quote                |
-| `missing_value`        | `key:` with nothing after it (not a scope), an empty alternative, `""` |
-| `unterminated_quote`   | A filter value's quote is not closed                                   |
-| `negation_unsupported` | `-` before a key that cannot be negated                                |
-| `single_value_key`     | A second lower or upper time bound, or a comma list of dates           |
-| `regex_unsupported`    | A regular-expression construct (above)                                 |
-| `prefix_too_short`     | `ab*`: a prefix of fewer than 3 letters or digits                      |
+| Code                   | When                                                                               |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `unknown_key`          | `key:` names no key of the catalogue                                               |
+| `invalid_value`        | A value its key does not accept; a stray or inner quote; `--word`                  |
+| `missing_value`        | `key:` with nothing after it (not a scope), an empty alternative, `""`, a bare `-` |
+| `unterminated_quote`   | A filter value's quote is not closed                                               |
+| `negation_unsupported` | `-` before a key that cannot be negated, or before a scope's term                  |
+| `single_value_key`     | A second lower or upper time bound, or a comma list of dates                       |
+| `regex_unsupported`    | A regular-expression construct (above)                                             |
+| `prefix_too_short`     | `ab*`: a prefix of fewer than 3 letters or digits                                  |
+| `exclusion_only`       | A query of exclusions alone (☐ Proposed, "Exclusion")                              |
 
 An error does not silently become free text. The WebUI box underlines the
 term and runs the search with the valid terms, as the history box does; the
@@ -577,8 +664,8 @@ to the build.
   request is needed to learn the keys.
 - **The crate's API.** `parse` returns every term with its span and any errors
   (for completion and highlighting); `SessionQuery::parse` returns the
-  structured query (scopes, scoped and free text terms, filters with negation,
-  the time bounds) or all the errors, which `QueryErrors::reports` gives in
+  structured query (scopes, scoped and free text terms, the excluded terms,
+  filters with negation, the time bounds) or all the errors, which `QueryErrors::reports` gives in
   the wire shape above. A date stays a calendar value (`2026-10-01` or `7d`)
   until the caller resolves it against its own today and time zone
   (`DateValue::day`). The crate depends on no store, so `ah-rest-server` and
@@ -633,7 +720,9 @@ The command's reference is [CLI/search.md](CLI/search.md).
 - _Decided 2026-12-03 by the manager:_ every other operator is refused by the CLI with the code
   `not_served`, naming the operator and its position, and the hub is not
   asked: a scope key, any other filter key, `-agent:`, two different
-  `agent:` values, a time key, `sort:`, a quoted phrase and a `prefix*`. Dropping such
+  `agent:` values, a time key, `sort:`, a quoted phrase, a `prefix*` and an
+  exclusion (`-draft`, operator `-` at its position; sent in `q` it would
+  search for the word it excludes). Dropping such
   an operator would search for something other than what was asked; sending
   it in `q` would too, because the hub reads `q` as plain words (a phrase
   becomes its words, `flak*` the word `flak`); and filtering the hub's hits
