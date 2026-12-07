@@ -8057,10 +8057,10 @@ mod tests {
     /// ICH1 D0: a command handed to a person through the recorder's monitor
     /// is recorded with the session as `command_handed_to_person`, with the
     /// agreed fields (`ts` the hand-over's millisecond, the inbox item's
-    /// `enteredAt`, so the item id is `<session>@<ts>`; `pty` the command's
-    /// stream path); a hand-back as `command_returned` `handed_back`; and the
-    /// command exiting by itself while with the person — the person answered
-    /// its prompt — as `command_returned` `exited`, noticed by the watchdog.
+    /// `enteredAt`; `pty` the command's stream path); a hand-back as
+    /// `command_returned` `handed_back`; and the command exiting by itself
+    /// while with the person — the person answered its prompt — as
+    /// `command_returned` `exited`, noticed by the watchdog.
     ///
     /// Real processes: the command runs on a real pseudo-terminal under the
     /// production relay transport (`ah-command-relay`), is detached and taken
@@ -8122,7 +8122,13 @@ mod tests {
             panic!("one command_handed_to_person: {log}");
         };
         assert_eq!(over.ts, item.handed_over_at_ms, "{log}");
-        assert_eq!(item.item_id, format!("{session}@{}", over.ts), "{log}");
+        // The answer names the hand-over by its session, command and
+        // millisecond; it quotes no inbox item id, which the inbox derives
+        // from the event and may give another millisecond than `ts`.
+        assert_eq!(item.session_id, session, "{log}");
+        assert_eq!(item.command_id, command_id, "{log}");
+        let wire = serde_json::to_value(&item).unwrap_or_default();
+        assert!(wire.get("item_id").is_none(), "{wire} {log}");
         assert_eq!(over.command.id, command_id.as_bytes(), "{log}");
         assert_eq!(
             over.command.command_line,
@@ -8153,6 +8159,11 @@ mod tests {
         );
         log.line(format!("hand-back: {answer:?}"));
         assert!(matches!(answer, ControlAnswer::HandedBack { .. }), "{log}");
+        let wire = serde_json::to_value(&answer).unwrap_or_default();
+        assert_eq!(wire["session_id"], session.as_str(), "{wire} {log}");
+        assert_eq!(wire["id"], command_id.as_str(), "{wire} {log}");
+        assert_eq!(wire["handed_over_at_ms"], over.ts, "{wire} {log}");
+        assert!(wire.get("item_id").is_none(), "{wire} {log}");
         let sent = sent_events(&mut events);
         log.line(format!("sent: {sent:?}"));
         let [RecordedSessionEvent::CommandReturned(back)] = sent.as_slice() else {

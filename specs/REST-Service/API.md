@@ -3086,10 +3086,15 @@ and `project_id` query filters.
     `command_handed_to_person` and `command_returned` events
     ([§ Logs and Events](#logs-and-events), "Commands handed to a person"). These events
     are built (ICH1 D0); the item is not built yet. It enters on
-    `command_handed_to_person`, and its id is `<sessionId>@<enteredAtMs>`,
-    where `enteredAt` is that event's `ts`, so the id carries no command id. It
-    leaves on the command's `command_returned`, whatever the `outcome`. A
-    command item sits beside the session's own wait: a session can have both.
+    `command_handed_to_person`, with `enteredAt` that event's `ts`. Its id is
+    `<sessionId>@<ms>` and carries no command id. `ms` is `enteredAt`, or the
+    next free millisecond when that one already names another item of the
+    session (its own wait, or another item beside it), so a client takes the
+    id from the inbox, not from the event. The recorder and
+    `ah agent ask-user` quote no item id: they name a hand-over by its
+    session id, command id and `ts`. It leaves on the command's
+    `command_returned`, whatever the `outcome`. A command item sits beside
+    the session's own wait: a session can have both.
 
 - A `call_verdict` item is a call's verdict the user has not yet confirmed or
   discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
@@ -4601,9 +4606,10 @@ session's other events, and the inbox folds them into its
 ```
 
 - `ts` is Unix milliseconds. On `command_handed_to_person` it is the
-  item's `enteredAt`, and the item id is `<sessionId>@<ts>`. One session's
-  hand-overs never share a millisecond, so two items of a session never share
-  an id.
+  item's `enteredAt`, from which the inbox gives the item its id
+  ([§ Inbox](#inbox): `<sessionId>@<ts>`, or the next free millisecond when
+  `ts` already names another item of the session). One session's hand-overs
+  never share a millisecond.
 - `command.classification` is the hang classification of the takeover. It is
   empty when the recorder recorded none. `command.reason` is the agent's
   `--reason`. When the agent ran `ask-user` without one, it is the command's

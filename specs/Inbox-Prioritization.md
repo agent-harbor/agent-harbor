@@ -148,11 +148,14 @@ lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   (tmux-ah-buttons): the item is folded from two session events, which are
   built (ICH1 D0); the item itself is not built yet.
   - `command_handed_to_person {command, ts}`, with the `command` block
-    above, opens the item. Its id is
-    `<sessionId>@<enteredAtMs>`, the form of every inbox item id, with
-    `enteredAt` the event's `ts`. The id carries no command id, because the
-    inbox reads the session back by splitting at the last `@`. One session's
-    hand-overs never share a millisecond, so its items never share an id.
+    above, opens the item, with `enteredAt` the event's `ts`. Its id has the
+    form of every inbox item id, `<sessionId>@<ms>`, and carries no command
+    id, because the inbox reads the session back by splitting at the last
+    `@`. `ms` is `enteredAt`, or the next free millisecond when that one
+    already names another item of the session (its own wait, or another item
+    beside it). One session's hand-overs never share a millisecond. The
+    recorder and `ah agent ask-user` quote no item id: they name a hand-over
+    by its session id, command id and `ts`.
   - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
     closes the item of that command, whatever the `outcome` (`exited`,
     `handed_back` or `killed`).
