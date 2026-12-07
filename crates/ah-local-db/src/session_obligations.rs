@@ -77,7 +77,7 @@ const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, executio
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
     provider_response_identity, effect_identity_version, provider_effect_id, instruction_json, \
     instruction_delivery, instruction_delivery_evidence_json, replacement_fence_id, \
-    replacement_fenced_at, evidence_record_id";
+    replacement_fenced_at, evidence_record_id, replacement_stop_json, replacement_stopped_at";
 
 const CONTINUATION_SELECT: &str = "operation_json, approval_json, target_profile_generation, effect_identity_version, \
     root_idempotency_key, claim_owner_id, claim_epoch, claim_lease_deadline, attempt, \
@@ -1034,6 +1034,12 @@ pub struct RecoveryAttempt {
     /// launched (SS-14).
     pub replacement_fence_id: Option<String>,
     pub replacement_fenced_at: Option<String>,
+    /// What confirmed that replacement's runner and exact agent tree gone
+    /// after its fence (SS-14, §3.4 rule 3;
+    /// [`SessionObligationStore::record_replacement_stop`]). `None` until a
+    /// stop is confirmed, and for a row an older build wrote.
+    pub replacement_stop: Option<ReplacementStopConfirmation>,
+    pub replacement_stopped_at: Option<String>,
     /// The recovery-evidence record the generation's instruction refers to
     /// (§5 "Persistence"; [`SessionObligationStore::record_recovery_evidence`]).
     /// `None` for an attempt without an instruction, and for a row an older
@@ -1060,6 +1066,91 @@ pub fn ambiguous_instruction_generation(attempts: &[RecoveryAttempt]) -> Option<
         })
         .map(|attempt| attempt.attempt_number)
         .min()
+}
+
+/// The boundary whose reading proved an agent's tree absent (Agent Session
+/// Supervision §3.4 rule 3): the session cgroup, or the root's process group
+/// with the remembered members (tier `ProcessGroupOnly`, which cannot see a
+/// member that double-forked out of the group between two observations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementAbsenceBoundary {
+    SessionCgroup,
+    ProcessGroup,
+}
+
+/// How a fenced replacement's runner was found gone or retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "retirement", rename_all = "snake_case")]
+pub enum ReplacementRunnerRetirement {
+    /// No process with the runner's PID and start time ran when the stop
+    /// began; a process holding the PID with another start time was not
+    /// signalled.
+    AlreadyGone,
+    /// The runner's own unit was stopped by its user manager and is inactive.
+    UnitStopped { unit: String },
+    /// The runner was signalled through a pidfd opened on the process with
+    /// its start time, and is gone.
+    Signalled,
+    /// The runner was recorded in another boot: nothing of it can run, and
+    /// nothing was signalled.
+    OtherBoot,
+}
+
+/// How a fenced replacement's agent tree was confirmed absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "absence", rename_all = "snake_case")]
+pub enum ReplacementExecutionAbsence {
+    /// The runner's manifest records no agent execution, and the session
+    /// cgroup it prepared, when it names one, holds no process or is gone.
+    NotStarted,
+    /// The recorded execution (session cgroup, root PID and start time) was
+    /// fenced and confirmed gone. `signalled` is whether anything of it was
+    /// still present when the fence began.
+    ConfirmedGone {
+        cgroup: String,
+        root_pid: u32,
+        root_start_ticks: u64,
+        signalled: bool,
+        proved_by: ReplacementAbsenceBoundary,
+    },
+    /// The execution was recorded in another boot; nothing was signalled.
+    OtherBoot,
+}
+
+/// The durable record that a fenced recovery replacement was stopped
+/// physically (Agent Session Supervision SS-14 "Fence what may have
+/// launched", §3.4 rule 3): its runner and its exact agent tree are
+/// confirmed gone after the fence named here was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementStopConfirmation {
+    /// The durable stop intent the stop acted on
+    /// ([`SessionObligationStore::fence_recovery_replacement`]).
+    pub fence_id: String,
+    /// The epoch the replacement ran under: its attempt's epoch, and the
+    /// epoch its runner's manifest names.
+    pub execution_epoch: u64,
+    /// The runner's PID and start time (`proc(5)` field 22) and the boot its
+    /// manifest names.
+    pub runner_pid: u32,
+    pub runner_start_ticks: u64,
+    pub runner_boot_id: String,
+    pub runner: ReplacementRunnerRetirement,
+    pub execution: ReplacementExecutionAbsence,
+}
+
+impl ReplacementStopConfirmation {
+    fn validate(&self) -> Result<()> {
+        require_non_empty("replacement fence id", &self.fence_id)?;
+        require_non_empty("replacement runner boot id", &self.runner_boot_id)?;
+        if let ReplacementRunnerRetirement::UnitStopped { unit } = &self.runner {
+            require_non_empty("replacement runner unit", unit)?;
+        }
+        if let ReplacementExecutionAbsence::ConfirmedGone { cgroup, .. } = &self.execution {
+            require_non_empty("replacement session cgroup", cgroup)?;
+        }
+        Ok(())
+    }
 }
 
 /// The outcome of [`SessionObligationStore::begin_recovery_launch`].
@@ -3345,7 +3436,9 @@ impl SessionObligationStore {
     ///   the operation's own rollback (§7.8);
     /// - every recovery replacement that may have launched must carry a
     ///   recorded fence, and the current epoch's must carry the fence the
-    ///   terminal record names as its publisher-fencing decision.
+    ///   terminal record names as its publisher-fencing decision and be
+    ///   recorded stopped ([`Self::record_replacement_stop`]): its runner and
+    ///   its exact agent tree confirmed gone (milestone M4).
     ///
     /// A refusal is [`Error::Conflict`]; a lost race is `Ok(false)`. When the
     /// swap wins, the recovery attempts not yet launched (and their unconsumed
@@ -3518,6 +3611,20 @@ impl SessionObligationStore {
                         "the replacement of recovery generation {} may still publish: record its \
                          fence as the terminal record's publisher-fencing decision '{fence_id}' \
                          before publishing terminal state",
+                        attempt.attempt_number
+                    )));
+                }
+                // M4: the replacement the terminal record's fence names is
+                // stopped physically before terminal state is published: its
+                // runner and its exact agent tree confirmed gone and recorded
+                // (`record_replacement_stop`, SS-14 "Fence what may have
+                // launched").
+                let names_this_fence = attempt.execution_epoch == current.execution_epoch;
+                if names_this_fence && attempt.replacement_stop.is_none() {
+                    return Err(Error::Conflict(format!(
+                        "the replacement of recovery generation {} is fenced by '{fence_id}' but \
+                         not confirmed stopped: stop it and record its confirmation before \
+                         publishing terminal state",
                         attempt.attempt_number
                     )));
                 }
@@ -4089,6 +4196,102 @@ impl SessionObligationStore {
         let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
             .await?
             .ok_or_else(|| Error::generic("recovery attempt vanished after fencing"))?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Record that the fenced replacement of a recovery attempt was stopped
+    /// physically (Agent Session Supervision SS-14 "Fence what may have
+    /// launched", §3.4 rule 3; milestone M4): its runner and its exact agent
+    /// tree are confirmed gone. The confirmation is made by
+    /// `ah_session_supervision::replacement_stop`; the store only keeps it,
+    /// and a terminal commit whose record names the fence requires it for
+    /// every launched replacement of the current epoch.
+    ///
+    /// The attempt must be `session_id`'s, its launch must have begun, it must
+    /// carry the fence the confirmation acted on, and the confirmation must
+    /// name the attempt's epoch. Recording grants no authority, so it needs
+    /// no claim. A replay of the same confirmation returns the stored
+    /// attempt; a different confirmation is refused.
+    pub async fn record_replacement_stop(
+        &self,
+        session_id: &str,
+        effect_idempotency_key: &str,
+        confirmation: &ReplacementStopConfirmation,
+    ) -> Result<RecoveryAttempt> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        confirmation.validate()?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await? {
+            return Err(Error::generic(format!(
+                "session obligation '{session_id}' does not exist"
+            )));
+        }
+        let attempt = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .filter(|attempt| attempt.session_id == session_id)
+            .ok_or_else(|| {
+                Error::generic(format!(
+                    "recovery attempt '{effect_idempotency_key}' is not an attempt of session \
+                     '{session_id}'"
+                ))
+            })?;
+        if let Some(stored) = attempt.replacement_stop.as_ref() {
+            if stored == confirmation {
+                tx.commit().await?;
+                return Ok(attempt);
+            }
+            return Err(Error::Conflict(format!(
+                "the replacement of recovery attempt '{effect_idempotency_key}' is already \
+                 recorded stopped with another confirmation"
+            )));
+        }
+        if !attempt.state.may_have_launched() {
+            return Err(Error::Conflict(format!(
+                "recovery attempt '{effect_idempotency_key}' launched no replacement to stop"
+            )));
+        }
+        if attempt.replacement_fence_id.as_deref() != Some(confirmation.fence_id.as_str()) {
+            return Err(Error::Conflict(format!(
+                "a stop acts on the recorded fence: recovery attempt '{effect_idempotency_key}' \
+                 is fenced by {:?}, the confirmation names '{}'",
+                attempt.replacement_fence_id, confirmation.fence_id
+            )));
+        }
+        if attempt.execution_epoch != confirmation.execution_epoch {
+            return Err(Error::Conflict(format!(
+                "the confirmation names epoch {}, the replacement of recovery attempt \
+                 '{effect_idempotency_key}' ran under epoch {}",
+                confirmation.execution_epoch, attempt.execution_epoch
+            )));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET replacement_stop_json = ?, \
+                 replacement_stopped_at = ?, updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND replacement_fence_id = ? AND replacement_stop_json IS NULL"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(serde_json::to_string(confirmation)?)
+            .bind(&now)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .bind(&confirmation.fence_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("record replacement stop", session_id));
+        }
+        let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .ok_or_else(|| Error::generic("recovery attempt vanished after its stop record"))?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -6163,6 +6366,11 @@ fn row_to_recovery_attempt(row: &sqlx::any::AnyRow) -> Result<RecoveryAttempt> {
             .transpose()?,
         replacement_fence_id: row.try_get("replacement_fence_id")?,
         replacement_fenced_at: row.try_get("replacement_fenced_at")?,
+        replacement_stop: row
+            .try_get::<Option<String>, _>("replacement_stop_json")?
+            .map(|json| serde_json::from_str::<ReplacementStopConfirmation>(&json))
+            .transpose()?,
+        replacement_stopped_at: row.try_get("replacement_stopped_at")?,
         evidence_record_id: row.try_get("evidence_record_id")?,
     })
 }
