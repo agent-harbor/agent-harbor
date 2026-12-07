@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`, implementing the WorkspaceTools port M1 defined (replacing UnconfiguredWorkspaceTools in record.rs); the status row's tools chips (M4) then appear and open through it. Open question for the manager: who injects the port into the post-record viewer (`agent_session_loop::build_viewer_session`) and the `.ahr` replay viewer (`ReplayViewer::set_workspace_tools`), which M4 gave a port slot but production leaves unconfigured
-  :last_updated: 2026-11-29
-  :current_milestone: M3
-  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment). M4 done: the status row's tools widget shows one chip per tool the viewer's WorkspaceTools port says is configured (`t Shell  g Changes  e Editor` in the live recorder, keyless in the post-record and replay viewers), and a click opens the tool through the follower's path; no production port configures a tool until M3.
+  :next_steps: M3 completed on m3-open-tools (not yet landed; the full ah-tui and ah-cli package suites are run by the review in split holds). Next: M4b, the `.ahr` replay viewer's port and the "workspace no longer exists" chip (with its specs/CLI/session.md sentence, for the operator's approval). M5 (remote, devcontainer and VM sessions) waits on its external prerequisite, Executor-Enrollment. Open follow-up: report the zellij 0.44.1 focus limit upstream (issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+  :last_updated: 2026-12-04
+  :current_milestone: M4b
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights (a snapshot session's in a path-preserving view at the source path, and direct snapshot launches record their workspace: operator's decisions of 2026-11-29); remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment). M4 done: the status row's tools widget shows one chip per tool the viewer's WorkspaceTools port says is configured (`t Shell  g Changes  e Editor` in the live recorder, keyless in the post-record and replay viewers), and a click opens the tool through the follower's path. M3 done: the tools open through `ah session run` in a new window or beside the session through the split routine (zellij keeps every marker in its one pane name, and on zellij 0.44.1 views from the fourth on halve the newest side pane, a known limit the operator accepted; under GNU screen, which cannot split a chosen pane, a split tool opens in the viewer), are marked and focused again, and outlive the session; the live recorder and the post-record viewer are given the port (manager decision, 2026-12-01). M4b (planned): the `.ahr` replay viewer's port, split out of M3 by the operator on 2026-12-01.
   :manager: @ah-fleet-mgmt
   :END:
 
@@ -278,17 +278,17 @@
     - spec: specs/CLI/session.md
       sections: Branching / Forking Agent-Native Sessions (the status note after the list)
       summary: Status correction, no behaviour change: the note says `ah session run` is implemented in the CLI for a session on this machine only (870cf06293), and that `ah session attach` is an implemented top-level CLI command with no REST endpoint of its own, attaching a session on another machine over `WS /api/v1/sessions/{id}/terminal` (this commit).
-      commits: 870cf06293, this commit
+      commits: 870cf06293 63b049eeeb
       approval: editorial
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools ("Where the tool runs")
       summary: A snapshot session's tool runs in a path-preserving view of its workspace (the clone bound over the source path), where `sudo` is unavailable.
-      commits: this commit
+      commits: 450d718cbb
       approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/CLI/session.md
       sections: ah session run
       summary: For a snapshot session, whose workspace is a clone bound over the source path, the command runs in a path-preserving view of that workspace, where `sudo` is unavailable.
-      commits: this commit
+      commits: 450d718cbb
       approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
 
 *** Verification
@@ -397,35 +397,298 @@
 
 ** M3: Opening and focusing a tool: new-window and split
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The `WorkspaceTools` implementation: builds the tool's command from `[workspace-tools]` and runs it through `ah session run`
-    - [ ] `new-window`: a new multiplexer window named after the session and tool, through `Multiplexer::open_window`; with no external multiplexer (or under ah-mux-ah) a full-screen view reached through the view switcher
-    - [ ] `split`: through the viewer's one split routine (the path click-to-open uses), direction `session-viewer.side-split-direction`
-    - [ ] The opened pane is marked (`@ah_workspace_tool=<session>:<tool>` on tmux, the backend's `tag_pane` elsewhere); pressing the key again focuses it, also after the session TUI restarts; open-new opens a second one
-    - [ ] Exit status 0 closes the pane or window; non-zero keeps it open with the status and "press any key to close"; ending the session does not close tools
+    - [X] The `WorkspaceTools` implementation: builds the tool's command from `[workspace-tools]` and runs it through `ah session run`
+    - [X] `new-window`: a new multiplexer window named after the session and tool, through `Multiplexer::open_window`; with no external multiplexer (or under ah-mux-ah) a full-screen view reached through the view switcher (tmux by e2e; the viewer-hosted view by a `SwitchableSession` test, not end to end)
+    - [X] `split`: through the viewer's one split routine (the path click-to-open uses), direction `session-viewer.side-split-direction` (see Implementation Details); on zellij the routine focuses the planned pane before splitting it (specs/Clickable-Identifiers.md § Split routine, "zellij"), and on zellij, which keeps one visible name per pane, a tool's pane keeps the split routine's marker beside its own; under GNU screen, which cannot split a chosen pane, a split tool opens in the viewer's built-in split; on zellij 0.44.1 views from the fourth on halve the newest side pane (known limit, operator decision 2026-12-03, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+    - [X] The opened pane is marked (`@ah_workspace_tool=<session>:<tool>` on tmux, the backend's `tag_pane` elsewhere); pressing the key again focuses it, also after the session TUI restarts; open-new opens a second one — marking, focusing and open-new are tested end to end; "after the session TUI restarts" is shown by a stand-in (a fresh viewer process with a new port), as the operator decided on 2026-12-01, not by a restart of the session TUI itself (issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org)
+    - [X] Exit status 0 closes the pane or window; non-zero keeps it open with the status and "press any key to close"; ending the session does not close tools
+    - [X] The post-record viewer is given the `[workspace-tools]` port for the recorded session (`agent_session_loop::build_viewer_session`; manager decision 2026-12-01, settled by SVSB-AREQ13 and TWT-AREQ2): a click on its keyless chips opens the tool in the session's workspace after the session ended. The `.ahr` replay viewer is not in M3 (operator decision 2026-12-01): M4b
+
+*** Spec Changes
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates example); Segments (the Tools row)
+      summary: Status correction, no behaviour change: the `tools` widget is live in the live recorder and the post-record viewer, which are given the `[workspace-tools]` port for their session (its workspace staying the tools' working directory after the session ended); the `.ahr` replay viewer is given no configured port yet (M4b).
+      commits: this commit
+      approval: editorial
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: Status correction, no behaviour change: `ah session run` is implemented for local sessions (M2) and refuses remote, devcontainer and VM sessions; it was still described as not implemented.
+      commits: this commit
+      approval: editorial
+    The two spec texts that go with the operator's decisions of 2026-12-03, the zellij minimum of 0.44 (specs/Terminal-Multiplexers/Zellij.md) and the TWT-AREQ2 sentence that an unmarked tool's pane is said in the status row (specs/TUI-PRD.md), are not changed by this milestone: they land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
+
+*** Deviations
+    Changes to this plan (not to a spec), each with its ruling or approval:
+    - M3 Verification (e2e_workspace_tool_split_uses_the_split_routine): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine and CLK-AREQ8, no spec change. The test's description said the multiplexer's pane count stays unchanged; it now states the routine's specified outcome (one pane marked `ah_side_split=<anchor>` in the side split, the anchor keeping its half, later tools subdividing the side split). The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the spec settles this, relayed by the coordinator.
+    - M3 Verification (e2e_workspace_tool_found_after_tui_restart); M3 Follow-up Tasks: plan change. The restart test is a stand-in (a fresh viewer process with a new port focuses the pane marked earlier), because no session TUI that carries the tools can restart while its session runs; a real restart test is the issue issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org. Approved 2026-12-01 by operator (relayed by the coordinator).
+    - M3 Deliverables (the post-record viewer); M3 Verification (e2e_workspace_tool_post_record_chip_opens_in_workspace): plan fix that agrees with specs/Session-Viewer-Status-Bar.md SVSB-AREQ13 and specs/TUI-PRD.md TWT-AREQ2 ("their working directory remains the session's workspace until branch cleanup removes it"), no spec change: M3 gives the post-record viewer the `[workspace-tools]` port, which no milestone had assigned. The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the specs settle this, relayed by the coordinator.
+    - M4b (new); M4 Follow-up Tasks: plan change. The `.ahr` replay viewer's port, and what its chips say once the session's workspace is gone, move out of M3 into a new milestone M4b, which also carries the specs/CLI/session.md sentence for that case. Approved 2026-12-01 by operator (relayed by the coordinator).
+    - M3 Implementation Details (GNU screen counts as "cannot split"): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine, no spec change. Under GNU screen, which can neither target nor focus a region, a split tool opens in the viewer's built-in split. The manager (ah-fleet-mgmt) ruled on 2026-12-02 that the spec settles this, relayed by the coordinator.
+    - M3 Verification (zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers); M3 Implementation Details; M3 Follow-up Tasks: plan change. On zellij 0.44.1 views from the fourth on halve the newest side pane rather than the planner's largest (`zellij run` does not follow `focus-pane-id`); accepted as a known limit, the test asserts the anchor split once, both markers and the first three views, and the issue tracks the upstream report and restoring the fourth view's assertion. Approved 2026-12-03 by operator (relayed by the coordinator).
 
 *** Verification
     - test_name: e2e_workspace_tool_opens_once_then_focuses
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
       description: Private tmux server; leader t twice leaves one marked terminal pane, focused, whose cwd is the workspace
-      status: pending
-      negative_control: Removing the marker lookup makes the second press open a second pane and the test fails
+      status: passing
+      vacuity_guard: A tmux client is attached (tmux focuses only an attached session), and before the second press the recorder's window is made the one shown, so a focused terminal afterwards is the second press's doing; the terminal pane's process tree runs `ah session run <session> --tty --`; its window is named `ah-terminal-<session>`. The recorder's own pane is in the workspace too, so the working directory alone would not show that `ah session run` set it; the process-tree check does
+      negative_control: Removing the marker lookup makes the second press open a second pane and the test fails (verified 2026-12-01: with the lookup in `open_or_focus_workspace_tool` disabled, the second press opened a second marked `ah-terminal-<session>` pane and the test failed; reverted)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that records its session id and sleeps, with a placeholder key and a dead-end base URL; the recorder, the daemon, the tmux adapter and `ah session run` are production code
     - test_name: e2e_workspace_tool_open_new_opens_a_second
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
       description: The palette's Open another terminal opens a second marked pane
-      status: pending
+      status: passing
+      vacuity_guard: The first terminal is open before the palette runs the command; each of the two panes runs `ah session run`, each in a window of its own
+      allowed_mocks: As above
     - test_name: e2e_workspace_tool_split_uses_the_split_routine
-      description: placement = split puts the tool in the viewer's side split and leaves the multiplexer's pane count unchanged
-      status: pending
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server, placement = split and session-viewer.side-split-direction = vertical; (a) the first tool adds exactly one pane, marked both `ah_side_split=<anchor pane>` and `@ah_workspace_tool=<session>:<tool>`; (b) the anchor (the session's pane) keeps its half of the window, side by side, at full height; (c) a second tool subdivides the side split (the first tool's pane is split) and the anchor is not split again
+      status: passing
+      vacuity_guard: The anchor fills its window before the first tool; the first tool's pane is narrower after the second tool
+      falsifying_mutation: Making `split_beside_viewer` split the anchor for every request (the planned side pane ignored) fails (c), "the anchor is not split a second time" (verified 2026-12-01; reverted)
+      allowed_mocks: As above
     - test_name: e2e_workspace_tool_nonzero_exit_holds_the_pane
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
       description: A tool that exits 1 stays open showing the status; one that exits 0 closes
-      status: pending
+      status: passing
+      vacuity_guard: The held pane is still alive seconds after the message, and its own output (`CHANGES-RAN`) is on it; the tool that exits 0 left its file in the workspace (its working directory) before its window was gone
+      negative_control: A key in the held pane closes it
+      allowed_mocks: As above
+    - test_name: e2e_workspace_tool_survives_session_end
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Required by the deliverable "ending the session does not close tools". Private tmux server; the terminal is opened through the live recorder; the session then ends the normal way (the stand-in agent exits, Esc closes the recorder, the `ah claude` launch ends); the terminal's pane is still there, alive, still marked `@ah_workspace_tool=<session>:terminal`, and its shell still runs under `ah session run`
+      status: passing
+      vacuity_guard: Before the session ends the terminal runs through `ah session run` in the workspace; the launch's exit is observed (`AH-EXITED` in its pane), not assumed
+      negative_control: A recorder that kills its session's marked tool panes when it ends makes the terminal's pane disappear and the test fails (verified 2026-12-01: a teardown in `record.rs` killing panes marked `<session>:*` failed the test with "the terminal's pane is gone after the session ended"; reverted)
+      allowed_mocks: As above; the stand-in agent waits for a release file and exits 0
     - test_name: e2e_workspace_tool_found_after_tui_restart
-      description: After the session TUI restarts, leader e focuses the editor pane opened before the restart
-      status: pending
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: A fresh viewer process with a new workspace-tools port (`workspace_tools_viewer_probe`), on the same session and the same private tmux server, presses leader e and focuses the editor pane the live recorder marked earlier; no second pane opens (one marked editor pane, the total pane count unchanged) and tmux's active pane is the one marked before. This proves rediscovery by marker with no in-memory state, standing in for a real restart (operator's decision of 2026-12-01; issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org)
+      status: passing
+      falsifying_mutation: Disabling the marker lookup in `open_or_focus_workspace_tool` makes the fresh viewer open a second `ah-editor-<session>` pane and the test fails (verified 2026-12-01; reverted)
+      vacuity_guard: Before the press the client shows the probe's window, so the editor being focused afterwards is the probe's doing; the probe reports that it handled the keys
+      allowed_mocks: As above; the probe builds the live recorder's `SwitchableSession` and the production port, and draws nothing
+    - test_name: the_planner_splits_the_anchor_once_then_the_largest_side_pane
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: The split routine's planner splits the anchor only for the first view, then the largest side pane, the newest among equals; it never returns the anchor again
+      status: passing
+    - test_name: hosted_workspace_tool_is_focused_again_and_open_new_hosts_another
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: With no external multiplexer, leader t hosts the terminal as a full-screen view the view switcher lists and shows, keys go to it, leader t again shows it without asking the port, and Open another terminal hosts a second view
+      status: passing
+      negative_control: Before a tool is open the same bare key reaches the agent
+      allowed_mocks: `HostingTools`, a fake of the port answering `ToolOpened::InViewer` with a `sleep` pane (justified beside it)
+    - test_name: a_tool_opens_in_a_marked_window_through_ah_session_run
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: The port opens the editor in a window `ah-editor-<session>` running `/bin/sh -c` the pane script with `ah session run <session> --tty --` the expanded template, marks the pane `<session>:editor`, focuses it on the key again and opens a second on Open another
+      status: passing
+    - test_name: split_placement_splits_beside_the_viewer
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: placement = split splits through `split_beside_viewer` in the side split's direction and opens no window
+      status: passing
+    - test_name: without_a_multiplexer_the_viewer_hosts_the_tool
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: With no external multiplexer the port answers `InViewer`: full screen for new-window, the side split for split
+      status: passing
+    - test_name: the_key_opens_a_marked_window_once_then_focuses_it
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: Find-then-focus over the Multiplexer trait; another tool of the same session gets its own window
+      status: passing
+    - test_name: title_marker_backends_find_the_window_by_its_title
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: GNU screen (markers are window titles) and marker-less backends find the tool's window by its title `ah-<tool>-<session>`
+      status: passing
+    - test_name: the_pane_script_holds_only_a_failed_tool
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: The pane script, run under /bin/sh with a stand-in `ah`, ends at once on status 0 and shows `[Terminal exited with status 3] press any key to close` on status 3
+      status: passing
+    - test_name: e2e_workspace_tool_post_record_chip_opens_in_workspace
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server; a session `ah claude` launched ends the normal way; `ah agent record --agent-activity-ui --session-id <session>` in its workspace shows the post-record viewer once its agent exits; in its native view (F4; the Agent Activity view asks the terminal for no mouse reports, issues/2026-12-02-the-post-record-viewers-agent-activity-view-asks-for-no-mouse-reports-so-its-tools-chips-cannot-be-clicked.org) a click on its `Shell` chip (an SGR mouse press and release sent by the attached client's terminal, which tmux with `mouse on` hands to the viewer) opens one terminal marked `@ah_workspace_tool=<session>:terminal`, in a window `ah-terminal-<session>`, whose working directory is the session's workspace
+      status: passing
+      vacuity_guard: Before the click no terminal of the session exists; the viewer is the post-record one (keyless chips `Shell  Editor`, no leader caption, its recorder still running); the terminal's process tree runs `ah session run <session> --tty --`, since the viewer's own pane is in the workspace too
+      falsifying_mutation: Not giving `build_viewer_session` the port leaves the row without a chip and the test fails waiting for it (verified 2026-12-02: "timed out waiting for the post-record viewer shows its chips"; reverted)
+      allowed_mocks: As for the other e2e tests (the shell-script `claude`); the post-record viewer's own agent is `sh -c 'echo …'`, since the viewer, not an agent, is under test
+    - test_name: test_marker_names_hold_several_markers
+      file: crates/ah-mux-core/src/lib.rs
+      description: One visible pane name holds every marker of a pane (`ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`): a second key is appended, the same key replaced in place, a program's title replaced; each marker is found by itself and only an exact key and value matches
+      status: passing
+    - test_name: the_split_routine_focuses_the_planned_pane_before_splitting_on_zellij
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: Over a model of zellij's semantics (`split_model.rs`: `zellij run` splits the focused pane whatever the target), with the user back in the anchor before each request, the routine focuses each planned pane before splitting it; the anchor is split once, then the side panes, and each new pane is named with the side split's marker
+      status: passing
+      falsifying_mutation: Removing the focus before the split makes every split divide the anchor and the test fails (verified 2026-12-02; reverted)
+      allowed_mocks: `SplitModel`, a model of each backend's split, focus and marker semantics (justified in its header); the real zellij is driven by zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers
+    - test_name: the_split_routine_targets_the_planned_pane_on_tmux
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: tmux honours the target: the planned panes are split as planned with no focus asked for
+      status: passing
+      allowed_mocks: `SplitModel` (as above)
+    - test_name: split_tools_keep_the_side_split_marker_on_every_backend
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: With placement = split, on the tmux and zellij models, the terminal's pane carries both `ah_side_split=<anchor>` and `ah_workspace_tool=s-1:terminal`; the editor then finds the side split (two side panes) and subdivides it; the terminal's key focuses its pane again and opens nothing
+      status: passing
+      falsifying_mutation: Making `merge_pane_marker_name` return the new marker alone (a second tag erases the first, the defect it fixes) fails the test on zellij (verified 2026-12-02, together with the real-zellij and the then real-screen marker tests, which failed on the lost `ah_side_split` marker; reverted)
+      allowed_mocks: `SplitModel` (as above)
+    - test_name: zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers
+      file: crates/ah-cli/tests/split_routine_zellij.rs
+      description: Run as production runs it: `workspace_tools_viewer_probe split-tools` runs inside a pane of a real zellij session (private socket directory, a real client in a private tmux server; started with `zellij run`, so its pane is the anchor) and opens four tools with `placement = split` through `open_or_focus_workspace_tool` (terminal, editor, changes, another terminal), focusing its own pane before each as a user working in the viewer does. From the listings it records after each: the session's (anchor) pane is split exactly once and keeps its half through all four tools; every tool opens as a real zellij pane named `ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`; the first three views follow the planner exactly (the anchor's other half, then the first tool's pane halved, then the second's). The fourth view's target is not asserted (zellij 0.44.1 known limit, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+      status: passing
+      vacuity_guard: Every tool must open; each of the first three views must divide exactly the planned pane (halved, give or take zellij's one-column border shifts)
+      falsifying_mutation: Dropping the `ah_side_split` marker in `split_beside_viewer` fails the test ("the terminal's pane" is not found by its name; verified 2026-12-03, reverted). Making the routine split the anchor every time does not fail it on zellij 0.44.1, which ignores both the target and the focus (verified 2026-12-03, reverted); that is the known limit above
+      allowed_mocks: None: a real zellij server; a missing zellij or tmux fails the test
+    - test_name: test_current_pane_id_is_the_adapters_pane_id
+      file: crates/ah-mux/src/zellij.rs
+      description: The pane zellij names in a process's environment (`ZELLIJ_PANE_ID`, `ZELLIJ_SESSION_NAME`) is reported as `<session>.terminal_<n>`, the id focus_pane, tag_pane and the marker lookup use, so the split routine's anchor can be focused
+      status: passing
+    - test_name: a_split_tool_under_screen_opens_in_the_viewer_and_screen_is_not_split
+      file: crates/ah-tui/tests/workspace_tools_screen.rs
+      description: The production port given the real GNU screen backend (a private screen session with a display attached from a private tmux server): a `placement = split` tool opens in the viewer's built-in side split (`ToolOpened::InViewer`, split mode Vertical), screen's region count (from its `layout dump`) stays 1 and no screen window opens; a `new-window` tool still opens a screen window, and the regions stay 1
+      status: passing
+      vacuity_guard: The display is checked to show exactly one region before the split; the new-window tool shows the backend is live and used
+      allowed_mocks: None
+    - test_name: a_split_under_a_multiplexer_that_cannot_split_is_hosted_by_the_viewer
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: Under a multiplexer whose `can_split_a_chosen_pane` is false, `placement = split` is hosted in the viewer's split (no multiplexer line in its script) and the multiplexer is neither split nor given a window; `new-window` still opens a window there
+      status: passing
+      allowed_mocks: `FakeMux` (the port's fake, justified beside it)
+    - test_name: only_backends_that_split_a_chosen_pane_can_split
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: The routine's backend selection (`outer_multiplexer_can_split`): tmux and zellij can split, GNU screen cannot
+      status: passing
+      allowed_mocks: `SplitModel` (as above)
+
+    - test_name: test_split_pane_reports_an_error_when_run_opened_no_pane
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij's `split_pane` names the pane `zellij run` opened (the id it printed, else the one pane the listing gained) or fails: no pane listed, several new panes, or a session that cannot be listed is a `CommandFailed` naming the cause, never an id that names no pane (`pane_opened_by_run`)
+      status: passing
+      falsifying_mutation: Making `pane_opened_by_run` answer the old placeholder for `NoneListed` fails it (it got `Ok("zellij-pane-s")`; verified 2026-12-03, reverted)
+    - test_name: a_split_that_opened_no_pane_is_an_error_not_opened
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: On the zellij model with a `zellij run` that opens no pane (answered by the adapter's own `pane_opened_by_run`), the split routine (`split_beside_viewer`) and the tool's placement (`open_or_focus_workspace_tool`, placement = split) return the error, not `Opened { tagged: false }`, and nothing is marked
+      status: passing
+      falsifying_mutation: The same placeholder answer fails it (the split routine answered `Ok("zellij-pane-zs")`; verified 2026-12-03, reverted)
+      allowed_mocks: `SplitModel` (as above), whose no-pane answer is the zellij adapter's production decision function
+    - test_name: test_tag_pane_never_renames_from_a_name_it_could_not_read
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij's tag attempts (`tag_listed_pane`, the body of `tag_pane` over its `list-panes` and `rename-pane` calls): a first listing that fails renames nothing, and the next attempt merges the marker into the name it read (`ah_side_split=…,ah_workspace_tool=…`), renaming once; a listing that never answers renames nothing and fails naming the listing's error
+      status: passing
+      falsifying_mutation: Restoring the old attempt (a failed listing keeps the previous name, the marker alone on the first attempt) fails it: the pane is left named `ah_workspace_tool=s-1:terminal`, its `ah_side_split` erased (verified 2026-12-03, reverted)
+      allowed_mocks: closures standing in for `list-panes` and `rename-pane` (the attempt logic is under test; the real zellij rename is covered by zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers)
+    - test_name: the_title_lookup_does_not_take_another_sessions_window
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: On a backend whose markers are window titles and on one without markers, the editor of session `s-1` is not found as the window `ah-editor-s-10` of session `s-10`: the key opens `s-1`'s own window and then focuses it
+      status: passing
+      falsifying_mutation: Making `find_marked_placement` look the title up with `list_windows(Some(title))` (substring) again fails it: `s-1`'s key focuses `s-10`'s window `w0` (verified 2026-12-03, reverted)
+      allowed_mocks: `FakeMux` (justified beside it)
+    - test_name: test_windows_titled_matches_the_whole_title
+      file: crates/ah-mux/src/screen.rs
+      description: GNU screen's exact title lookup keeps only the window titled exactly `ah-editor-s-1` of a listing whose substring filter also returns `ah-editor-s-10` and `xah-editor-s-1`
+      status: passing
+    - test_name: the_repo_flag_names_the_workspace_before_the_working_directory
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: `recorded_session_workspace`, the workspace both the live recorder's and the post-record viewer's tools use, is the `--repo` path (canonicalized) when given, else the working directory
+      status: passing
+    - test_name: zellij_split_capability_follows_its_version
+      file: crates/ah-mux/src/zellij.rs
+      description: `zellij_version_can_split_a_chosen_pane`, the decision behind zellij's `can_split_a_chosen_pane`: 0.44.0, 0.44.1, 0.44.3, `zellij 0.44.1`, `v0.45.0` and 1.0.0 can split a chosen pane; 0.43.1, 0.43.99, 0.40.0, an empty or unparsable version and no version at all cannot
+      status: passing
+      falsifying_mutation: Making `zellij_version_can_split_a_chosen_pane` answer true for every version (the gate reverted) fails it at `0.43.1` (verified 2026-12-04, reverted)
+    - test_name: zellij_below_0_44_cannot_split_and_split_tools_open_in_the_viewer
+      file: crates/ah-tui/tests/workspace_tools_zellij_version.rs
+      description: The real zellij backend over a stand-in `zellij` that reports a set version: for 0.43.1 and for a `--version` that fails, `outer_multiplexer_can_split` is false and the production port hosts a `placement = split` tool in the viewer's side split (`ToolOpened::InViewer`, split mode Vertical), asking zellij for nothing but its version; for 0.44.0 and 0.44.1 the routine can split and the tool goes to zellij
+      status: passing
+      negative_control: the 0.44.x cases
+      falsifying_mutation: The same reverted gate fails it: "zellij 0.43.1: the split routine must not split it" (verified 2026-12-04, reverted)
+      allowed_mocks: the stand-in `zellij` script (justified in the file's header: one zellij release is installed on a host, and the 0.43 behaviour cannot be reached with it)
+    - test_name: a_pane_whose_marking_failed_is_reported
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: A tool pane that opened (new window or split) but whose `tag_pane` failed is `Opened { tagged: false, marking_failed: true }`; on a backend without markers (`NotAvailable`) it is `marking_failed: false`
+      status: passing
+      falsifying_mutation: Answering `(false, false)` for a failed `tag_pane` (the flag reverted) fails it: `NewWindow: Opened { …, tagged: false, marking_failed: false }` (verified 2026-12-04, reverted)
+      allowed_mocks: `FakeMux` (justified beside it), given a `tag_fails` switch
+    - test_name: lrk_tool_whose_pane_cannot_be_marked_says_it_cannot_be_refocused
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The live recorder's `SwitchableSession` with the production port (`SessionWorkspaceTools`, new-window) over a multiplexer whose `tag_pane` fails: leader `t` opens the tool and the rendered status row says `Terminal opened, but cannot be refocused`; the key again opens another window. Negative control: with marking that works the row says nothing of it and the key focuses the one window
+      status: passing
+      negative_control: the multiplexer whose marking works
+      falsifying_mutation: Mapping a `marking_failed` placement to `ToolOpened::Placed` (the port's mapping reverted) fails it: the status row shows no notice (verified 2026-12-04, reverted)
+      allowed_mocks: `MarkingMux` (justified in the file's header: no real backend fails `tag_pane` on demand)
+    - macOS 26.5 on Apple silicon (m3), 2026-12-07, at m3-mac fbf610f79b (9bfc5a55d8 plus the e2e port and the WA3b lint fix bbb9485660). Every test above ran and passed, counted from nextest's summaries.
+      The runs: `-p ah-mux-core -p ah-mux -p ah-tui-multiplexer`, 347 run, 347 passed, 1 skipped (`ah-mux::integration_tests tests::gui::test_kitty_comprehensive`, `#[ignore]` because Kitty needs GLFW/X11; not an M3 test). `-p ah-tui --lib --test live_recorder_leader_key --test workspace_tools_screen --test workspace_tools_zellij_version --test replay_viewer_leader --test status_row_layout -E 'test(/^workspace_tools::/) | kind(test)'`, 63 run, 63 passed. `-p ah-cli --test split_routine_zellij --test workspace_tools_e2e --test cli_doc_flag_parity`, 11 run, 10 passed, 1 failed (below). `workspace_tools_e2e` alone twice more, 7 of 7 each time: once on the dev shell's tmux and once with the host's tmux 3.8 first on `PATH`.
+      Multiplexers: the dev shell's tmux 3.6a, zellij 0.44.1 and GNU screen 5.0.1 for every run; the host's tmux 3.8 for the one e2e run (the host's zellij 0.44.3 was not run in this verification). Apple's `/usr/bin/screen` (4.00.03) is not supported: `workspace_tools_screen` fails in its fixture with it, because 4.00.03 has neither `layout` nor `-Q`. That is issues/2026-12-07-apples-gnu-screen-4-00-03-lacks-q-and-layout-so-the-screen-backend-cannot-list-mark-or-refocus-windows.org.
+      The e2e port: the seven `workspace_tools_e2e` tests were built for Linux only because their fixture read `/proc`. They now run on macOS too, reading the same process facts from `ps` (`descendants`, `processes_under` in `common/launch_fixture.rs`, and `reap_namespace` in `common/private_daemon.rs`). The Linux code paths and every assertion are unchanged.
+      The one failure, `cli_doc_flag_parity::every_command_the_specs_document_is_a_command_the_binary_accepts` ("ah agent-config preview"), is not M3's. On this host it fails the same way at the merge base 219ec8c4cd and passes on agents 7619c94348, which has the fix cae065ee35, so it goes away when agents is merged in.
+
+*** Implementation Details
+    **The port.** `SessionWorkspaceTools` (`crates/ah-tui/src/workspace_tools.rs`) implements `WorkspaceTools` over `[workspace-tools]`: M2's `WorkspaceToolsKeys::resolve` (read from the merged configuration with `config_core::extract::get`; `tui-user-shell` the terminal's alias) decides which tools are configured (terminal and editor always, through their defaults; changes only when set). Opening expands the template with `{workspace}` (the session's workspace), `{branch}` (read from the workspace with `ah_repo::VcsRepo`, only when the template names it), `{session}` and `{editor}` (the `editor` key, `Settings::editor_program`). `workspace_tools_for_this_terminal` builds it for the live recorder: `ah` is the running executable, and the target is the external multiplexer this process runs in (`determine_multiplexer_choice` + `build_user_multiplexer`: inside tmux the server and session of this pane, not the dashboard's socket), else the viewer itself. `record.rs` `execute` injects it, right after `build_live_switchable_session`, for the recorded session (its `--session-id`, and as the workspace `recorded_session_workspace`: the `--repo` path, else the working directory, canonicalized, the same directory the post-record viewer uses) in place of M1's `UnconfiguredWorkspaceTools`; a recording with no session id keeps the unconfigured port.
+
+    **The trait changed.** `WorkspaceTools::open` now returns `Result<ToolOpened, WorkspaceToolError>`: `ToolOpened::Placed` (the port placed or focused the tool in a multiplexer), `ToolOpened::PlacedUnmarked` (placed, but its pane could not be marked; below) or `ToolOpened::InViewer(HostedTool)` (no external multiplexer: the viewer hosts it). The fakes of M1 and M4 (`RecordingTools` in three test files) answer `Placed`.
+
+    **The pane's command** (`ah_tui_multiplexer::tool_pane_script`): `ah session run <session> --tty -- <tool command line>` (the line as one argument, so `ah session run` runs it with the user's shell in the workspace, M2), then the status: 0 ends the script; anything else prints `[<Tool> exited with status <N>] press any key to close` and reads one key in non-canonical mode before it ends. A multiplexer runs it as `/bin/sh -c <script>` (the user's `default-shell` need not be POSIX). tmux's adapter wraps every window command with `remain-on-exit on`, which would keep a pane whose tool exited 0, so on tmux the script turns it off for its own pane first. `ah session run` itself is unchanged (the black box M2 built). Ending the session does not close a tool: nothing ties the pane to the session's processes, which `e2e_workspace_tool_survives_session_end` shows (the agent exits and the recorder closes; the tool's pane and its `ah session run` shell stay).
+
+    **new-window** (`ah_tui_multiplexer::open_or_focus_workspace_tool`, `crates/ah-tui-multiplexer/src/workspace_tool_placement.rs`): `Multiplexer::open_window` with the title `ah-<tool>-<session>`, focused, the window's one pane marked `ah_workspace_tool = <session>:<tool>` through `tag_pane` (tmux: the pane option `@ah_workspace_tool`). The tool's key first looks the marker up (`find_marked_placement`, the lookup `find_attach_placement` now shares, factored out of `attach_placement.rs`) and focuses the pane it finds; nothing is kept in the TUI, so the lookup does not depend on the process that opened the pane. Open another skips the lookup. A backend whose markers are window titles (GNU screen) keeps the window's title, and one without markers is found by it too. That title lookup matches the whole title (`Multiplexer::list_windows_titled`, new in `ah-mux-core`; implemented by GNU screen, kitty and WezTerm, whose listings carry titles), so `ah-editor-s-1` is not the window `ah-editor-s-10` that `list_windows`' substring filter also returns; a backend that cannot match a title exactly (iTerm2, Ghostty, Tilix, Windows Terminal, the editor backends) answers `NotAvailable`, and the lookup then keeps the substring lookup those backends had before, so a second press still focuses there; on them alone the `s-1`/`s-10` collision remains (Follow-up Tasks). `find_attach_placement` shares the lookup, so the same holds for attachments. With no external multiplexer the viewer hosts the tool (`SwitchableSession::host_workspace_tool`): an interactive `ah-mux-ah` pane running the same script without the tmux line, full screen, added to the view switcher and shown; the key again shows it (`ViewCompositor::raise_view`) instead of asking the port; while it is shown and focused it takes every key but the leader. The live recorder's loop now pumps hosted panes (a 30 ms tick only while one is hosted), reaps them on exit, and resizes them.
+
+    **split**: under an external multiplexer the port splits through `ah_tui_multiplexer::split_beside_viewer`, which click-to-open's external dispatch (`agent_session_loop.rs` `dispatch_external_editor_open`) calls too, so the two share one routine; without one, the viewer hosts the tool in its side split (the compositor path the in-viewer file view uses). The routine (`crates/ah-tui-multiplexer/src/view_placement.rs`) implements the outer-multiplexer side of specs/Clickable-Identifiers.md § Split routine: the anchor is the viewer's pane (`$TMUX_PANE` under tmux, else the backend's current pane); the panes it opened are found by the marker `ah_side_split=<anchor>`, in opening order; the planner `plan_side_split` (pure arithmetic: the anchor is split once, then the largest side pane, the newest among equals, is halved) picks the pane to split; the split targets that pane in the direction `session-viewer.side-split-direction` (which `Settings` now reads, inheriting `default-split-mode`) and the new pane is marked. Deviations from that section, to be settled by CLK3 of the Clickable-Identifiers plan, which owns the routine: the planner lives in `ah-tui-multiplexer`, not `ah-mux-ah`; it replays its splits from the number of open side panes, so a side pane the user closed makes its next choice approximate (it never splits the anchor again); the built-in multiplexer still lays views out with the compositor's own split chain; closing is not part of the routine; and on zellij 0.44.1 views from the fourth on halve the newest side pane, not the planner's largest, because `zellij run` does not follow `focus-pane-id` (known limit, operator decision 2026-12-03, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org).
+
+    **GNU screen counts as "cannot split"** (manager's reading of the spec, 2026-12-02; no spec change). § Split routine uses an outer multiplexer's `split_pane` only "under an outer multiplexer that can split", and otherwise composes the built-in multiplexer inside the viewer; and its anchor "keeps half of the window and is never split twice", which takes a split of a pane the routine chooses. Screen can neither target nor focus a region (its `split` divides the focused region; specs/Terminal-Multiplexers/GNU-Screen.md § Region Navigation), so for the routine it cannot split. The backend says so through a trait capability, `Multiplexer::can_split_a_chosen_pane` (default true, screen false), and the routine's backend-selection point is `ah_tui_multiplexer::outer_multiplexer_can_split`, which cites both passages. The port (`SessionWorkspaceTools::open`) asks it: a `placement = split` tool under screen is hosted in the viewer's built-in side split, as with no outer multiplexer; `new-window` still opens a screen window. The click-to-open editor's external dispatch (`dispatch_external_editor_open`, consumer 4 of the section, owned by the Clickable-Identifiers plan's CLK3) is unchanged. The click-to-open dispatch still reaches tmux through `multiplexer_by_name` (Agent Harbor's dashboard socket), as before M3.
+
+    **Markers on single-marker backends.** tmux keeps one pane option per marker key, so a split tool's pane carries `@ah_side_split=<anchor>` and `@ah_workspace_tool=<session>:<tool>` side by side. zellij (the pane name) and GNU screen (the window title) keep one visible name per pane, and the tool's tag used to erase the routine's: the next tool then found no side pane and split the anchor again. Both now keep every marker of a pane in that name: one or more `<key>=<value>` markers joined by `,` (`ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`). The encoding has one source of truth in `ah-mux-core`: `pane_marker_name` (one marker; a value may hold no whitespace, control character or `,`, a key is `[A-Za-z0-9_]+`), `parse_pane_marker_name`, `pane_marker_name_carries` and `merge_pane_marker_name` (the markers already there kept in order, the same key replaced in place, a new key appended, a name that is not a marker name, such as a program's title, replaced). `tag_pane` on both backends merges into the pane's current name (zellij reads it from `list-panes` on every attempt and confirms the merged name, and an attempt whose listing fails or does not list the pane yet renames nothing, `tag_listed_pane`, so a name it could not read never replaces the markers there; screen reads the window's title once, before `dynamictitle off`), and `find_tagged_panes` matches a pane whose name carries the marker, alone or beside others. The `Multiplexer::tag_pane` contract now says so: a pane carries any number of markers, one per key, on every backend. tmux is unchanged. A zellij session with no client lists no `zellij run` pane, so there a tag can only replace the name, as before.
+
+    **zellij: focus before the split.** `zellij run` ignores the target and opens its pane beside a focused pane. Known limit, accepted by the operator on 2026-12-03 (option (b): keep real zellij panes; issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org): on zellij 0.44.1 a pane `zellij run` opened from the CLI keeps a focus of its own, which `zellij action focus-pane-id` does not move, so `run` splits the newest pane; with the routine run from a viewer inside a zellij pane (`split_routine_zellij`), the first three views land where the planner puts them (the newest pane is the planned one), the session's pane is split only once, and from the fourth view on zellij halves the newest side pane instead of the planner's largest. The focus step stays, right for a zellij that honours it. No spec change. The section puts this on the zellij applier, so the routine (`split_beside_viewer`) does it: a backend whose `Multiplexer::split_pane_splits_the_focused_pane()` is true (zellij only) has the planned pane focused before the split; a backend that cannot focus it (`NotAvailable`, an older zellij) splits the focused pane, with a warning. For the anchor to be focusable, zellij's `current_pane` now reports `ZELLIJ_PANE_ID` in the adapter's own id form, `<session>.terminal_<n>` (it reported the bare number, which `focus_pane` and the marker lookup do not take). The routine orders side panes by creation for zellij (`terminal_<n>`) and screen (window numbers) as for tmux (`%N`). GNU screen reports false: its `focus_pane` would replace what the viewer's region shows.
+
+    **zellij: a split that opened no pane is an error.** `zellij run` prints the new pane's id, or nothing when its server answered before the pane was spawned (a loaded machine); the adapter then finds the pane as the one the session's listing gained. When no pane appeared, `split_pane` returned the id `zellij-pane-<window>`, which names no pane: the split routine and `open_or_focus_workspace_tool` took it for an opened pane that could not be marked (`Opened { tagged: false }`), so the user pressed the key, nothing opened, and no error was shown. `split_pane` now names the pane or fails (`ah_mux::zellij::pane_opened_by_run`): no new pane listed, several new panes (which is ours is unknown), or a session that cannot be listed (no session named, no client attached, a zellij older than 0.44) is a `CommandFailed` naming the cause, which the routine and the placement return and the session TUI reports as the tool's failure to open. The trait's `split_pane` contract says so. No caller depended on the placeholder form (`editor_mux.rs`, `session_watch.rs`, the session launcher and the layouts in `ah-tui-multiplexer` use the id only to report or address the pane); `pane_to_session_name` still accepts it from callers that build it. A pane the routine opened but could not mark is not a failure; a tool's pane that could not be marked is said in the status row (below).
+
+    **zellij below 0.44 counts as "cannot split"** (operator decision 2026-12-03, relayed by the coordinator; the Zellij.md minimum of 0.44 lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). An older zellij has no `zellij action list-panes`, so the pane a split opened cannot be found, marked or focused, and `split_pane` fails there (above). `ZellijMultiplexer::can_split_a_chosen_pane` (`crates/ah-mux/src/zellij.rs`) now answers from the version the adapter already reads (`Multiplexer::version`, `zellij --version`) through `zellij_version_can_split_a_chosen_pane`: true from `ZELLIJ_SPLIT_MIN_VERSION` (0.44) on, false below it and when the version is missing or unparsable (the conservative answer). So under such a zellij the routine's backend selection (`outer_multiplexer_can_split`) and the port (`SessionWorkspaceTools::open`) take the in-viewer path exactly as for GNU screen: a `placement = split` tool is hosted in the viewer's side split, and `new-window` still opens a zellij window. The version is read on each `can_split_a_chosen_pane` call (one `zellij --version` per tool opening), not cached, as the adapter is a unit struct. The other version parser in the tree, `ah-cli`'s health guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`), lives in a crate `ah-mux` cannot depend on, so the adapter has its own `major.minor` parse.
+
+    **A tool's pane that could not be marked is said in the status row** (operator decision 2026-12-03, relayed by the coordinator; its TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). `WorkspaceToolPlacement::Opened` gains `marking_failed`: true when the backend has markers but `tag_pane` returned an error other than `NotAvailable` (the warning `open_or_focus_workspace_tool` logs, unchanged). The port answers such an opening with the new `ToolOpened::PlacedUnmarked`, and both viewers that open tools (`SwitchableSession::open_workspace_tool` in the live recorder and post-record viewer, `viewer.rs` in the replay viewer) say `unmarked_tool_notice` (`<Tool> opened, but cannot be refocused: its pane could not be marked`) in the status row's notice place, through the template-notice mechanism (`announce_widget`) the not-configured and did-not-open reports use, for the notice's time. A backend without markers (`NotAvailable`), a window kept by its title (GNU screen) and the split routine's own `ah_side_split` marker are unchanged: none of them is reported, as before (the last does not affect finding the tool again).
+
+    **The post-record viewer** (manager decision 2026-12-01). `AgentSessionDependencies` gains `workspace_tools_session_id`; `record.rs` sets it to the recorded session (`--session-id`) for its post-record viewer, whose workspace is `workspace_root` (`recorded_session_workspace`, as for the live recorder: the `--repo` path, else the working directory); `run_session_viewer` passes it to `build_viewer_session`, which gives the session the same port the live recorder has (`workspace_tools_for_this_terminal`). Every other viewer built there (`ah session view`, `ah session join`, the ACP and mock paths) sets none. The post-record loop already pumps hosted panes, so a tool the viewer must host itself (no external multiplexer) runs there too. `ah claude` never shows a post-record viewer (it records without `--agent-activity-ui`); `ah agent record --agent-activity-ui` does, which is how the e2e test reaches it.
+
+    Spec text changed only in two status notes (see Spec Changes); no specified behaviour changed here. The spec texts for the two operator decisions of 2026-12-03 land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
+
+*** Follow-up Tasks
+    - Decided by the operator on 2026-12-03 (relayed by the coordinator): a tool whose pane opened but could not be marked stays open and is not a failure; the viewer says briefly in the status row that it opened but cannot be refocused, and the warning stays in the log (done in M3, see Implementation Details; the TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch).
+    - The window-title lookup is exact only on GNU screen, kitty and WezTerm (`Multiplexer::list_windows_titled`). iTerm2, Ghostty, Tilix, Windows Terminal and the editor backends keep their substring lookup, so on them the key of session `s-1` can still focus the window of `s-10`; each needs its own exact lookup, tested on that backend.
+    - Decided by the operator on 2026-12-03 (relayed by the coordinator): the minimum zellij is 0.44 (specs/Terminal-Multiplexers/Zellij.md, in the coordinator's specs commit 379f5cb1ee, merged into this branch), and below 0.44, or when its version cannot be read, the split routine treats zellij as unable to split a chosen pane and takes the in-viewer path, as for GNU screen (done in M3, see Implementation Details). `ah health`'s zellij guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`) still recommends "0.43.1 or older" and flags newer releases as possibly incompatible; it needs to follow the new minimum: issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org.
+    - `crates/ah-tui/src/record.rs` is 1,047,951 bytes after M3 met origin/agents 219ec8c4cd, 625 bytes under the 1 MiB large-file hook. The merge already moved `recorded_session_workspace` and its test out to `workspace_tools.rs` (5e557c71c9) to get under it. The next change to record.rs will likely exceed it, so the recorder's loop or its tests need to be split into modules first.
+    - zellij 0.44.1 does not let the split routine steer its splits (known limit, operator decision 2026-12-03): report it upstream and, once a zellij release honours `focus-pane-id` for `zellij run`, restore the fourth view's assertion in `split_routine_zellij`; tracked by issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org.
+    - A real session TUI restart test, once a session TUI that carries the tools can restart: tracked outside this plan by issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org; M3 is complete with the stand-in the operator decided on 2026-12-01.
+
+*** Key Source Files
+    - crates/ah-tui/src/workspace_tools.rs - `SessionWorkspaceTools`, `ToolTarget`, `ToolSession`, `ToolOpened`, `HostedTool`, `workspace_tools_for_this_terminal`; unit tests
+    - crates/ah-tui-multiplexer/src/workspace_tool_placement.rs - `open_or_focus_workspace_tool`, `WORKSPACE_TOOL_MARKER`, `workspace_tool_marker_value`, `workspace_tool_window_title`, `tool_pane_script`, `tool_pane_command_line`; unit tests
+    - crates/ah-tui-multiplexer/src/attach_placement.rs - `find_marked_placement` (shared lookup, exact title fallback), `focus_existing`
+    - crates/ah-tui-multiplexer/src/view_placement.rs - `split_beside_viewer` (focus before the split on zellij), `plan_side_split`, `SIDE_SPLIT_MARKER`, `viewer_anchor_pane`; per-backend apply tests
+    - crates/ah-tui-multiplexer/src/split_model.rs - `SplitModel`, the test model of tmux's, zellij's and GNU screen's split, focus and marker semantics, and of a `zellij run` that opens no pane (answered by the adapter's `pane_opened_by_run`)
+    - crates/ah-cli/tests/split_routine_zellij.rs - the routine and split tools on a real zellij server, run from a viewer process inside a zellij pane
+    - crates/ah-tui/tests/workspace_tools_screen.rs - a split tool under a real GNU screen opens in the viewer; screen is not split
+    - crates/ah-tui/tests/workspace_tools_zellij_version.rs - under a zellij older than 0.44 (a stand-in reporting its version) a split tool opens in the viewer; from 0.44 it goes to zellij
+    - crates/ah-cli/tests/common/private_daemon.rs - `PrivateDaemon::reap_namespace`, which the e2e teardown runs so no test leaves its daemon behind
+    - crates/ah-mux-core/src/lib.rs - `PANE_MARKER_SEPARATOR`, `parse_pane_marker_name`, `pane_marker_name_carries`, `merge_pane_marker_name`; `Multiplexer::split_pane_splits_the_focused_pane`, `Multiplexer::can_split_a_chosen_pane`, `Multiplexer::list_windows_titled`; the `tag_pane` contract (several markers per pane); the `split_pane` contract (an error, never an id that names no pane)
+    - crates/ah-mux/src/zellij.rs - merging `tag_pane` (`tag_listed_pane`), `find_tagged_panes` by carried marker, `current_pane` in the adapter's id form, `split_pane_splits_the_focused_pane`, `split_pane` naming its pane or failing (`pane_opened_by_run`, `ZellijNewPane`)
+    - crates/ah-mux/src/screen.rs - merging `tag_pane`, `find_tagged_panes` by carried marker, `list_windows_titled`
+    - crates/ah-mux/src/kitty.rs, crates/ah-mux/src/wezterm.rs - `list_windows_titled`
+    - crates/ah-tui/src/session_viewer_deps.rs - `AgentSessionDependencies::workspace_tools_session_id`
+    - crates/ah-cli/src/bin/workspace_tools_viewer_probe.rs - the fresh viewer process of the restart stand-in, and in its `split-tools` mode the viewer side of `split_routine_zellij`; a plain `[[bin]]` like ah-cli's other probes, which no shipping path installs (the Nix `ah` package builds `--bin ah` and named binaries only; macOS staging and the desktop app copy named files)
+    - crates/ah-cli/tests/cli_doc_flag_parity.rs - `ah session run` is no longer listed as documented but unimplemented (M2 implemented it)
+    - issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org - the real restart test, deferred
+    - crates/ah-tui/src/agent_session_loop.rs - `dispatch_external_editor_open` splits through `split_beside_viewer`; `build_viewer_session` gives the post-record viewer the port
+    - crates/ah-tui/src/switchable.rs - hosted tools (`host_workspace_tool`, `hosted_tool_view`, `show_hosted_view`), live key routing to a shown hosted tool, `has_hosted_views`
+    - crates/ah-tui/src/compositor.rs - `ViewCompositor::raise_view`
+    - crates/ah-tui/src/record.rs - the port's injection; `recorded_session_workspace`, the workspace of both the live recorder's and the post-record viewer's tools; the hosted-view pump tick and resize in the live loop; the post-record viewer's `workspace_tools_session_id`
+    - crates/ah-tui/src/settings.rs - `session-viewer.side-split-direction`
+    - crates/ah-tui/src/viewer.rs - the replay viewer reports a tool it would have to host as not opened
+    - crates/ah-cli/tests/workspace_tools_e2e.rs - the milestone's e2e tests
+    - crates/ah-cli/tests/common/private_tmux.rs - `PrivateTmux::start_running_configured` (the server's environment is every window's)
+    - crates/ah-tui/tests/live_recorder_leader_key.rs - `hosted_workspace_tool_is_focused_again_and_open_new_hosts_another`
+    - .config/nextest.toml - `workspace_tools_e2e`, `split_routine_zellij` and `workspace_tools_screen` in the host-interactive e2e test group
 
 *** Modules to Study & Entry Points
     - crates/ah-tui/src/agent_session_loop.rs — `dispatch_external_editor_open` (the open_window / split_pane choice to reuse)
@@ -450,7 +713,7 @@
     - spec: specs/Session-Viewer-Status-Bar.md
       sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
       summary: Status correction, and a record of the built behaviour on one point the spec was silent on; no specified behaviour changes. The `tools` widget is now said to be built but not yet live: the viewers draw it and take its clicks from their WorkspaceTools port, and no production viewer is given a port that configures a tool until the `[workspace-tools]` implementation lands (M3). The Tools row's compact column records, as built, that keyless chips (post-record and replay viewers) have no compact form: the spec was silent, and whether they should is an open question for the operator, so the cell states the current behaviour, not a decision. Its click column says a chip does what its `keys:open-workspace-*` key does.
-      commits: this commit
+      commits: af8f01cc40
       approval: editorial
 
 *** Verification
@@ -518,6 +781,9 @@
 
     **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-AREQ9): the chips are its only way to a tool, as SVSB-AREQ13 says.
 
+*** Follow-up Tasks
+    - The `.ahr` replay viewer's chips are built (above) but incomplete: no production port configures a tool there, so its row shows no chip until M4b gives it the `[workspace-tools]` port (operator decision 2026-12-01). The live recorder's chips are live since M3, and the post-record viewer's since M3's port injection (manager decision 2026-12-01).
+
 *** Key Source Files
     - crates/ah-tui/src/view/status_bar.rs - `StatusWidget::tools`, `ToolChip`, `TOOL_CHIP_SEPARATOR`, `StatusShortcuts::tools`, `ShortcutHits::tool`, `shortcut_widgets`; unit tests
     - crates/ah-tui/src/workspace_tools.rs - `open_workspace_tool`, the shared opening path
@@ -534,6 +800,45 @@
     - crates/ah-tui/src/view/status_bar.rs — `WidgetKind::from_name`, default templates, `DEFAULT_DROP_ORDER`
     - crates/ah-config-types/src/status_bar_template.rs — `BUILT_IN_WIDGETS`
     - crates/ah-tui/src/view/session_viewer.rs — status row rendering and hit zones
+
+** M4b: The `.ahr` replay viewer's workspace tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M4
+   :complexity: medium
+   :END:
+
+   Split out of M3 by the operator's decision of 2026-12-01: the replay viewer's chips (M4) open nothing until it is given the port, and a replay can outlive its session's workspace.
+
+*** Deliverables
+    - [ ] The `.ahr` replay viewer is given the `[workspace-tools]` port for the recording's session (`ReplayViewer::set_workspace_tools`, M4's seam; the port M3 gives the live recorder and the post-record viewer): a click on a keyless chip opens the tool through `ah session run <session>` in the session's workspace, or focuses the one already open
+    - [ ] When the session's workspace no longer exists (branch cleanup removed it, or the recording is replayed on another machine), a chip says "workspace no longer exists" in the status row's notice place and opens nothing; a recording with no session id shows no chip
+
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: Planned (operator decision 2026-12-01; not yet written): when the session's workspace no longer exists (after branch cleanup, or a recording replayed on another machine), the viewer's workspace-tool chips say "workspace no longer exists" and open nothing.
+      commits: pending
+      approval: pending
+
+*** Verification
+    - test_name: replay_viewer_chip_opens_the_recorded_sessions_tool
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The `.ahr` replay viewer over a real recording, given the production port for the recording's session, shows `Shell  Editor` and a click on `Editor` places the editor through `ah session run <session>` in the session's workspace
+      status: pending
+    - test_name: replay_viewer_chip_says_the_workspace_no_longer_exists
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: With the recording's workspace removed, a click on a chip shows "workspace no longer exists" and opens nothing (the port is not asked to place anything)
+      status: pending
+    - test_name: e2e_replay_viewer_chip_opens_in_workspace
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server; `ah agent replay --viewer` of a finished session's recording shows the keyless chips, and a click on `Shell` opens one terminal marked `@ah_workspace_tool=<session>:terminal` whose working directory is the session's workspace
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/viewer.rs — `ReplayViewer::set_workspace_tools`, its chips and their clicks (M4)
+    - crates/ah-tui/src/workspace_tools.rs — `workspace_tools_for_this_terminal`, `SessionWorkspaceTools` (M3)
+    - crates/ah-tui/src/agent_session_loop.rs — `build_viewer_session`, how the post-record viewer is given the port (M3)
 
 ** M5: `ah session run` for remote sessions
    :PROPERTIES:

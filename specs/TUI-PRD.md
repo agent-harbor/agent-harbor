@@ -79,7 +79,9 @@ terminal on 2026-11-17, and the switch to the AH TUI moved to leader `Tab`. The
 post-record viewer has no leader and the `.ahr` replay viewer's leader opens only its
 popups (LRK-AREQ9), so both open the tools from their status-bar chips. _Why_: the operator's request above.
 _Observed_: pressing the key twice leaves one tool pane, focused; the tool's working
-directory is the session's workspace.
+directory is the session's workspace. A tool whose pane opens but cannot be marked, so that a
+later press cannot find it again, stays open, and the viewer says so on the status row (the tool
+opened but cannot be refocused) as well as in its log (operator, 2026-12-03).
 
 <a id="twt-areq3"></a>
 
@@ -118,7 +120,8 @@ devcontainer or VM session inside the container or VM, and a remote session on i
 executor over the session's existing terminal channel (the attach WebSocket of
 [Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
 so no SSH details are needed. The multiplexer pane is always local; the tool runs where
-the workspace is. `ah session run` is specified but not implemented today; this is its
+the workspace is. `ah session run` runs a command in a local session today, and refuses
+remote, devcontainer and VM sessions as not supported yet; the workspace tools are its
 first required use.
 
 **Where it opens.** `workspace-tools.placement`:
