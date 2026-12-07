@@ -432,7 +432,9 @@ async fn checked_delivery(
         // to a person are a person's decisions, as an approval is.
         | InboxItemKind::SecurityApproval
         | InboxItemKind::AreqApproval
-        | InboxItemKind::InteractiveCommand => {
+        | InboxItemKind::InteractiveCommand
+        // Only the user confirms a call's verdict.
+        | InboxItemKind::CallVerdict => {
             return Err(ServerError::BadRequest(
                 "the item is not a decision for the Manager".into(),
             ));
