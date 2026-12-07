@@ -1130,9 +1130,26 @@ impl RecordingAggregator {
         let connection_generation = self.register_session_connection(&session_id);
         // A supervised runner this daemon did not launch is validated before
         // its first frame is read: its reports count only once it is adopted.
-        if !self.admit_runner(&session_id, peer_pid, reconnect.previous_daemon).await {
-            lock_unpoisoned(&self.inner.unadopted_runners)
-                .insert(session_id.clone(), connection_generation);
+        match self.admit_runner(&session_id, peer_pid, reconnect.previous_daemon).await {
+            RunnerAdmission::Admitted => {}
+            // The adopted runner is the obligation's execution: the controller
+            // owns it again as it owned the runner it launched (M4,
+            // rehydration), so stop and cancel retire it and join that.
+            RunnerAdmission::Adopted(runner) => {
+                if let Some(controller) = self.prompt_controller.as_ref() {
+                    if let Err(error) = controller.adopt_runner(&session_id, runner).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %format!("{error:#}"),
+                            "the task controller could not own the adopted runner"
+                        );
+                    }
+                }
+            }
+            RunnerAdmission::Refused => {
+                lock_unpoisoned(&self.inner.unadopted_runners)
+                    .insert(session_id.clone(), connection_generation);
+            }
         }
         // A returning control link makes the session owed to the servers now
         // (G1 f1): an idle session sends its RegisterSession only with its
@@ -2249,8 +2266,10 @@ impl RecordingAggregator {
     /// `session_id` is the execution its obligation published (Agent Session
     /// Supervision §4 step 3 and §9.2: a daemon that restarted salvages the
     /// surviving runner; it never equates the loss of its in-memory handle
-    /// with the loss of the runner). Returns `false` when the runner is
-    /// refused; `true` when it is adopted or there is nothing to adopt.
+    /// with the loss of the runner). Returns [`RunnerAdmission::Refused`]
+    /// when the runner is refused, [`RunnerAdmission::Adopted`] with its
+    /// identity when it is adopted, and [`RunnerAdmission::Admitted`] when
+    /// there is nothing to adopt.
     ///
     /// Nothing to adopt: a session no open managed obligation supervises, and
     /// a runner this daemon launched itself (the published identity names
@@ -2276,7 +2295,7 @@ impl RecordingAggregator {
         session_id: &str,
         peer_pid: Option<u32>,
         found_at_start: bool,
-    ) -> bool {
+    ) -> RunnerAdmission {
         #[cfg(target_os = "linux")]
         {
             use ah_session_supervision::runner_adoption::{
@@ -2284,15 +2303,15 @@ impl RecordingAggregator {
                 validate_runner_adoption,
             };
             let Some(index) = &self.inner.recordings_index else {
-                return true;
+                return RunnerAdmission::Admitted;
             };
             let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
-                return true;
+                return RunnerAdmission::Admitted;
             };
             let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
             let obligation = match store.get(session_id).await {
                 Ok(Some(obligation)) if obligation.is_supervised() => obligation,
-                Ok(_) => return true,
+                Ok(_) => return RunnerAdmission::Admitted,
                 Err(error) => {
                     // Not known to be adoptable: refused until a registration
                     // can read the obligation.
@@ -2302,13 +2321,15 @@ impl RecordingAggregator {
                         %error,
                         "cannot read the session's obligation; its runner is not adopted"
                     );
-                    return false;
+                    return RunnerAdmission::Refused;
                 }
             };
             let own_boot = ah_session_supervision::production_launch::daemon_boot_id();
             match &obligation.execution_identity {
-                Some(identity) if identity.daemon_boot_id == own_boot => return true,
-                None if !found_at_start => return true,
+                Some(identity) if identity.daemon_boot_id == own_boot => {
+                    return RunnerAdmission::Admitted;
+                }
+                None if !found_at_start => return RunnerAdmission::Admitted,
                 _ => {}
             }
             // The manifest is where the ledger says it is: the launch
@@ -2318,6 +2339,7 @@ impl RecordingAggregator {
                 .as_ref()
                 .map(|identity| PathBuf::from(&identity.runner_manifest_id))
                 .filter(|path| path.is_absolute());
+            let adopted_manifest = manifest_path.clone();
             let recorded = RecordedRunnerExecution::from_obligation(&obligation);
             let verdict = tokio::task::spawn_blocking(move || {
                 let recorded = recorded?;
@@ -2355,7 +2377,18 @@ impl RecordingAggregator {
                         event_seq,
                         "adopted the surviving runner of the current epoch"
                     );
-                    true
+                    match adopted_manifest {
+                        Some(manifest_path) => {
+                            RunnerAdmission::Adopted(ah_rest_server::dependencies::AdoptedRunner {
+                                pid: adopted.pid,
+                                start_ticks: adopted.start_ticks,
+                                execution_epoch: adopted.execution_epoch,
+                                manifest_path,
+                            })
+                        }
+                        // Unreachable: the manifest was read at this path.
+                        None => RunnerAdmission::Admitted,
+                    }
                 }
                 Err(refusal) => {
                     warn!(
@@ -2365,7 +2398,7 @@ impl RecordingAggregator {
                         reason = %refusal,
                         "the reconnecting runner is not the obligation's execution; not adopted"
                     );
-                    false
+                    RunnerAdmission::Refused
                 }
             }
         }
@@ -2374,7 +2407,7 @@ impl RecordingAggregator {
             // No platform but Linux publishes a process identity yet (M4m,
             // M4w), so there is nothing to validate a runner against.
             let _ = (session_id, peer_pid, found_at_start);
-            true
+            RunnerAdmission::Admitted
         }
     }
 
@@ -3238,8 +3271,20 @@ enum SessionRowChange {
     Revived,
 }
 
-/// The tenant whose row `session_id` is: the recorder names only its session.
-/// `None` when there is no row or it cannot be read.
+/// What [`RecordingAggregator::admit_runner`] decided about a runner's
+/// control link.
+enum RunnerAdmission {
+    /// Nothing to adopt: the runner is this daemon's own launch, the session
+    /// is not supervised, or nothing could be found to validate against.
+    Admitted,
+    /// The runner survived a previous daemon and was validated and adopted;
+    /// the controller is to own it again.
+    Adopted(ah_rest_server::dependencies::AdoptedRunner),
+    /// The runner is not the obligation's execution; its reports are not
+    /// stored.
+    Refused,
+}
+
 /// Lock `mutex`, taking over a poisoned lock as this module's other maps do:
 /// each holds bookkeeping that stays consistent whichever writer panicked.
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -3249,6 +3294,8 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// The tenant whose row `session_id` is: the recorder names only its session.
+/// `None` when there is no row or it cannot be read.
 async fn session_tenant(pool: &AnyPool, session_id: &str) -> Option<ah_local_db::TenantContext> {
     match ah_local_db::SessionStore::tenant_id_for_session(pool, session_id).await {
         Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {
