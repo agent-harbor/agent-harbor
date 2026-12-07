@@ -270,6 +270,14 @@ The bars a build must meet before it ships, as starting points that evidence may
   most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
   1.5 s. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
+_☐ Conflict, not resolved here: where the latency bar counts from. VUC-R1's pre-registered bar,
+and its measurement above, count from the true end of speech, so they include the wait for the
+end of input: the 1.29 s shown median is about the 0.64 s turn end plus 0.64 s of STT. The
+read-back budget above counts from the moment input ends and measures that wait separately
+(VUC-R2, VUC-R6), and the bar is written here "after the end of input", as the budget counts.
+Under the budget's reading the measured times are about 0.6 s shorter. Which point the bar
+counts from awaits the operator._
+
 ## Configuration
 
 ```toml

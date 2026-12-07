@@ -256,6 +256,14 @@ go live, when its identifier recall improves by at least +0.05, its false-correc
 800 ms, and must make no addition of content the user did not say. The bar is a starting point that
 evidence may revise. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
+_☐ Conflict, not resolved here: strategy 4's "no addition of content the user did not say" is
+measured in this bar (VUC-T5 counted 7 additions in 240 replies, before the definition of
+2026-11-25), while [strategy 4](#correction-strategies) "never adds content" by definition. That
+holds by construction only if its output is the original with the records applied, which is
+still Proposed. If that rule is approved, the bar's count can only be 0, and a measured addition
+is a defect, not a miss; if it is not, the bar is what checks the definition. Which of the two
+holds awaits the operator._
+
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
 _Strategy 4's output as the original with the records applied: Proposed._
