@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * WTA-AREQ15: a TUI story draws the step it names from the capture of its
- * scenario, theme and script, at the capture's size, in the palette the
+ * scenario, card style, theme and script, at the capture's size, in the palette the
  * toolbar picked ("auto": one matching the TUI theme's lightness).
  *
  * Mock justification: xterm.js needs a canvas, so the terminal is a recorder
@@ -42,10 +42,11 @@ vi.mock('@xterm/xterm', () => ({
 
 vi.mock('ah-tui-capture:index', () => ({
   themes: ['catppuccin-mocha', 'terminal-light'],
+  styles: ['bands', 'outlined'],
   scripts: ['default'],
   scenarios: ['demo'],
   loaders: {
-    'demo/terminal-light/default': () =>
+    'demo/bands/terminal-light/default': () =>
       Promise.resolve({
         theme: 'terminal-light',
         ui: 'activity',
@@ -66,6 +67,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
+        cardStyle="bands"
         theme="terminal-light"
         palette="auto"
         script="default"
@@ -88,6 +90,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
+        cardStyle="bands"
         theme="terminal-light"
         palette="solarized-light"
         script="default"
@@ -104,6 +107,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
+        cardStyle="bands"
         theme="terminal-light"
         palette="auto"
         script="default"
@@ -116,6 +120,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
     render(() => (
       <TuiCaptureView
         scenario="demo"
+        cardStyle="bands"
         theme="catppuccin-mocha"
         palette="auto"
         script="default"
@@ -123,7 +128,7 @@ describe('TuiCaptureView (WTA-AREQ15)', () => {
       />
     ));
     expect((await screen.findByTestId('tui-capture-failed')).textContent).toContain(
-      'no TUI capture demo/catppuccin-mocha/default',
+      'no TUI capture demo/bands/catppuccin-mocha/default',
     );
   });
 });

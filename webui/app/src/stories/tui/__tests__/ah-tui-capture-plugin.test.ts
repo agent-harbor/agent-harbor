@@ -4,7 +4,7 @@
  *
  * WTA-AREQ15 (specs/WebUI-Testing-Architecture.md): the TUI captures are made
  * once and served from a cache keyed by the recording, the capture tool, the
- * key script, the theme and the `ah` binary. A second resolution runs nothing;
+ * key script, the card style, the theme and the `ah` binary. A second resolution runs nothing;
  * editing the key script, naming another theme or rebuilding `ah` captures
  * again; a capture whose steps are not the script's is refused.
  *
@@ -28,6 +28,14 @@ import {
 } from '../../../../vite/ah-tui-capture-plugin';
 
 const SCRIPTS = 'webui/app/src/stories/tui/scripts';
+
+/** The `demo` scenario's capture in `theme` (bands unless `style` says), default script. */
+const ref = (theme: string, style = 'bands') => ({
+  scenario: 'demo',
+  style,
+  theme,
+  script: 'default',
+});
 
 let root: string;
 let ahPath: string;
@@ -116,7 +124,7 @@ function cache(spawnCapture: ReturnType<typeof fakeCapture>) {
 describe('ah-tui-capture cache (WTA-AREQ15)', () => {
   it('captures once: a second resolution, in a new process too, runs nothing', async () => {
     const spawn = fakeCapture();
-    const capture = await cache(spawn).capture('demo', 'solarized-dark', 'default');
+    const capture = await cache(spawn).capture(ref('solarized-dark'));
     expect(capture.steps.map(step => step.name)).toEqual(['rest', 'open-one']);
     expect(capture.theme).toBe('solarized-dark');
     const args = spawn.mock.calls[0]![1];
@@ -124,58 +132,60 @@ describe('ah-tui-capture cache (WTA-AREQ15)', () => {
       expect.arrayContaining([
         '--ahr',
         join(recordingDir, 'session.ahr'),
+        '--card-style',
+        'bands',
         '--theme',
         'solarized-dark',
       ]),
     );
 
     const again = fakeCapture();
-    await cache(again).capture('demo', 'solarized-dark', 'default');
+    await cache(again).capture(ref('solarized-dark'));
     expect(again).not.toHaveBeenCalled();
   });
 
-  it('the theme, the key script and a rebuilt ah each change the key', () => {
+  it('the card style, the theme, the key script and a rebuilt ah each change the key', () => {
     const captures = cache(fakeCapture());
-    const base = captures.key('demo', 'catppuccin-mocha', 'default');
-    expect(captures.key('demo', 'terminal-dark', 'default')).not.toBe(base);
+    const base = captures.key(ref('catppuccin-mocha'));
+    expect(captures.key(ref('terminal-dark'))).not.toBe(base);
+    expect(captures.key(ref('catppuccin-mocha', 'outlined'))).not.toBe(base);
 
     script(['rest', 'open-one', 'full']);
-    const edited = captures.key('demo', 'catppuccin-mocha', 'default');
+    const edited = captures.key(ref('catppuccin-mocha'));
     expect(edited).not.toBe(base);
 
     // Same path and version line, rebuilt: a new modification time.
     utimesSync(ahPath, new Date(2030, 0, 1), new Date(2030, 0, 1));
-    expect(captures.key('demo', 'catppuccin-mocha', 'default')).not.toBe(edited);
+    expect(captures.key(ref('catppuccin-mocha'))).not.toBe(edited);
   });
 
   it('refuses a capture whose steps are not the script’s, and caches nothing', async () => {
     const wrong = fakeCapture(['rest']);
-    await expect(cache(wrong).capture('demo', 'high-contrast', 'default')).rejects.toThrow(
+    await expect(cache(wrong).capture(ref('high-contrast'))).rejects.toThrow(
       /its steps \(rest\) are not the script's \(rest, open-one\)/,
     );
     const right = fakeCapture();
-    await cache(right).capture('demo', 'high-contrast', 'default');
+    await cache(right).capture(ref('high-contrast'));
     expect(right).toHaveBeenCalledTimes(1);
   });
 
   it('a failed capture names the recipe and its log', async () => {
-    await expect(
-      cache(fakeCapture(undefined, 3)).capture('demo', 'terminal-light', 'default'),
-    ).rejects.toThrow(/`just capture-tui-stories` exited 3; its log is /);
+    await expect(cache(fakeCapture(undefined, 3)).capture(ref('terminal-light'))).rejects.toThrow(
+      /`just capture-tui-stories` exited 3; its log is /,
+    );
   });
 
-  it('an unknown theme and a recording without its .ahr are errors, not data', async () => {
+  it('an unknown theme or card style and a recording without its .ahr are errors, not data', async () => {
     const captures = cache(fakeCapture());
-    expect(() => captures.key('demo', 'neon', 'default')).toThrow(/unknown TUI theme neon/);
+    expect(() => captures.key(ref('neon'))).toThrow(/unknown TUI theme neon/);
+    expect(() => captures.key(ref('solarized-light', 'boxy'))).toThrow(/unknown card style boxy/);
     rmSync(join(recordingDir, 'session.ahr'));
-    await expect(captures.capture('demo', 'solarized-light', 'default')).rejects.toThrow(
-      /has no session\.ahr/,
-    );
+    await expect(captures.capture(ref('solarized-light'))).rejects.toThrow(/has no session\.ahr/);
   });
 
   it('the capture tool missing from the checkout names the recipe', () => {
     rmSync(join(root, 'scripts/capture-tui-stories.sh'));
-    expect(() => cache(fakeCapture()).key('demo', 'solarized-dark', 'default')).toThrow(
+    expect(() => cache(fakeCapture()).key(ref('solarized-dark'))).toThrow(
       /scripts\/capture-tui-stories\.sh is not in this checkout.*just capture-tui-stories/,
     );
   });

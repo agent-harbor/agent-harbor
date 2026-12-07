@@ -18,6 +18,18 @@ export const TUI_THEMES = [
 ] as const;
 export type TuiTheme = (typeof TUI_THEMES)[number];
 
+/** The Agent Activity card styles (specs/Agent-Activity-TUI-PRD.md AAT-AREQ3). */
+export const TUI_CARD_STYLES = ['bands', 'outlined'] as const;
+export type TuiCardStyle = (typeof TUI_CARD_STYLES)[number];
+
+/** Which capture: a scenario's recording in a card style and theme, under a key script. */
+export interface TuiCaptureRef {
+  scenario: string;
+  style: string;
+  theme: string;
+  script: string;
+}
+
 /** One step of a capture: its keys and its screen. */
 export interface TuiCaptureStep {
   name: string;
@@ -30,6 +42,8 @@ export interface TuiCaptureStep {
 
 export interface TuiCapture {
   theme: string;
+  /** The card style it was drawn in (AAT-AREQ3). */
+  cardStyle?: string;
   ui: string;
   cols: number;
   rows: number;

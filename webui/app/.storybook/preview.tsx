@@ -44,7 +44,7 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
-import { TUI_THEMES } from '../src/stories/tui/types';
+import { TUI_CARD_STYLES, TUI_THEMES } from '../src/stories/tui/types';
 import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
@@ -235,9 +235,21 @@ export const globalTypes = {
       })),
     },
   },
-  // The TUI stories (WTA-AREQ15): the TUI theme a capture is drawn in, and the
-  // terminal palette the screen is shown with (it repaints only what the TUI
+  // The TUI stories (WTA-AREQ15): the card style and TUI theme a capture is
+  // drawn in, and the terminal palette the screen is shown with (it repaints only what the TUI
   // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiCardStyle: {
+    name: 'Card style',
+    description:
+      'The Agent Activity card style the TUI stories are captured in (Agent-Activity-TUI-PRD.md AAT-AREQ3)',
+    defaultValue: 'bands',
+    toolbar: {
+      title: 'Card style',
+      icon: 'component',
+      dynamicTitle: true,
+      items: TUI_CARD_STYLES.map(style => ({ value: style, title: style })),
+    },
+  },
   tuiTheme: {
     name: 'TUI theme',
     description: 'The TUI theme the TUI stories are captured in (TUI-Color-Theme.md TCT-AREQ1)',
