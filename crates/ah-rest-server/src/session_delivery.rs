@@ -3140,6 +3140,10 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
         // Not deliverable to this wait: the session is held on its question
         // and the decision does not answer it. The caller leaves the question
         // open, as for a deferred decision.
+        // A reframe or a pass-on is recorded on the item, never delivered.
+        DeliveryError::NothingToDeliver { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} sends nothing into the session"
+        )),
         DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
             "manager decision {kind} was not delivered: the session is held on its question"
         )),
