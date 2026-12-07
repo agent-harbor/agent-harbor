@@ -1,0 +1,124 @@
+#+TITLE: Sudo and egress approval requests never reach the REST server
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-05
+  :resolved: 2026-12-06
+  :observed_in: agent-harbor agents @ f947ecbd03, reading crates/ah-cli/src/agent/sudo.rs, crates/ah-rest-server/src/handlers/tasks.rs and the sudo/domain approval bridges; found by the review of the inbox page's security_approval items (S2, 546af19324)
+  :area: specs/Sandboxing/Sudo-Broker.md M6 "REST Integration" (completed), specs/Sandboxing/Egress-Broker.md; crates/ah-cli/src/agent/sudo.rs (ArmedBroker), crates/ah-rest-server/src/sudo_approvals.rs, crates/ah-rest-server/src/domain_approvals.rs
+  :END:
+
+* Observed
+
+  =GET /api/v1/sessions/{id}/sudo-approvals= and =…/domain-approvals= (and
+  the inbox's =security_approval= items, which list the same requests) never
+  show a request in production:
+
+  - The agent-side broker (=ah agent= =ArmedBroker::arm=) parks a request on
+    its own =ah_sudo_broker::PendingRegistry=, inside the agent process (one
+    for sudo, and one for domains when the egress vertical is armed).
+  - The server registers a different, fresh =PendingRegistry= per session at
+    launch (=handlers/tasks.rs=, =SudoApprovalBridge::register=), on which no
+    broker ever calls =decide()=. Nothing registers a
+    =DomainApprovalBridge= registry at all.
+  - Nothing carries a parked request from the agent process to the server,
+    or the decision back.
+
+  Only tests that register a registry on the bridge themselves and park on
+  it see requests through these routes.
+
+* Cause
+
+  =specs/Sandboxing/Sudo-Broker.md= (§ REST, the approval endpoints "bridge
+  to the broker's in-process =PendingRegistry= (=list_pending= / =resolve=)")
+  assumes the server and the broker share a process. They do not: the broker
+  runs in the agent's process, often on another host than the server. M6
+  "REST Integration" is marked completed. The Egress-Broker plan has the
+  same gap (saas-m8, 2026-12-05).
+
+* Decision
+
+  _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ The
+  operator's words and the design are in
+  =specs/Sandboxing/Sudo-Broker.md= § Approval transport (and
+  =Egress-Broker.md= § UI routing (EG1)): the broker stays in the agent's
+  launcher on its host, in the session's file-system branch; a parked request
+  travels as an =approval_required= session event (category =sudo= or
+  =egress=) like any approval, is listed as a =security_approval= item on
+  every server that holds the session, is decided through the existing
+  =…/sudo-approvals/{rid}/decision= and =…/domain-approvals/{rid}/decision=
+  routes, and the decision travels back to the broker.
+
+* What exists today
+
+  - The broker in the launcher (=ArmedBroker::arm=), its =PendingRegistry=,
+    the TUI decider, the audit log and the allow/deny stores.
+  - The recorder's task-manager socket to the daemon (=TaskManagerMessage=),
+    which carries session events up and PTY input and signals down, and the
+    daemon's fleet feed to the hub.
+  - The =approval_required= event (=SessionApprovalRequiredEvent=), which the
+    inbox folds as an =approval_request= item; the =security_approval= kind
+    and its block (S1, b6bc76f9aa); the inbox's =security_approval= items from
+    the server's own bridges (S2, 546af19324).
+  - The decision routes and the server-side bridges, which hold a registry no
+    launcher's broker parks on.
+  - The daemon's reverse stream (=GET /api/v1/daemon-channel=,
+    =DaemonChannelRequest=), which carries prompts, Manager decisions and
+    claims from the hub to a daemon, but no gate decision.
+
+* What must be built (S2b, the inbox lane)
+
+  1. A launcher-to-recorder channel for gates, which the agent cannot reach:
+     the broker reports each park, and receives each decision, over it.
+  2. The recorder appends =approval_required= (category =sudo=/=egress=,
+     request =sudo:<id>=/=egress:<id>=, summary the command or the domain and
+     port) for a park, and =session_activity_observation= =ah.gate.decided=
+     (request id, outcome) once the broker resolves the request or it expires.
+  3. The inbox folds an =approval_required= of category =sudo= or =egress=
+     into a =security_approval= item, and its =ah.gate.decided= out; the
+     server-side bridges' items stay for an in-process broker.
+  4. A =TaskManagerMessage= from the daemon to the recorder carrying a gate
+     decision (request id, decision, transient credential).
+  5. The decision routes, on the server that runs the session, send the
+     decision down that message; on a server that does not (the hub), they
+     relay it to the session's daemon with a =DaemonChannelRequest= kind for
+     gate decisions, which the daemon applies as its own.
+  6. The transient credential stays in memory on that path: no event, log or
+     store holds it.
+
+  Each step is built test-first; the end-to-end test parks a request in a
+  launcher-side broker, decides it through a server's route, and sees the
+  broker resolve it and the item leave.
+
+* Resolution
+
+  Built test-first in the inbox lane (S2b), each step reviewed and landed on
+  =agents=:
+
+  - Steps 1 and 2, the launcher's gate link and the recorder's events:
+    408ebe1dfce7 (=crates/ah-recorder/src/gate_link.rs=,
+    =ah_proc_contain::private_socket=, the reporting decider).
+  - Step 3, the inbox's =security_approval= items from the events:
+    d7c2849895e5.
+  - Step 4, the decision's way back (=TaskManagerMessage::GateDecision=, the
+    gate link's reverse direction): 6bb24e24504f.
+  - Step 5, the decision routes on the session's own server: 7a824a816119;
+    the hub's relay to the session's daemon (=gateDecision=): 423f155a0508.
+  - Step 6, the credential only in memory: each type that carries it
+    (=GateDecision=, =GateDecisionPayload=, =GateDecisionRelay=) redacts it
+    in =Debug=, and the unit tests of 6bb24e24504f and 423f155a0508 check
+    that; no event or store carries it.
+  - The end-to-end test,
+    =crates/ah-cli/tests/recorder_daemon_channel.rs=
+    =a_parked_sudo_request_is_listed_decided_on_the_route_and_runs=, covers
+    a sudo request decided on the route of the daemon that runs the
+    session, without a credential. The hub's relay, egress requests and the
+    credential are covered by the narrower tests of their steps
+    (=crates/ah-rest-server/tests/gate_decision_relay.rs=,
+    =inbox_gate_events.rs=, the gate link's and the launcher's unit tests).
+
+  Found on the way and recorded apart:
+  =issues/2026-12-05-any-process-that-reaches-the-task-manager-socket-can-append-a-sessions-events-including-a-forged-sudo-approval-request.org=
+  and
+  =issues/2026-12-06-the-sudo-broker-shows-a-multi-call-tools-symlink-target-so-a-person-approves-coreutils-for-sudo-id.org=.

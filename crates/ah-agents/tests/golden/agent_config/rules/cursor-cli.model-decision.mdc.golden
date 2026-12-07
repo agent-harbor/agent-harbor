@@ -1,0 +1,5 @@
+---
+description: Database migrations
+alwaysApply: false
+---
+RULE-DECISION: how to write migrations.

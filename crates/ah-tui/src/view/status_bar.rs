@@ -103,6 +103,20 @@ pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
         .unwrap_or(DEFAULT_STATUS_ROW_INSET)
 }
 
+/// The status-row facts `agent`'s own screen shows at `version`, from the
+/// capability model's record (`specs/Agent-Capability-Model.md` ACM-AREQ2):
+/// the widgets the native views hide (SVSB-AREQ16). Empty for an unknown
+/// agent, an agent with no record, or a version no record covers: with no
+/// record, nothing is hidden.
+pub fn agent_screen_facts(
+    agent: Option<AgentSoftware>,
+    version: Option<&str>,
+) -> &'static [ah_scenario_format::agent_question::ScreenFact] {
+    agent
+        .and_then(|agent| ah_scenario_format::agent_question::screen_facts(agent, version))
+        .unwrap_or_default()
+}
+
 /// Threshold-based color for the `N% ctx` figure, shared with the context
 /// breakdown's occupancy row:
 /// - `< 80%` → normal text; `80–94%` → warning; `>= 95%` → error.
@@ -618,8 +632,12 @@ impl<K> StatusWidget<K> {
     }
 
     /// `N halts prevented`, then `N halts`; the count in the success color once
-    /// any halt was prevented, muted before.
-    pub fn halts(indicators: &SessionIndicatorsViewModel, theme: &Theme) -> Self {
+    /// any halt was prevented, muted before. A click on it runs `hit`, which
+    /// opens the halts popup (SVSB-AREQ19); `None` registers no click target.
+    pub fn halts(indicators: &SessionIndicatorsViewModel, theme: &Theme, hit: Option<K>) -> Self
+    where
+        K: Clone,
+    {
         let color = if indicators.halts_prevented > 0 {
             theme.success
         } else {
@@ -632,8 +650,8 @@ impl<K> StatusWidget<K> {
             needs_leader: false,
             priority: None,
             forms: vec![
-                vec![Piece::new(indicators.halts_label(), style, None)],
-                vec![Piece::new(indicators.halts_label_compact(), style, None)],
+                vec![Piece::new(indicators.halts_label(), style, hit.clone())],
+                vec![Piece::new(indicators.halts_label_compact(), style, hit)],
             ],
         }
     }
@@ -1742,7 +1760,7 @@ mod tests {
             inset,
             shortcut,
             [
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
                 Some(StatusWidget::context(45, &theme, "context")),
             ],
@@ -2115,7 +2133,7 @@ mod tests {
         let vm = indicators(FsSnapshotMode::Enabled);
         let text = |budget: usize| -> String {
             let widgets: Vec<StatusWidget<()>> = [
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
             ]
             .into_iter()
@@ -2174,7 +2192,7 @@ mod tests {
                 Some(StatusWidget::cost(&segment, &theme, "cost")),
                 Some(StatusWidget::cost_rate(&segment, &theme, "cost")),
                 Some(StatusWidget::context(45, &theme, "context")),
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
             ],
             [StatusWidget::leader(

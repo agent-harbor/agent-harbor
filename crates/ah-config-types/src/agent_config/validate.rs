@@ -593,7 +593,9 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
         }
     }
     for name in section.env.keys() {
-        if let Err(problem) = validate_env_name(name) {
+        if let Err(problem) = validate_env_name(name)
+            .and_then(|()| super::launcher_env::validate_not_launcher_owned(name))
+        {
             faults.push(format!("env.{name}"), problem);
         }
     }

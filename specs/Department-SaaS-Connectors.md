@@ -1965,9 +1965,11 @@ field yet.
 > placeholder in every declared target of the sandbox; ✓ (M7f) activating a connector's
 > `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
 > launch and for a task the REST server launches itself (slice S1,
-> 2026-11-30); ☐ (M7f S2/S3, after M8 delivers the Extension selection on
-> every hand-off) the hand-offs and remote executors, which refuse such a
-> connector until then. See
+> 2026-11-30), including one an image starting point hands to a remote REST
+> access point, which delivers the selection (slice S2, 2026-12-04); ☐ (M7f
+> S3, after M8 delivers the Extension selection to the executor daemon) a
+> delegated cloud VM and the remote executors, which refuse such a connector
+> until then. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 > ☐ (M8, agent-proposed, revised 2026-11-28 to the operator's answers,
 > approved 2026-11-29 by operator (relayed by fm-mgr); not built) a shared out-of-uid connector broker
@@ -2348,18 +2350,19 @@ and M7f); what each has delivered so far is stated in the item:
      provider hosts only.
 3. _Live shielding._ Delivered by M7f (operator decision E, 2026-11-15) for
    the local launch path and for a task the REST server launches itself
-   (slice S1, 2026-11-30): `llm-api-proxy` links the registry and the
-   launcher passes the union of the session's connectors' `shield_patterns`
-   to it, as described in
+   (slice S1, 2026-11-30), including a task an image starting point hands to
+   a remote REST access point, which delivers the selection to a server that
+   shields it so (slice S2, 2026-12-04): `llm-api-proxy` links the registry
+   and the launcher passes the union of the session's connectors'
+   `shield_patterns` to it, as described in
    [Where the patterns run](#where-the-patterns-run-the-sessions-llm-proxy).
    Every launch path is to hand the patterns to the session's proxy, the
    receiving side deriving them from the Extension selection the hand-off
    delivers (M8). Until a path delivers the selection it refuses a connector
-   that declares patterns instead of running it unshielded: a task handed off
-   by its image starting point (to a remote REST access point or a delegated
-   cloud VM), a role's set, and a launch on a remote executor
-   (`--sandbox-type devcontainer` or `vm`), whose executor daemon does not
-   run the patterns either (M7f slices S2 and S3).
+   that declares patterns instead of running it unshielded: a task an image
+   starting point may run in a delegated cloud VM, a role's set, and a launch
+   on a remote executor (`--sandbox-type devcontainer` or `vm`), whose
+   executor daemon does not run the patterns either (M7f slice S3).
 4. _The per-tenant host template_ `${options.<key>}` (M5); until then
    `--egress-host` records the exact tenant host.
 5. _Live provider verification_ needs a registered OAuth application per provider.
@@ -2379,8 +2382,14 @@ These are recorded in the milestone file.
 > decisions (D1, X2, X3, D2 to D4 and D6 to D10 in M8; platform decisions 15
 > to 25), each approved 2026-11-29 by operator (relayed by fm-mgr) and marked
 > where it applies. Nothing here is built except the launch predicate of
-> item 6 (✓, M8 slice A, 2026-11-29) and the connector tool gateway's hold
-> of item 7 (✓, M8 slice C, 2026-11-29). The governing text is the platform's
+> item 6 (✓, M8 slice A, 2026-11-29), the connector tool gateway's hold
+> of item 7 (✓, M8 slice C, 2026-11-29), and, of item 8, the remote REST
+> hand-off and `ah agent start` against a server delivering the Extension
+> selection, capping the bundle at 1 MiB (D4), and refusing a session under
+> a third-party grant a remote REST target, with or without `--executor`
+> (D2) (✓, M8 slice B1, 2026-12-02); the hosted placement's delivery (D3) is not built, so a
+> start with `--executor` sends its selection to the server, whose hosted
+> placement still uses it only for the assembled prompt. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
 > approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
@@ -2527,6 +2536,12 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
    approved with this subsection). In that confinement the connector's server
    receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
+   ✓ The profile, its own conformance artifact and the router's rule are built
+   (M8 slice D, 2026-12-04): `ah_sandbox::grant_router::select_third_party_confinement`
+   selects `_v2` only for an approved call whose frozen binding list is not
+   empty, the gate matches `profile_name` exactly, and an approved call without
+   a passing `_v2` artifact is refused, never fallen back. ☐ No approved call
+   runs in a `_v2` confinement yet (slice I).
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service, and its approved calls
    are the only connector requests the session can cause. The REST server's
@@ -2807,36 +2822,57 @@ client`) resolves its own set, as described above.
     `--shield-department-pattern` flags of its capture wrapper carry the
     union; the previous rule refuses the launch on a route that bypasses the
     proxy, before the agent starts. A task another server hands to this one
-    over REST is a task of this server's own and is shielded the same way
-    once the hand-off delivers its selection (below).
+    over REST is a task of this server's own and is shielded the same way,
+    from the selection the hand-off delivers (below).
+  - _A task an image starting point hands to a remote REST access point_ (✓
+    M7f slice S2, 2026-12-04). An image launch, which runs inside
+    provisioning, may return a remote REST access point: the Agent Harbor
+    server in the launched environment (the devcontainer and local VM image
+    launchers do). `dispatch_remote_rest_task` sends the task's stored
+    Extension selection, unresolved, as the target task's `extensions` (SaaS
+    M8 slice B1), and the target server launches it as a task of its own,
+    shielded as above. The originating executor resolves the task set's
+    patterns before provisioning (an unknown name refuses the task) and
+    does not refuse them on this route.
+  - _A Direct API `ah agent start`_ (`--server`, `--api-base-url`) sends its
+    selection to the server as the task's `extensions`
+    (`direct_remote_extensions_request`, SaaS M8 slice B1); that server
+    shields a task it launches itself as above. This does not cover a task
+    the server places on an executor (`--executor`): that is not shielded.
+    The hosted placement uses the selection only for the assembled prompt
+    (SaaS M8 decision D3 is not built), so none of its connectors runs
+    there, and the executor daemon that starts its agent runs no department
+    patterns (the remote executor gap below, M7f slice S3).
   - _A role's set_ is materialized for the role's sessions, and nothing hands
     its connectors, or their patterns, to those sessions' proxies, as nothing
     hands them its credentials. A role set holding a connector that declares
     patterns is refused before provisioning and at materialization.
 
-  Still refused (a dated gap, 2026-11-30): the paths whose hand-off does not
-  deliver the selection yet. Each lifts its refusal once M8 delivers the
-  selection on it and the receiving side shields as above (M7f slices S2 and
-  S3):
-  - _A task handed off by its image starting point._ An image launch, which
-    runs inside provisioning, may route the session to a remote REST access
-    point (`dispatch_remote_rest_task`, which sends no `extensions` until M8) or
-    run it as a child session in a cloud VM (a delegated VM, whose agent the
-    guest's executor daemon starts). The executor refuses a task whose
-    starting point resolves to an image artifact, or does not resolve, before
-    its workspace is provisioned, since which way the launch goes is known
-    only after it; an image launch that would have returned a local workspace
-    is refused too.
-  - _`ah agent start --executor`_ sends the task to a remote REST server
-    without its selection (`build_direct_remote_task_request`, `extensions: None`)
-    until M8; that server then shields what it is delivered as above.
+  Still refused (a dated gap, 2026-11-30, narrowed 2026-12-04 by slice S2):
+  the paths whose hand-off does not deliver the selection yet. Each lifts its
+  refusal once M8 delivers the selection on it and the receiving side shields
+  as above (M7f slice S3):
+  - _A task an image starting point may run in a delegated cloud VM._ An
+    image launch may run the session as a child session in a cloud VM (the
+    cloud VM image launcher does: the guest's executor daemon starts the
+    agent, and is delivered no selection). Which way a launch goes is known
+    only after it, so the executor asks, before the workspace is provisioned,
+    the image launcher the starting point is routed to whether its launch may
+    run the session in a delegated VM
+    (`ProviderNativeImageLauncher::may_run_in_delegated_vm`; a launcher that
+    does not say may) and refuses such a task; so is one whose starting point
+    does not resolve, or that this server has no image launcher for, since
+    its route cannot be told. Provisioning asks again right before it calls
+    the launcher and refuses a launch that may delegate when the check before
+    provisioning assumed it would not (the starting point resolved
+    differently in between).
   - _A remote executor_ (`--sandbox-type devcontainer` or `vm`, local or cloud
     orchestrator). The executor daemon's `execute_agent`, which also starts
     the agent of a hosted or bring-your-own placement, starts it behind a
     capture proxy with no department shielding, and receives the Extension
     set as a pre-translated bundle that carries no manifest, or, from a
-    hosted placement, not at all until M8, so none of that selection's
-    connectors runs there. A `devcontainer` or `vm` launch is refused right
+    hosted placement (a Direct API `ah agent start --executor`), not at all
+    until M8, so none of that selection's connectors runs there. A `devcontainer` or `vm` launch is refused right
     after the enablement gate, before argument validation and before the
     executor is booted, and the bundle builder refuses such a set too.
 
@@ -4192,7 +4228,24 @@ L, innermost first:
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
    alone: L takes the stricter of that entry's effect and the effect L would
    have without it (the walk continued above it, then APR-AREQ7's rules 2 to
-   5);
+   5). When the effects tie, the stricter of the two entries decides, with
+   its limits and cancel window: an entry is at least as strict as another
+   when each of its limits is within the other's (an absent limit is
+   unbounded) and its cancel window is at least as long. When both are as
+   strict as each other, the entry the walk continued to decides (the entry
+   step 2 found, when the walk ended in rules 2 to 5, which carry no
+   limits); when neither is, because each is stricter in some limit, the
+   step is `approval` and goes to a person;
+   _(The tie sentence and the rule below for a webhook dispatch were added
+   2026-12-01: the slice 7 review found that "stricter" did not say whose
+   limits a tie keeps, and that a connector's own entry decided a dispatch
+   nobody admitted. Approved 2026-12-04 by ZK (slice 7 amendments: the
+   step-3 tie and the webhook dispatch).)_
+   A **webhook dispatch** has its connector capability as L, so the entry
+   keyed by L is also the connector's set entry. For the dispatch that entry
+   is treated as step 2 finds it: unless its `admitted` lists L, step 3
+   applies, so a connector version that adds a webhook does not run it under
+   an entry written before the webhook existed;
 4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
    shorthands, `*`, the preset and `approval`. When L refines another member
    (below), APR-AREQ7's refinement rule applies as well, since L then has no
@@ -4867,40 +4920,26 @@ Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
 question 13 (operator, 2026-11-27
 (relayed by fm-mgr)). The operator's answer, verbatim: "Isn't this a bug? The
 connector should always be aware of which session is requesting something".
-A gateway without a session is a defect to fix, not a mode that needs a
-policy. It is recorded in
-`issues/2026-11-27-a-connector-gateway-can-run-without-a-session-and-forwards-its-reads-unchecked.org`.
+A connector never runs without a session.
 
 **Why.** APR-AREQ7 decides an agent's call in the `session` context, from the
 policy of the session's workspace (APR-AREQ11). The only other context is
 `trigger`, for an operation the server performs with no agent. A connector
 call an agent makes with no session is in neither context, so no policy can
-decide it. Decision B already refuses a launch without a session for a
-connector with write-gated tools, but it says nothing of the other
-connectors, which is how running without a session survived.
+decide it.
 
-**The fix.**
+**The rule.**
 
 1. Every launch path starts **any** connector, meaning any Extension with a
    `[connector_policy]`, only with a non-blank session id. A launch that has
    none obtains one from the daemon (below), or else refuses. It refuses
    before anything is translated, written or injected, naming the
-   connector, as decision B already does for a connector with write-gated
-   tools. `require_session_for_write_gated` becomes a check for every
-   connector.
+   connector, as decision B does for a connector with write-gated tools.
 2. The gateway refuses to start without a non-blank `--session`. It exits
    with an error naming the connector before it starts the connector's
-   server, so it cannot forward anything. The flag becomes required.
-3. The gateway's read path for a missing session, and the call-log record
-   with no session, are removed.
-
-**Not built.** The code still starts a gateway without a session in three
-ways, as the issue records: `ah agent start` with neither `--session-id` nor
-`AH_SESSION_ID`, the launch refusal that covers only connectors with
-write-gated tools, and a gateway run without `--session`. Such a gateway
-forwards every read-tier call without consulting the policy, and logs it with
-no session and no revision. The tests that pin that behaviour change with the
-fix. No launch asks the daemon for a session yet.
+   server, so it cannot forward anything.
+3. The gateway has no read path and no call-log record for a missing
+   session.
 
 **A launch with no session id** (operator, 2026-11-28 (relayed by fm-mgr),
 open question 17, option (a); the session it registers, operator,
@@ -4910,12 +4949,10 @@ id unless it is given `--session-id` or `AH_SESSION_ID`, or a sub-session
 report supplies one. Such a launch asks the daemon for a session. The
 daemon registers a full server session in the launch's workspace: a session
 row the server holds, with its workspace, whose effective policy the
-gateway fetches (APR-AREQ11). That is more than a direct `ah <agent>`
-launch registers today, since
-[Account Limits Dashboard](Account-Limits-Dashboard.md) describes a direct
-launch that "registers only its recording". The connector launch path
-registers the full session. The launch asks before anything is translated
-or written, and
+gateway fetches (APR-AREQ11). A direct launch without a connector
+registers only its recording ([Account Limits
+Dashboard](Account-Limits-Dashboard.md)); one with a connector registers the
+full session. The launch asks before anything is translated or written, and
 passes the session's id to each gateway as `--session`. It is refused,
 naming the connector, in two cases, and runs no connector in either:
 
@@ -4924,6 +4961,67 @@ naming the connector, in two cases, and runs no connector in either:
   daemon's error.
 
 A launch never runs a connector without a session.
+
+**How the launch asks, and how long the session lives** (agent-proposed,
+`approval: pending`). The launch uses the request the daemon serves for a
+foreground launch's session row (the launch registration over its control
+socket, [Account Limits Dashboard](Account-Limits-Dashboard.md)), carrying
+the launch's directory so the daemon can match its workspace (below). A
+daemon that does not serve that matching answers the request as
+unsupported, and the launch is refused as when no daemon answers. Since the
+daemon writes that row on a best-effort basis, the launch then asks the
+daemon for the row's state, and counts the session as registered only when
+the daemon holds it `running`. The launch does not write the row itself
+when no daemon answers: a row written beside a daemon that is not running
+is not one the daemon's server holds. The session lasts as long as the
+launch, and since the agent runs in it (below), it ends as the agent's run
+ends: the launch settles the row through the same daemon with the agent's
+outcome, and as failed when the launch was refused or the agent never
+started. A launch stopped by a signal before its agent starts settles the
+row by the rule of [Session Activity States](Session-Activity-States.md):
+`stopped` for `SIGINT`, `interrupted` for `SIGTERM` or `SIGHUP`. A daemon that is gone by then settles the row at its next
+start, like any `running` row whose launcher is gone. A launch that delivers
+its connectors to a remote executor (a VM or a devcontainer) does not ask:
+its connectors run without the gateway there, so it is refused, naming the
+connector, unless its launcher gave it a session.
+
+**The workspace whose policy the registered session reads** (operator,
+open question "which workspace's policy the registered session reads",
+option (b); _Approved 2026-12-04 by ZK (slice 8: the registered session's
+workspace)._). The daemon records the launch's directory as the session's
+workspace path. A session's policy is the policy of its catalog workspace
+(`ws_<ULID>`), or the tenant default when it has none (APR-AREQ11). So the
+daemon matches the launch's directory to the catalog workspace that has
+enrolled the repository the directory is a checkout of, and registers the
+session in that workspace. A directory that matches no workspace registers
+a session with no catalog workspace, which reads the tenant default.
+_(How a directory matches, agent-proposed 2026-12-05, `approval: pending`:
+enrolling a checkout writes the catalog workspace's id into its
+`.ah-workspace` marker, so the daemon reads every marker at or above the
+launch's directory and takes the catalog workspaces whose enrollment is in
+force (`enrolled` or `provisional`). A marker whose id has no enrollment in
+force enrolled nothing. The daemon records a session's
+catalog workspace once, when it registers the session; a later request does
+not move a session to another workspace. A launch whose session id came from its launcher,
+such as a recorded `ah <agent>` launch, has its existing session matched the
+same way, and is refused like any other when the match is ambiguous or no
+daemon answers.)_ A
+developer who runs `ah agent start --with quickbooks-ledger` in a checkout
+of the finance repo, where the admin has made `ledger.read` `approval` for
+the finance workspace, has the reads held, as when the agent is started
+from the finance workspace's page. _(When more than one catalog workspace
+has enrolled the repository, the launch is refused, naming the connector and
+the workspaces, since neither policy is more plainly the developer's:
+agent-proposed 2026-12-04, `approval: pending`.)_
+
+**The agent runs in the registered session** (operator, open question
+"whether the agent itself runs in the registered session", option (b);
+_Approved 2026-12-04 by ZK (slice 8: the agent's session id)._). The launch
+passes the registered id to each gateway as `--session` and to the agent as
+its `AH_SESSION_ID`. The run is one session: the agent's recording and its
+sub-session reports attach to the row whose policy holds its connector
+calls. A direct launch with a connector therefore registers its recording in
+that row and registers no second one.
 
 This changed two approved sentences of decision B (§ Approved sentences this
 section changed).
@@ -5163,7 +5261,9 @@ adds:
 - **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
   `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
   `level` (`top`, `connector` or `tool`), the set it is a member of
-  (`member_of`) and, for a set, its `members`. With `?workspace=`
+  (`memberOf`) and, for a set, its `members`. _(Spelling amended
+  2026-12-01 to the contract's camelCase. Approved 2026-12-04 by ZK (slice 7
+  amendments: the `memberOf` spelling).)_ With `?workspace=`
   its effective effect is given per tier, with `enforcement` (`credential` or
   `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
   the members it has not admitted.
@@ -5886,7 +5986,23 @@ matched on the validated `CONNECT` host, then:
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
-a manifest error, found at load, never at request time.
+a manifest error, found at load, never at request time. Two routes that can
+match one request and are more specific in different segments (`/{a}/x` and
+`/y/{b}`) have no winner and are the same error (agent-proposed). A route with a
+`body_match` declares a `body_format` of `json` or `form`: a `multipart` body is
+read differently by the gate and the vendor, and a route with no body has no
+member to match (agent-proposed).
+
+**Resource templates** (agent-proposed). In a `resource` template, `{name}` is a
+path capture, `{query.x}` is the query parameter `x` and `{body.x}` is the member
+`x` of the request body; a name that is none of these is a manifest error on a
+route, and a template that is not well formed (an unclosed or empty `{}`) is a
+manifest error on every table. A
+`{body.x}` template on a `multipart` route is refused (rule 9).
+
+**Path B is entered by the map** (agent-proposed). A service takes Path B when any
+entry of its maps carries `action` or `risk`. From then on every entry needs both
+(rule 8), so a half-converted map is a manifest error, not a silent mix of paths.
 
 **Fail-closed rules** (each refusal is a local `403`, with an
 `ah-connector-broker-refusal` id and no body from the vendor, as the broker
@@ -5959,7 +6075,8 @@ array in field order) only when none of its operations declares an
 separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
-table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`, which on a Path B
+service also carries `action` and `risk`, agent-proposed) are
 refused. The arguments are the field's arguments with the variables resolved
 and inline literals taken as written, so an `amount_field` reads the value the
 vendor will see. A `200` answer whose body has an `errors` member is a failed
@@ -5968,7 +6085,9 @@ effect (`failure_when = "/errors"`).
 **Batch endpoints.** A route that carries several operations in one request (a
 JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
 manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
-`item_route` each element is classified by, and `max_items` (at most 100). The
+`item_route` each element is classified by (agent-proposed: three JSON pointers
+into the element, `method`, `path` and `body`, defaulting to `/method`, `/path`
+and `/body`), and `max_items` (at most 100). The
 request's tier is the strictest among its items, it is held as one proposal
 that lists them (refused when more than one item's operation declares an
 `amount_field`), and the replay sends the canonical re-serialization. A
@@ -6187,6 +6306,7 @@ env = { NODE_USE_ENV_PROXY = "1" }
 server = "stripe-upstream"
 upstream = "create_refund"
 operation = "stripe.refunds.create"
+schema_digest = "sha256:..."   # the tool's name and input schema as classified
 action = "refunds.create"      # Path B: the service's own action name
 risk = "money"                 # Path B: the required risk tag
 resource = "charge:{charge}"   # Path B: a template over the tool arguments
@@ -6201,12 +6321,25 @@ the arguments the upstream tool takes (`$.amount`).
 - **An upstream tool that no `[[gate_mcp_tools]]` entry maps is hidden from
   `tools/list` and refused when called**, which is the existing rule for an
   unclassified tool applied to the vendor's own names.
-- **Drift is pinned.** `tools_digest` records the SHA-256 of the upstream's
-  `tools/list` (names and input schemas). When the server answers with a
-  different list, tools whose entry changed or that are new are treated as
-  unmapped until the Extension is updated, and the gateway reports the drift
-  once to the session's owner. Description text is the vendor's and is
-  untrusted content, as a connector's results are today.
+- **Drift is pinned, per tool.** `tools_digest` records the SHA-256 of the
+  upstream's `tools/list` (names and input schemas), and each `[[gate_mcp_tools]]`
+  entry may carry `schema_digest`, the same digest over that one tool's name and
+  input schema. When the server answers with a list that differs from the pin, the
+  gateway compares each tool with its entry. A mapped tool whose live digest equals
+  its `schema_digest` keeps working. A mapped tool whose digest differs, a mapped
+  tool without a `schema_digest` (nothing vouches for it), and every tool no entry
+  maps are hidden from `tools/list`, refused when called, and reported once to the
+  session's owner as _changed_ or _new_. Only those tools are held back, so one
+  vendor release does not take the connector down. An unmapped tool of a list that
+  matches the pin is hidden and is not drift. Description text is the vendor's and
+  is untrusted content, as a connector's results are. A changed tool is classified
+  again by an Extension update or by an
+  [auto-updated resource](#auto-updated-classification-resources)
+  (_Approved 2026-12-05 by ZK (SaaS M9 drift: per-tool schema digests)._).
+- **The list is judged whole.** A wrapped server's `tools/list` that is paginated
+  (`nextCursor`) is withheld from the agent, because a page of the list is not the list
+  the pin covers (agent-proposed, approval pending). A `tools/call` before the
+  agent has listed the tools is refused, since nothing is yet known about them.
 - **A stdio upstream** runs under the existing gateway and the existing M7e
   executor: held calls become proposals, and an approval starts the same
   server in the call's sandbox with the executor credential in its declared
@@ -6334,7 +6467,12 @@ named):
    `placeholder_shape` has exactly one `{ref}`; a mode-S `[[gate_clis]]` entry
    declares `no_local_credentials = true`.
 7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
-   Extension cannot make the matching cost a denial of service.
+   Extension cannot make the matching cost a denial of service. The same holds
+   for the other tables (agent-proposed): at most 50 `gate_graphql` tables with
+   500 fields and 2,000 persisted queries each, and 50 `gate_batches` tables. The
+   members that hold a JSON pointer (`body_match.pointer`, `failure_when`, the
+   `item_route` members) start with `/` or are empty, and `items` is a JSONPath
+   starting with `$`; a malformed one is an error at load.
 8. **Risk tags agree with tiers.** On a service that takes Path B every route, command
    and tool entry has a `risk` tag from the seven of the standard; an unknown or missing
    tag is refused. An operation listed `read_only` has the tag `read` on every entry
@@ -6345,6 +6483,29 @@ named):
 9. **A `resource` template never reads a `multipart` body**, because the gate and the
    vendor can disagree on the parts. A route whose resource lives there cannot take
    Path B and stays on the per-call hold, where the whole request is what is approved.
+
+**Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
+carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
+belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
+wrapped-server work rather than in the map tables. It is the field `tools_digest` of
+the `[[mcp_servers]]` entry, `sha256:` and 64 lowercase hex digits over the
+server's tool names and input schemas in name order (not the descriptions); a
+server no `[[gate_mcp_tools]]` entry names may not carry one (agent-proposed,
+approval pending; approved 2026-12-05 below).
+
+The choices marked agent-proposed in this section (the resource-template names,
+Path B entered by the map, `item_route` as three JSON pointers, `tools_digest` in
+the wrapped server's entry) and the validation rules that came from the review
+of the first M9 commit (route ambiguity across segments, `body_match` and body
+format, template syntax, the GraphQL and batch path grammar, and the Path B
+`action` and `risk` of a persisted query) are approved. The counts and the JSON
+pointer and JSONPath checks of rule 7 and the `tools_digest` format are approved
+too (2026-12-05).
+
+_Approved 2026-12-04 by ZK (SaaS M9 gate-manifest choices)._
+
+_Approved 2026-12-05 by ZK (SaaS M9 drift: per-tool schema digests; the table
+limits, the JSON-pointer and JSONPath checks and the `tools_digest` format)._
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair
@@ -6403,6 +6564,77 @@ signed, versioned and content-addressed, with these additions:
   only where the service is among the seven with a built-in profile, or ships
   its own `oauth` profile as data (issuer endpoints, scopes), which an owner
   reviews like a host.
+
+### Auto-updated classification resources
+
+_Approved 2026-12-06 by ZK (auto-updated classification resources)._
+
+Agent Harbor has a class of **resources that update themselves to the latest
+version**, as a web app does, apart from the release of the binary. The per-tool
+classifications of wrapped MCP servers belong to it: when a vendor changes a tool,
+the fix is a new record and users have it in minutes without a full upgrade. When
+the gateway meets a tool digest it does not know, it fetches the latest resources and
+re-checks before it refuses.
+
+**The bundle.** A resource bundle is a versioned set of classification records, one
+per wrapped upstream: the vendor and server identity and, for each tool, its name,
+`schema_digest`, `operation`, `action`, `risk` and `resource`. The records are the
+data of `[[gate_mcp_tools]]`, validated by the same code as a manifest, so a bundle
+cannot say what a manifest could not. A bundle is data only: it carries no
+executable, host, credential, tier or operation. A record that maps a tool to an
+operation the installed `[connector_policy]` does not name is ignored and reported.
+A bundle classifies the tools of built-in and third-party Extensions alike, and
+only into tiers the owner of that Extension already approved; it never widens what an
+Extension may reach. A record that only narrows (holds or forbids a tool)
+always applies; a record never moves an already classified tool to a looser tier,
+and places a tool read-only only with `risk = "read"`.
+
+**Precedence.** For a live tool the gateway looks first at the Extension's entry, then
+at the active bundle, then treats the tool as unmapped (hidden, refused, reported).
+Where both describe a tool the stricter tier wins.
+
+**Origin.** Bundles are served from `https://downloads.agent-harbor.com/resources/`,
+beside the signed downloads ([Packaging](Packaging.md)): `bundle.json`, its detached signature `bundle.sig`, and
+`index.json`, which names the current and previous bundles and their digests. An
+organization may point the client at its own mirror (a setting; the default is the
+origin) that serves the same signed files, so an air-gapped fleet re-hosts a bundle
+without bypassing the signature check. The request is a plain GET of fixed paths; it
+carries the client version in the `User-Agent` and no identifier of the user, session or
+Extension.
+
+**Signing.** A dedicated resource signing key, distinct from the release key, signs
+the exact bytes of the bundle. The client trusts a set of at least two public keys
+that ship in the binary, so a key can be rotated; a bundle names its signer and an
+unknown signer is refused. A bundle carries a strictly increasing `version`,
+`issued_at`, `expires_at` and the range of client versions it applies to. The client
+verifies the signature, then the schema, then every record, before anything is
+active; a failure at any step keeps the previous bundle. The key lives in CI secrets
+like the release key. A bundle is a change that one reviewer approves, like any change,
+and CI then signs and publishes it. A mirror re-hosts the project-signed bundles; an
+organization adds no signature of its own.
+
+**Fetching.** The client fetches in the background at most once per interval
+(default 6 hours), and when the gateway meets a tool with no entry or whose
+`schema_digest` differs. The unknown-digest fetch reads `index.json` once and, when a
+newer bundle exists, applies it and assesses again before refusing. It is
+rate-limited per vendor (default one per 5 minutes) so a server that changes its
+list on every call cannot make the client hammer the origin, and it never holds a
+tool call longer than a short bound (default 2 seconds). The call is refused first
+and a retry sees the bundle once it arrives; a tool still unknown stays held back
+and is reported.
+
+**Rollback.** The previous bundle stays on disk. The index withdraws a bundle by naming a
+lower version as current together with a `revoke` list of bad versions; the client
+honours it, refuses a revoked version permanently, and otherwise never moves to a
+lower `version`, so a replayed old bundle does nothing. `ah resources rollback` and a
+setting pin the active bundle by hand, and `ah resources status` shows the active
+version, age, signer and what it classified.
+
+**Offline.** Without network the last good bundle keeps working. After its
+`expires_at` it still classifies what it already did, tools it does not know stay held
+back, and `ah resources status` and the first held call say the bundle is stale.
+Nothing loosens when the network is down. The binary carries a bundle, so a fresh
+install classifies the tools known at its release.
 
 ### Threats the design must answer
 
@@ -6928,7 +7160,9 @@ the built-ins) and the same expansion
    cross-service (item 7). Their calls reach a SaaS account only as approved
    calls, which bind the connector's credentials in that service (item 6;
    operator, 2026-11-28 (relayed by fm-mgr)). M8 also makes every hand-off that starts the session elsewhere
-   deliver the selection or refuse the task (item 8), so the selection is
+   deliver the selection or refuse the task (item 8; ✓ built for the remote
+   REST hand-off and `ah agent start` against a server, with D2 and D4 on
+   them, M8 slice B1; the hosted placement is not), so the selection is
    never dropped on the way, for a connector or any other Extension: a hosted
    placement sends it unresolved for the executor to resolve at
    `ExecuteAgent`, a delivered bundle is at most 1 MiB, and a session under a
@@ -7162,7 +7396,7 @@ and M6, and the department presets; the triggers are later):
 - The stdio executor of approved calls (M7e, decision I) and the executor's write credential: the plan in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) (`plan_approved_call`, `tool_call_request`) and the `[[executor_credentials]]` table and its rules in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`ExtraManifest::executor_credentials`, `validate_executor_credentials`); the target choice, the session's profile and the outcome rules in [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs) (`execution_target`, `stdio_target`, `perform_stdio`); the MCP exchange and its classification in [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs) (`call_stdio_connector`); the sandbox and the call's broker in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`ah extensions connector-call`), over the broker core shared with the session's in [`crates/ah-cli/src/agent/connector_broker_launch.rs`](../crates/ah-cli/src/agent/connector_broker_launch.rs) (`start_connector_broker`)
 - Approved execution by a built-in connector (M4/M5): the approved call and its claim in [`crates/ah-mcp-connector/src/approved.rs`](../crates/ah-mcp-connector/src/approved.rs) (`ApprovedCall`, read from `AH_CONNECTOR_APPROVED_CALL` by `cli::approved_call_from_env`), the marking of the one call in [`crates/ah-mcp-connector/src/server.rs`](../crates/ah-mcp-connector/src/server.rs) (`ToolCall::approved_execution`), each handler's dispatch to its write functions (`write` in each connector module); the plan's key (`ApprovedCallPlan::idempotency_key`, `APPROVED_CALL_ENV`) in [`crates/ah-extensions/src/approved_call.rs`](../crates/ah-extensions/src/approved_call.rs) and the variable set in [`crates/ah-cli/src/extras/connector_call.rs`](../crates/ah-cli/src/extras/connector_call.rs) (`server_environment`); the manifest refusal in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs); the gateway's removal of the variable from a session's connector server in [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) (`server_command`)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
-- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the shared resolution in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) (`connector_shield_patterns`, `is_handed_off_connector`); the launch's union and refusals in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`department_shield_for_launch`, `apply_handed_off_connectors`); the REST server's checks and hand-over in [`crates/ah-rest-server/src/extensions_consume.rs`](../crates/ah-rest-server/src/extensions_consume.rs) (`refuse_connector_set_on_server_launch`, `ServerLaunchRoute`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
+- Live shielding in the session's LLM proxy (M7f): the department walk in [`crates/llm-api-proxy/src/request_shield.rs`](../crates/llm-api-proxy/src/request_shield.rs) (`RequestShieldRuntime::with_department_patterns`), the components built from the launch flags in [`crates/llm-api-proxy/src/shielding_launch.rs`](../crates/llm-api-proxy/src/shielding_launch.rs); the shared resolution in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) (`connector_shield_patterns`, `is_handed_off_connector`); the launch's union and refusals in [`crates/ah-cli/src/agent/extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) (`department_shield_for_launch`, `apply_handed_off_connectors`); the REST server's checks and hand-over in [`crates/ah-rest-server/src/extensions_consume.rs`](../crates/ah-rest-server/src/extensions_consume.rs) (`refuse_connector_set_on_server_launch`, `ServerLaunchRoute`), the image launch's route in [`crates/ah-rest-server/src/starting_point_image_launcher.rs`](../crates/ah-rest-server/src/starting_point_image_launcher.rs) (`ProviderNativeImageLauncher::may_run_in_delegated_vm`) and the wrapper's flags in [`crates/ah-cli/src/agent_launchers.rs`](../crates/ah-cli/src/agent_launchers.rs) (`secret_shielding_launch_args`)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
 - Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
 - The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261113000900_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
@@ -7194,8 +7428,9 @@ and M6, and the department presets; the triggers are later):
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
 - [`department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs) `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them`: the real `raw-tls-mitm-launch` process, given the shipped finance connectors' patterns as `--shield-department-pattern`, between a stand-in agent and a recording provider. A tool result carrying an IBAN, a routing number, an EIN and a contact email reaches the provider as four distinct tokens and in no encoding of any value, and in a trusted-local session the provider's answer naming them reaches the agent with the values; `department_and_secret_tokens_share_one_rehydrator`: a declared secret and an IBAN in one request are restored by the one rehydrator in a trusted-local session, and a `third_party_no_store` session has none
 - [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
-- [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher`, `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor starts a REST task whose connector declares patterns, materializes it and hands its Extension directory to the launcher it spawns; the server's resolution and its consumption allow and hand over such a connector in the task's set on a launch the server runs itself, refuse it before provisioning when the task may be handed off, refuse it in a role's set, refuse an unknown pattern name before anything is materialized, and hand over nothing for a connector declaring neither credential nor pattern; an Extension of the set that does not load does not hide the connector from the check
-- [`connector_shield_handed_off_launch.rs`](../crates/ah-cli/tests/connector_shield_handed_off_launch.rs) `a_handed_off_connectors_patterns_shield_the_rest_launched_session`, `a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy`: the real `ah claude` started as the REST server starts its launcher, handed a connector declaring `iban` and `routing_number`, wraps the agent in the real `llm-api-proxy` with one `--shield-department-pattern` each, and a tool result carrying an IBAN and a routing number reaches a recording provider as tokens only; with request capture off the same launch is refused, naming the patterns, before the agent starts
+- [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher`, `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor starts a REST task whose connector declares patterns, materializes it and hands its Extension directory to the launcher it spawns; the server's resolution and its consumption allow and hand over such a connector in the task's set on a launch the server runs itself, allow it when the task is handed off over REST, refuse it before provisioning when the task may run in a delegated VM, refuse it in a role's set, refuse an unknown pattern name before anything is materialized, and hand over nothing for a connector declaring neither credential nor pattern; an Extension of the set that does not load does not hide the connector from the check
+- [`connector_shield_handed_off_launch.rs`](../crates/ah-cli/tests/connector_shield_handed_off_launch.rs) `a_handed_off_connectors_patterns_shield_the_rest_launched_session`, `a_handed_off_connector_with_patterns_is_refused_without_the_shielding_proxy`: the real `ah claude` started as the REST server starts its launcher, handed a connector declaring `iban` and `routing_number`, wraps the agent in the real `llm-api-proxy` with one `--shield-department-pattern` each, and a tool result carrying an IBAN and a routing number reaches a recording provider as tokens only; with request capture off the same launch is refused, naming the patterns, before the agent starts; `a_remote_rest_handoff_delivers_the_connector_and_the_target_session_is_shielded` (S2): a task naming that connector, started on a real server from an image starting point that hands it to a second real server over REST, is handed off rather than refused, the second server hands the connector to its launcher, and the real `ah claude` run on that hand-over lets only tokens reach the provider
+- [`connector_shield_image_handoff.rs`](../crates/ah-rest-server/tests/connector_shield_image_handoff.rs) `a_pattern_declaring_connector_is_refused_a_delegated_vm_launch_before_the_launcher_runs`, `a_launch_that_may_delegate_after_the_check_is_refused_before_the_launcher_runs` (S2): a task whose image launch may run the session in a delegated cloud VM is refused a pattern-declaring connector before the launcher runs (one declaring none is launched), and provisioning refuses a launch that may delegate when the check before it assumed it would not
 - [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names`, `handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones`, and [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `handed_off_connectors_add_their_shield_patterns_to_the_proxy`: the one shared resolution, what a REST server's task launch hands over, and the launcher adding the handed-over patterns to its own on the proxy's command line
 - [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
 - [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_session`, [`extensions_launch.rs`](../crates/ah-cli/src/agent/extensions_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_no_store_session`, [`task_create_extensions_consume.rs`](../crates/ah-rest-server/tests/task_create_extensions_consume.rs) `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session` (M8 slice A): under a third-party grant a connector declaring only `[[executor_credentials]]`, and the built-in `quickbooks-accounting`, are refused like any credentialed connector: by the shared function, by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds; without the grant the executor-only connector launches with no executor credential bound into the session, and a connector with no credential of either kind launches under the grant

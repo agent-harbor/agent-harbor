@@ -72,7 +72,7 @@ every session's events, and acts on them, through the hub and the daemons, whate
 host the Manager runs on and whatever hosts the sessions run on. Nothing in its
 behaviour depends on where a session runs or how its notifications travel.
 
-☐ Proposed, approval pending (FM25, 2026-11-24): what this means for the
+_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ What this means for the
 evaluation scheduler. A Manager on the hub and a Manager on a user's daemon
 both see every fleet session's waits and answer them. Either one acts on a
 session only within what its `manager` block consents to (FM-AREQ8). The Manager decides on its
@@ -420,6 +420,15 @@ enforce short, coalesced entries (2–6 lines) that invite the reader to follow 
 file paths, commit SHAs, milestone IDs, issue paths, and session IDs rather than
 summarizing full contents inline.
 
+The Manager is expected to have a thorough understanding of the specs of every project
+it manages, and that understanding makes it the agent best placed to change them. When the operator
+proposes a spec change, the Manager reads the specs the change touches, discusses
+the change with the operator from that understanding, and then makes the change
+itself. Its prompts carry a bias toward doing so. It delegates a spec change only
+when another agent clearly has better context for it, such as a session whose own
+implementation measured the facts the change rests on, and it then reads the
+delegated result before reporting it (operator, 2026-12-04).
+
 ### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
@@ -738,9 +747,11 @@ the branch becomes active or lands. `agent-harbor`'s own AREQs are read like
 any other repository's.
 
 An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository. A proposed card
-takes the next free number of its namespace on the branch it is written to;
-when two branches propose the same number, the one that lands second is
-renumbered at its merge, as any colliding AREQ number is.
+takes the next free number of its namespace across every branch the ledger
+reads, its pending writes included. Two different cards with one id on two
+branches are a collision: the ledger lists both, flagged, and an approval of
+either waits until the one that lands second is renumbered at its merge.
+☐ Not implemented: [the ledger merges two cards that share an id](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 
 ### FM-AREQ42: The AREQ lifecycle
 
@@ -817,8 +828,11 @@ target with the `:landing_branch:` property of its `* Document` heading
 ([Milestones-Files.md → `* Document` properties](Milestones-Files.md));
 without one it lands on its repository's agentic mainline. A branch is
 **active** while at least one milestones file declares it and has a milestone
-that is not completed, or while a live session works on it; in a multi-repo
-workspace the same branch name across repositories is one active branch.
+that is not completed, while a live session works on it, or while it holds an
+approved AREQ card that its repository's agentic mainline does not, until it
+lands or the operator withdraws the card; in a multi-repo workspace the same
+branch name across repositories is one active branch.
+☐ Not implemented: [a branch whose plans are complete leaves the scan set before it lands](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 `repro branch` is one way to create one; any VCS branch of that name serves.
 The ledger groups by active branch where it grouped by initiative.
 
@@ -1171,10 +1185,11 @@ driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and th
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; ☐ creating a feedback request (`POST /tasks/{id}/feedback` and its
-content upload), whose `reframes` the server stamps from the item the Manager evaluates
-(approved 2026-11-27 by ZK (ah-manager-questions q2): "The manager should be able to create
-feedback requests", FM-AREQ55); no secret-bearing read, no terminal, no stop or delete. General scoped
+to any session of its tenant; every feedback route (`/tasks/{id}/feedback…`), as for any
+session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
+"The manager should be able to create feedback requests", FM-AREQ55;
+_Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+routes)._); no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1188,13 +1203,19 @@ variables so no override can substitute them. The executor never holds the signi
 else the first owner who talked to the tenant's Manager (recorded by the conversation routes before the
 Manager's session is launched; only a caller whose role is `owner` is recorded, because the token carries the
 owner role and a member must not obtain it by talking to the Manager), else, on a single-user server, its owner; a multi-tenant server with no
-recorded installer mints nothing. `org_id` is the Manager's tenant. The token lives exactly as long as the
-session's capability token (`AH_SESSION_TOKEN`), and every launch of the session, a relaunch after a park or a
-restart included, mints a fresh one: a running process's environment cannot change, so there is no live
-refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
+recorded installer mints nothing. `org_id` is the Manager's tenant. The installer is stored with the Manager session's durable record
+(`manager_session_installers`, below), so it is known after a restart. A local launch's token lives
+as long as the session's capability token, a placed session's until its placement deadline (below), and every launch of the session, a relaunch after a park or a restart included, mints a
+fresh one: a running process's environment cannot change, so there is no live refresh, and the launch is
+the renewal, as it is for the session's capability token. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
+The launcher the executor records for the session (`ah <agent> --no-record` under `ah agent record`) runs the
+agent where the executor started it and does not take that `AH_API_BASE_URL` as its own target; the agent's own
+launches do. _Approved 2026-12-05 by ZK (FM25 S5: pin only the executor's recorded launch)._ The rule that
+identifies that launch is in `specs/Self-Hosted-Fleet.md`, "Per-agent launchers and `ah session new`"
+(_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 
 **A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
 by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
@@ -1208,16 +1229,62 @@ format changes. The token travels only in the dispatch: the placement's stored r
 single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
 §4), in which the token is sealed with the executor credential key no database holds until the executor
 redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
-fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
-credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
-talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
-continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+fresh one, for the installer stored with the session (below). Any other placed session gets neither
+variable. A dispatch that cannot carry one (no executor credential key, no signing key, no installer, a
+session whose lifetime has ended) goes without and logs why.
 
 `AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
 default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
-(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
-approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
-chosen how an executor reaches a self-hosted hub).
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it
+(FM23 step 5, Q1: executors reach the hub at `platform.canonical_origin`; approved 2026-11-29 by operator,
+relayed by fm-mgr).
+
+**The token's lifetime, its renewal, a restart and a resume** (FM23 step 5; Q2, Q3 and Q4 approved
+2026-11-29 by operator, relayed by fm-mgr).
+
+- _Lifetime._ The token lives the session's lifetime, which differs by where the session runs
+  (approved 2026-11-29 by operator, relayed by fm-mgr).
+  - A session placed on an executor (a dispatch, a dispatch recovered after a restart, a resume): the
+    token's `exp` is the placement's hard deadline, the placement time plus the deployment's maximum
+    session lifetime (`platform.max_session_lifetime_secs`, `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by
+    default; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), D5). It is the
+    deadline the `ExecuteAgent` carries as `session_deadline_unix` and past which the reaper ends the
+    session, so the session never outlives its token.
+  - A session the hub launches on its own executor: the token lives as long as the session's capability
+    token (`AH_SESSION_TOKEN`, 30 days by default), counted from each launch or relaunch, as before
+    step 5. Such a session has no placement deadline, and nothing ends it at the maximum session
+    lifetime (the reaper's deadline covers session-instance leases and placements only), so a token
+    bounded by that lifetime would expire under a Manager session that is still running.
+- _Renewal._ The token is minted again at the session's renewal points, the same ones as before: every
+  launch and relaunch of a local session, every dispatch of a placed session (a dispatch recovered after
+  a hub restart included), and every resume (below). There is no channel into a running process's
+  environment (`AH_SESSION_TOKEN` has none either), so nothing is pushed to a running session; a placed
+  session needs none, since its token expires with it. A live refresh into a running local Manager
+  process is a follow-up
+  ([issue](../issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org)).
+- _Restart._ The installer is stored with the Manager session's durable record: when the hub launches a
+  Manager session it writes the installer it resolved into `manager_session_installers` (one row per
+  session, first writer wins; on hosted PostgreSQL a request-signed tenant relation,
+  [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)), and whenever it mints the session's token it
+  reads the installer from there before the in-memory record, which stays as a cache (an installer found
+  only in memory is written back then). So a hub restarted with nothing in memory still mints the token
+  of a Manager session it recovers. Only an owner is ever recorded, as before: the row is written from
+  the installer the conversation routes recorded, never from a member.
+- _Resume._ The continuation of a Manager session (`POST /sessions/{id}/continuations/launch` of an
+  archived session whose execution contract was admitted for the launch caller `manager`) is sent a
+  fresh token in its `ResumeAgent` request, exactly as a dispatch is: the request's `credential_env`
+  holds `AH_JWT` and `AH_API_BASE_URL`, the durable command carries only the single-use
+  `credential_reference` of a sealed grant, the placement's stored request never holds them, and the
+  executor redeems the reference and gives the variables to the resumed agent. The token names the
+  resumed Manager session (the source), whose contract makes it a Manager's (the
+  continuation itself has no execution contract), its `sub` is that session's installer, and it expires
+  at the continuation's lifetime. _Approved 2026-12-01 by ZK (which session a resumed Manager's token
+  names)._ A continuation of any other session, and a native resume, gets none.
+  The two fields are a versioned addition to `ResumeAgent`: an executor redeems them from
+  `sessions.resume` version 1.1.0 on ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)), and the hub
+  sends them only to an executor that advertises `^1.1`; an executor that advertises 1.0.0 is sent the
+  request it always decoded, without them, and the resumed Manager session runs without a credential
+  (logged). An executor accepts a request without them from an older hub.
 
 **Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
 any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
@@ -1267,7 +1334,8 @@ no server behaviour of its own:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
   [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
-  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  `approval_request`, `budget_approval_required`, `areq_approval` or `security_approval`) is refused
+  by the CLI, and the server refuses
   the routes that decide those to a Manager's token: the operator decides them.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
@@ -1806,7 +1874,10 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - An entry counts as fed when the feed session's turn has ended and the
   synthesized-turn ledger in that session's capture directory records a feed turn of
   S made since the feed was launched (a capture directory shared by every session,
-  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). ☐ Not yet shown: that
+  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). The feed stage writes
+  a turn's ledger record before it answers the turn, and refuses a turn it cannot
+  record, so the record of an answered turn is there once the turn has ended.
+  ☐ Not yet shown: that
   the capture directory is keyed by the session id task creation returns (the live
   end-to-end run checks it). ☐ In fleet mode the ledger is in the fleet proxy's capture-session directory,
   which the host does not read yet. A start or feed whose turn has not ended within
@@ -1849,9 +1920,14 @@ agent's environment ahead of those the launch sets itself, which win),
 `appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
 after its own arguments) and `pinnedExecutor` (the executor every process runs on,
 without executor selection: a resume or a fork finds the baseline's transcript only
-on the host and in the directory that wrote it). Each part is optional. A malformed
+on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
+default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
 one fails the launch, naming the part
-(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
+carries a launch configuration runs in the launching user's own home
+(`--home-isolation host`, `manager_feed_cli_args`), where the command-line launch
+keeps the conversation, so each fork the host starts resumes it there; the host's
+own baseline and its forks run in the AH-managed agent home they share.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
@@ -1987,15 +2063,20 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
 
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
+
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
-first main-loop request (it offers tools, and its last user turn carries no seed
-tool result).
+first main-loop request (it offers tools or holds the start prompt as a text block of
+its own, and its last user turn carries no seed tool result); one that offers no
+tools fails the seed at step 1 (_Approved 2026-12-05 by ZK (FM20 follow-up 4: a
+tool-less first seed turn fails visibly)._).
 Step _k + 1_ answers the request whose last user turn carries the results of step
 _k_'s calls (by their ids). The hand-off turn answers the request carrying the last
 step's results; a script with no steps answers the first main-loop request with
 the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
-feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+feed stage's fixed reply. Before it plays a step, the proxy checks that
 every call's tool is in the request's `tools`.
 
 **Failure.** A step fails when any of its calls' results is `is_error: true` (Claude
@@ -2050,6 +2131,7 @@ system-prompt-path = ".ah/manager/system-prompt.md"   # optional
 watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
 operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
+sandbox = "local"   # the default; "none" turns the sandbox off
 ```
 
 `operator-env` names variables that only the **operator's** fork inherits, such as a
@@ -2082,6 +2164,25 @@ Claude Code keeps a conversation under its working directory, so a fork started
 anywhere else wouldn't find S. S's own requests never reach the model, but its warm
 calls do, and they warm only the prefix the forks share if S was launched the same
 way.
+
+<a id="the-seeded-launch-sandbox"></a>
+
+**The sandbox** (operator ruling, 2026-12-04: "The default in agent harbor should
+be using the local sandbox with internet on."). S, the operator's fork and every
+event fork run in the launcher's `local` sandbox with the network allowed, which
+remote mode needs as well: on macOS the sandbox without the network refuses a
+remote-mode launch (decision Q93). The posture is part of the launch
+configuration (`launchConfig.sandbox`), so the forks the host starts match S:
+`"local"` makes their task request ask for the sandbox with `allow-network`, and
+`"none"` runs them unsandboxed. The launcher states the posture on every process
+it starts (`--sandbox-profile local --allow-network true`, or `--no-sandbox`) rather
+than leaving it to the launching user's defaults. The workspace may turn the
+sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
+--no-sandbox` does it for one launch: the operator's own launcher starts the
+Manager that way (the same ruling: "In my ai launcher in ~/dotfiles, I can have a
+way to launch the manager and this should launch it without the sandbox"). A
+launch configuration without `sandbox` means `"local"`. The host's own Manager,
+which has no launch configuration, launches as before.
 
 **Inside a git repository** (operator direction, 2026-11-24: the Manager is
 launched from `~/dotfiles`, a git repository, and its forks inherit that directory;
@@ -2201,7 +2302,10 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). The mode is `--acp-stdio`
+  so the account is pinned for its life). An agy Manager requires it: agy runs
+  in the ACP agent's own isolated home, which holds no login but the account's,
+  projected there as for `ah agy --account`; a Manager on agy without
+  `manager.account` is not installed, and the error names the key. The mode is `--acp-stdio`
   (`specs/CLI/server.md`, "ACP stdio"): the launch is
   `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
   which runs the agent through `ah tui acp-client --stdio-bridge`, so the
@@ -2264,12 +2368,17 @@ already drive against both agents' mocks.
   timeout, a failed feed, a seed that no longer extends its baseline) is
   stopped, and its Manager session ended, when the last of its forks ends,
   counting a fork still being opened; a process with no forks is stopped at
-  once. Every request other than a fork's
+  once. A fork whose turn has ended and that its evaluation has not ended
+  within the feed limit is ended by the host, its session `completed`, so a
+  fork an evaluation lost does not keep a retired process running. Every
+  request other than a fork's
   turn (starting the process, registering, closing a fork, stopping it) is
   bounded by the feed limit, so a hung agent cannot hold up the spawns or the
   shutdown.
 - **Shutdown.** The server ends the forks and every process when it stops and
   when the Manager is reinstalled, and no spawn starts a process after it; a
+  spawn under way when it begins fails at once and its process is retired, so
+  the shutdown does not wait for that spawn's feeds; a
   process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 
@@ -2290,7 +2399,11 @@ through agent-upgrades, 2026-11-16):
 
 - **The wrapper's role.** For claude-code-acp the wrapper is launched with
   `--manager-feed '{"role":"host","state_dir":"<abs>"}'`: a role `host` with
-  no conversation, one state directory per process. agy's wrapper takes
+  no conversation, one state directory per process, under the `acp-host`
+  directory of the Manager's `feed_state`. A process's directory is removed
+  once the process has stopped, and when its launch fails or is abandoned;
+  the directories a previous run left are removed when the Manager is
+  installed, before the host starts a process. agy's wrapper takes
   `--prefix-normalization` with rules `agy_conversation_id` and
   `agy_fork_notice` instead, and registers nothing.
 - **Registration, not first-seen.** After `session/new` and before the
@@ -3355,6 +3468,15 @@ choose the action that best keeps the campaign moving:
 4. **Make a product decision.** At higher autonomy (below), the Manager may decide an open
    product question itself rather than wait, as long as the decision aligns with the user's
    stated goals.
+5. **Leave it waiting.** ☐ Proposed; not built. When the question must stay with the user (the
+   consent boundary does not let the Manager answer it) and no work is independent of it, or
+   when the campaign is not running, the Manager sends nothing: an open request stays open and
+   the evaluation is [one that defers](#the-evaluation-scheduler). Every Manager prompt that
+   chooses among these cases offers this one, and the Manager's typed action has a kind for it.
+
+The Manager is told the campaign's lifecycle state (running, paused by the operator,
+cancelled, finished or failed) beside the implementer's turn state. Only a running campaign
+receives cases 1–4; any other is left waiting until the operator changes its state.
 
 Cases 1–3 all apply whether the agent **ended its turn with a report** or **parked on a
 question**: in either case the session would otherwise **sit awaiting user action** to
@@ -3392,10 +3514,26 @@ descriptions, and the one optional way to relate options, `requires`
    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
 4. **Citations**: the URLs of the online sources that informed the options without
    settling them, each with what it showed.
-5. **`reframes`**: the original item, its session and its request. The server stamps it
-   from the item the scheduler spawned the fork for, and refuses a `reframes` that names any
-   other item, so a fork links only the item it was given and routes nothing to another
-   session.
+5. **`reframes`**: the original item, its session and its request, sent by the Manager
+   itself. The server checks only that the named item is waiting in the caller's
+   organization's inbox; a `reframes` naming no such item is `400`.
+
+   _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+   routes)._
+   - **A Manager token has the full feedback routes,** as any session token has: create,
+     content upload, list, read, delete, withdraw and record an exploration
+     (§ The consent boundary).
+
+   _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+   - **The reframed question is the Manager's own wait.** It is created on the original
+     item's task, so it shows beside the original, and raised as the Manager's session: the
+     server sets `sessionId` to the Manager session the credential names, and refuses (`403`)
+     a request whose `sessionId` names any other session, since the answer to a request is
+     routed to its session.
+
+   - **An item of another server is not reframed.** Its session's task is on its owning
+     server, so the Manager has no task there to create the request on (§ The evaluation
+     scheduler, "Sessions on other servers").
 
 **Ownership.** While a reframed question is open, the Manager **owns** the original item.
 Ownership is not a claim: the claim keeps its rules (§ Its claim) and is released when the
@@ -3615,11 +3753,14 @@ was given, and so it does not schedule evaluations.
   (`DecisionTimes`).
 - **Re-planning and cancelling.** A timer is re-planned when the session's
   warmth estimate changes. It is cancelled when the operator answers, which ends
-  the timeline. It is held while the operator has the item open, as the
-  answering timeline says.
-- **At the fire time** the scheduler runs the decision under the item's
-  `--auto-answer` boundary and delivers it through `Session::deliver`
-  (§ How a decision is delivered). Every evaluation, on the elapsed schedule
+  the timeline, and an evaluation running then is cancelled with it ("The user's send wins"; _Approved 2026-11-26 by ZK (B35)._).
+  It is held while the operator has the item open, as the answering timeline
+  says.
+- **At the fire time** the scheduler first checks that the session's
+  `--auto-answer` set covers the item ("Which boundary" below: a session
+  not configured with auto-answering gets nothing), then runs the decision
+  under the item's `--auto-answer` boundary and delivers it through
+  `Session::deliver` (§ How a decision is delivered). Every evaluation, on the elapsed schedule
   or at a deadline, obeys the rule of `deadline_step`: a category that is not
   permitted may only `continue`, and a session held on its question receives
   nothing but a permitted answer
@@ -3767,9 +3908,42 @@ was given, and so it does not schedule evaluations.
   - **A claim is not a hold.** The operator's own answer is never refused
     for a claim: the operator outranks every Manager, and their answer ends
     the item and with it the claim.
+  - <a id="the-users-send-wins"></a>**The user's send wins.** _Approved 2026-11-26 by ZK (B35)._ The user sees that a
+    Manager is composing an answer for an item, and that never stops them
+    from typing their own: the inbox views show "Manager composing" on the
+    item, with a button that stops the Manager's activity
+    ([Inbox-Prioritization.md → Manager composing](Inbox-Prioritization.md#manager-composing)).
+    The evaluation-time claim is a cost guard between Managers and
+    never blocks the user. The user's send claims the item at send time and
+    wins: it ends the Manager's claim and cancels the Manager's evaluation of
+    the item, so nothing the Manager decides afterwards is delivered. The
+    stop action ends the Manager's claim and evaluation the same way, and
+    the item stays with the operator.
+    _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
+    - The send takes the session's items for the operator before it is
+      delivered, for one `manager.claim-lifetime`; the stop takes the one
+      item until its wait ends. Meanwhile a Manager's claim is refused,
+      naming the claimant `operator`, and the scheduler that meets that
+      refusal uses up the item's point as a deferral's, so the stopped item
+      is not evaluated again; a new wait of the session is a new item
+      ([REST-Service/API.md → The user's send wins](REST-Service/API.md#the-users-send-wins),
+      [→ Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+    - An evaluation running on the server where the user sends or stops is
+      cancelled at once: the Manager's turn is dropped, as at the claim
+      lifetime (an LLM request ends, a spawned Manager session is ended), it
+      delivers nothing and releases its claim, and it is retried a minute
+      later, when the operator's hold turns it into a deferral. An evaluation
+      of an item that leaves the inbox (the user typed into the terminal, or
+      answered on another surface) is cancelled the same way.
+    - An evaluation on another server learns that its claim ended when it
+      renews its lease or asks for the claim again before it delivers, or
+      when it reads the item gone; the owner refuses its decision meanwhile.
+      A daemon that relays the user's send or stop cancels its own
+      evaluation of the item, and a hub relaying them to a direct session's
+      origin does too.
 
-- **Sessions on other servers** (☐ Proposed, approval pending, FM25,
-  2026-11-24; the operator, 2026-11-24, verbatim: "the hub and the daemons form
+- **Sessions on other servers** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  The operator, 2026-11-24, verbatim: "the hub and the daemons form
   a communication substrate that should abstract details like where sessions
   are running, how notifications are delivered, etc."). A scheduler evaluates
   the sessions of other servers as it evaluates its own:
@@ -3782,32 +3956,35 @@ was given, and so it does not schedule evaluations.
     its own sessions, and the direct sessions are among them. Each item has an
     **owning server**: the server named by the item's `server`, or the
     scheduler's own server for an item without one. The table above applies
-    unchanged, and so does "One Manager per workspace" (below).
+    to these items too, and so does "One Manager per workspace" (below).
   - **The Manager on the hub and the Manager on a daemon both work.** Which
     host runs the Manager changes nothing in what it sees or decides.
   - **Consent.** The Manager acts on a session only within what its
     `manager` block consents to (FM-AREQ8). For another server's item the scheduler reads the
     block from the item (`manager`), and the timing mode from the same block.
-    ☐ Proposed, approval pending (FM25, 2026-11-26): the item's `manager` may
+    _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The item's `manager` may
     be absent (a polled inbox read does not read the sessions for it); the
     scheduler then reads the block from the owner's session
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
     starts tracking the item (the timing mode) and once per evaluation (the
     consent).
-    A session without a block is not evaluated, as "Which boundary" (below)
-    says. The owner checks consent again when the decision arrives (below).
+    A session without a block is not evaluated, and neither is an item whose
+    kind its categories do not cover: the scheduler reads the consent before
+    it claims the item on the owner, so such an item is never claimed or
+    handed to the Manager (_Approved 2026-11-26 by ZK (B34)._ See "Which boundary" below.) The owner checks consent again
+    when the decision arrives (below), as a race guard.
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
     there), because a claim held on another server stops no one. An item the
     owner holds claimed is passed over, as a local one is. The claim of a
     direct session's item is taken at the session's origin, which the hub
     relays it to. So the hub's scheduler and the origin's scheduler never
-    both decide the item. ☐ Proposed, approval pending (FM25, 2026-11-26):
-    the hub's own scheduler, too, claims, renews and releases a direct
+    both decide the item. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+    The hub's own scheduler, too, claims, renews and releases a direct
     session's item at the origin, down the origin's reverse stream, and
     sends its decision there; the hub holds no claim of its own for such an
     item.
-  - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A claim on another server is the
+  - **The claim is a lease** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A claim on another server is the
     ordinary claim of that server, with its `expiresAt` and its lifetime
     (the owner's `manager.claim-lifetime`). The scheduler renews it while the
     Manager decides: it asks for the claim again halfway between each taking
@@ -3817,8 +3994,7 @@ was given, and so it does not schedule evaluations.
     decide, and nothing is delivered. When the scheduler dies or is cut off
     from the owner, nothing renews the claim and it lapses at the owner on
     its own, so a lost scheduler never holds a fleet item for good.
-  - **The claimant names its server instance** (☐ Proposed, approval pending (FM25, 2026-11-24); amends the device id
-    the first proposal named). Each scheduler claims under its own key, which
+  - **The claimant names its server instance** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Each scheduler claims under its own key, which
     names the scheduler's server instance: an id the server draws afresh
     each time it starts. It is not the machine's device id, because a hub and
     a daemon on one host, run by one OS user, share a device id and would
@@ -3831,11 +4007,11 @@ was given, and so it does not schedule evaluations.
     and a field added to the key is added to that string as a further
     segment (`evaluation-scheduler:<instance id>:<tenant>`, for example). It
     is not one name shared by every server, because two servers' schedulers
-    would then both hold one claim. A Manager session's hold, which uses the
-    session's id as the claimant (`InboxClaims::hold_session`, "Evaluating in
-    a spawned session" below), keeps working unchanged.
-  - **Who may claim and deliver on another server** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
-    agent-upgrades). Only a server acting as a Manager's scheduler, a daemon
+    would then both hold one claim. A Manager session's hold uses the
+    session's id as its claimant (`InboxClaims::hold_session`, "Evaluating in
+    a spawned session" below), not this key.
+  - **Who may claim and deliver on another server** (the review of
+    agent-upgrades; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Only a server acting as a Manager's scheduler, a daemon
     or the hub, may claim, renew or release an item on another server and
     send it a decision. It calls with the credential of its fleet connection
     to that server, the one its `[servers.<name>]` catalog entry resolves
@@ -3848,7 +4024,7 @@ was given, and so it does not schedule evaluations.
     session's origin is the origin's caller: the origin trusts the hub's
     reverse stream and the claimant the hub relays, as it does for a relayed
     prompt, and never sees the original caller's credential.
-  - **One item, one id on every server** (☐ Proposed, approval pending (FM25, 2026-11-24)). An item's id is its session
+  - **One item, one id on every server** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). An item's id is its session
     and the start of its wait (`<session id>@<ms>`), and the start is the
     one the session's origin recorded: the timestamp of the event that began
     the wait. A server that receives the session's events by upload (the hub,
@@ -3856,14 +4032,14 @@ was given, and so it does not schedule evaluations.
     time the event reached it. So the hub's copy of an item and its origin's
     carry the same id, and a claim, a release or a decision names one item
     wherever it is sent.
-  - **Two schedulers on one item** (☐ Proposed, approval pending (FM25, 2026-11-24)). When two schedulers (a daemon's
+  - **Two schedulers on one item** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). When two schedulers (a daemon's
     and the hub's, for example) come to evaluate one item, only one of them
     holds its claim. The other is refused the claim (`409` with the current
     claim) and passes over the item. A scheduler whose claim lapsed while its
     Manager decided, and was taken by the other, loses it at its renewal or
     its check before delivery and delivers nothing; a decision it sends all
     the same is refused by the owner with `409` `{"code": "claim_not_held"}`.
-    ☐ Proposed, approval pending (FM25, 2026-11-25): once the owner
+    _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ Once the owner
     delivered a decision for the item (the same item id and `requestId`),
     it refuses every further decision for it, whatever its operation id or
     claimant, with `409` `{"code": "no_longer_waiting"}`, until the item
@@ -3882,7 +4058,7 @@ was given, and so it does not schedule evaluations.
     `requestId`) from the owner, never from its own database. An item of a
     server that could not be read (`degraded`) has not left the inbox: it
     keeps its claim and its evaluation record, and nothing is delivered to it
-    until the owner is read again. ☐ Proposed, approval pending (FM25, 2026-11-24): keeping the claim means that the
+    until the owner is read again. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ Keeping the claim means that the
     scheduler keeps its own timer and record of the item, does not release its
     claim there, and evaluates and delivers nothing for it. It does not mean
     that the owner's claim outlives its `expiresAt`: an unreachable owner's
@@ -4194,15 +4370,43 @@ These points the decisions above leave to the implementation:
   any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
-  session, so they apply after a restart too. A session with no stored set,
-  or whose set is empty or `none`, takes no Manager act, not even
-  `continue` (FM-AREQ52), so the scheduler does not evaluate its items. That
-  covers a direct session and a task that named no set. The engine-derived default of `all` is not applied: the
-  server does not know the engine a session ran under. A session with no stored timing mode is
-  evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
+  session, so they apply after a restart too. Consent is the session's
+  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A session
+  that is not configured with auto-answering gets no automated Manager
+  action, not even `continue`: a session with no stored set, or a set that
+  names no category of the Manager's boundary (`none`, or `safety-prompts`
+  alone, which is no boundary flag), gets no evaluation, and its items go to
+  the inbox for the operator (FM-AREQ52 says the same of `none`). That covers a direct session launched without
+  `--auto-answer` and a task that named no set. The narrowest boundary is
+  therefore nothing: it allows no action, `continue` included.
+  - **Consent is checked before the evaluation.** At an item's fire time,
+    before it claims the item and before it spawns or asks the Manager, the
+    scheduler reads the session's consent (its own row, or for another
+    server's item as "Sessions on other servers" says) and checks the
+    item's kind against the categories it permits, by the rule every
+    evaluation obeys (`deadline_step`, below): a question is covered by
+    `questions`, a permission gate (and a pending question no question event
+    explains) by `permissions`, and an ended turn by any category of the
+    boundary, under which it may take any action the boundary allows,
+    `continue` among them. An item no permitted category covers is not
+    evaluated: nothing claims it, the Manager is not asked, and it is left
+    to the operator. Its point on the schedule is used up as a deferral's
+    (the item is planned at its next point, not retried a minute later), and
+    consent is read again there.
+  - **The owner checks again.** The owning server's check of the session's
+    consent when a decision arrives
+    ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision))
+    is a race guard: it applies the same rule, so a `continue` for a
+    session with no stored set is answered `200` with `outcome: deferred`
+    (`not_consented`) and nothing is delivered.
+
+  The engine-derived default of `all` is not applied: the server does not
+  know the engine a session ran under. A session with no stored timing mode
+  is evaluated as `elapsed`. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ For another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none
   ("Sessions on other servers" above).
+
 - **What it does not evaluate.** A login request is never evaluated: the
   Manager cannot log in for the operator. Nor is a question of the Manager's
   own sessions, except under `manager.self-answer` (§ The Manager's own
@@ -4216,8 +4420,8 @@ These points the decisions above leave to the implementation:
   cannot be read, nothing fires until a read succeeds. An item that leaves
   the inbox and comes back under the same id while it is evaluated is not
   evaluated twice at once, and only a decision the Manager made counts toward
-  the decision-time percentile of the fire margin. ☐ Proposed, approval
-  pending (FM25): for another server's item, the scheduler reads the owner's
+  the decision-time percentile of the fire margin. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  For another server's item, the scheduler reads the owner's
   inbox for this check, and the owner checks again when the decision arrives
   (`409 no_longer_waiting`).
 - **An evaluation that does not decide.** When the Manager or the store fails,
@@ -4254,13 +4458,13 @@ These points the decisions above leave to the implementation:
   another Manager holds is passed over as an evaluation
   that did not decide: it is retried a minute later. When the scheduler sees
   an item leave the inbox it ends the item's claim, whoever holds it.
-  ☐ Proposed, approval pending (FM25): the claimant is the scheduler's
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The claimant is the scheduler's
   per-server key, not `evaluation-scheduler`. For another server's item, the
   claim is taken and released on the owning server. When such an item leaves
   the inbox, the scheduler releases only its own claim there; the owner ends
   the item's other claims, as it does for its own items. An item of a
   `degraded` server has not left the inbox, so its claim is kept ("Sessions on
-  other servers" above). ☐ Proposed, approval pending (FM25, 2026-11-24): the claimant is
+  other servers" above). _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The claimant is
   `evaluation-scheduler:<instance id>`, the scheduler's server instance. The
   claim on the owning server is renewed halfway to each lapse while the
   Manager decides, and asked for again just before delivery ("The claim is a
@@ -4348,11 +4552,15 @@ thinking assistants** for exploration, context gathering, and safe intervention
 planning.
 
 A call is always prepared: the Manager, or a session through it, writes a call
-brief, and the call is offered as a call request or, when the Manager judges a
-matter urgent, as an urgent call
+brief, names the conversation or session it raises the call for (its origin,
+where the user's confirmed verdict comes back as a Manager turn), and the call
+is offered as a call request or, when the Manager judges a matter urgent, as an
+urgent call
 ([Voice Channel → The Prepared Call](Voice-Channel.md#the-prepared-call),
 [→ Urgent Calls](Voice-Channel.md#urgent-calls)). Only the Manager decides an
-urgent call (approved 2026-11-21 by Zahary Karadjov).
+urgent call (approved 2026-11-21 by Zahary Karadjov). The origin, and the
+confirmed verdict coming back to it as a Manager turn: approved 2026-12-05 by ZK
+(call-surfaces q8).
 
 The live responder inherits the Manager Agent's workspace scope, memory model,
 communication-channel access, and orchestration boundaries, but its prompt is
@@ -4369,8 +4577,8 @@ the user's consent and safety boundaries.
 
 ### Distilling voice notes
 
-☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
-2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+_Approved 2026-12-04 by ZK (drafted by mobile-pwa@voice-mgr at fm-mgr's request, 2026-11-27;
+relayed by voice-mgr; the rough-note mode itself was approved 2026-11-27 by ZK)_: how the
 Manager turns rough notes into task proposals
 ([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
 

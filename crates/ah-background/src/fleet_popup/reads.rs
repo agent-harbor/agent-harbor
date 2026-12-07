@@ -250,7 +250,11 @@ pub(crate) struct BalancePool {
     pub(crate) pool: String,
     pub(crate) compute: f64,
     pub(crate) inference: f64,
-    pub(crate) backlog: f64,
+    /// `None` when the server has no source of ready work: `null` on the
+    /// wire (Balance-Model.md § Backlog supply `B`, decided 2026-11-27), read
+    /// as not known, never as 0.
+    #[serde(default)]
+    pub(crate) backlog: Option<f64>,
     #[serde(default)]
     pub(crate) operator: Option<f64>,
     pub(crate) throughput: f64,
@@ -268,6 +272,10 @@ pub(crate) struct PoolUnknown {
     pub(crate) accounts: u32,
     #[serde(default)]
     pub(crate) operator: Option<u32>,
+    /// 1 when the server has no source of ready work; absent from a server
+    /// before 2026-11-27.
+    #[serde(default)]
+    pub(crate) backlog: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -310,7 +318,10 @@ pub(crate) struct FleetBlock {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct FleetWork {
-    pub(crate) ready: f64,
+    /// `None` when the server has no source of ready work (`null` on the
+    /// wire, decided 2026-11-27): not known, never 0.
+    #[serde(default)]
+    pub(crate) ready: Option<f64>,
 }
 
 /// G4: each executor's latest CPU sample.
@@ -574,7 +585,7 @@ impl BalanceShape {
         pool.state = self.state.to_owned();
         pool.compute = self.compute;
         pool.inference = self.inference;
-        pool.backlog = self.backlog;
+        pool.backlog = Some(self.backlog);
         pool.operator = self.operator;
         pool.throughput = self.throughput;
         pool.deficit_sessions = self.deficit;

@@ -112,6 +112,9 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
 /// back by the dispatch of a session placed on an organization's executor,
 /// signed for the session's organization: SELECT and INSERT only, no
+/// sequence. The Manager sessions' installers (FM23 step 5) are recorded once
+/// when a Manager session is launched and read back whenever its credential
+/// is minted, signed for its organization: SELECT and INSERT only, no
 /// sequence. The session index's entries are the tenant's rows of
 /// `conversations` (below; Fleet-Session-Archive.md §4). The chat-platform
 /// installs are created by the install callbacks, read by the install routes
@@ -133,7 +136,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -170,6 +173,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
         "",
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
+    ("manager_session_installers", "INSERT,SELECT", ""),
     ("org_executor_policies", "SELECT", ""),
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -197,8 +201,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
-/// tokens, device revocations, registrations and usage bindings
-/// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
+/// tokens, device revocations, registrations, usage bindings
+/// (`20261118000100_llm_proxy_usage_bindings`) and stored usage records
+/// (`20261204001000_llm_proxy_usage_records`): their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
@@ -252,7 +257,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -265,6 +270,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "llm_proxy_usage_records",
     "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
@@ -300,6 +306,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
@@ -308,7 +315,16 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "vcs_forge_lookups",
     "extension_owner_grants",
     "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes (`UNSERVED_TENANTLESS_TABLES` in `crates/ah-migrate/src/lib.rs`):
+/// no role but the owner may hold any table or column privilege on them
+/// ([`validate_real_hosted_unserved_tenantless_relation`]). The GitHub-Channel
+/// webhook delivery claims (FHA-M4) are claimed before any organization is
+/// known, so they have no tenant column to floor.
+const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// Exact effective request privileges on `share_grants`, sorted and
 /// comma-separated. The owner's mint/list/revoke run in the signed tenant
@@ -766,6 +782,23 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// (a sudo or egress gate) to the session's recorder, which passes it to
+    /// the launcher's broker (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport). Only over the recorder's attested control link. A
+    /// successful return means the recorder was handed it, not that the
+    /// broker resolved the request.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        _decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
     /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
     /// interrupt" in the agent's own terminal does
     /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
@@ -1061,6 +1094,14 @@ impl TaskController for TaskExecutor {
 
     async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_gate_decision(self, session_id, decision).await
     }
 
     async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {
@@ -2480,6 +2521,12 @@ async fn validate_real_hosted_session_delivery_posture(
         .await?;
     }
 
+    // Tenant-less relations no hosted path reads or writes: any grant back to
+    // a serving role (or PUBLIC) would expose every organization's rows.
+    for unserved_table in REAL_HOSTED_UNSERVED_TENANTLESS_TABLES {
+        validate_real_hosted_unserved_tenantless_relation(pool, unserved_table).await?;
+    }
+
     // `share_grants` holds live permalink capability tokens. The same forced
     // floor, plus the SELECT-only policy and SELECT grant through which the
     // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
@@ -3893,6 +3940,55 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// column ACL is precisely those entries, each held directly and without
 /// grant option by the request role, and no other role holds any column
 /// privilege.
+/// Assert that no role but `table`'s owner holds any table or column
+/// privilege on it: the posture `ah-migrate` converges for the
+/// [`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`]. A relation without a tenant
+/// column has no row floor, so any grant would expose every organization's
+/// rows; a missing relation is refused too, since the migrations create it.
+async fn validate_real_hosted_unserved_tenantless_relation(
+    pool: &sqlx::AnyPool,
+    table: &str,
+) -> Result<()> {
+    let refuse = |detail: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+        )
+    };
+    let grantees: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(DISTINCT grantee.name, ',' ORDER BY grantee.name), '') \
+         FROM pg_catalog.pg_class relation \
+         LEFT JOIN LATERAL ( \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END AS name \
+           FROM aclexplode(COALESCE(relation.relacl, \
+                                    acldefault('r', relation.relowner))) privilege \
+           WHERE privilege.grantee <> relation.relowner \
+           UNION \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END \
+           FROM pg_catalog.pg_attribute attribute \
+           CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+           WHERE attribute.attrelid = relation.oid \
+             AND privilege.grantee <> relation.relowner \
+         ) grantee ON true \
+         WHERE relation.oid = to_regclass('public.' || quote_ident($1)) \
+         GROUP BY relation.oid",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect the grants on {table}"))?;
+    let Some(grantees) = grantees else {
+        return Err(refuse("the relation does not exist".to_string()));
+    };
+    if !grantees.is_empty() {
+        return Err(refuse(format!(
+            "[{grantees}] hold privileges on it, expected none but the owner"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -4450,7 +4546,7 @@ async fn validate_real_hosted_badge_relation(
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
 ///
-/// The role must also hold nothing outside the five badge relations
+/// The role must also hold nothing outside the badge relations
 /// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
 /// column privilege on any other relation, in any schema, and no default
 /// privilege that would grant it one on a relation created later. Every
@@ -4804,6 +4900,10 @@ struct BuildOptions {
     /// services of their own where a user manager answers
     /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, handed to the
+    /// supervised runners its executor launches
+    /// (`TaskExecutor::with_daemon_task_manager_socket`).
+    daemon_task_manager_socket: Option<std::path::PathBuf>,
 }
 
 impl BuildOptions {
@@ -4818,6 +4918,7 @@ impl BuildOptions {
             per_host_database_path: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
         }
     }
 
@@ -4886,8 +4987,10 @@ impl DefaultServerDependencies {
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+        daemon_task_manager_socket: Option<std::path::PathBuf>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
+        options.daemon_task_manager_socket = daemon_task_manager_socket;
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -4922,6 +5025,23 @@ impl DefaultServerDependencies {
     ) -> BuildFuture {
         let mut options = BuildOptions::read_only();
         options.insert_probe = Some(probe);
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_read_only`] in the single-owner PostgreSQL mode
+    /// ([`ServerConfig::single_owner_postgres`]), with `per_host_database_path`
+    /// as the machine's per-host SQLite file (see
+    /// [`Self::new_single_owner_postgres`]). For tests that run several servers
+    /// over one PostgreSQL database and drive their sessions themselves, so no
+    /// task executor may pick the sessions up.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_single_owner_postgres(
+        config: ServerConfig,
+        per_host_database_path: String,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.per_host_database_path = Some(per_host_database_path);
         Self::build_boxed(config, options)
     }
 
@@ -5469,6 +5589,17 @@ impl DefaultServerDependencies {
         // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
         // shares this setting.
         let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
+        // So is the durable record of deleted sessions (`session_deletions`,
+        // also an unserved tenant table): read back here, so a session this
+        // server deleted stays deleted across restarts.
+        let session_store = if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .context("reading the record of deleted sessions")?;
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        };
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -5691,6 +5822,7 @@ impl DefaultServerDependencies {
             )
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
+            .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -5710,7 +5842,9 @@ impl DefaultServerDependencies {
                 // FM23 (B38): a Manager session also gets a Bearer JWT of its
                 // installer and the server's URL, minted here (the executor
                 // holds no `jwt_secret`), living as long as the session's
-                // capability token.
+                // capability token (FM23 step 5, Q4: a local launch keeps the
+                // session token's lifetime; a placed session's credential
+                // expires at its placement deadline).
                 .with_manager_credentials(
                     crate::manager_consent::ManagerCredentials::for_session_tokens(
                         &config,
@@ -6221,9 +6355,11 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_exporters: Arc::default(),
             ui_auth,
             data_access,
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),

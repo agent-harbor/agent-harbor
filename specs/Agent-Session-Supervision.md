@@ -650,7 +650,46 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   serve, and any other failure of the retry is reported as an unknown
   outcome, not as nothing started. A refusal code the CLI does not know is
   treated as `ambiguous`: only the codes listed above as starting nothing
-  may be reported so.
+  may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
+  resolves from its environment and configuration as well as from a flag is
+  not dropped silently either, since the daemon's task sees neither. A grant
+  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
+  before anything starts, as `--auto-answer` does (the review found it was
+  dropped, so the session ran without the question automation the launch
+  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  reported by the warning every launch that cannot store its priority prints
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
+  and the session is created at the default level (pending the operator's
+  review). _Clarification (Sandbox Profiles SBP-M3, 2026-12-05):_ the
+  launch's sandbox is the one it resolves from its flags, `AH_SANDBOX_PROFILE`
+  and the `AH_SANDBOX_*` overrides, and its configuration's `sandbox.profile`
+  and `[sandbox]` keys, since a profile selected by the configuration or the
+  environment applies ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
+  The daemon's task sees neither, and its REST `sandbox` honours only
+  nothing (the agent's command resolves `local`) and
+  `profile = "disabled"` ([REST-Service/API.md](REST-Service/API.md),
+  `sandbox`), so the CLI carries what the task can express and refuses the
+  rest: a launch that resolved `disabled` (from `--no-sandbox`, a native
+  bypass flag, `AH_SANDBOX_PROFILE` or `sandbox.profile`) asks for
+  `sandbox.profile = "disabled"`; one whose spec is exactly the built-in
+  `local` with nothing changing it asks for a sandbox with no settings; any
+  other spec (another profile, or `local` changed by a `[sandbox]` key or an
+  `AH_SANDBOX_*` variable) is refused before anything starts, naming the
+  profile and whether it came from the environment or the configuration.
+  The agent is never run under another sandbox than the launch resolved.
+  Before this a supervised launch sent no `sandbox` for `--no-sandbox`
+  (which the daemon then ran under `local`) and a plain sandbox for every
+  other resolution, dropping a configured or environment profile. Closing
+  the viewer's terminal ends only the viewer: the runner,
+  its agent and the `live` obligation keep running, and `ah session attach`
+  reattaches to the same execution
+  ([Live-Upgrades.md](Live-Upgrades.md) OD-1). As built, the daemon runs the
+  request's task single-turn and without a terminal: a session created from
+  a task keeps no output configuration, so its agent is launched
+  non-interactive (Claude with `--print`) and no keystroke a viewer sends
+  reaches it. Whether a supervised direct launch is to be an interactive
+  terminal session, and how the request then carries that, is an open
+  question for the operator (milestone M4, deliverable 2).
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
@@ -728,6 +767,10 @@ The details below were settled in implementing these requirements (M4 P3,
   under a sequence number of its own) is dropped on any connection, never
   stored, written, uploaded or served: it carries PIDs and a cgroup path,
   which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
+  A daemon stores no report of a runner it refused to adopt (§4,
+  "Validating a reconnecting runner"): a runner that is not the obligation's
+  validated execution must not keep it looking alive. _Amendment (M4
+  deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -859,6 +902,70 @@ A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
 
+_Operator decision 2026-12-06._ These three are authoritative requirements
+for a runner that survives the loss of its daemon:
+
+1. **Finding a surviving runner.** The obligation's `runner_manifest_id`
+   records the path of its runner's manifest. The path is keyed by the
+   session and stable across daemon restarts: it never names a daemon's
+   process. A restarted daemon finds a surviving runner through the ledger
+   and reads its manifest at that path, and the fence keeps cross-checking
+   the ledger's identity against the manifest. The manifest stays the
+   runner's own write-ahead evidence (its baseline, its identity and the
+   result it collected) and is not removed when the runner exits;
+   rehydration removes it. Rationale: the ledger is what a supervisor that
+   lost its memory reads first, so it must lead to the evidence, and the
+   evidence must outlive the daemon and the runner until it is consumed.
+   Satisfaction is observed in a restarted daemon that reads the surviving
+   runner's manifest at the path its obligation records, and in a manifest
+   that remains after its runner exits until rehydration consumes it.
+2. **Reconnect address.** The daemon gives every supervised runner it
+   launches the address of its stable task-manager socket, whose path does not
+   depend on the daemon's process id, and the runner reconnects to that
+   address. Rationale: a restarted daemon listens at the same path, so a
+   surviving runner reaches it, and the runner's reports reach the socket the
+   daemon stores them from (§3.3). Satisfaction is observed in a runner that
+   survives the daemon's `SIGKILL` and whose next heartbeat the restarted
+   daemon stores.
+3. **Adoption record.** Adopting a surviving execution (step 3) appends the
+   `execution_adopted` event (§10.1) and records the adopting daemon's boot
+   identity as the obligation's `daemon_boot_id`, in one transaction.
+   Rationale: a supervisor that lost its memory reads from the ledger which
+   daemon owns the execution, and the event and that ownership never disagree.
+   Satisfaction is observed in the ledger after an adoption: the event and the
+   new `daemon_boot_id` are both present, or neither is.
+
+**Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
+deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._ A runner
+writes its manifest before its agent starts
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
+at the path its obligation records (requirement 1): its PID, start time and
+host boot, the session, and the execution epoch and execution id the
+daemon's launch hands it (`--execution-epoch`, `--execution-id`), with the
+daemon's stable task-manager socket as the address its control link
+reconnects to (requirement 2). When a runner's recorder control link
+registers with a daemon that did not launch it (the obligation's
+`daemon_boot_id` names another daemon boot, or none is published for a
+session the daemon found at its start), the daemon validates the runner
+before treating it as the obligation's execution
+(`ah_session_supervision::runner_adoption`): the manifest at the recorded
+path is a regular, owner-only file of this user; it names the obligation's
+session, its current epoch and its published execution id; its PID and
+start time are the published `process_id` and `process_birth_identity`, the
+process holding that PID has that start time, and it is the process the
+kernel attests on the connection; the manifest's and the obligation's boot
+are this boot; the process runs the executable the manifest names; and the
+recorded agent execution, when there is one, is not outside its session
+cgroup or unreadable (§3.4). Adoption keeps the epoch and the execution
+identity as they are and makes no recovery instruction (§5, "Same
+current-epoch execution reconnects during salvage"); it writes the adoption
+record of requirement 3. A refused runner is logged
+(`execution_not_adopted`), its reports are not stored (§3.3), and its
+connection is still served: fencing it is the reconciliation's decision
+(milestone M5). A runner of a hand-over's later generation is not the
+identity the obligation published, so a daemon that restarted after a
+hand-over refuses it until the hand-over publishes its successor's identity.
+
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
@@ -867,19 +974,21 @@ STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Manage
 
 The supervisor selects one action from durable and substrate evidence.
 
-| Evidence                                                           | Required action                                                                                        | Recovery input                                            |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Completion proof or authorized terminal action                     | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
-| Awaiting input or suspended                                        | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
-| Same current-epoch execution reconnects during salvage             | Validate and adopt it.                                                                                 | None                                                      |
-| Planned daemon upgrade with a surviving execution                  | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
-| Provider proves the same remote job or thread is active            | Reconnect or poll that identity.                                                                       | None                                                      |
-| Host boot identity changed and a local execution could not survive | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
-| Kernel, cgroup, Job Object, or provider evidence proves OOM        | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
-| Crash signal, panic evidence, or explicit abnormal process result  | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
-| Process vanished without stronger evidence                         | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
-| Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
-| Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| Evidence                                                                                       | Required action                                                                                        | Recovery input                                            |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Completion proof or authorized terminal action                                                 | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
+| Awaiting input or suspended                                                                    | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
+| Same current-epoch execution reconnects during salvage                                         | Validate and adopt it.                                                                                 | None                                                      |
+| Planned daemon upgrade with a surviving execution                                              | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
+| Provider proves the same remote job or thread is active                                        | Reconnect or poll that identity.                                                                       | None                                                      |
+| Host boot identity changed and a local execution could not survive                             | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
+| Kernel, cgroup, Job Object, or provider evidence proves OOM                                    | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
+| Crash signal, panic evidence, or explicit abnormal process result                              | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
+| Process vanished without stronger evidence                                                     | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
+| Planned maintenance checkpoint stopped the execution                                           | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
+| Liveness or request outcome is ambiguous                                                       | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| An admitted in-place continuation operation fenced the source generation (§7.8)                | Recover nothing for the fenced generation; the operation launches its target or rolls back durably.    | None; the target consumes the operation's launch spec     |
+| A completion proof names a generation a transition superseded, or a fork child's parent (§7.8) | Refuse the proof and record it; it closes nothing.                                                     | None                                                      |
 
 Every "restore and resume" row above (crash, OOM, vanished process, host
 reboot, maintenance) resumes with the binaries
@@ -917,6 +1026,39 @@ to the execution counts:
   a daemon restart observe nothing of the process itself.
 
 A deliberate stop is decided by its stop record (SS-6), before any of these.
+
+**Transition and fork evidence.** Two evidence classes record the races of
+§7.8, so the supervisor and the terminal write judge them from the same typed
+record as every other row:
+
+- **Continuation source fenced** (`ContinuationSourceFenced`). An admitted
+  in-place continuation operation (§7.5) fenced the session's source
+  generation. Its execution ending, vanishing or being lost is not a
+  recovery incident: the operation owns the session until it commits its
+  target or rolls back durably (a cancellation after fencing, §7.8), and
+  the record names the operation and the fenced generation. It proves no
+  `RecoveryCause` and selects no instruction.
+- **Stale continuation proof** (`StaleContinuationProof`). A completion
+  proof, or a terminal end observed of an execution, names a generation that
+  an admitted transition superseded, or names the parent's identities for a
+  fork child (§7.6). It is refused and recorded with the generation or child
+  it was presented for; it never closes the transitioned generation or the
+  child, and it proves no `RecoveryCause`.
+
+A terminal proof committed before an operation's admission is not one of
+these classes: it is an ordinary completion proof, and the operation's
+admission is what it rejects (§7.8).
+
+**Persistence.** Every `RecoveryEvidence` the supervisor acts on is stored as
+its own durable, append-only record of the session (its class, epoch or
+generation, the identities it names and its source), before the action it
+selects is taken, whether or not that action has an instruction; a
+`RecoveryInstruction` refers to the record instead of carrying the only copy.
+A supervisor that lost its memory then reads the evidence behind a dormant,
+blocked, refused or fenced outcome as well as behind a resume.
+
+_Amendment (M3 closure, 2026-12-03), approved by the operator on 2026-12-05:
+the two classes above, their rows in the table, and the persistence rule._
 
 **Implementation.** The evidence classes and the classification are
 `RecoveryEvidence` and `classify_termination` in
@@ -1066,6 +1208,32 @@ such a row, "only if needed" means that the capability's `WakeBehavior` is
 `ResumeAwaitingInput` waits for authorized input. A non-empty restart capture
 selects the instruction whatever the wake behavior. An attach-only capability
 cannot restore and resume a lost execution.
+
+- **Delivery while awaiting input.** When a non-empty restart capture
+  selects the instruction for a capability whose `WakeBehavior` is
+  `ResumeAwaitingInput`, the instruction is delivered just before the next
+  authorized input, and never at once: it never starts a turn by itself.
+  Rationale: operator decision, 2026-12-05. An agent resumed into a wait for
+  input is idle, and an upgrade at an idle prompt delivers its summary the
+  same way
+  ([Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)),
+  so the agent reads the summary with the input that starts its next turn.
+  Satisfaction is observed in the recovery decision, which names the next
+  authorized input as the instruction's delivery point, and in the
+  instruction's delivery record (SS-12), which is consumed no earlier than
+  that input, with no turn between the resume and it.
+- **No prompt transport.** When the instruction is required (the
+  `WakeBehavior` is `ResumeWithPrompt`, or the restart capture is not empty)
+  but the capability declares no prompt transport, the session is resumed
+  without the instruction, and the drop is recorded as evidence of the
+  session: the instruction that would have been selected (its template, its
+  cause and the capture summary) and the reason, no prompt transport.
+  Rationale: operator decision, 2026-12-05. Resuming keeps the obligation
+  progressing instead of blocking it on a capability gap nobody can close at
+  recovery time, and the recorded drop keeps the missing instruction
+  visible. Satisfaction is observed in the recovery decision, which resumes
+  and selects no instruction to send, and in the durable record of the drop,
+  written before the resume (§5, "Persistence").
 
 ### SS-11: A turn end is a wait for the operator, never a completion
 
@@ -1935,7 +2103,9 @@ A transition/fork racing completion uses the committed session generation and
 AHR cut: a terminal proof committed before operation admission rejects the
 transition; an admitted current-head operation fences the source generation
 before its target can publish; and a stale completion proof cannot close either
-the transitioned session generation or a child fork. Cancellation before
+the transitioned session generation or a child fork. The fenced source and the stale proof are
+recorded as the `ContinuationSourceFenced` and `StaleContinuationProof`
+evidence classes (§5). Cancellation before
 source fencing leaves an in-place source unchanged. Cancellation after fencing
 is itself a durable rollback/terminal-control operation and may not discard the
 open session or executor cleanup obligations.

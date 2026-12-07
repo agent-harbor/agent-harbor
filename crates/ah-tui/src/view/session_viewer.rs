@@ -953,7 +953,11 @@ fn native_status_row(
         view_model.footer_model.as_deref().and_then(|model| {
             StatusWidget::model(model, theme, SessionViewerMouseAction::OpenCostPopup)
         }),
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(
+            indicators,
+            theme,
+            Some(SessionViewerMouseAction::OpenHaltsPopup),
+        )),
         StatusWidget::changes(indicators, theme),
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup)
@@ -1005,6 +1009,16 @@ fn native_status_row(
         theme,
         SessionViewerMouseAction::ContributedWidget,
     ));
+    // A built-in indicator whose fact the session's agent already shows on
+    // its own screen, above this row, takes no space here, whatever the
+    // template names (SVSB-AREQ16; the record is the capability model's,
+    // ACM-AREQ2, never a case of this view's).
+    let available = available.into_iter().map(|widget| {
+        widget.filter(|widget| {
+            widget.name().is_some()
+                || !widget.kind().name().is_some_and(|name| view_model.agent_shows(name))
+        })
+    });
     StatusRow::from_template(gutter, template, available)
 }
 
@@ -1119,7 +1133,7 @@ fn render_exit_confirmation_footer(
             + unicode_width::UnicodeWidthStr::width(prompt.as_str()),
     );
     let left: Vec<StatusWidget<()>> = [
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(indicators, theme, None)),
         StatusWidget::changes(indicators, theme),
     ]
     .into_iter()

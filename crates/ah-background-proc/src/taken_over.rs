@@ -15,6 +15,7 @@
 #![cfg(unix)]
 
 use crate::containment::{DEFAULT_FORCE_TIMEOUT, DEFAULT_GRACEFUL_TIMEOUT, TreeContainment};
+use crate::handover::HandoverItem;
 use crate::pty_screen::TerminalSession;
 
 /// The manager-owned state for one taken-over process tree.
@@ -25,9 +26,34 @@ pub(crate) struct TakenOver {
     /// The process's terminal, when the takeover allocated a PTY for it;
     /// `None` for a tree taken over without an interactive terminal.
     pub(crate) terminal: Option<TerminalSession>,
+    /// The open inbox item while the command is **with a person**
+    /// (`ah agent ask-user`); `None` while it is the agent's.
+    pub(crate) with_person: Option<HandoverItem>,
 }
 
 impl TakenOver {
+    /// A tree just taken over: the agent's, with no person involved.
+    pub(crate) fn new(containment: TreeContainment, terminal: Option<TerminalSession>) -> Self {
+        Self {
+            containment,
+            terminal,
+            with_person: None,
+        }
+    }
+
+    /// The last `max_lines` non-empty lines of the terminal's screen, empty
+    /// without a terminal.
+    pub(crate) fn last_output(&self, max_lines: usize) -> Vec<String> {
+        self.terminal
+            .as_ref()
+            .map(|terminal| terminal.snapshot(max_lines).recent_output)
+            .unwrap_or_default()
+    }
+
+    /// Whether the tree has ended: no member of it is still running.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.containment.members().is_empty()
+    }
     /// Terminate and reap the whole tree with the containment sequence.
     ///
     /// Drops the terminal first so the reader thread stops and the PTY master

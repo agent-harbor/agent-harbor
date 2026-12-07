@@ -59,6 +59,12 @@ mod manager;
 #[path = "../ah-config-types/src/milestones.rs"]
 mod milestones;
 
+// `[fleet-balance]` (Fleet Balance FBAL-M2) is included from its one
+// declaration: the file needs only `std`, `serde`, `serde_json` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/fleet_balance.rs"]
+mod fleet_balance;
+
 // `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
 // one declaration: the file needs only `std`, `serde` and `schemars`.
 #[allow(dead_code)]
@@ -910,6 +916,14 @@ mod schema {
         /// Allow requesting a device or service proxy token from a server whose
         /// URL is plain http:// to a non-loopback host (default false).
         pub allow_plain_http: Option<bool>,
+        /// For a hub `ah server start` runs: commit each usage record the
+        /// remote proxy posts as a database row before answering (default
+        /// false). Taken only from the layers the server's operator controls.
+        pub persist_usage: Option<bool>,
+        /// With persist-usage on, the days a stored usage record is kept after
+        /// it was written (at least 1; default 30).
+        #[schemars(range(min = 1))]
+        pub usage_retention_days: Option<u32>,
         /// Agents (names as --agent takes them) that launch directly with the
         /// device's own login even when remote mode is on (default none).
         pub direct_agents: Option<Vec<String>>,
@@ -1293,6 +1307,9 @@ mod schema {
         pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        // Mirrors `SchemaRoot::fleet_balance` (attributes included).
+        #[serde(default, rename = "fleet-balance")]
+        pub fleet_balance: Option<super::fleet_balance::FleetBalanceConfig>,
         pub history: Option<History>,
         pub import: Option<Import>,
         #[serde(rename = "data-sources")]

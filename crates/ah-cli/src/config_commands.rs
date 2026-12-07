@@ -339,17 +339,56 @@ struct ResolvedView<'a> {
     provenance: &'a config_core::provenance::Provenance,
 }
 
-async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
-    let (_, resolved) = resolve_here(repo, config_file)?;
-
-    if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
-        println!("{}", value);
-    } else {
-        println!("Configuration key '{}' not found", key);
-        std::process::exit(1);
+/// The value the policy floor leaves for `key` when it is a security-critical
+/// key some scope sets, as `ah config --explain` prints it; `None` for any other
+/// key, and for a security-critical key no scope sets or the floor refuses.
+fn floored_value(key: &str, provenance: &config_core::provenance::Provenance) -> Option<String> {
+    let security_key = ah_config_types::policy_floor::SecurityCriticalKey::from_dotted(key)?;
+    if security_key.dotted().contains('*') {
+        return None;
     }
+    let report = crate::security_floor::evaluate(
+        provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    crate::security_floor::explain_rows(&report)
+        .into_iter()
+        .find(|row| row.key == security_key.dotted())
+        .and_then(|row| row.effective)
+}
 
+async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
+    match config_get_value(key, repo, config_file)? {
+        Some(value) => println!("{value}"),
+        None => {
+            println!("Configuration key '{}' not found", key);
+            std::process::exit(1);
+        }
+    }
     Ok(())
+}
+
+/// The value `ah config get <key>` prints, resolved here (or at `repo`), or
+/// `None` when no layer sets it.
+fn config_get_value(
+    key: &str,
+    repo: Option<&str>,
+    config_file: Option<&str>,
+) -> Result<Option<String>> {
+    let (_, resolved) = resolve_here(repo, config_file)?;
+    Ok(resolved_value(&resolved, key))
+}
+
+/// `key`'s value in `resolved`, as `ah config get` prints it.
+fn resolved_value(resolved: &crate::config::ConfigResult, key: &str) -> Option<String> {
+    // A security-critical key's value is the one the monotonic policy floor
+    // leaves, not the layered merge (`specs/Configuration.md` § Monotonic
+    // evaluation: "The constrained value reaches the consumers"): a repository
+    // may not relax it below a stricter scope above it. The desktop app reads
+    // `intents.from-links.session-popup` through this command. A key no scope
+    // sets keeps the answer below (not found, or its merged default).
+    floored_value(key, &resolved.provenance)
+        .or_else(|| get_nested_value(&resolved.resolved_json, key))
 }
 
 async fn set_config_value(
@@ -398,6 +437,7 @@ fn set_config_value_with(
 ) -> Result<(PathBuf, serde_json::Value)> {
     let target_scope = write_scope(scope)?;
     let target = config_write_path(scope, paths)?;
+    refuse_scope_write(key, target_scope)?;
     refuse_pinned_write(provenance, key, target_scope, "set")?;
     refuse_trusted_only_write(key, target_scope)?;
 
@@ -448,6 +488,35 @@ pub(crate) fn refuse_pinned_write(
     verb: &'static str,
 ) -> Result<()> {
     provenance.refuse_pinned_write(verb, key, target)?;
+    Ok(())
+}
+
+/// Refuse writing a daemon-wide key into a scope its declaration does not
+/// admit (`ah_config_types::key_scopes`; `specs/Configuration.md` §
+/// "Enforcement at load", "Writes"): the loader would remove the value, so
+/// reporting success would be reporting a value nothing reads. A write of a
+/// table containing such a key is refused too. Deleting one stays allowed:
+/// it is the repair.
+pub(crate) fn refuse_scope_write(key: &str, target: config_core::Scope) -> Result<()> {
+    use ah_config_types::key_scopes::{entry_for, refused_entries_within};
+    let key = config_core::provenance::loaded_key(key);
+    let class = target.layer_class();
+    let entry = entry_for(key);
+    let refused = if entry.admits(class) {
+        refused_entries_within(key, class).next()
+    } else {
+        Some(entry)
+    };
+    if let Some(entry) = refused {
+        anyhow::bail!(
+            "Cannot set '{key}' in {} scope: {} is {} scope, read by the daemon from the \
+             system, managed and user files only, so this scope's value would be refused; \
+             use --scope user",
+            format_scope(target),
+            entry.prefix,
+            entry.scope
+        );
+    }
     Ok(())
 }
 
@@ -753,13 +822,24 @@ pub(crate) fn layer_origin(
 
 /// Where the built-in defaults layer came from: the built-in Extensions that
 /// declared a default enablement, each with its `ah-lib://` reference and the
-/// overlay-chain tier it resolved from.
+/// overlay-chain tier it resolved from, and the shipped model tiers.
 fn builtin_defaults_origin(resolved: &crate::config::ConfigResult) -> Option<String> {
-    (!resolved.builtin_defaults.is_empty()).then(|| {
-        let listed: Vec<&str> =
-            resolved.builtin_defaults.iter().map(|(_, origin)| origin.as_str()).collect();
-        format!("built-in Extension defaults: {}", listed.join(", "))
-    })
+    let (tiers, extensions): (Vec<_>, Vec<_>) = resolved
+        .builtin_defaults
+        .iter()
+        .partition(|(name, _)| name == crate::config::BUILTIN_MODEL_TIERS_DEFAULTS);
+    let mut parts = Vec::new();
+    if !extensions.is_empty() {
+        let listed: Vec<&str> = extensions.iter().map(|(_, origin)| origin.as_str()).collect();
+        parts.push(format!(
+            "built-in Extension defaults: {}",
+            listed.join(", ")
+        ));
+    }
+    for (_, origin) in tiers {
+        parts.push(format!("built-in model tiers: {origin}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// The workspace configuration source and every layer's location and load
@@ -790,7 +870,9 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
                 (Scope::WorkspaceFile, None) => "(no workspace file loaded)".to_string(),
                 (Scope::BuiltIn, Some(origin)) => format!("{origin} (loaded)"),
                 (Scope::BuiltIn, None) => {
-                    "(no built-in Extension declares a default enablement)".to_string()
+                    "(no built-in Extension declares a default enablement and no model \
+                     tiers ship)"
+                        .to_string()
                 }
                 (Scope::DbWorkspace, _) => match &resolved.db_workspace {
                     Some(layer) => layer.describe(),
@@ -809,6 +891,14 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
                 (Scope::Flags, None) => "command-line flags".to_string(),
                 (_, None) => "(not configured for this invocation)".to_string(),
             }
+        };
+        // CKS-M1: how many values the loader refused from this layer by
+        // their keys' scope (`specs/Configuration.md` § "Reporting").
+        let refused = resolved.provenance.scope_refusal_count(*scope);
+        let status = if refused == 0 {
+            status
+        } else {
+            format!("{status}; {refused} refused by key scope")
         };
         let _ = writeln!(out, "  {}: {status}", format_scope(*scope));
     }
@@ -855,15 +945,27 @@ fn render_user_config_location(
     }
     // The system layer is where the key is honored, and the environment layer
     // is `AH_USER_CONFIG_LOCATION` itself; every other layer is ignored.
-    let ignored = provenance.changes.get(USER_CONFIG_LOCATION_KEY).into_iter().flatten().filter(
-        |(scope, _)| !matches!(scope, config_core::Scope::System | config_core::Scope::Env),
-    );
+    // A workspace, database or repository layer's value never reaches the
+    // merge (the key is `host` scope, CKS-M1); it is listed from the loader's
+    // scope refusals.
+    let ignored = provenance
+        .changes
+        .get(USER_CONFIG_LOCATION_KEY)
+        .into_iter()
+        .flatten()
+        .filter(|(scope, _)| !matches!(scope, config_core::Scope::System | config_core::Scope::Env))
+        .map(|(scope, value)| (*scope, value))
+        .chain(
+            provenance
+                .scope_refusals_for(USER_CONFIG_LOCATION_KEY)
+                .map(|refusal| (refusal.scope, &refusal.value)),
+        );
     for (scope, value) in ignored {
         let _ = writeln!(
             out,
             "  ignored: {USER_CONFIG_LOCATION_KEY} = {value} in the {} layer: \
              `{USER_CONFIG_LOCATION_KEY}` is only honored at system scope",
-            format_scope(*scope)
+            format_scope(scope)
         );
     }
     out
@@ -902,9 +1004,11 @@ fn render_key_explain(
     // A key no layer set can still be worth explaining: a pin at its default
     // holds it unset, and the values that pin dropped (or a pin that was
     // refused) are exactly what the reader is looking for.
+    let mut scope_refusals = prov.scope_refusals_for(key).peekable();
     if winner.is_none()
         && pin.is_none()
         && refused_pins.peek().is_none()
+        && scope_refusals.peek().is_none()
         && !prov.dropped.contains_key(key)
     {
         let _ = writeln!(out, "Configuration key '{key}' not found");
@@ -912,6 +1016,12 @@ fn render_key_explain(
     }
 
     let _ = writeln!(out, "Configuration key: {key}");
+    // CKS-M1: the key's declared scope and every value the loader refused
+    // because of it (`specs/Configuration.md` § "Reporting").
+    let _ = writeln!(out, "key scope: {}", key_scope_description(key));
+    for refusal in scope_refusals {
+        let _ = writeln!(out, "{}", refused_line(refusal));
+    }
     match winner {
         Some(scope) => {
             let _ = writeln!(out, "Winning scope: {}", format_scope(scope));
@@ -1075,6 +1185,24 @@ fn get_nested_json<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a se
         current = current.get(part)?;
     }
     Some(current)
+}
+
+/// `key`'s declared scope with the layers it admits, as `key scope:` prints
+/// it (`ah_config_types::key_scopes`).
+fn key_scope_description(key: &str) -> String {
+    ah_config_types::key_scopes::entry_for(key).describe()
+}
+
+/// One `refused:` line: the layer, with its tier, the value it requested
+/// (printed as the report prints any requested value) and why it was
+/// refused (`specs/Configuration.md` § "Reporting").
+fn refused_line(refusal: &config_core::provenance::ScopeRefusal) -> String {
+    format!(
+        "refused: {} requested {} — {}",
+        refusal.layer_label(),
+        refusal.value,
+        refusal.reason()
+    )
 }
 
 /// Whether the layer a resolution loaded at `scope` is untrusted for a
@@ -1284,6 +1412,14 @@ fn render_explain_security(
         let row = row.as_ref();
 
         let _ = writeln!(out, "{key}:");
+        // CKS-M1: the key's scope, and each value refused by it. Because a
+        // refused value is removed at load, the values below are the host's
+        // for a `host` key: what the daemon uses (`specs/Configuration.md` §
+        // "Reporting").
+        let _ = writeln!(out, "  key scope: {}", key_scope_description(key));
+        for refusal in prov.scope_refusals_for(key) {
+            let _ = writeln!(out, "  {}", refused_line(refusal));
+        }
 
         // TPWI M17: the three columns the deliverable names, printed as three
         // separate lines so a silent downgrade is visible rather than inferable.
@@ -2977,5 +3113,333 @@ mod spend_explain_tests {
             out.contains("org-db, team-db: not read by the file-layer walk"),
             "the CLI states the database layers are not read:\n{out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod key_scope_tests {
+    //! CKS-M1 (`specs/Configuration.md` § "Key scopes: daemon-wide and
+    //! task-scoped keys": "Enforcement at load" and "Reporting"): a daemon-wide
+    //! (`host`) key resolves to the host's value in every directory, `ah config
+    //! set` refuses to write it where it would be refused, and `ah config
+    //! --explain-security` reports the value the daemon uses.
+    //!
+    //! No stand-ins: the per-user locations are a private directory
+    //! ([`TestUserProfile`]); workspaces and repositories are real directories
+    //! (a `.ah-workspace` marker, a Git repository with a commit); every
+    //! resolution is the production loader's; the daemon's reader is
+    //! `repository_fetcher_config::configured_fetcher_config`.
+
+    use super::*;
+    use crate::test_env::{EnvSnapshot, TestUserProfile};
+    use serde_json::{Value as J, json};
+
+    /// Run `git` in `dir`, failing the test when it fails.
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=cks",
+                "-c",
+                "user.email=cks@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// The user's configuration file of the test profile.
+    fn user_file() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("AH_HOME").expect("the profile sets AH_HOME"))
+            .join("config.toml")
+    }
+
+    /// The `--explain-security` block of `key`: the lines after `key:` up to
+    /// the next blank line.
+    fn block<'a>(out: &'a str, key: &str) -> &'a str {
+        let header = format!("\n{key}:\n");
+        let start =
+            out.find(&header).unwrap_or_else(|| panic!("no `{key}` block:\n{out}")) + header.len();
+        let rest = &out[start..];
+        &rest[..rest.find("\n\n").unwrap_or(rest.len())]
+    }
+
+    /// The triggering defect
+    /// (`issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org`):
+    /// an enrolled workspace file's `repository-fetcher.interval` is reported
+    /// as refused, with the key's scope, and the effective value is the one
+    /// the daemon's fetcher runs with, with and without a value in the
+    /// user's file.
+    #[test]
+    #[serial_test::serial(env)]
+    fn explain_security_reports_the_value_the_daemon_uses() {
+        use ah_repository_fetcher::FetcherConfig;
+        use config_core::workspace_file::{
+            EnrolledSource, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+        };
+        let _env = EnvSnapshot::take();
+        let _profile = TestUserProfile::enter();
+        for user in ["[repository-fetcher]\ninterval = \"7m\"\n", ""] {
+            std::fs::write(user_file(), user).expect("write the user file");
+            let root = tempfile::tempdir().expect("workspace root");
+            git(root.path(), &["init", "-q"]);
+            std::fs::create_dir_all(root.path().join(".agents")).expect("mkdir .agents");
+            std::fs::write(
+                root.path().join(WORKSPACE_FILE_PATH),
+                "[repository-fetcher]\ninterval = \"1m\"\n",
+            )
+            .expect("write the workspace file");
+            git(root.path(), &["add", "."]);
+            git(root.path(), &["commit", "-q", "-m", "workspace file"]);
+            let head = git(root.path(), &["rev-parse", "HEAD"]);
+            let enrolled = EnrolledSource {
+                locator: SourceLocator {
+                    repository: ".".to_string(),
+                    path: WORKSPACE_FILE_PATH.to_string(),
+                },
+                revision: SourceRevision::parse(&head).expect("a full commit id"),
+            };
+            let resolution =
+                crate::config::WorkspaceResolution::resolve(root.path(), Some(&enrolled))
+                    .expect("the workspace is detected");
+            assert_eq!(
+                resolution.source.layer().map(|layer| layer.trust_tier()),
+                Some(ah_config_types::policy_floor::ConfigScopeTier::Configured),
+                "the workspace file is loaded at its enrolled revision"
+            );
+            let config =
+                crate::config::load_config_in_workspace(None, None, None, &[], Some(resolution))
+                    .expect("load the workspace's configuration");
+            let out = render_explain_security(
+                &config.resolved_json,
+                &config.provenance,
+                &config.conflicts,
+                &std::collections::HashMap::new(),
+                SessionPolicy::UNRESTRICTED,
+                &config.layer_errors,
+                None,
+            );
+            let entry = block(&out, "repository-fetcher.interval");
+            assert!(
+                entry.contains(
+                    "  key scope: host (read by the daemon from the system, managed and user files)"
+                ),
+                "user {user:?}:\n{entry}"
+            );
+            assert!(
+                entry.contains(
+                    "  refused: workspace-file (enrolled revision) requested \"1m\" — a daemon-wide \
+                     key is not read from workspace, database or repository layers"
+                ),
+                "user {user:?}:\n{entry}"
+            );
+            // `ah config <key> --explain` and `ah config --explain` report
+            // the same refusal, and the layer's count of them.
+            let explained = render_key_explain(
+                "repository-fetcher.interval",
+                &config.provenance,
+                &config.conflicts,
+                &|_| None,
+            );
+            assert!(
+                explained.contains("key scope: host (read by the daemon")
+                    && explained
+                        .contains("refused: workspace-file (enrolled revision) requested \"1m\""),
+                "user {user:?}:\n{explained}"
+            );
+            let sources = render_configuration_sources(&config);
+            assert!(
+                sources.lines().any(|line| line.starts_with("  workspace-file:")
+                    && line.ends_with("; 1 refused by key scope")),
+                "user {user:?}:\n{sources}"
+            );
+            let daemon = crate::repository_fetcher_config::configured_fetcher_config(
+                FetcherConfig::daemon(),
+            );
+            let effective = entry
+                .lines()
+                .find_map(|line| line.strip_prefix("  effective value: "))
+                .unwrap_or_else(|| panic!("no effective value:\n{entry}"));
+            if effective == "(unset)" {
+                assert_eq!(
+                    daemon.interval,
+                    FetcherConfig::daemon().interval,
+                    "user {user:?}: unset in the report, the daemon's default in the fetcher"
+                );
+            } else {
+                let reported =
+                    ah_config_types::duration::parse_config_duration(effective.trim_matches('"'))
+                        .unwrap_or_else(|e| panic!("{effective}: {e}"));
+                assert_eq!(reported, daemon.interval, "user {user:?}:\n{entry}");
+            }
+        }
+    }
+
+    /// `ah config set` of a daemon-wide key into a repository scope fails,
+    /// naming `--scope user`, and writes nothing; the user scope takes it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn config_set_refuses_a_host_key_into_a_workspace_scope() {
+        crate::unit_test_log::logged(
+            "config_set_refuses_a_host_key_into_a_workspace_scope",
+            |log| {
+                let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = paths::Paths {
+                    system: temp.path().join("system.toml"),
+                    user: temp.path().join("user.toml"),
+                    repo: Some(temp.path().join("repo.toml")),
+                    repo_user: Some(temp.path().join("repo-user.toml")),
+                    cli_config: None,
+                };
+                for (scope, path) in [
+                    ("repo", paths.repo.clone().expect("repo")),
+                    ("repo-user", paths.repo_user.clone().expect("repo-user")),
+                ] {
+                    std::fs::write(&path, "editor = \"vim\"\n").map_err(|e| e.to_string())?;
+                    let before = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let error =
+                        set_config_value_at(&paths, "repository-fetcher.enabled", "false", scope)
+                            .err()
+                            .map(|e| format!("{e:#}"));
+                    log.line(format!("{scope}: {error:?}"));
+                    log.ensure(
+                        error.as_deref().is_some_and(|e| e.contains("--scope user")),
+                        format!("the write into {scope} is refused naming --scope user"),
+                    )?;
+                    log.ensure(
+                        std::fs::read(&path).map_err(|e| e.to_string())? == before,
+                        format!("the {scope} file is unchanged"),
+                    )?;
+                }
+                set_config_value_at(&paths, "repository-fetcher.enabled", "false", "user")
+                    .map_err(|e| format!("the user scope takes it: {e:#}"))?;
+                Ok(())
+            },
+        );
+    }
+
+    /// One value of each daemon-wide key for the user's file and another for
+    /// the workspace and repository files.
+    const SAMPLES: &[(&str, &str, &str)] = &[
+        ("repository-fetcher.interval", r#""7m""#, r#""1m""#),
+        ("repository-fetcher.enabled", "true", "false"),
+        (
+            "repository-fetcher.exclude",
+            r#"["github.com/user/*"]"#,
+            r#"["github.com/other/*"]"#,
+        ),
+        ("badges.merge-detector-interval", r#""5m""#, r#""2m""#),
+        ("vcs-activity-metrics.enabled", "true", "false"),
+        ("daemon.autostart", "true", "false"),
+        ("daemon.idle-timeout-secs", "100", "200"),
+        ("servers.hub.enroll", "false", "true"),
+        ("servers.hub.join_vault", "false", "true"),
+        (
+            "servers.hub.vault_fingerprint",
+            r#""0123456789abcdef""#,
+            r#""fedcba9876543210""#,
+        ),
+        (
+            "servers.hub.device_name",
+            r#""user-device""#,
+            r#""other-device""#,
+        ),
+        ("enrollment.session-runtime", r#""host""#, r#""guest""#),
+        ("network.quic-handshake-timeout", r#""15s""#, r#""20s""#),
+        (
+            "credentials.account-limits.refresh-enabled",
+            "false",
+            "true",
+        ),
+        ("credentials.account-limits.probe.enabled", "false", "true"),
+        (
+            "credentials.account-limits.probe.exclude-accounts",
+            r#"["claude:user"]"#,
+            r#"["claude:other"]"#,
+        ),
+        ("inbox.cache-boost", "true", "false"),
+        ("supervision.heartbeat-interval", r#""5s""#, r#""9s""#),
+    ];
+
+    /// Daemon-wide entries no file can carry a sample of: the file that
+    /// chooses the user file itself, and the `[cloud]` table, whose schema
+    /// has no `aws` or `public-address` key (their readers take them from the
+    /// host's resolution).
+    const UNSAMPLED: &[&str] = &["user-config-location", "cloud.public-address", "cloud.aws"];
+
+    /// A TOML document setting each sample's value (`user` or not).
+    fn document(user: bool) -> String {
+        let mut root = json!({});
+        for (key, user_value, other_value) in SAMPLES {
+            let text = if user { user_value } else { other_value };
+            let value: J = serde_json::from_str(text).expect("a sample is JSON");
+            config_core::merge::insert_dotted(&mut root, key, value);
+        }
+        toml::to_string(&root).expect("render the sample document")
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_host_key_resolves_the_same_in_every_directory() {
+        let _env = EnvSnapshot::take();
+        let profile = TestUserProfile::enter();
+
+        // Every daemon-wide declaration has a sample (or is listed as one no
+        // file can carry), so a new host key is exercised here too.
+        for entry in ah_config_types::key_scopes::KEY_SCOPES {
+            if !entry.scope.is_daemon_wide() || UNSAMPLED.contains(&entry.prefix) {
+                continue;
+            }
+            assert!(
+                SAMPLES.iter().any(|(key, _, _)| {
+                    ah_config_types::key_scopes::entry_for(key).prefix == entry.prefix
+                }),
+                "no sample of the {} entry {}",
+                entry.scope,
+                entry.prefix
+            );
+        }
+
+        std::fs::write(user_file(), document(true)).expect("write the user file");
+        let other = document(false);
+
+        let workspace = profile.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".agents")).expect("mkdir workspace");
+        std::fs::write(workspace.join(ah_core::workspace::WORKSPACE_MARKER), "")
+            .expect("write the workspace marker");
+        std::fs::write(workspace.join(".agents/workspace.toml"), &other)
+            .expect("write the workspace file");
+
+        let repository = profile.path().join("repository");
+        std::fs::create_dir_all(repository.join(".agents")).expect("mkdir repository");
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join(".agents/config.toml"), &other)
+            .expect("write the repository file");
+
+        let neither = profile.path().join("neither");
+        std::fs::create_dir_all(&neither).expect("mkdir neither");
+
+        std::env::set_current_dir(&neither).expect("enter the plain directory");
+        let host = crate::config::load_host_config().expect("the host resolution");
+        for (key, _, _) in SAMPLES {
+            let expected = resolved_value(&host, key);
+            assert!(expected.is_some(), "{key}: the user's value is resolved");
+            for dir in [&workspace, &repository, &neither] {
+                std::env::set_current_dir(dir).expect("enter the directory");
+                let got = config_get_value(key, None, None).expect("config get");
+                assert_eq!(got, expected, "{key} in {}", dir.display());
+            }
+        }
     }
 }

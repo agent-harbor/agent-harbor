@@ -2951,6 +2951,8 @@ mod tests {
             server: Some("home".to_string()),
             ca_sha256: None,
             allow_plain_http: false,
+            persist_usage: false,
+            usage_retention_days: None,
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
         }

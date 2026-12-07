@@ -18,6 +18,7 @@ pub mod command_dispatch_worker;
 // Unix-only because the broker is (`llm_api_proxy::connector_broker`).
 #[cfg(unix)]
 pub mod connector_broker_launch;
+pub mod connector_session;
 pub mod crash_recovery;
 pub mod credential_selection;
 pub mod data_source_grant;
@@ -46,6 +47,7 @@ pub mod models;
 #[cfg(any(target_os = "macos", test))]
 pub mod model_egress;
 pub mod monitor;
+pub mod necessary_services;
 pub mod notification_hook;
 pub mod status_line;
 pub mod turn_boundary;

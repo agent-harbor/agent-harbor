@@ -716,6 +716,61 @@ async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow
     Ok(())
 }
 
+/// Note 764, finding (2): after a session's one-turn launch exits, the
+/// executor keeps it in `running_tasks` until its once-a-second sweep
+/// (`cleanup_completed_tasks`) joins and removes it, while the session
+/// already reads `completed`. A follow-up prompt's resume in that window was
+/// refused as "already-running". A finished launch now holds the resume only
+/// until the sweep removes it; a launch that still runs is still refused
+/// (control).
+///
+/// @tag ah-rest-server executor
+/// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_finished_launch_not_yet_swept_does_not_refuse_a_resume() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, store, None);
+    let session_id = "finding-2-finished-launch";
+
+    let finished = agent_task_fixture(async { AgentProcessOutcome::failure(None, "turn ended") });
+    let _ = finished.clone().await;
+    assert!(
+        finished.is_finished(),
+        "vacuity guard: the launch has finished"
+    );
+    executor.running_tasks.write().await.insert(session_id.to_string(), finished);
+    // The sweep removes it a moment later, as `cleanup_completed_tasks` does.
+    let tasks = Arc::clone(&executor.running_tasks);
+    let sweep = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tasks.write().await.remove(session_id);
+    });
+    let reservation = executor.reserve_resumed_task(session_id).await;
+    sweep.await?;
+    if let Err(error) = &reservation {
+        panic!("a finished launch refused the resume: {error:#}");
+    }
+    drop(reservation);
+
+    executor.running_tasks.write().await.insert(
+        session_id.to_string(),
+        agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
+    );
+    let running = executor
+        .reserve_resumed_task(session_id)
+        .await
+        .expect_err("control: a launch that still runs refuses the resume");
+    assert!(
+        running.to_string().contains("already-running"),
+        "{running:#}"
+    );
+    let handle = executor.running_tasks.write().await.remove(session_id).expect("test runtime");
+    handle.abort();
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()> {
@@ -4621,7 +4676,6 @@ fn parse_codex_launch(
         "ah".to_string(),
         "codex".to_string(),
         "--no-record".to_string(),
-        "--no-sandbox".to_string(),
         "--working-copy".to_string(),
         "in-place".to_string(),
     ];
@@ -5831,6 +5885,46 @@ async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::
     Ok(())
 }
 
+/// Sandbox Profiles SBP-M3, decision B (2026-12-01): a task with no
+/// `sandbox` selects nothing, so its launcher resolves its default (`local`);
+/// a task that needs the host names `sandbox.profile = "disabled"` and its
+/// launcher gets `--no-sandbox`, alone (nothing else applies unsandboxed).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explicitly()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_of = |request: ah_rest_api_contract::CreateTaskRequest| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session"))
+        }
+    };
+
+    let unrequested = session_of(make_request()).await?;
+    assert!(
+        sandbox_extra_cli_args_for_session(&unrequested.session).is_empty(),
+        "no sandbox request selects nothing"
+    );
+    assert_ne!(session_sandbox_type(&unrequested.session), "unrestricted");
+
+    let mut request = make_request();
+    request.sandbox = Some(SandboxConfig {
+        profile: Some("disabled".to_string()),
+        allow_network: Some(true),
+        ..SandboxConfig::default()
+    });
+    let host = session_of(request).await?;
+    assert_eq!(
+        sandbox_extra_cli_args_for_session(&host.session),
+        vec!["--no-sandbox".to_string()]
+    );
+    assert_eq!(session_sandbox_type(&host.session), "unrestricted");
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
@@ -5908,9 +6002,12 @@ async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::
     let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {
         panic!("expected ACP client command");
     };
-    assert_eq!(client_args.common.allow_containers, Some(false));
-    assert_eq!(client_args.common.allow_vms, Some(false));
-    assert_eq!(client_args.common.allow_kvm, Some(false));
+    assert_eq!(
+        client_args.common.sandbox_overrides.allow_containers,
+        Some(false)
+    );
+    assert_eq!(client_args.common.sandbox_overrides.allow_vms, Some(false));
+    assert_eq!(client_args.common.sandbox_overrides.allow_kvm, Some(false));
 
     Ok(())
 }
@@ -5970,18 +6067,18 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
-        claude.common.sandbox_mode,
+        claude.common.sandbox_overrides.mode,
         Some(ah_cli::sandbox::SandboxModeArg::Static)
     );
     assert_eq!(
-        claude.common.mount_rw,
+        claude.common.sandbox_overrides.mount_rw,
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
     // Before they were emitted, a task's `blacklist-paths` was stored on the
     // session and hid nothing.
     assert_eq!(
-        claude.common.blacklist,
+        claude.common.sandbox_overrides.blacklist,
         vec![
             std::path::PathBuf::from("/srv/traces"),
             std::path::PathBuf::from("/home/operator")
@@ -5992,13 +6089,70 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/traces/own")]
     );
     // And they reach the launch the launcher builds.
-    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(
+        start.sandbox_overrides.blacklist,
+        claude.common.sandbox_overrides.blacklist
+    );
     assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
     let plain = session_store.get_session(&plain).await?.expect("session should exist");
     assert!(allowed_tools_cli_args(&plain.session).is_empty());
+    Ok(())
+}
+
+/// A fork of a baseline launched from the command line (`managerFeed` with a
+/// `launchConfig`, the adopted S of `ah manager tui`) runs in the launching
+/// user's own home, where S's conversation is (`--home-isolation host`); a
+/// launch of the host's own baseline (no launch configuration) keeps the
+/// AH-managed agent home.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_fork_of_a_command_line_baseline_runs_in_the_users_home() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    for (launch_config, host) in [
+        (
+            Some(serde_json::json!({ "workdir": "/w", "sandbox": "none" })),
+            true,
+        ),
+        (None, false),
+    ] {
+        let mut feed = serde_json::json!({
+            "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+            "forkConversation": "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa",
+        });
+        if let Some(config) = launch_config {
+            feed["launchConfig"] = config;
+        }
+        let mut request = make_request();
+        request.agents[0].settings =
+            serde_json::from_value(serde_json::json!({ "managerFeed": feed }))?;
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session").session;
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+            "the prompt".to_string(),
+        ];
+        cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(
+            matches!(
+                claude.common.home_isolation,
+                ah_cli::agent::start::HomeIsolationMode::Host
+            ),
+            host,
+            "launch configuration present: {host}"
+        );
+        assert!(claude.common.manager_feed.is_some());
+    }
     Ok(())
 }
 
@@ -11837,6 +11991,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     // This daemon's own launch/workspace record never crosses the hop, and
     // a session under its task's launch envelope is not delegated at all:
@@ -11856,6 +12011,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     assert!(
         !forwarded
@@ -11870,7 +12026,8 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
             &enveloped,
             &target_workspace_identity,
             None,
-            true
+            true,
+            None,
         )
         .is_err(),
         "a session under a launch envelope must not be delegated"
@@ -11884,6 +12041,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )
     .expect_err("a session under a tool allow-list must not be delegated");
     assert!(refused.to_string().contains("tool allow-list"), "{refused}");
@@ -17560,16 +17718,24 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
     Ok(())
 }
 
-/// Department SaaS Connectors M7f S1: the route the pre-provisioning connector
-/// check assumes (`TaskExecutor::connector_check_route`). A session whose
-/// starting point resolves to an image artifact may be handed off by the image
-/// launch (a remote REST access point or a delegated VM), which does not
-/// deliver the Extension selection yet, so it counts as `MayHandOff`; a session
-/// of the same repository with no image (a repository branch) and one working
-/// in its contract-prepared view run on this server (`ThisServer`), where the
-/// launcher is handed the task's connectors and runs their patterns.
-/// Falsifying mutation: returning `ThisServer` for an image artifact turns the
-/// first assertion red.
+/// Department SaaS Connectors M7f S1 and S2: the route the pre-provisioning
+/// connector check assumes (`TaskExecutor::connector_check_route`).
+///
+/// - With no image launcher, an image starting point's launch cannot be told
+///   and counts as `MayRunInDelegatedVm` (fail closed).
+/// - With the production routed launcher (devcontainer OCI, local QEMU VM and
+///   cloud VM routes, over the real launchers), a cloud VM image may run the
+///   session in a delegated VM (`MayRunInDelegatedVm`, still refused a
+///   pattern-declaring connector: the guest is delivered no selection, S3),
+///   while a local VM image is handed to a remote REST access point, which
+///   delivers the selection (`MayHandOffOverRest`, S2).
+/// - A session of the same repository with no image (a repository branch)
+///   and one working in its contract-prepared view run on this server
+///   (`ThisServer`), where the launcher is handed the task's connectors.
+///
+/// Falsifying mutations: returning `ThisServer` for an image artifact turns
+/// the first assertion red; making `LocalVmImageLauncher` keep the default
+/// `may_run_in_delegated_vm` (true) turns the local VM assertion red.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
@@ -17592,11 +17758,44 @@ async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() ->
             chrono::Utc::now(),
         ))
         .await?;
+    let mut local_vm_params = layer4_params_created_at_for_environment(
+        repo_url,
+        commit,
+        Some("refs/heads/main"),
+        "clean",
+        "m7f-s2-route.qcow2",
+        StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "qemu".to_string(),
+        },
+        chrono::Utc::now(),
+    );
+    local_vm_params.artifact_kind = StartingPointArtifactKind::LocalVmImage;
+    local_vm_params.provider = "qemu".to_string();
+    let local_vm_image =
+        store.record_layer4_branch_starting_point_artifact(&local_vm_params).await?;
     let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
-    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
-    let route = |selector: Option<String>, from_named_view: bool| {
+    let bare = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    // The production route table, over the real launchers (none of them is
+    // asked to launch anything here).
+    let routed: Arc<dyn ProviderNativeImageLauncher> = Arc::new(
+        crate::starting_point_image_launcher::RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
+            Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new()),
+            Arc::new(LocalVmImageLauncher::unavailable("no local VM orchestrator in this test")),
+            Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(
+                "no cloud VM backend in this test",
+            )),
+        ),
+    );
+    let with_launchers = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+        .with_provider_native_image_launcher(routed);
+    let route = |executor: &'static str, selector: Option<String>, from_named_view: bool| {
         let session_store = Arc::clone(&session_store);
-        let executor = &executor;
+        let executor = if executor == "bare" {
+            &bare
+        } else {
+            &with_launchers
+        };
         async move {
             let ids = session_store
                 .create_session(&m64_request(repo_url, "main", commit, selector))
@@ -17606,19 +17805,39 @@ async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() ->
         }
     };
 
-    let image_route = route(Some(image.id.clone()), false).await?;
-    log.push_str(&format!("image starting point: {image_route:?}\n"));
+    let image_route = route("bare", Some(image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "image starting point, no launcher: {image_route:?}\n"
+    ));
     assert_eq!(
         image_route,
-        ServerLaunchRoute::MayHandOff,
-        "an image starting point may be handed off"
+        ServerLaunchRoute::MayRunInDelegatedVm,
+        "an image starting point with no launcher to ask counts as a delegated VM"
+    );
+    let cloud_route = route("routed", Some(image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "cloud VM image, routed launcher: {cloud_route:?}\n"
+    ));
+    assert_eq!(
+        cloud_route,
+        ServerLaunchRoute::MayRunInDelegatedVm,
+        "a cloud VM image may run the session in a delegated VM"
+    );
+    let local_vm_route = route("routed", Some(local_vm_image.id.clone()), false).await?;
+    log.push_str(&format!(
+        "local VM image, routed launcher: {local_vm_route:?}\n"
+    ));
+    assert_eq!(
+        local_vm_route,
+        ServerLaunchRoute::MayHandOffOverRest,
+        "a local VM image is handed to a remote REST access point, which delivers the selection"
     );
     // No automatic selector picks a cloud image (CVA-AREQ1), so the session
     // resolves to its repository branch.
-    let branch_route = route(None, false).await?;
+    let branch_route = route("bare", None, false).await?;
     log.push_str(&format!("repository branch: {branch_route:?}\n"));
     assert_eq!(branch_route, ServerLaunchRoute::ThisServer);
-    let prepared_route = route(Some(image.id.clone()), true).await?;
+    let prepared_route = route("bare", Some(image.id.clone()), true).await?;
     log.push_str(&format!("contract-prepared view: {prepared_route:?}\n"));
     assert_eq!(
         prepared_route,

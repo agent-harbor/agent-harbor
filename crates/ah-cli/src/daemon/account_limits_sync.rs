@@ -205,31 +205,8 @@ impl TargetResolver {
     /// The hub the daemon's relay reads (milestone AL40), and the settings,
     /// from one configuration resolution.
     fn resolve_hub(&self) -> ah_account_limits_hub::HubResolution {
-        use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
-        let (context, settings) = match crate::config::load_config(None, None, None) {
-            Ok(config) => (
-                crate::server_access::ServerAccessContext::from_config_result(&config).read_only(),
-                ah_rest_server::account_limits::settings::settings_from_resolved_json(
-                    &config.resolved_json,
-                )
-                .map(|settings| ReaderSettings {
-                    hub_timeout: settings.hub_timeout,
-                    fallback_max_age: settings.fallback_max_age,
-                })
-                .unwrap_or_else(|error| {
-                    // The error names a key, never a value.
-                    warn!(%error, "account limits: the hub view settings are invalid; using the defaults");
-                    ReaderSettings::default()
-                }),
-            ),
-            Err(error) => {
-                tracing::debug!("account limits: the configuration cannot be resolved: {error:#}");
-                (
-                    crate::server_access::ServerAccessContext::discover().read_only(),
-                    ReaderSettings::default(),
-                )
-            }
-        };
+        use ah_account_limits_hub::{HubChoice, HubResolution};
+        let (context, settings) = hub_reader_inputs();
         let choice = match self.resolve_in(&context) {
             Resolved::Off => HubChoice::NotConfigured,
             Resolved::Invalid { server_id } => HubChoice::Unusable { name: server_id },
@@ -567,6 +544,41 @@ impl SyncTransport for RestSyncTransport {
             }
         })
         .await
+    }
+}
+
+/// The server access context and the hub view settings the daemon's relay
+/// reads (milestone AL40), from one resolution of the host's configuration
+/// ([`crate::config::load_host_config`]), never the directory the daemon was
+/// started in.
+pub(crate) fn hub_reader_inputs() -> (
+    crate::server_access::ServerAccessContext,
+    ah_account_limits_hub::ReaderSettings,
+) {
+    use ah_account_limits_hub::ReaderSettings;
+    match crate::config::load_host_config() {
+        Ok(config) => (
+            crate::server_access::ServerAccessContext::from_config_result(&config).read_only(),
+            ah_rest_server::account_limits::settings::settings_from_resolved_json(
+                &config.resolved_json,
+            )
+            .map(|settings| ReaderSettings {
+                hub_timeout: settings.hub_timeout,
+                fallback_max_age: settings.fallback_max_age,
+            })
+            .unwrap_or_else(|error| {
+                // The error names a key, never a value.
+                warn!(%error, "account limits: the hub view settings are invalid; using the defaults");
+                ReaderSettings::default()
+            }),
+        ),
+        Err(error) => {
+            tracing::debug!("account limits: the configuration cannot be resolved: {error:#}");
+            (
+                crate::server_access::ServerAccessContext::discover().read_only(),
+                ReaderSettings::default(),
+            )
+        }
     }
 }
 

@@ -43,7 +43,12 @@ export type RespondResult = VoiceRingRespondResult;
 
 /** The microphone, when asked for on Answer. */
 export type MicrophoneResult =
-  | { granted: true; release: () => void }
+  | {
+      granted: true;
+      release: () => void;
+      /** The stream, which the call captures from (absent in stand-ins). */
+      stream?: MediaStream;
+    }
   | { granted: false; reason: 'denied' | 'unavailable' };
 
 export interface CallsServices {
@@ -82,6 +87,8 @@ export interface AnsweredCall {
   callId: string;
   /** The microphone granted for the call; the call releases it. */
   releaseMicrophone: () => void;
+  /** Its stream, which the call captures from, so it is opened once. */
+  microphone?: MediaStream;
 }
 
 /** Whether a shown ring still rings: no notice, or one that leaves it ringing
@@ -247,6 +254,7 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
           ring: item.ring,
           callId: result.callId,
           releaseMicrophone: microphone.release,
+          ...(microphone.stream ? { microphone: microphone.stream } : {}),
         });
         return;
       }

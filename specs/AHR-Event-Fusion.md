@@ -295,6 +295,18 @@ For a local launch, native discovery is fail-closed and requires all of:
    Grok's UUIDv7 session directory, but MUST NOT be synthesized from discovery
    time or a mutable filesystem timestamp. Implementations MUST bound accepted
    future clock skew; an arbitrarily future timestamp is not ownership proof.
+
+   Rules 1 and 2 decide a session. A sub-agent's transcript does not pass
+   them: it joins a followed session by lineage. For Claude Code that is
+   `<session>/subagents/agent-<id>.jsonl` beside the session's transcript,
+   whose records declare `isSidechain: true` and the session's `sessionId`.
+   It joins whatever workspace it declares (the agent may have moved into a
+   checkout below the launch's) and however long after the launch it starts
+   (the agent starts sub-agents for as long as the session runs); one whose
+   first record predates the launch is the history of a resumed session and is
+   not followed. An agent whose sub-agent declares its parent only inside the
+   file (Codex) passes rules 1 and 2 as a session does.
+
 3. **Every recording follows its own child's sessions, and each native
    session is followed by one recording** (operator decision, 2026-11-12).
    A shared native home can hold the sessions of several live agents of the

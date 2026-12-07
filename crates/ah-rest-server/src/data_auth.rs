@@ -8,7 +8,9 @@
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
-//! source (the credential registry's accounts), and the reads of the session search
+//! source (the credential registry's accounts), the reads of the fleet balance
+//! (`/api/v1/fleet/balance`, `/api/v1/fleet/events`), which serve it as well
+//! (the fleet's accounts and their verdicts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -278,6 +280,24 @@ pub fn is_session_ledger_route(path: &str) -> bool {
     })
 }
 
+/// The base of the session telemetry ingest
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle",
+/// "Telemetry from inside a sandbox"): a process inside a session's sandbox
+/// exports OTLP/HTTP here (`…/v1/traces`, `…/v1/metrics`) with the session's
+/// capability token, and the daemon forwards it to the session's collector
+/// ([`crate::handlers::telemetry_ingest`]). It is what a sandboxed session's
+/// `AH_TELEMETRY_RELAY` names.
+pub const SESSION_TELEMETRY_INGEST_PATH: &str = "/api/v1/telemetry/otel/ingest";
+
+/// Whether `path` is one of the session telemetry ingest's two routes
+/// ([`SESSION_TELEMETRY_INGEST_PATH`] `/v1/traces` and `/v1/metrics`). Like
+/// the session ledger routes they take a session capability token and nothing
+/// else, and the handlers attribute everything to the token's session.
+pub fn is_session_telemetry_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_TELEMETRY_INGEST_PATH)
+        .is_some_and(|signal| signal == "/v1/traces" || signal == "/v1/metrics")
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -421,6 +441,13 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The fleet balance's reads (`GET`, `HEAD` of `/api/v1/fleet/balance[/…]`
+/// and `/api/v1/fleet/events`, FBAL-M2) serve the `account-limits` source
+/// too: the snapshot's account rows and its `perishable` entries name the
+/// accounts the account limits store holds, with their verdicts. Without this
+/// a single-user daemon with no REST credential would serve them to any local
+/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
 /// `session-history` source: the full text of every recorded session, through
@@ -441,11 +468,22 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+    const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
         // The account picker's items are the account-limits data and the
         // registry's account names, as the picker lists them (ACCP-AREQ1).
         ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+        // The fleet balance (FBAL-M2) and its event stream name every
+        // account, its verdict and the quota resetting unused on it, all
+        // read from the account limits store.
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_BALANCE_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_EVENTS_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
@@ -1468,7 +1506,7 @@ pub async fn data_endpoint_auth_middleware(
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
     }
-    if is_session_ledger_route(&path) {
+    if is_session_ledger_route(&path) || is_session_telemetry_route(&path) {
         return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
@@ -2198,11 +2236,13 @@ async fn authorize_session_browser_route(
 }
 
 /// Admit a request to a session ledger route ([`is_session_ledger_route`])
-/// only with a session capability token of a recorded session, on a
-/// single-user daemon. The layer requires no data source: the routes serve
-/// the token's own session's rows and nothing else. An ended session's token
-/// is admitted: its own monitor reads the end of its stream here, and the
-/// handlers act only on that session's rows. Every other credential, and
+/// or to the session telemetry ingest ([`is_session_telemetry_route`]) only
+/// with a session capability token of a recorded session, on a single-user
+/// daemon. The layer requires no data source: the routes serve the token's
+/// own session's rows, or forward its own telemetry, and nothing else. An
+/// ended session's token is admitted: its own monitor reads the end of its
+/// stream here, a capture wrapper flushes its last spans as the session ends,
+/// and the handlers act only on that session. Every other credential, and
 /// none, is refused (`401`).
 async fn authorize_session_ledger_route(
     state: &AppState,
@@ -2212,7 +2252,8 @@ async fn authorize_session_ledger_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "a session's own ledger is served by a single-user daemon only".to_string(),
+            "a session's own ledger and telemetry ingest are served by a single-user daemon only"
+                .to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -2220,8 +2261,8 @@ async fn authorize_session_ledger_route(
                 authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a session's own ledger routes take the session's capability token \
-                 (AH_SESSION_TOKEN)"
+                "a session's own ledger and telemetry ingest routes take the session's \
+                 capability token (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
         }
@@ -2331,6 +2372,7 @@ pub async fn session_listener_gate(
                 && !is_session_tool_route(req.method(), req.uri().path())
                 && !is_session_browser_route(req.uri().path())
                 && !is_session_ledger_route(req.uri().path())
+                && !is_session_telemetry_route(req.uri().path())
                 && !is_session_manager_route(req.method(), req.uri().path())
             {
                 return ServerError::Forbidden(
@@ -2670,6 +2712,29 @@ mod tests {
         }
     }
 
+    /// The session telemetry ingest is exactly its two signal routes: nothing
+    /// under or beside them takes the session-token-only gate by accident.
+    #[test]
+    fn the_session_telemetry_ingest_is_its_two_signal_routes_only() {
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/traces"
+        ));
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/metrics"
+        ));
+        for path in [
+            "/api/v1/telemetry/otel/ingest",
+            "/api/v1/telemetry/otel/ingest/",
+            "/api/v1/telemetry/otel/ingest/v1/logs",
+            "/api/v1/telemetry/otel/ingest/v1/traces/",
+            "/api/v1/telemetry/otel/ingest/v1/traces/x",
+            "/api/v1/telemetry/otel/test-export",
+            "/telemetry/otel/ingest/v1/traces",
+        ] {
+            assert!(!is_session_telemetry_route(path), "{path}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn only_the_history_tree_is_a_data_endpoint() {
@@ -2796,6 +2861,38 @@ mod tests {
             "/api/v1/account-pickers",
             "/account-picker",
             "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// The fleet balance (FBAL-M2) names every account of the fleet, its
+    /// verdict and the quota resetting unused on it, which is the
+    /// `account-limits` source's data, so `GET /api/v1/fleet/balance` and the
+    /// fleet event stream are read data endpoints of that source (SDS-AREQ5),
+    /// and nothing else under `/api/v1/fleet` becomes one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_balance_and_its_stream_are_read_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/balance",
+            "/api/v1/fleet/events",
+            "/api/v1/fleet/balance/history",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/fleet",
+            "/api/v1/fleet/servers",
+            "/api/v1/fleet/balancex",
+            "/api/v1/fleet/eventsx",
+            "/api/v2/fleet/balance",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }

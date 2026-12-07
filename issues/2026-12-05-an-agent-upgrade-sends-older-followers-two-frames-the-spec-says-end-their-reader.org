@@ -1,0 +1,126 @@
+#+TITLE: An agent upgrade sends older followers two frames the spec says end their reader, and no rule covers followers that predate them
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 4ac5047489e9
+  :area: specs/Live-Upgrades.md (Viewer Upgrades, LU-M6 agent-upgrade steps, LU-AREQ7), specs/Session-Events.md § Wire compatibility
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-specs-s3, batch k002), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =specs/Live-Upgrades.md= § Viewer Upgrades (LU-M7 amendment) explains why
+  =ViewerUpgradeRequested= is not a frame: "No new message can go to a
+  viewer or a runner while old and new builds mix: an older viewer that
+  reads a frame whose union selector it does not know fails to decode it
+  and ends its reader, losing its stream (=ServerToFollower::read_from=,
+  the =show_execution= reader loop)".
+
+  The agent-upgrade steps add two such frames to =TaskManagerMessage= and
+  send them to every follower: "Every follower of a session receives
+  =RunnerReplacing= and draws its own" placeholder, and "A new frame,
+  =RunnerReplacingAborted { generation, reason }=, appended to
+  =TaskManagerMessage= after =UpgradePrepared=, is sent by the runner to its
+  connected followers".
+
+  The cross-build rule, LU-AREQ7, covers only "The wire types a runner sends
+  the daemon (=SessionEventSeq= and the =SessionEvent= union inside it)",
+  pinned by golden bytes (=Session-Events.md= § Wire compatibility, rule 4).
+  Nothing says what a follower older than these frames gets: no version
+  check, no suppression, no golden bytes for follower frames.
+
+  A follower older than its runner is reachable: a viewer that reaches the
+  session through a daemon or server does not upgrade yet, a failed viewer
+  upgrade keeps the old build, and an agent upgrade may start the new runner
+  from a newer current build. Such a viewer loses its stream on
+  =RunnerReplacing= instead of showing the upgrade placeholder and
+  reconnecting.
+
+* Expected
+
+  Proposed (needs the operator's decision, below): a follower states the
+  follower-protocol version it reads when it attaches; the runner sends the
+  replacement frames only to followers that know them and ends an older
+  follower's stream with the reconnect signal before a replacement starts;
+  =TaskManagerMessage= follower frames are pinned by golden bytes as
+  =SessionEvent= is.
+
+* Evidence
+
+  Demonstrated by a comparison of the documents at =4ac5047489e9= (=agents=).
+  Nothing was run.
+
+  #+begin_example
+  $ grep -n "union selector it does not know" -A2 specs/Live-Upgrades.md
+  715:  - an older viewer that reads a frame whose union selector it does not know
+  716-    fails to decode it and ends its reader, losing its stream
+  717-    (`ServerToFollower::read_from`, the `show_execution` reader loop);
+  $ grep -n "A new frame, \`RunnerReplacingAborted" -A1 specs/Live-Upgrades.md
+  1759:   - **A new frame, `RunnerReplacingAborted { generation, reason }`,** appended
+  1760-     to `TaskManagerMessage` after `UpgradePrepared`, is sent by the runner to
+  $ grep -n "Every follower of a session receives \`RunnerReplacing\`" specs/Live-Upgrades.md
+  876:Every follower of a session receives `RunnerReplacing` and draws its own
+  $ grep -n "The wire types a runner sends the" -A1 specs/Live-Upgrades.md
+  155:decode every event an older runner sends. The wire types a runner sends the
+  156-daemon (`SessionEventSeq` and the `SessionEvent` union inside it) change only
+  $ grep -c -i "TaskManagerMessage.*golden\|golden.*TaskManagerMessage\|follower.*version\|older follower" specs/Live-Upgrades.md specs/Session-Events.md
+  specs/Session-Events.md:0
+  specs/Live-Upgrades.md:0
+  #+end_example
+
+  The last count is the search for any rule about follower-frame
+  compatibility (golden bytes for =TaskManagerMessage=, a follower version,
+  older followers): none in either document.
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  citations) upheld the claim (gap, medium). It noted that
+  =ServerToFollower::Other= tolerates known-but-unlisted variants, not
+  unknown selectors (an SSZ decode of an unknown selector errors), and that
+  =just test-pin-compatibility= pins only =SessionEvent= bytes.
+
+  Searched =issues/= (live, and =git log -i -S= over its history) for
+  =RunnerReplacing=, =unknown selector=, =older viewer=: the live-upgrade
+  records found (placeholder after an abort, a viewer attached during the
+  fence, epoch fencing of a replaced runner's status) are about same-build
+  followers, none about version skew.
+
+* Related
+
+  - =issues/2026-11-10-followers-keep-the-upgrade-placeholder-after-a-transition-aborts-at-the-fence.org=
+  - =issues/2026-11-11-a-viewer-that-attaches-during-the-fence-sees-the-session-end.org=
+  - =specs/Daemon-Hot-Upgrades.md= ("older builds end their wait on a frame
+    they cannot decode").
+
+* Confirmation
+
+  Awaiting decision. The comparison above stands in for a test while no
+  rule exists. Once the operator decides, the test is an N/N+1 build pair:
+  a viewer built at a pin that predates =RunnerReplacing=, attached to a
+  runner of the current build that starts an agent upgrade, must keep (or
+  regain through the reconnect path) its stream and see the new runner;
+  today its reader ends. Control: a same-build viewer shows the placeholder
+  and continues. It belongs with the pin-compatibility tests
+  (=just test-pin-compatibility=).
+
+* Decision needed
+
+  What does an older follower get when a newer runner replaces itself?
+
+  - A. Negotiate (proposed): followers state their protocol version on
+    attach; replacement frames go only to followers that know them; older
+    followers are closed with the reconnect signal and reattach. Plus
+    golden bytes for follower frames.
+  - B. Out of band, as =ViewerUpgradeRequested=: carry the replacement
+    notice in the session's sidecar file; stream frames stay unchanged.
+  - C. Accept the loss: an older follower's reader ends and the user
+    reattaches; add =TaskManagerMessage= to the golden bytes so no further
+    variant arrives unseen.
+
+  The project's order of authority does not settle it: the LU-M7 amendment
+  that states the decode failure is itself "proposed, awaiting approval",
+  and no recorded decision covers follower frames. Batch question
+  Q-k002-3.
