@@ -3132,19 +3132,25 @@ and `project_id` query filters.
     `changed` frame names it in `updated`, with the reason `updated`, and a
     reader reads the inbox again as on any `changed` frame.
 
-- `session.label` is how every client names the session: its `title` (the
+- `session` is optional (☐ proposed 2026-12-07 with `unreviewed_notes`,
+  approval pending): it is absent on an `unreviewed_notes` item and on a
+  `call_verdict` that no session raised, and every client shows an item
+  without one, naming it by its `explanation`.
+- `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
   agent, the host and the first segment of the id
   (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
   is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
-  item waits and differs for the session's next wait.
+  item waits and differs for the session's next wait. An item without a
+  `session` has an id with no `@` (`verdict:…`, `notes:unreviewed`).
 - `boost` is present only while the item is boosted. `reasons` lists every
   reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
-- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `enteredAt` is when the agent stopped, or when the feedback was requested;
+  on an `unreviewed_notes` item, the oldest unreviewed note's capture time.
 - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
   LLM request id), `manager` (the session's `manager` block) and
