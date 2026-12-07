@@ -1,9 +1,102 @@
 {
-  "size": { "cols": 120, "rows": 36 },
+  "size": {
+    "cols": 120,
+    "rows": 36
+  },
   "steps": [
-    { "name": "rest", "keys": [], "expect": "Agent Activity[\\s\\S]*(THOUGHT|RAN|READ|EDITED|WROTE)" },
-    { "name": "open-one", "keys": ["Up", "Enter"], "expect": "[▸▾]" },
-    { "name": "full", "keys": ["A-v", "A-v"], "expect": "· (Everything|Full)" },
-    { "name": "top", "keys": ["Home"], "expect": "(WROTE|SAID)" }
+    {
+      "name": "rest",
+      "keys": [],
+      "expect": "Agent Activity[\\s\\S]*(THOUGHT|RAN|READ|EDITED|WROTE)"
+    },
+    {
+      "name": "open-one",
+      "keys": [
+        "Up",
+        "Enter"
+      ],
+      "expect": "▾",
+      "keysFor": {
+        "claude_code_all_events": [
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Enter"
+        ],
+        "codex_all_events": [
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Up",
+          "Enter"
+        ]
+      },
+      "expectFor": {
+        "claude_code_all_events": "RAN Read[^\\n]*▾",
+        "codex_all_events": "RAN exec_command[^\\n]*▾"
+      }
+    },
+    {
+      "name": "full",
+      "keys": [
+        "A-v",
+        "A-v"
+      ],
+      "expect": "· (Everything|Full)"
+    },
+    {
+      "name": "top",
+      "keys": [
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp",
+        "PageUp"
+      ],
+      "expect": "(WROTE|SAID)"
+    }
   ]
 }

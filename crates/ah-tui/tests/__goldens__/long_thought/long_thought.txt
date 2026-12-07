@@ -5,8 +5,8 @@
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
-║   THOUGHT This is a very long thought that spans multiple lines. This is a …   ║
+║   THOUGHT This is a very long thought that spans multiple lines. This is   ▸   ║
+║     … +16 lines                                                                ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║

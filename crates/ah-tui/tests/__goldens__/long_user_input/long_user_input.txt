@@ -5,8 +5,8 @@
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
-║   YOU WROTE This is a very long message that contains detailed instructions…   ║
+║   YOU WROTE This is a very long message that contains detailed             ▸   ║
+║     … +4 lines                                                                 ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║

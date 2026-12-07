@@ -256,6 +256,11 @@ pub struct Card {
     /// Drawn in the outlined style (AAT-AREQ3): a rounded box around the
     /// same rows, two rows taller.
     pub outlined: bool,
+    /// A message's lines (a thought, a prompt), whose first line is the
+    /// summary: kept whole until [`Card::fit_to`] knows the width, so the
+    /// summary takes what fits in the header and the rest continues in the
+    /// body (AAT-AREQ1).
+    pub message: Option<Vec<ContentLine>>,
 }
 
 /// What a card shows in its current state.
@@ -285,6 +290,53 @@ impl Card {
             opens_to_more: false,
             from_user: false,
             outlined: false,
+            message: None,
+        }
+    }
+
+    /// Wrap the card to a band `width` columns wide (AAT-AREQ1): every body
+    /// line at the body's width, a message's first line at what the header
+    /// leaves after the label and the right end (the rest of it continuing
+    /// in the body). A continued line keeps its indentation, list marker or
+    /// line-number gutter.
+    pub fn fit_to(&mut self, width: u16) {
+        // The body's text ends a column before its edge (`render_on`).
+        let body = usize::from(width.saturating_sub(BODY_INSET + 2));
+        if body < 8 {
+            return;
+        }
+        if let Some(message) = self.message.take() {
+            let controls: usize = self
+                .header_controls(Some('\u{25b8}'), &Theme::default())
+                .iter()
+                .map(|(text, _)| width_of(text))
+                .sum();
+            let room = usize::from(width)
+                .saturating_sub(
+                    usize::from(HEADER_INSET) + width_of(&self.label) + 1 + controls + 3,
+                )
+                .max(8);
+            let mut lines = message.into_iter().skip_while(is_blank);
+            let mut body_lines = Vec::new();
+            self.summary = Vec::new();
+            if let Some(first) = lines.next() {
+                let mut pieces = wrap_line(&first, room, body).into_iter();
+                if let Some(head) = pieces.next() {
+                    self.summary = summary_of(&head);
+                }
+                body_lines.extend(pieces);
+            }
+            for line in lines {
+                body_lines.extend(wrap_line(&line, body, body));
+            }
+            self.content_area.lines = body_lines;
+        } else {
+            self.content_area.lines = self
+                .content_area
+                .lines
+                .iter()
+                .flat_map(|line| wrap_line(line, body, body))
+                .collect();
         }
     }
 
@@ -739,8 +791,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
     let output_clamp = crate::view_model::activity_presentation::output_lines_at_rest(ctx.level);
     match row {
         AgentActivityRow::AgentThought { thought } => {
-            let parsed = parse_markdown(thought);
+            let parsed = parse_markdown(&reflow_paragraphs(thought));
             let lines = markdown_to_content_lines(&parsed, theme);
+            let message = (!lines.is_empty()).then(|| lines.clone());
             let (summary, body) = if lines.is_empty() {
                 (vec![(thought.clone(), None)], Vec::new())
             } else {
@@ -749,6 +802,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             let mut card = Card::new("THOUGHT", label_style(theme.success));
             card.summary = summary;
             card.content_area.lines = body;
+            card.message = message;
             card.rest_lines = message_clamp.map(|lines| lines.saturating_sub(1));
             card
         }
@@ -795,7 +849,8 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
         } => {
             // "YOU WROTE" / "YOU SAID", or the collaborator's name.
             let verb = input_type.verb();
-            let label = if author.eq_ignore_ascii_case("you") {
+            // The native session's own user is the user (AAT-AREQ1).
+            let label = if is_the_user(author) {
                 format!("YOU {}", verb)
             } else {
                 format!("{} {}", author.to_ascii_uppercase(), verb)
@@ -810,11 +865,16 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             } else {
                 content.clone()
             };
-            let (summary, body) =
-                split_summary(display_content.split('\n').map(ContentLine::plain).collect());
+            let lines: Vec<ContentLine> = reflow_paragraphs(&display_content)
+                .split('\n')
+                .map(ContentLine::plain)
+                .collect();
+            let message = Some(lines.clone());
+            let (summary, body) = split_summary(lines);
             let mut card = Card::new(label, label_style(theme.primary));
             card.summary = summary;
             card.content_area.lines = body;
+            card.message = message;
             card.rest_lines = message_clamp.map(|lines| lines.saturating_sub(1));
             card.time = ctx.time_of(*timestamp);
             card.from_user = true;
@@ -852,12 +912,15 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
                 crate::view_model::task_execution::format_bytes(total_bytes)
             });
             // A shell command after `$ `; another tool's subject (its
-            // pattern, path, URL or task) as it is.
-            let shell = command.is_none()
-                || crate::view_model::task_execution::is_bash_like_tool(tool_name);
+            // pattern, path, URL, task or message) as it is, or nothing when
+            // its event names none: the label names the tool already. A row
+            // a command trace made is named by its command line.
+            let shell = crate::view_model::task_execution::is_bash_like_tool(tool_name)
+                || pipeline.is_some()
+                || tool_name.trim().contains(char::is_whitespace);
             let mut summary = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
             if !shell {
-                summary = vec![(display_command.to_string(), None)];
+                summary = command.iter().map(|subject| (subject.clone(), None)).collect();
             } else if pipeline.is_some() || *completed {
                 let formatted = format_command_line(
                     display_command,
@@ -888,15 +951,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'
             // output when the tool finished with one, else its last line.
             let output = ctx.vm.and_then(|vm| vm.tool_output(tool_execution_id));
             if let Some(output) = output {
-                card.content_area.lines = output
-                    .lines()
-                    .map(|line| {
-                        ContentLine::styled(
-                            line.to_string(),
-                            Style::default().fg(theme.text).bg(theme.code_bg),
-                        )
-                    })
-                    .collect();
+                card.content_area.lines = output_lines(output, theme);
             } else if let Some(line) = last_line {
                 let style = if line.starts_with("! ") {
                     Style::default().fg(theme.error).bg(theme.code_bg)
@@ -1057,6 +1112,208 @@ fn split_with_spines(area: Rect) -> [Rect; 3] {
 /// `surface_selected`, an unanswered question's `surface_attention`, a
 /// user's card's `surface_raised`, every agent card's (the Hero Card's
 /// among them) `surface`.
+/// A tool's output as body lines on the inset output band. Tabs become
+/// spaces (a terminal cell has no tab). A file read as `cat -n` gives it
+/// (`1\t[project]`, Claude Code's `Read`) keeps its line numbers in a muted
+/// gutter, right-aligned and two columns from the text, as the native client
+/// shows them (`1 [project]`), never glued to it (`1[project]`).
+fn output_lines(output: &str, theme: &Theme) -> Vec<ContentLine> {
+    let band = Style::default().fg(theme.text).bg(theme.code_bg);
+    let gutter = Style::default().fg(theme.muted).bg(theme.code_bg);
+    let numbered = |line: &str| -> Option<(String, String)> {
+        let trimmed = line.trim_start();
+        let digits = trimmed.find(|c: char| !c.is_ascii_digit())?;
+        if digits == 0 {
+            return None;
+        }
+        let rest = &trimmed[digits..];
+        let text = rest.strip_prefix('\t').or_else(|| rest.strip_prefix('\u{2192}'))?;
+        Some((trimmed[..digits].to_string(), text.to_string()))
+    };
+    let lines: Vec<&str> = output.lines().collect();
+    let non_blank = lines.iter().filter(|line| !line.trim().is_empty()).count();
+    let numbered_count = lines.iter().filter(|line| numbered(line).is_some()).count();
+    let width = lines
+        .iter()
+        .filter_map(|line| numbered(line))
+        .map(|(number, _)| number.len())
+        .max()
+        .unwrap_or(0);
+    let as_listing = numbered_count > 0 && numbered_count * 2 >= non_blank;
+    lines
+        .iter()
+        .map(|line| match numbered(line).filter(|_| as_listing) {
+            Some((number, text)) => ContentLine::with_spans(vec![
+                (format!("{number:>width$}  "), Some(gutter)),
+                (expand_tabs(&text), Some(band)),
+            ]),
+            None => ContentLine::styled(expand_tabs(line), band),
+        })
+        .collect()
+}
+
+/// `text` with each tab replaced by the spaces to the next 4-column stop.
+fn expand_tabs(text: &str) -> String {
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut column = 0;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = 4 - column % 4;
+            out.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        } else {
+            out.push(ch);
+            column += UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// `line` in rows of at most `first` columns, then of `rest`: broken after a
+/// space where one fits, else mid-word. A continued row is indented as far
+/// as the line's own indentation and list marker (`• `, `1. `) or
+/// line-number gutter (`12  `), on the line's first style (its background).
+fn wrap_line(line: &ContentLine, first: usize, rest: usize) -> Vec<ContentLine> {
+    let cells: Vec<(char, Option<Style>)> = if line.has_spans() {
+        line.spans
+            .iter()
+            .flat_map(|(text, style)| text.chars().map(move |c| (c, *style)))
+            .collect()
+    } else {
+        line.text.chars().map(|c| (c, line.style)).collect()
+    };
+    let cell_width = |c: char| UnicodeWidthChar::width(c).unwrap_or(0);
+    let total: usize = cells.iter().map(|(c, _)| cell_width(*c)).sum();
+    if total <= first.max(1) {
+        return vec![line.clone()];
+    }
+    let text: String = cells.iter().map(|(c, _)| *c).collect();
+    let lead = text.chars().take_while(|c| *c == ' ').count();
+    let after: String = text.chars().skip(lead).collect();
+    let digits = after.chars().take_while(char::is_ascii_digit).count();
+    let marker = if ["• ", "- ", "* "].iter().any(|m| after.starts_with(m)) {
+        2
+    } else if digits > 0 && (after[digits..].starts_with(". ") || after[digits..].starts_with("  "))
+    {
+        digits + 2
+    } else {
+        0
+    };
+    let indent = (lead + marker).min(rest / 2);
+    let indent_style = cells.first().and_then(|(_, style)| *style);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut limit = first.max(1);
+    while start < cells.len() {
+        let mut used = 0;
+        let mut end = start;
+        let mut break_at = None;
+        let mut seen_text = false;
+        while end < cells.len() {
+            let w = cell_width(cells[end].0);
+            if used + w > limit {
+                break;
+            }
+            if cells[end].0 == ' ' {
+                if seen_text {
+                    break_at = Some(end);
+                }
+            } else {
+                seen_text = true;
+            }
+            used += w;
+            end += 1;
+        }
+        if end < cells.len() {
+            if let Some(space) = break_at {
+                end = space + 1;
+            }
+        }
+        if end == start {
+            end = start + 1;
+        }
+        let mut spans: Vec<(String, Option<Style>)> = Vec::new();
+        if !rows.is_empty() && indent > 0 {
+            spans.push((" ".repeat(indent), indent_style));
+        }
+        // A broken row does not end in the space it broke at.
+        let mut piece_end = end;
+        while end < cells.len() && piece_end > start + 1 && cells[piece_end - 1].0 == ' ' {
+            piece_end -= 1;
+        }
+        for (c, style) in &cells[start..piece_end] {
+            match spans.last_mut() {
+                Some((text, last)) if *last == *style => text.push(*c),
+                _ => spans.push((c.to_string(), *style)),
+            }
+        }
+        rows.push(ContentLine {
+            text: String::new(),
+            style: None,
+            spans,
+            is_stderr: line.is_stderr,
+        });
+        start = end;
+        while start < cells.len() && cells[start].0 == ' ' {
+            start += 1;
+        }
+        limit = rest.saturating_sub(indent).max(1);
+    }
+    rows
+}
+
+/// A message's Markdown paragraphs each on one line: a single line break
+/// inside a paragraph is a space, as Markdown and the WebUI read it, so the
+/// card wraps the text at its own width (AAT-AREQ1). Blank lines, headings,
+/// list items, quotes, tables, indented and fenced code keep their lines.
+fn reflow_paragraphs(text: &str) -> String {
+    let starts_block = |t: &str| {
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        ["- ", "* ", "+ ", "• ", "#", ">", "|"].iter().any(|m| t.starts_with(m))
+            || (digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") ")))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut can_join = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            can_join = false;
+            continue;
+        }
+        if in_fence {
+            out.push(line.to_string());
+            continue;
+        }
+        let keeps_line = trimmed.is_empty()
+            || starts_block(trimmed)
+            || line.starts_with("    ")
+            || line.starts_with('\t');
+        match out.last_mut() {
+            Some(last) if can_join && !keeps_line => {
+                last.push(' ');
+                last.push_str(trimmed);
+            }
+            _ => out.push(line.to_string()),
+        }
+        can_join = !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('|');
+    }
+    out.join("\n")
+}
+
+/// Whether `author` names the user at the keyboard: `you`, `user`, or the
+/// native session's user (`native-session`), whom a recording names so.
+fn is_the_user(author: &str) -> bool {
+    ["you", "user", "native-session", ""]
+        .iter()
+        .any(|name| author.trim().eq_ignore_ascii_case(name))
+}
+
 fn card_band(theme: &Theme, from_user: bool, selected: bool, blocked: bool) -> Color {
     if selected {
         theme.surface_selected
@@ -1359,9 +1616,22 @@ pub fn render_agent_session(
         dimmed,
     };
     let outlined = theme.activity_card_style == crate::theme::ActivityCardStyle::Outlined;
+    // A card wraps to its band's width (the outlined box takes a column
+    // each side).
+    let band_width = |width: u16| {
+        if outlined {
+            width.saturating_sub(2)
+        } else {
+            width
+        }
+    };
+    // The timeline's and the Hero Card's column: between the spines, a
+    // column in from each.
+    let center_width = split_with_spines(inner)[1].width.saturating_sub(2);
     let hero_card = hero_row.map(|row| {
         let mut card = format_activity_row(row, theme, card_context(false));
         card.outlined = outlined;
+        card.fit_to(band_width(center_width));
         card
     });
     // The Hero Card takes at most half the view, so the timeline keeps room.
@@ -1470,6 +1740,7 @@ pub fn render_agent_session(
             None => format_activity_row(row, theme, card_context(dimmed)),
         };
         card.outlined = outlined;
+        card.fit_to(band_width(tl_center.width));
         Placed {
             idx,
             card,

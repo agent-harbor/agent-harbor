@@ -11,10 +11,10 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
 ║   YOU WROTE Help me debug this issue                                                               ║
 ║                                                                                                    ║
-║   THOUGHT I need to analyze the code to understand the issue. Let me look at the relevant files…   ║
+║   THOUGHT I need to analyze the code to understand the issue. Let me look at the relevant      ▸   ║
+║     … +1 line                                                                                      ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║

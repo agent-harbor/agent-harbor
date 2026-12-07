@@ -300,6 +300,14 @@ pub struct AgentSessionViewModel {
     opened_cards: std::collections::HashSet<usize>,
     /// Each finished tool's output, by its execution id, for its card's body.
     tool_outputs: std::collections::HashMap<String, String>,
+    /// The tasks the agent gave its sub-agents (a `Task`'s prompt, a
+    /// `spawn_agent`'s message): a recording also carries each as the
+    /// sub-agent's first user turn, which the native client shows on the
+    /// tool, not as the user's (AAT-AREQ5).
+    sub_agent_tasks: std::collections::HashSet<String>,
+    /// What a tool's card shows of its input before its output: a written
+    /// file, an edit's text, a sub-agent's task (AAT-AREQ4).
+    tool_previews: std::collections::HashMap<String, String>,
     /// An instant of the view model's clock and the wall-clock time it
     /// stands for, from which a card's header shows its time (`HH:MM`).
     /// `None`: no card shows a time.
@@ -456,6 +464,8 @@ impl AgentSessionViewModel {
             expanded_groups: Default::default(),
             opened_cards: Default::default(),
             tool_outputs: Default::default(),
+            sub_agent_tasks: Default::default(),
+            tool_previews: Default::default(),
             wall_anchor: None,
         }
     }
@@ -692,19 +702,92 @@ impl AgentSessionViewModel {
         }
     }
 
+    /// Remove the user's card whose text is `content` (the newest such),
+    /// keeping every index-keyed state on the rows it was on.
+    fn drop_user_row(&mut self, content: &str) {
+        if content.is_empty() {
+            return;
+        }
+        let Some(at) = self.activity.iter().rposition(|row| {
+            matches!(row, AgentActivityRow::UserInput { content: text, .. } if text.trim() == content)
+        }) else {
+            return;
+        };
+        self.activity.remove(at);
+        let shift = |index: usize| if index > at { index - 1 } else { index };
+        self.opened_cards =
+            self.opened_cards.iter().filter(|i| **i != at).map(|i| shift(*i)).collect();
+        self.expanded_groups =
+            self.expanded_groups.iter().filter(|i| **i != at).map(|i| shift(*i)).collect();
+        self.selected = match self.selected {
+            Some(i) if i == at => None,
+            other => other.map(shift),
+        };
+        self.clamp_scroll();
+    }
+
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
     pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
         // A tool's output, which its card's body shows (AAT-AREQ2, AAT-AREQ4:
         // the native clients show it, not only its last line).
         if let SessionEvent::ToolResult {
+            tool_name,
             tool_execution_id,
             tool_output,
             ..
         } = event
         {
-            let body = tool_output_body(tool_output);
+            let body = tool_output_display(tool_name, tool_output);
             if !body.trim().is_empty() {
-                self.tool_outputs.insert(tool_execution_id.clone(), body);
+                let shown = match self.tool_previews.get(tool_execution_id) {
+                    Some(preview) => format!("{preview}\n{body}"),
+                    None => body,
+                };
+                self.tool_outputs.insert(tool_execution_id.clone(), shown);
+            }
+        }
+        if let SessionEvent::ToolUse {
+            tool_name,
+            tool_args,
+            tool_execution_id,
+            ..
+        } = event
+        {
+            if let Some(preview) = tool_input_preview(tool_name, tool_args) {
+                self.tool_outputs.insert(tool_execution_id.clone(), preview.clone());
+                self.tool_previews.insert(tool_execution_id.clone(), preview);
+            }
+            // A sub-agent's first turn the recording stamped before the
+            // tool that gave it is that tool's, not the user's.
+            for key in ["prompt", "message"] {
+                if let Some(task) = tool_args.get(key).and_then(|v| v.as_str()) {
+                    self.drop_user_row(task.trim());
+                }
+            }
+            for key in ["prompt", "message"] {
+                if let Some(task) = tool_args.get(key).and_then(|v| v.as_str()) {
+                    if !task.trim().is_empty() {
+                        self.sub_agent_tasks.insert(task.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let SessionEvent::UserInput { content, .. } = event {
+            // A background task's notification is shown under its task, as
+            // Claude Code shows `Agent "…" finished` (AAT-AREQ5).
+            if let Some((tool_use_id, summary)) =
+                crate::view_model::task_execution::task_notification(content)
+            {
+                let output = self.tool_outputs.entry(tool_use_id).or_default();
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&summary);
+                return true;
+            }
+            // A sub-agent's task is shown on the tool that gave it.
+            if self.sub_agent_tasks.contains(content.trim()) {
+                return false;
             }
         }
         // Also handle ContextFiles events to populate the sidebar
@@ -2756,6 +2839,55 @@ mod presentation_navigation_tests {
 /// A tool's output as its card shows it: without the framing an agent puts
 /// around a command's output (Codex's `Chunk ID:` … `Output:` header), and at
 /// most 400 lines.
+/// What a tool's card shows of its input before its output, as the native
+/// clients show it (AAT-AREQ4): a written file's lines, numbered (Claude
+/// Code's `Write`); an edit's removed and added text (`Edit`); a sub-agent's
+/// whole task (Claude Code's `Task`, Codex's `spawn_agent`).
+pub fn tool_input_preview(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| args.get(key).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty());
+    match tool_name {
+        "Write" => text("content").map(|content| {
+            content
+                .lines()
+                .enumerate()
+                .map(|(i, line)| format!("{}\t{line}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        "Edit" => {
+            let old = text("old_string").unwrap_or_default();
+            let new = text("new_string")?;
+            let mut lines: Vec<String> = old.lines().map(|line| format!("- {line}")).collect();
+            lines.extend(new.lines().map(|line| format!("+ {line}")));
+            Some(lines.join("\n"))
+        }
+        "Task" | "Agent" => text("prompt").map(|prompt| prompt.trim_end().to_string()),
+        "spawn_agent" => text("message").map(|message| message.trim_end().to_string()),
+        _ => None,
+    }
+}
+
+/// A tool's output as its card shows it: [`tool_output_body`], except that
+/// the recorder's own `protocol tool result accepted for snapshot`
+/// acknowledgement is no output, and a Codex `spawn_agent`'s JSON reply reads
+/// as Codex shows it, `Spawned <id> (<nickname>)`.
+pub fn tool_output_display(tool_name: &str, output: &str) -> String {
+    if output.trim() == "protocol tool result accepted for snapshot" {
+        return String::new();
+    }
+    if tool_name == "spawn_agent" {
+        if let Ok(reply) = serde_json::from_str::<serde_json::Value>(output.trim()) {
+            if let Some(id) = reply.get("agent_id").and_then(|v| v.as_str()) {
+                return match reply.get("nickname").and_then(|v| v.as_str()) {
+                    Some(nickname) => format!("Spawned {id} ({nickname})"),
+                    None => format!("Spawned {id}"),
+                };
+            }
+        }
+    }
+    tool_output_body(output)
+}
+
 pub fn tool_output_body(output: &str) -> String {
     const MAX_LINES: usize = 400;
     let lines: Vec<&str> = output.lines().collect();

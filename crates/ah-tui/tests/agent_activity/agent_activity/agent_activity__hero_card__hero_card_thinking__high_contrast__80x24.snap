@@ -7,10 +7,10 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
 ║   YOU WROTE Explain the architecture                                           ║
 ║                                                                                ║
-║   THOUGHT Let me analyze the codebase structure to provide a comprehensive …   ║
+║   THOUGHT Let me analyze the codebase structure to provide a               ▸   ║
+║     … +1 line                                                                  ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║

@@ -5,8 +5,8 @@ expression: snapshot
 ╔════════════════════════════════════════════════════════════════════════════════╗
 ║ Agent Activity  mixed-cards  · Default                                         ║
 ║                                                                                ║
-║                                                                                ║
-║   THOUGHT The user is asking for help with a bug. I need to understand what…   ║
+║   THOUGHT The user is asking for help with a bug. I need to understand     ▸   ║
+║     … +1 line                                                                  ║
 ║                                                                                ║
 ║   USED 4 TOOLS grep, Read, Edit ×2  4 rows                                 ▸   ║
 ║                                                                                ║

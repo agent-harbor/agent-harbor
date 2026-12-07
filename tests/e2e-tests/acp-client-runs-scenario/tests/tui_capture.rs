@@ -28,7 +28,10 @@
 //! binary; default `ah` on PATH).
 //!
 //! Key script: `{"size":{"cols":120,"rows":36},"steps":[{"name":"rest",
-//! "keys":[],"expect":"<regex>"}]}`. Key names: `Enter`, `Escape`, `Space`,
+//! "keys":[],"keysFor":{"<scenario>":[…]},"expect":"<regex>",
+//! "expectFor":{"<scenario>":"<regex>"}}]}`, where `keysFor` and `expectFor`
+//! override `keys` and `expect` for the recording whose directory is named
+//! `<scenario>`. Key names: `Enter`, `Escape`, `Space`,
 //! `Tab`, `BackTab`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`,
 //! `PageDown`, `F1`-`F12`, `C-<char>`, `A-<char>`, `text:<literal>`.
 //!
@@ -54,6 +57,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(30);
 const START_LIMIT: Duration = Duration::from_secs(180);
 /// How long a key may take to change the screen at all.
 const KEY_WAIT: Duration = Duration::from_secs(3);
+/// How long a step's expected text may take to appear after its keys.
+const EXPECT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Deserialize)]
 struct KeyScript {
@@ -73,8 +78,16 @@ struct ScriptStep {
     name: String,
     #[serde(default)]
     keys: Vec<String>,
+    /// The keys for one recording instead of `keys`, by its scenario (the
+    /// recording's directory name): a step that must reach a card of a kind
+    /// takes a different path through each recording.
+    #[serde(default, rename = "keysFor")]
+    keys_for: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     expect: Option<String>,
+    /// The pattern for one recording instead of `expect`, by its scenario.
+    #[serde(default, rename = "expectFor")]
+    expect_for: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -430,14 +443,23 @@ fn capture(
         rows: 36,
     });
     // Every key and pattern is checked before anything runs.
+    let scenario = ahr
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut steps = Vec::new();
     for step in &script.steps {
-        let keys = step.keys.iter().map(|key| key_bytes(key)).collect::<Result<Vec<_>>>()?;
-        let expect =
-            step.expect.as_deref().map(regex::Regex::new).transpose().with_context(|| {
-                format!("step {:?}: expect is not a regular expression", step.name)
-            })?;
-        steps.push((step, keys, expect));
+        let names = step.keys_for.get(&scenario).unwrap_or(&step.keys).clone();
+        let keys = names.iter().map(|key| key_bytes(key)).collect::<Result<Vec<_>>>()?;
+        let expect = step
+            .expect_for
+            .get(&scenario)
+            .or(step.expect.as_ref())
+            .map(|pattern| regex::Regex::new(pattern))
+            .transpose()
+            .with_context(|| format!("step {:?}: expect is not a regular expression", step.name))?;
+        steps.push((step, names, keys, expect));
     }
 
     let version = std::process::Command::new(ah)
@@ -471,13 +493,23 @@ fn capture(
     viewer.settle(true).context("the viewer's first screen")?;
 
     let mut captured = Vec::new();
-    for (step, keys, expect) in steps {
+    for (step, names, keys, expect) in steps {
         eprintln!("tui-capture: step {} ({} keys)", step.name, keys.len());
         for bytes in &keys {
             viewer.send(bytes)?;
             viewer.settle(false).with_context(|| format!("step {:?}", step.name))?;
         }
-        let (ansi, text) = serialize_screen(viewer.parser.screen());
+        let (mut ansi, mut text) = serialize_screen(viewer.parser.screen());
+        // A step's screen may take longer than a key's wait to redraw (a
+        // whole timeline laid out again on a loaded host): its expected text
+        // is awaited a while before the step fails.
+        if let Some(expect) = &expect {
+            let deadline = Instant::now() + EXPECT_WAIT;
+            while !expect.is_match(&text) && Instant::now() < deadline {
+                viewer.settle(false).with_context(|| format!("step {:?}", step.name))?;
+                (ansi, text) = serialize_screen(viewer.parser.screen());
+            }
+        }
         if let Some(expect) = expect {
             if !expect.is_match(&text) {
                 bail!(
@@ -489,7 +521,7 @@ fn capture(
         }
         captured.push(CapturedStep {
             name: step.name.clone(),
-            keys: step.keys.clone(),
+            keys: names,
             ansi,
             text,
         });
@@ -610,6 +642,10 @@ struct Fact {
     /// Why our view leaves it out, when it is a listed omission.
     #[serde(skip_serializing_if = "Option::is_none")]
     omitted: Option<&'static str>,
+    /// Why neither screen shows it, when the native client hides it and
+    /// so do we (a harness turn, AAT-AREQ5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden_by_both: Option<&'static str>,
 }
 
 /// One kind of session event in the recording: how many there are, whether
@@ -640,7 +676,13 @@ struct ParityReport {
     /// What the coverage check found wrong: a kind neither read for facts
     /// nor listed as not drawn, or a drawn kind that yields no fact.
     coverage_problems: Vec<String>,
+    /// The facts both screens leave out: the harness's own turns, which the
+    /// native client hides and so do we (AAT-AREQ5).
+    hidden_by_both: usize,
     facts: Vec<Fact>,
+    /// The reverse direction: the native client's lines in our view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_lines: Option<NativeCoverage>,
 }
 
 /// What we deliberately leave out of the Activity view although the native
@@ -965,14 +1007,236 @@ fn our_text(replay: &ah_recorder::ReplayResult) -> Result<String> {
         .context("terminal")?;
     session.render(&mut terminal).context("render")?;
     let buffer = terminal.backend().buffer();
+    // A header row's right end (the duration, the time, the disclosure
+    // mark) is not the card's text: without it, a message whose first line
+    // is in the header reads on into its body.
+    let controls =
+        regex::Regex::new(r"\s{2,}(■\s+)?(\d{1,2}:\d{2}(\s+·\s+\d{1,2}:\d{2})?)?\s*[▸▾]?\s*$")
+            .expect("a regular expression");
+    // Row by row as the buffer holds them (its own area, whatever size
+    // the view drew).
+    let area = buffer.area;
+    eprintln!("tui-parity: our view drawn {}x{}", area.width, area.height);
     let mut text = String::new();
-    for y in 0..rows {
-        for x in 0..cols {
-            text.push_str(buffer[(x, y)].symbol());
+    for y in area.top()..area.bottom() {
+        let mut row = String::new();
+        for x in area.left()..area.right() {
+            row.push_str(buffer[(x, y)].symbol());
         }
+        text.push_str(&controls.replace(&row, ""));
         text.push('\n');
     }
     Ok(text)
+}
+
+/// Every line the native client drew over the whole recording: the screen
+/// after each output record and the scrollback at the end, each distinct
+/// line once, in the order first drawn. A line that is only the start of a
+/// longer one (a frame drawn part way) is left out.
+fn native_lines(replay: &ah_recorder::ReplayResult) -> Vec<String> {
+    let (mut cols, mut rows) = (replay.initial_cols, replay.initial_rows);
+    let mut state = ah_recorder::TerminalState::new_with_scrollback(
+        rows,
+        cols,
+        ah_recorder::REPLAY_SCROLLBACK_LINES,
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut keep = |line: &str, lines: &mut Vec<String>| {
+        let line = line.trim();
+        if !line.is_empty() && seen.insert(line.to_string()) {
+            lines.push(line.to_string());
+        }
+    };
+    for event in &replay.events {
+        match event {
+            ah_recorder::AhrEvent::Data { data, .. } => {
+                state.process_data(data);
+                let all = ah_recorder::terminal_lines(&state);
+                for line in all.iter().skip(all.len().saturating_sub(usize::from(rows))) {
+                    keep(line, &mut lines);
+                }
+            }
+            ah_recorder::AhrEvent::Resize {
+                cols: new_cols,
+                rows: new_rows,
+                ..
+            } => {
+                (cols, rows) = (*new_cols, *new_rows);
+                state.resize(cols, rows);
+            }
+            _ => {}
+        }
+    }
+    for line in ah_recorder::terminal_lines(&state) {
+        keep(&line, &mut lines);
+    }
+    let all = lines.clone();
+    lines
+        .into_iter()
+        .filter(|line| {
+            !all.iter()
+                .any(|other| other.len() > line.len() && other.starts_with(line.as_str()))
+        })
+        .collect()
+}
+
+/// The native clients' own chrome, by a pattern of a drawn line and why it
+/// is not the session's content: no event states it, so the Activity view
+/// does not show it (AAT-AREQ4, the reverse direction).
+const NATIVE_CHROME: &[(&str, &str)] = &[
+    (
+        r"OpenAI Codex \(v|^│\s*(model|directory|permissions):",
+        "Codex's start banner",
+    ),
+    (
+        r"Claude Code v\d|API Usage Billing|[▐▛▜▌▝▘▗▖█]",
+        "Claude Code's start banner",
+    ),
+    (
+        r"esc to interrupt|Working \(\d|Thought for \d|Cogitated for|Waiting for \d+ background|ctrl\+o to expand|↓ to manage|^[·✢✶✻✽*]\s+\S+…",
+        "a spinner, a timer or a key hint",
+    ),
+    (
+        r"bypass permissions on|shift\+tab to cycle|\? for shortcuts|^› Shutting down|^⎿\s+Tip: ",
+        "the client's mode line, shortcut hint, tip or shutdown notice",
+    ),
+    (
+        r"^◯ \S+\s{2,}",
+        "Claude Code's background-agent tray (the agent's type, task and timer while it runs)",
+    ),
+    (
+        r"Ask Codex to do anything|^gpt-[\w.-]+ (default|minimal|low|medium|high)|· Test session",
+        "Codex's composer and its status line",
+    ),
+    (
+        r"^❯\s*/|Exit the CLI|Visualize current context usage|^/\w+\s{2,}\S",
+        "Claude Code's composer and its slash-command menu",
+    ),
+    (r"^Tip: |developers\.openai\.com/mcp", "Codex's start tip"),
+    (
+        r"Queued follow-up inputs|edit last queued message",
+        "Codex's queued-input hint",
+    ),
+    (
+        r"Model metadata for|Defaulting to fallback metadata",
+        "Codex's warning that it has no metadata for the model",
+    ),
+    (
+        r"Resume this session with|--resume [0-9a-f-]{8,}|To continue this session|codex resume|Token usage: total",
+        "the client's farewell on exit",
+    ),
+    (r"^[─━═-]{10,}$", "a rule between turns"),
+];
+
+/// Native lines the Activity view shows in its own words, by a pattern and
+/// why (the same list is in the PRD's AAT-AREQ4). Any other native line it
+/// does not show fails the proof.
+const NATIVE_REWORDED: &[(&str, &str)] = &[
+    (
+        r"^• Explor(ed|ing)$|^└ Read \S+$|^Read \S+$",
+        "Codex lists a `cat FILE` it ran as `Explored · Read FILE`; the card shows the command (`$ cat FILE`) and its output",
+    ),
+    (
+        r"^(● )?(Update|Agent)\(",
+        "Claude Code names the Edit tool `Update` and the Task tool `Agent`; the card names the tool as its event does (`RAN Edit`, `RAN Task`), with the same subject",
+    ),
+    (
+        r"Wrote \d+ lines to|Added \d+ lines?|Removed \d+ lines?|Read \d+ files?|Searched for \d+ pattern|Listed \d+ (path|director)",
+        "Claude Code's own count of what a tool did; the card shows the tool's input and result themselves",
+    ),
+    (
+        r"^• Spawned \S+ \(",
+        "Codex names a spawned agent's model; the recording carries the agent's id and nickname (`Spawned <id> (<nickname>)`)",
+    ),
+];
+
+/// A native line as compared: without a leading line number (a file
+/// preview's gutter, `12 +`), Codex's verb before a command it ran
+/// (`• Ran cmd`, which the card's label says) or a trailing ` · 8s` (a
+/// timer), normalised.
+fn native_line_key(line: &str) -> String {
+    let verb = regex::Regex::new(r"^[•◦]\s+Ran\s+").expect("a regular expression");
+    let line = verb.replace(line, "");
+    let gutter = regex::Regex::new(r"^[^\w]*\d+\s+([+-]\s*)?").expect("a regular expression");
+    let timer = regex::Regex::new(r"\s·\s\d+(\.\d+)?(ms|s|m)\b.*$").expect("a regular expression");
+    let line = gutter.replace(&line, "");
+    normalized(&timer.replace(&line, ""))
+}
+
+/// The reverse direction of AAT-AREQ4: every significant line the native
+/// client drew, and whether the Activity view shows it.
+#[derive(Debug, Serialize)]
+struct NativeCoverage {
+    /// The distinct lines the native client drew (8 or more letters and
+    /// digits).
+    lines: usize,
+    /// Of those, its own chrome ([`NATIVE_CHROME`]).
+    chrome: usize,
+    /// Of the rest, the ones our view shows.
+    shown: usize,
+    /// The ones it shows in its own words ([`NATIVE_REWORDED`]).
+    reworded: usize,
+    /// `shown` as a percentage of the content lines (`lines - chrome`).
+    coverage_percent: f64,
+    /// The content lines our view does not show, and no rewording explains.
+    missing: Vec<String>,
+    /// The reworded lines, each with why.
+    reworded_lines: Vec<(String, &'static str)>,
+    /// The chrome lines, each with what it is.
+    chrome_lines: Vec<(String, &'static str)>,
+}
+
+fn native_coverage(native: &[String], ours: &str) -> NativeCoverage {
+    let ours = normalized(ours);
+    let chrome: Vec<(regex::Regex, &str)> = NATIVE_CHROME
+        .iter()
+        .map(|(pattern, why)| (regex::Regex::new(pattern).expect("a chrome pattern"), *why))
+        .collect();
+    let reworded: Vec<(regex::Regex, &str)> = NATIVE_REWORDED
+        .iter()
+        .map(|(pattern, why)| {
+            (
+                regex::Regex::new(pattern).expect("a rewording pattern"),
+                *why,
+            )
+        })
+        .collect();
+    let mut report = NativeCoverage {
+        lines: 0,
+        chrome: 0,
+        shown: 0,
+        reworded: 0,
+        coverage_percent: 100.0,
+        missing: Vec::new(),
+        reworded_lines: Vec::new(),
+        chrome_lines: Vec::new(),
+    };
+    for line in native {
+        let key = native_line_key(line);
+        if normalized(line).chars().count() < 8 {
+            continue;
+        }
+        report.lines += 1;
+        if let Some((_, why)) = chrome.iter().find(|(re, _)| re.is_match(line)) {
+            report.chrome += 1;
+            report.chrome_lines.push((line.clone(), why));
+            continue;
+        }
+        if key.is_empty() || ours.contains(&key) {
+            report.shown += 1;
+        } else if let Some((_, why)) = reworded.iter().find(|(re, _)| re.is_match(line)) {
+            report.reworded += 1;
+            report.reworded_lines.push((line.clone(), why));
+        } else {
+            report.missing.push(line.clone());
+        }
+    }
+    let content = report.lines - report.chrome;
+    if content > 0 {
+        report.coverage_percent = (report.shown as f64 * 1000.0 / content as f64).round() / 10.0;
+    }
+    report
 }
 
 /// The parity of the recording's facts between the two screens' texts,
@@ -1009,6 +1273,16 @@ fn parity(
             if shown.chars().count() > 160 {
                 shown = shown.chars().take(160).collect::<String>() + "…";
             }
+            // A user turn the native client hides, or shows otherwise (a
+            // slash command as typed), is the harness's own (AAT-AREQ5).
+            let hidden_by_both = (kind == "prompt"
+                && !in_native
+                && !in_ours
+                && ah_tui::view_model::task_execution::native_user_input(&text).as_deref()
+                    != Some(text.as_str()))
+            .then_some(
+                "a harness turn: the native client hides it, or shows it as typed, and so do we",
+            );
             out.push(Fact {
                 event: event.clone(),
                 kind,
@@ -1016,6 +1290,7 @@ fn parity(
                 native: in_native,
                 ours: in_ours,
                 omitted,
+                hidden_by_both,
             });
         }
     }
@@ -1032,7 +1307,9 @@ fn parity(
             .count(),
         kinds,
         coverage_problems,
+        hidden_by_both: out.iter().filter(|f| f.hidden_by_both.is_some()).count(),
         facts: out,
+        native_lines: None,
     }
 }
 
@@ -1087,12 +1364,23 @@ fn parity_report() -> Result<()> {
     });
     let replay =
         ah_recorder::replay_ahr_file(&ahr).with_context(|| format!("replay {}", ahr.display()))?;
-    let report = parity(
+    let ours = our_text(&replay)?;
+    let mut report = parity(
         &scenario,
         event_facts(&replay.events),
         &native_text(&replay),
-        &our_text(&replay)?,
+        &ours,
     );
+    report.native_lines = Some(native_coverage(&native_lines(&replay), &ours));
+    if let Ok(dir) = std::env::var("TUI_PARITY_DUMP") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{scenario}.ours.txt")), &ours)?;
+        std::fs::write(
+            dir.join(format!("{scenario}.native-lines.txt")),
+            native_lines(&replay).join("\n"),
+        )?;
+    }
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1120,11 +1408,30 @@ fn parity_report() -> Result<()> {
             kind.facts_ours
         );
     }
+    if let Some(native) = &report.native_lines {
+        eprintln!(
+            "tui-parity: {scenario}: native lines: {} drawn, {} chrome, {} shown, {} reworded, {} missing: {}% of the content shown",
+            native.lines,
+            native.chrome,
+            native.shown,
+            native.reworded,
+            native.missing.len(),
+            native.coverage_percent
+        );
+    }
     anyhow::ensure!(
         report.coverage_problems.is_empty(),
         "AAT-AREQ4 coverage:\n{}",
         report.coverage_problems.join("\n")
     );
+    if let Some(native) = &report.native_lines {
+        anyhow::ensure!(
+            native.missing.is_empty(),
+            "the native client drew {} line(s) our Activity view does not show (and AAT-AREQ4 does not list):\n{}",
+            native.missing.len(),
+            native.missing.join("\n")
+        );
+    }
     let unlisted: Vec<String> = report
         .facts
         .iter()
@@ -1232,4 +1539,41 @@ fn parity_coverage_fails_on_an_uncovered_kind() {
             "{kind} is in both lists"
         );
     }
+}
+
+/// The reverse direction compares a native line without its chrome, its
+/// file-preview gutter or its timer; a line in neither our view nor the
+/// rewording list is missing.
+#[test]
+fn native_lines_are_compared_without_chrome_gutters_or_timers() {
+    let native = [
+        "Working (5s • esc to interrupt)",
+        "● Agent \"Create unit tests\" finished · 8s",
+        "6 pub fn format_greeting(name: &str) -> String {",
+        "└ Read Cargo.toml",
+        "• A line the view does not show at all",
+    ]
+    .map(str::to_string);
+    let ours = "RAN Task Create unit tests\n  Agent \"Create unit tests\" finished\n  1  pub fn format_greeting(name: &str) -> String {\n";
+    let report = native_coverage(&native, ours);
+    assert_eq!(report.chrome, 1, "{report:?}");
+    assert_eq!(report.shown, 2, "{report:?}");
+    assert_eq!(report.reworded, 1, "{report:?}");
+    assert_eq!(
+        report.missing,
+        vec!["• A line the view does not show at all".to_string()]
+    );
+    assert_eq!(report.coverage_percent, 50.0);
+}
+
+/// A step's `keysFor` replaces its `keys` for the recording it names.
+#[test]
+fn a_step_takes_its_recordings_keys() {
+    let script: KeyScript = serde_json::from_str(
+        r#"{"steps":[{"name":"open-one","keys":["Up"],"keysFor":{"codex":["Up","Up"]}}]}"#,
+    )
+    .unwrap();
+    let step = &script.steps[0];
+    assert_eq!(step.keys_for.get("codex").unwrap_or(&step.keys).len(), 2);
+    assert_eq!(step.keys_for.get("claude").unwrap_or(&step.keys).len(), 1);
 }

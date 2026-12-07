@@ -33,6 +33,21 @@ pub use crate::view_model::agent_session_model::AGENT_ACTIVITY_RETAIN_MAX;
 use crate::view_model::agent_session_model::AgentSessionViewModel;
 use crate::view_model::task_execution::{AgentActivityRow, process_activity_event_with_clock};
 
+/// Whether the Agent Activity timeline draws `event` at all
+/// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ5): Agent Harbor's own
+/// lifecycle records — a session awaiting input (and the kind of wait), a
+/// session resumed, the activity heartbeat — are no native client's text
+/// and no card; the status row says whether the session waits.
+pub fn shown_in_timeline(event: &ContractSessionEvent) -> bool {
+    !matches!(
+        event,
+        ContractSessionEvent::SessionActivityObservation(_)
+            | ContractSessionEvent::SessionAwaitingInput(_)
+            | ContractSessionEvent::SessionAwaitingInputKind(_)
+            | ContractSessionEvent::SessionResumed(_)
+    )
+}
+
 /// Fold recorded **contract** session events into Agent Activity timeline rows.
 ///
 /// Each event is lowered to its core representation with
@@ -48,7 +63,7 @@ pub fn hydrate_activity_rows(
     clock: &dyn Clock,
 ) -> Vec<AgentActivityRow> {
     let mut rows: Vec<AgentActivityRow> = Vec::new();
-    for event in events {
+    for event in events.iter().filter(|event| shown_in_timeline(event)) {
         let core = session_event_from_contract(event.clone());
         process_activity_event_with_clock(&mut rows, &core, max_rows, clock);
     }
@@ -122,7 +137,7 @@ pub fn hydrate_agent_session_view_model(
     let mut model =
         AgentSessionViewModel::new(title, Vec::new(), viewport_rows, settings, None, theme);
     model.set_clock(Arc::clone(&clock));
-    for event in events {
+    for event in events.iter().filter(|event| shown_in_timeline(event)) {
         let core = session_event_from_contract(event.clone());
         model.handle_session_event(&core);
     }

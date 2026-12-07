@@ -2136,6 +2136,13 @@ pub fn process_activity_event_with_clock(
         SessionEvent::UserInput {
             author, content, ..
         } => {
+            // What the agent's harness sent as the user's turn and the native
+            // client never shows is not the user's card; a slash command is
+            // shown as the user typed it (AAT-AREQ5).
+            let Some(shown) = native_user_input(content) else {
+                return modified;
+            };
+            let content = &shown;
             // Check if we have an unconfirmed user input with the same content
             // If so, mark it as confirmed instead of adding a new row
             let mut found_unconfirmed = false;
@@ -2663,6 +2670,68 @@ pub(crate) fn is_bash_like_tool(tool_name: &str) -> bool {
         || lower == "exec_command"
 }
 
+/// What the native client shows of a user turn `content`, or `None` when it
+/// shows nothing (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ5). Claude Code
+/// records its own harness messages as user turns: a background task's
+/// `<task-notification>` (drawn on that task's tool card instead), the
+/// `[Your previous response had no visible output…]` nudge, a local
+/// command's `<local-command-caveat>` and `<local-command-stdout>`, and a
+/// `<system-reminder>`; it hides all of them. A slash command
+/// (`<command-name>/exit</command-name>…`) is shown as typed: `/exit` and
+/// its arguments.
+pub fn native_user_input(content: &str) -> Option<String> {
+    let trimmed = content.trim_start();
+    const HIDDEN: &[&str] = &[
+        "<task-notification>",
+        "<local-command-caveat>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<system-reminder>",
+        "[Your previous response had no visible output",
+        "[Request interrupted by user",
+    ];
+    if HIDDEN.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return None;
+    }
+    if trimmed.starts_with("<command-name>") || trimmed.starts_with("<command-message>") {
+        let tag = |name: &str| -> Option<String> {
+            let open = format!("<{name}>");
+            let close = format!("</{name}>");
+            let start = trimmed.find(&open)? + open.len();
+            let end = trimmed[start..].find(&close)? + start;
+            Some(trimmed[start..end].trim().to_string())
+        };
+        let name =
+            tag("command-name").or_else(|| tag("command-message").map(|m| format!("/{m}")))?;
+        let args = tag("command-args").unwrap_or_default();
+        return Some(if args.is_empty() {
+            name
+        } else {
+            format!("{name} {args}")
+        });
+    }
+    Some(content.to_string())
+}
+
+/// The `<tool-use-id>` and `<summary>` of a Claude Code `<task-notification>`
+/// user turn: which background task finished, and how its notification
+/// reads (`Agent "…" finished`), as the native client shows it under the
+/// task.
+pub fn task_notification(content: &str) -> Option<(String, String)> {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("<task-notification>") {
+        return None;
+    }
+    let tag = |name: &str| -> Option<String> {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        let start = trimmed.find(&open)? + open.len();
+        let end = trimmed[start..].find(&close)? + start;
+        Some(trimmed[start..end].trim().to_string())
+    };
+    Some((tag("tool-use-id")?, tag("summary")?))
+}
+
 /// What a `tool_use` event's card names after its label: the command line a
 /// shell/bash-like tool ran, else the subject of another tool (the pattern
 /// it searched for, the file or path it touched, the URL or query, a
@@ -2691,6 +2760,10 @@ pub(crate) fn command_from_tool_args(
             "query",
             "description",
             "notebook_path",
+            // A sub-agent's task (Codex's `spawn_agent`), and the agent an
+            // `interrupt_agent` stops.
+            "message",
+            "target",
         ]
     };
     let (key, value) = keys.iter().find_map(|key| {
@@ -2706,6 +2779,10 @@ pub(crate) fn command_from_tool_args(
     let parts: Vec<&str> = value.split('/').filter(|p| !p.is_empty()).collect();
     if is_path && value.starts_with('/') && parts.len() > 2 {
         return Some(format!("…/{}", parts[parts.len() - 2..].join("/")));
+    }
+    // A message by its first line, as Codex shows a spawned agent's task.
+    if key == "message" {
+        return value.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string);
     }
     Some(value.to_string())
 }

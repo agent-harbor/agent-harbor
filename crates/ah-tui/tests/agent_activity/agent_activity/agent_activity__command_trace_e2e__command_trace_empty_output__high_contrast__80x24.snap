@@ -9,7 +9,7 @@ expression: snapshot
 ║                                                                                ║
 ║   YOU WROTE Run true command                                                   ║
 ║                                                                                ║
-║   RAN true $ true                                                      00:00   ║
+║   RAN true                                                             00:00   ║
 ║     Completed                                                                  ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║

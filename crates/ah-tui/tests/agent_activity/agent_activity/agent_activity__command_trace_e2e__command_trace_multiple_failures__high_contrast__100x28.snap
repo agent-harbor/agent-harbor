@@ -10,7 +10,7 @@ expression: snapshot
 ║                                                                                                    ║
 ║   YOU WROTE Run some failing commands                                                              ║
 ║                                                                                                    ║
-║   RAN false $ false                                                                        00:00   ║
+║   RAN false                                                                                00:00   ║
 ║     Completed                                                                                      ║
 ║                                                                                                    ║
 ║   RAN exit $ exit 2                                                                        00:00   ║

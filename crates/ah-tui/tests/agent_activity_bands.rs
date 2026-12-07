@@ -310,6 +310,8 @@ fn a_card_opens_in_place_and_moves_nothing() {
 /// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq3-two-card-styles-the-same-information
 #[test]
 fn outlined_style_shows_the_same_text() {
+    // The words in reading order: the box takes a column each side, so a
+    // long line may wrap at another word, but no word is lost or added.
     let words = |buffer: &Buffer| -> Vec<String> {
         let mut out = Vec::new();
         for y in 0..buffer.area.height.saturating_sub(1) {
@@ -317,10 +319,7 @@ fn outlined_style_shows_the_same_text() {
                 .chars()
                 .filter(|c| !('\u{2500}'..='\u{257f}').contains(c))
                 .collect();
-            let row = row.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !row.is_empty() {
-                out.push(row);
-            }
+            out.extend(row.split_whitespace().map(str::to_string));
         }
         out
     };
@@ -337,4 +336,255 @@ fn outlined_style_shows_the_same_text() {
     assert!(box_cells(&a).is_empty(), "bands have no box");
     assert!(!box_cells(&b).is_empty(), "outlined draws boxes");
     assert_eq!(words(&a), words(&b), "the same text in both styles");
+}
+
+/// A Claude Code recording's turns as the recorder converts them: the
+/// native session's user, a file read in `cat -n` form, a hard-wrapped
+/// message, a background task with its sub-agent's task and notification,
+/// and the harness's own turns.
+fn claude_like_events() -> Vec<ah_core::SessionEvent> {
+    let ts = chrono::Utc::now();
+    let user = |content: &str| ah_core::SessionEvent::UserInput {
+        author: "native-session".into(),
+        content: content.into(),
+        ts,
+    };
+    vec![
+        user("Create a utils module."),
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "Read".into(),
+            tool_execution_id: "r1".into(),
+            tool_args: serde_json::json!({"file_path": "/work/project.toml"}),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts,
+        },
+        ah_core::SessionEvent::ToolResult {
+            tool_name: "Read".into(),
+            tool_execution_id: "r1".into(),
+            tool_output: "1\t[project]\n2\tname = \"example\"\n".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts,
+        },
+        ah_core::SessionEvent::Thought {
+            thought: "I'll create a utils module for the project. Let me start by\nexamining the existing configuration and codebase structure, then write\nthe module and its tests in one go so that nothing is left behind."
+                .into(),
+            reasoning: None,
+            ts,
+        },
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "Task".into(),
+            tool_execution_id: "t1".into(),
+            tool_args: serde_json::json!({
+                "description": "Write the tests",
+                "prompt": "Create unit tests for src/utils.rs.\n"
+            }),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts,
+        },
+        ah_core::SessionEvent::ToolResult {
+            tool_name: "Task".into(),
+            tool_execution_id: "t1".into(),
+            tool_output: "Async agent launched.".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts,
+        },
+        user("Create unit tests for src/utils.rs.\n"),
+        user(
+            "<task-notification>\n<task-id>a1</task-id>\n<tool-use-id>t1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Write the tests\" finished</summary>\n</task-notification>",
+        ),
+        user("[Your previous response had no visible output. Please continue.]"),
+        user("<local-command-caveat>The command below was run directly.</local-command-caveat>"),
+        user("<command-name>/exit</command-name>\n            <command-message>exit</command-message>\n            <command-args></command-args>"),
+        user("<local-command-stdout>Bye!</local-command-stdout>"),
+    ]
+}
+
+/// The whole of `vm` drawn `width` columns wide, every card open at the
+/// Everything style, as text rows.
+fn everything_rows(vm: &mut AgentSessionViewModel, width: u16) -> Vec<String> {
+    vm.set_verbosity(u8::MAX);
+    vm.open_all_cards();
+    apply_keys(vm, &[key(KeyCode::Home)]);
+    let buffer = render_buffer(vm, width, 120, &Theme::default());
+    (0..buffer.area.height).map(|y| row_text(&buffer, y)).collect()
+}
+
+/// The timeline shows what the native client shows of the user's turns: the
+/// user is `YOU`; the harness's own turns are hidden; a slash command reads
+/// as typed; a sub-agent's task is on its tool, not the user's; a
+/// background task's notification is under that task.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq5-what-the-timeline-shows
+#[test]
+fn harness_turns_are_hidden_and_slash_commands_read_as_typed() {
+    let mut vm = support::vm_with_events("claude", claude_like_events(), 50);
+    vm.set_show_task_entry(false);
+    let text = everything_rows(&mut vm, 120).join("\n");
+    assert!(text.contains("YOU WROTE Create a utils module."), "{text}");
+    assert!(text.contains("YOU WROTE /exit"), "{text}");
+    for hidden in [
+        "NATIVE-SESSION",
+        "<command-name>",
+        "Bye!",
+        "run directly",
+        "no visible output",
+        "task-notification",
+        "YOU WROTE Create unit tests",
+    ] {
+        assert!(!text.contains(hidden), "{hidden:?} is shown:\n{text}");
+    }
+    // The sub-agent's task is on the tool that gave it, once.
+    assert_eq!(
+        text.matches("Create unit tests for src/utils.rs.").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("Agent \"Write the tests\" finished"),
+        "{text}"
+    );
+}
+
+/// A file read in `cat -n` form keeps its line numbers in a gutter apart
+/// from the text, as Claude Code shows them.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq1-cards-are-bands-of-background-colour-not-boxes
+#[test]
+fn a_read_keeps_a_gutter_between_line_number_and_text() {
+    let mut vm = support::vm_with_events("claude", claude_like_events(), 50);
+    vm.set_show_task_entry(false);
+    let text = everything_rows(&mut vm, 120).join("\n");
+    assert!(text.contains("1  [project]"), "{text}");
+    assert!(text.contains("2  name = \"example\""), "{text}");
+    assert!(!text.contains("1[project]"), "{text}");
+}
+
+/// A message wraps at its card's width: a single line break inside a
+/// paragraph is a space, and no row is cut short with `…`.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq1-cards-are-bands-of-background-colour-not-boxes
+#[test]
+fn messages_wrap_at_the_cards_width() {
+    for width in [120u16, 80, 60] {
+        let mut vm = support::vm_with_events("claude", claude_like_events(), 50);
+        vm.set_show_task_entry(false);
+        let rows = everything_rows(&mut vm, width);
+        let text = rows.join("\n");
+        let flat = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("Let me start by examining the existing configuration and codebase structure, then write the module and its tests in one go"),
+            "at {width}: {text}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("go so that") && row.trim_end().ends_with('\u{2026}')),
+            "at {width}: a message row is cut: {text}"
+        );
+        if width == 120 {
+            // Reflowed, the paragraph's first row runs past the source's
+            // hard break.
+            assert!(text.contains("Let me start by examining"), "{text}");
+        }
+    }
+}
+
+/// A non-shell tool names its subject, never `$ <its name>`; a Codex
+/// `spawn_agent` reads as Codex shows it, and the recorder's own
+/// acknowledgement is no output.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq5-what-the-timeline-shows
+#[test]
+fn a_spawned_agent_reads_as_codex_shows_it() {
+    let ts = chrono::Utc::now();
+    let events = vec![
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "spawn_agent".into(),
+            tool_execution_id: "s1".into(),
+            tool_args: serde_json::json!({
+                "message": "You are a sub-agent. Create tests.\nMore detail.",
+                "task_name": "tests"
+            }),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts,
+        },
+        ah_core::SessionEvent::ToolResult {
+            tool_name: "spawn_agent".into(),
+            tool_execution_id: "s1".into(),
+            tool_output: "{\"agent_id\":\"a-1\",\"nickname\":\"Darwin\"}".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts,
+        },
+        ah_core::SessionEvent::ToolResult {
+            tool_name: "spawn_agent".into(),
+            tool_execution_id: "s1".into(),
+            tool_output: "protocol tool result accepted for snapshot".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts,
+        },
+        ah_core::SessionEvent::Thought {
+            thought: "Spawned.".into(),
+            reasoning: None,
+            ts,
+        },
+    ];
+    let mut vm = support::vm_with_events("codex", events, 50);
+    vm.set_show_task_entry(false);
+    let text = everything_rows(&mut vm, 120).join("\n");
+    assert!(
+        text.contains("RAN spawn_agent You are a sub-agent. Create tests."),
+        "{text}"
+    );
+    assert!(!text.contains("$ spawn_agent"), "{text}");
+    assert!(text.contains("Spawned a-1 (Darwin)"), "{text}");
+    assert!(!text.contains("protocol tool result"), "{text}");
+}
+
+/// Agent Harbor's lifecycle records (a wait for input, a resume, the
+/// activity heartbeat) are no card; a thought next to them is.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq5-what-the-timeline-shows
+#[test]
+fn lifecycle_records_are_no_card() {
+    let events: Vec<ah_rest_api_contract::SessionEvent> = [
+        r#"{"type":"session_awaiting_input","request":"codex-task-complete","timestamp":1}"#,
+        r#"{"type":"session_awaiting_input_kind","request":"codex-task-complete","kind":"turn_ended","timestamp":1}"#,
+        r#"{"type":"session_resumed","deliverer":"system","timestamp":2}"#,
+        r#"{"type":"thought","thought":"Done.","timestamp":3}"#,
+    ]
+    .iter()
+    .map(|json| serde_json::from_str(json).expect("a contract event"))
+    .collect();
+    let rows = ah_tui::view_model::hydration::hydrate_activity_rows(
+        &events,
+        100,
+        &ah_tui::clock::SystemClock,
+    );
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(matches!(
+        &rows[0],
+        ah_tui::view_model::task_execution::AgentActivityRow::AgentThought { thought } if thought == "Done."
+    ));
+}
+
+/// A sub-agent's first turn that the recording stamped before the tool that
+/// gave it is still the tool's, not the user's card.
+///
+/// @spec specs/Agent-Activity-TUI-PRD.md#aat-areq5-what-the-timeline-shows
+#[test]
+fn a_sub_agent_task_stamped_before_its_tool_is_not_the_users() {
+    let mut events = claude_like_events();
+    // Move the sub-agent's turn (after the Task's result) before the Task.
+    let turn = events.remove(6);
+    events.insert(4, turn);
+    let mut vm = support::vm_with_events("claude", events, 50);
+    vm.set_show_task_entry(false);
+    let text = everything_rows(&mut vm, 120).join("\n");
+    assert!(!text.contains("YOU WROTE Create unit tests"), "{text}");
+    assert_eq!(
+        text.matches("Create unit tests for src/utils.rs.").count(),
+        1,
+        "{text}"
+    );
 }

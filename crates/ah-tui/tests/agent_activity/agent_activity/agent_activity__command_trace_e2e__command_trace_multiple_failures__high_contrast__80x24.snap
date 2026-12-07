@@ -6,7 +6,7 @@ expression: snapshot
 ║ Agent Activity  cmd-lifecycle-multi-fail  · Default                            ║
 ║                                                                                ║
 ║                                                                                ║
-║   RAN false $ false                                                    00:00   ║
+║   RAN false                                                            00:00   ║
 ║     Completed                                                                  ║
 ║                                                                                ║
 ║   RAN exit $ exit 2                                                    00:00   ║

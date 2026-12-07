@@ -13,7 +13,7 @@ expression: snapshot
 ║                                                                                                    ║
 ║   THOUGHT Thinking about fix                                                                       ║
 ║                                                                                                    ║
-║   RUNNING runCmd $ runCmd                                                                ■ 00:00   ║
+║   RUNNING runCmd                                                                         ■ 00:00   ║
 ║     running tests                                                                                  ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║

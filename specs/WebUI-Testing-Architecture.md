@@ -651,9 +651,14 @@ both kinds of theme (our TUI themes and the terminal's palette).
   step has a name, the keys it sends, and the text its screen must contain.
   A capture whose screen lacks a step's expected text fails with the step
   and the screen, so a script cannot silently capture the wrong card. The
-  default script captures `rest` (the default style, every card closed),
-  `open-one` (one card of each kind with a body opened), `full` (the Full
-  style) and `top` (scrolled to the first card).
+  default script captures `rest` (the recording's end as the viewer opens
+  it: the default style, every card closed, no key sent), `open-one` (a
+  tool card with a body opened: a file read or written, or a command's
+  output), `full` (the Full style) and `top` (scrolled to the first card).
+  A step whose path to its card differs by recording names the keys and
+  the expected text per scenario in `keysFor` and `expectFor`
+  (`{"<scenario>":…}`, the recording's directory name), which replace its
+  `keys` and `expect` for that recording.
 - **What is kept.** Each step's screen as ANSI text (one row per line, SGR
   colours and attributes, no cursor motion) and as plain text. The cache key
   adds to WTA-AREQ13's the `ah` binary, the key script and the theme files,
@@ -683,7 +688,8 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   with `ah agent replay --viewer --ui activity --frozen --theme <name>` in a
   PTY with an empty configuration directory. The key script is
   `{"size":{"cols":120,"rows":36},"steps":[{"name":"rest","keys":[],
-"expect":"<regex>"}]}`, the keys named `Enter`, `Escape`, `Space`, `Tab`,
+"keysFor":{"<scenario>":[…]},"expect":"<regex>","expectFor":{"<scenario>":"<regex>"}}]}`,
+  the keys named `Enter`, `Escape`, `Space`, `Tab`,
   `BackTab`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`,
   `PageDown`, `F1`–`F12`, `C-<char>`, `A-<char>` and `text:<literal>`. The
   capture starts once the viewer has drawn a screen with text (a fresh `ah`
@@ -696,7 +702,10 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   sequences only (each change sets every attribute from defaults; a row
   that sets any ends in a reset) and `text` the same rows as plain text,
   trailing spaces removed. The recording script keeps each recording's
-  `.ahr` as `session.ahr` in its output directory.
+  `.ahr` as `session.ahr` in its output directory. Its scratch
+  (`FIXTURE_SCRATCH`) holds the agents' workspaces, whose paths the agents
+  print on their screens, so the TUI stories' recordings are made in a
+  scratch that names no user (`/run/user/<uid>/…`, not a home directory).
 - **Card style and parity.** `--card-style bands|outlined` captures in either
   card style of
   [Agent-Activity-TUI-PRD.md → AAT-AREQ3](Agent-Activity-TUI-PRD.md#aat-areq3-two-card-styles-the-same-information)

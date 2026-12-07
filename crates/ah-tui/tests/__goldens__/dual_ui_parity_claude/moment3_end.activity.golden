@@ -4,15 +4,15 @@
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║   NATIVE-SESSION WROTE Run echo command to print hello and redirect to terminal-output.txt         ║
+║   YOU WROTE Run echo command to print hello and redirect to terminal-output.txt                    ║
 ║                                                                                                    ║
 ║   THOUGHT I'll run the echo command and redirect its output to terminal-output.txt.                ║
 ║                                                                                                    ║
 ║   RAN Bash $ echo "hello from terminal" > terminal-output.txt                              00:00   ║
 ║     Completed                                                                                      ║
 ║                                                                                                    ║
-║   THOUGHT I executed the echo command which wrote "hello from terminal" to terminal-output.txt     ║
+║   THOUGHT I executed the echo command which wrote "hello from terminal" to                     ▸   ║
+║     … +1 line                                                                                      ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║

@@ -13,7 +13,7 @@ expression: snapshot
 ║                                                                                                    ║
 ║   YOU WROTE Echo special characters                                                                ║
 ║                                                                                                    ║
-║   RAN echo $ echo                                                                          00:00   ║
+║   RAN echo                                                                                 00:00   ║
 ║     Hello <World> & "Friends"                                                                      ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║

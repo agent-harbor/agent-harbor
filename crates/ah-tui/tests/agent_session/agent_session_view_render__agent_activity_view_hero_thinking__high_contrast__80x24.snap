@@ -7,10 +7,10 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
 ║   YOU WROTE Help me debug this issue                                           ║
 ║                                                                                ║
-║   THOUGHT I need to analyze the code to understand the issue. Let me look a…   ║
+║   THOUGHT I need to analyze the code to understand the issue. Let me       ▸   ║
+║     … +1 line                                                                  ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║

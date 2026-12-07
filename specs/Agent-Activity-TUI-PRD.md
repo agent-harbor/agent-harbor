@@ -113,7 +113,9 @@ expandable event details like in the WebUI version."
 - The user's cards and the agent's are told apart by background alone: a
   user's card (YOU WROTE, a teammate's message) is a band of
   `color:surface_raised`, every agent card (the Hero Card among them) a band
-  of `color:surface`. The flow is one continuous column, as the WebUI feed.
+  of `color:surface`. The flow is one continuous column, as the WebUI feed. The user at the
+  keyboard is `YOU`, whatever name the recording gives them (a recorded
+  native session's `native-session`).
 - The **header row** reads: the kind label (bold, in its role colour: RAN by
   exit status, EDITED/READ/DELETED/THOUGHT as below, YOU WROTE in
   `color:primary`), one space, the summary (the command, the files, the first
@@ -131,6 +133,21 @@ expandable event details like in the WebUI version."
   output, code blocks and diffs sit on an inset band of `color:code_bg`
   (2 columns in from the card's text); a code block's language and copy hint
   are on its first row in `color:code_header_bg`.
+- **Text wraps at the card's width.** A body line longer than the card's
+  inner width continues on the next row, broken after a space where one
+  fits, indented as far as its own indentation, list marker or line-number
+  gutter; a message's first line fills the header after the label and goes
+  on in the body. A message's Markdown paragraph is one line (a single line
+  break inside it is a space, as the WebUI renders it); blank lines,
+  headings, list items, quotes, tables and code keep their lines. Only the
+  header's summary of a non-message card (a command, a path) is cut with `…`.
+- A file read in `cat -n` form (Claude Code's `Read`, `1→text` or
+  `1<tab>text`) keeps its line numbers in a muted gutter, right-aligned and two
+  columns from the text (`1  [project]`); tabs become spaces.
+- A tool's card shows what the native client shows of its input before its
+  output: a written file's lines, numbered (`Write`); an edit's removed and
+  added text (`Edit`); a sub-agent's whole task (Claude Code's `Task`,
+  Codex's `spawn_agent`).
 - The **Instructions Card** is a `color:surface` band too; its buttons are
   chips: one space of padding each side on a background (`color:primary` with
   `color:base` text for GO, `color:surface_raised` for the others), not boxes.
@@ -241,13 +258,91 @@ what the original client puts on screen information-wise."
 
   A kind in neither list, or a drawn kind that yields no fact, fails the
   proof. The report lists every fact (its event kind, text, and whether
-  each screen shows it) and the per-kind counts.
+  each screen shows it) and the per-kind counts. A user turn both screens
+  leave out because it is the harness's own (AAT-AREQ5) is reported as
+  `hidden_by_both`, not as a gap.
 
+- The reverse direction: every line the native client drew over the whole
+  recording (its screen after each output record, and its scrollback at the
+  end; each distinct line once, a line that only starts a longer one left
+  out) is either its own chrome, shown in the Activity view (compared like
+  a fact, without a leading line number or a trailing timer such as `· 8s`), or
+  listed below as shown in our own words; a line is compared without
+  Codex's verb before a command it ran (`• Ran cmd`), which the card's
+  label says. Any other line fails the proof;
+  the report gives the share of content lines shown and lists the chrome,
+  the reworded and the missing lines. Lines of fewer than 8 letters and
+  digits are not compared. The chrome:
+  - the clients' start banners (Claude Code's logo, version, plan and
+    working directory; Codex's box with its model, directory and
+    permissions), Codex's start tip and its model-metadata warning;
+  - spinners, timers and key hints (`Working (5s • esc to interrupt)`,
+    `✻ Imagining… (5s · ↓ 154 tokens)`, `Thought for 3s`,
+    `Cogitated for 32s`, `ctrl+o to expand`,
+    `Waiting for 1 background agent to finish`);
+  - the clients' mode line
+    (`⏵⏵ bypass permissions on (shift+tab to cycle)`), shortcut hint, tips
+    and shutdown notice, and Claude Code's
+    background-agent tray (`◯ general-purpose  <task>  12s · ↓ 630 tokens`);
+  - the composers and their status lines and menus
+    (`› Ask Codex to do anything`, the model and session line, Claude Code's
+    slash-command
+    menu, Codex's queued-input hint), rules between turns;
+  - the farewell on exit (`Resume this session with:`, `codex resume …`,
+    `Token usage: …`).
+- Shown in our own words (listed):
+  - Codex lists a `cat FILE` it ran as `Explored · Read FILE`; the card
+    shows the command (`$ cat FILE`) and its output.
+  - Claude Code names the Edit tool `Update` and the Task tool `Agent`; the
+    card names the tool as its event does (`RAN Edit`, `RAN Task`) with the
+    same subject.
+  - Claude Code's own count of what a tool did (`Wrote 13 lines to …`,
+    `Added 7 lines`, `Read 1 file`, `Searched for 1 pattern`); the card shows
+    the tool's input and result themselves.
+  - Codex names a spawned agent's model
+    (`Spawned <id> (gpt-5.1-codex medium)`); the recording carries the
+    agent's id and nickname, which the
+    card shows (`Spawned <id> (Darwin)`).
 - Listed omissions (none today).
 - _Observed by:_ the parity proof of `tests/e2e-tests/acp-client-runs-scenario`
   (`tui_capture.rs`, `parity_report`;
   `scripts/capture-tui-stories.sh --parity`) on the session-format parity recordings, which fails naming
-  each unlisted omission and writes a per-fact report for the TUI stories.
+  each unlisted omission or missing native line and writes the report
+  (facts both ways, per-kind counts, the native lines' coverage) for the TUI
+  stories.
+
+<a id="aat-areq5-what-the-timeline-shows"></a>
+
+#### AAT-AREQ5: What the timeline shows
+
+Operator review of the TUI stories, 2026-12-07: lifecycle records rendered
+as THOUGHT cards, and harness-internal inputs shown as the user's cards.
+
+- The timeline draws the session's content, not Agent Harbor's bookkeeping:
+  a session awaiting input (and the kind of wait), a session resumed and the
+  activity heartbeat are no card (no native client draws them; the status
+  row says whether the session waits).
+- What the agent's harness sends as the user's turn is shown as the native
+  client shows it. Claude Code's own turns are hidden: a background task's
+  `<task-notification>`, the
+  `[Your previous response had no visible output…]` nudge, a local
+  command's `<local-command-caveat>` and
+  `<local-command-stdout>`, a `<system-reminder>`. A slash command
+  (`<command-name>/exit</command-name>…`) is the user's card as typed:
+  `YOU WROTE /exit`.
+- A background task's notification is shown under its task, as Claude Code
+  shows `Agent "…" finished`: the line ends the task's card body.
+- A sub-agent's task, which a recording also carries as the sub-agent's
+  first user turn, is shown on the tool that gave it (its body), not as the
+  user's card.
+- The recorder's own acknowledgement of a tool it snapshots
+  (`protocol tool result accepted for snapshot`) is no output; a Codex
+  `spawn_agent`'s reply
+  reads as Codex shows it, `Spawned <id> (<nickname>)`.
+- _Observed by:_ the tests of `crates/ah-tui/tests/agent_activity_bands.rs`
+  (the harness turns, the spawned agent, the lifecycle records, the gutter,
+  the wrapping), and the parity proof of AAT-AREQ4, which reports the hidden
+  turns as `hidden_by_both`.
 
 ### Visual Structure
 
@@ -268,7 +363,7 @@ what the original client puts on screen information-wise."
      - **Categories**: Uses specialized category labels.
      - **Tool Execution**:
        - **Title**: "RAN" label, colored by final exit code (`color:success` for 0, `color:failure` for non-zero).
-       - **Subject**: a shell tool's command line after the `$` prompt; any other tool's subject as it is: the pattern it searched for, the file or path it touched, the URL or query, a sub-agent task's description (as the native clients show `Search(pattern: "pub fn")`, `Read(src/utils.rs)`; AAT-AREQ4); the tool's name after the `$` prompt when its event carries none.
+       - **Subject**: a shell tool's command line after the `$` prompt; any other tool's subject as it is: the pattern it searched for, the file or path it touched, the URL or query, a sub-agent task's description or the first line of its message, the agent an `interrupt_agent` stops (as the native clients show `Search(pattern: "pub fn")`, `Read(src/utils.rs)`; AAT-AREQ4); nothing when its event carries none, as the label names the tool already (never `RAN spawn_agent $ spawn_agent`). A shell tool without a command shows its name after the `$` prompt.
        - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines. The command is displayed exactly once.
          - **Command Name Coloring**: Each command name in the command line is colored by its exit status:
            - **Success**: `color:success` (green) if the command's exit code is 0.

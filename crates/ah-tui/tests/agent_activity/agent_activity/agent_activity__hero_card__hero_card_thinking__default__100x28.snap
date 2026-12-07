@@ -11,10 +11,10 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
 ║   YOU WROTE Explain the architecture                                                               ║
 ║                                                                                                    ║
-║   THOUGHT Let me analyze the codebase structure to provide a comprehensive explanation of the a…   ║
+║   THOUGHT Let me analyze the codebase structure to provide a comprehensive explanation of      ▸   ║
+║     … +1 line                                                                                      ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║

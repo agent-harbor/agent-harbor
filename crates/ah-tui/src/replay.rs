@@ -547,7 +547,7 @@ pub fn recorded_replay(
             ah_recorder::AhrEvent::AgentEvent { ts_ns, payload, .. } => {
                 serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload)
                     .ok()
-                    .filter(|event| !is_recorder_internal(event))
+                    .filter(crate::view_model::hydration::shown_in_timeline)
                     .map(|event| (*ts_ns, ah_core::session_event_from_contract(event)))
                     .filter(|(_, event)| !is_debug_log(event))
             }
@@ -592,16 +592,6 @@ pub fn recorded_replay(
         end_ts_ns,
         frozen,
     }
-}
-
-/// A recorder-internal record that is not activity: the activity
-/// observations the recorder writes for its own bookkeeping
-/// (`session.activity.*`). The WebUI's export leaves them out too.
-fn is_recorder_internal(event: &ah_rest_api_contract::SessionEvent) -> bool {
-    matches!(
-        event,
-        ah_rest_api_contract::SessionEvent::SessionActivityObservation(_)
-    )
 }
 
 /// A debug- or trace-level line (captured LLM traffic, a wait's kind, the

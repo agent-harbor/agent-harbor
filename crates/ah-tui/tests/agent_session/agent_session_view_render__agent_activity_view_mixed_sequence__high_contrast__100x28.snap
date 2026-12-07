@@ -7,10 +7,10 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
 ║   YOU WROTE Please help me fix this bug                                                            ║
 ║                                                                                                    ║
-║   THOUGHT The user is asking for help with a bug. I need to understand what they're trying to d…   ║
+║   THOUGHT The user is asking for help with a bug. I need to understand what they're trying     ▸   ║
+║     … +1 line                                                                                      ║
 ║                                                                                                    ║
 ║   USED 4 TOOLS grep, Read, Edit ×2  4 rows                                                     ▸   ║
 ║                                                                                                    ║
