@@ -2989,30 +2989,13 @@ fn recognize_claude_safety_prompt_lines(
         options,
         accepting_index,
         rejecting_index,
-        proposed_command: claude_proposed_command(&logical, reason_index),
+        proposed_command: claude_proposed_command(lines, logical[reason_index].0, cols),
         auto_deny_in: claude_auto_deny_in(&logical, reason_index, question_index),
     })
 }
 
 /// The header of Claude Code's command panel, on both measured layouts.
 const CLAUDE_COMMAND_PANEL_HEADER: &str = "Bash command";
-
-/// The index of the command among `body`, the rows under Claude Code's `Bash
-/// command` header, on both measured layouts ([`claude_proposed_command`]):
-/// the first row inside the dashed frame when there is one (2.1.300 and
-/// later), else the first content row (2.1.272). `None` when that row is
-/// chrome rather than a command.
-fn claude_command_row(body: &[&str]) -> Option<usize> {
-    let start = body
-        .iter()
-        .position(|line| is_claude_dashed_rule(line))
-        .map_or(0, |rule| rule + 1);
-    let row = (start..body.len()).find(|&row| {
-        let line = body[row].trim();
-        !line.is_empty() && !is_claude_dashed_rule(line)
-    })?;
-    (!is_chrome(body[row].trim())).then_some(row)
-}
 
 /// The tool-call line Claude Code prints above the panel, `● Bash(<command>)`.
 const CLAUDE_TOOL_CALL_PREFIX: &str = "Bash(";
@@ -3024,40 +3007,94 @@ fn is_claude_dashed_rule(line: &str) -> bool {
     trimmed.chars().count() >= 4 && trimmed.chars().all(|c| matches!(c, '╌' | '┄' | '┈' | '╍'))
 }
 
-/// The command text the agent proposed, read off the screen above the reason
-/// line at `reason_index`.
+/// A screen row that holds exactly one whole line of command text, trimmed:
+/// not behind Claude Code's wrap gutter (which marks a command drawn on more
+/// than one row), not filling the terminal (which a line continued on the
+/// next row would), and not chrome.
+fn claude_whole_command_row(row: &str, cols: usize) -> Option<&str> {
+    let text = row.trim();
+    let whole = !text.is_empty()
+        && !text.starts_with(CLAUDE_WRAP_GUTTER)
+        && row.trim_end().chars().count() < cols
+        && !is_chrome(text);
+    whole.then_some(text)
+}
+
+/// The command on the tool-call line `● Bash(<command>)` in `rows`, when that
+/// line holds all of it: it closes on its own row and the row after it is
+/// blank or the `⎿` result row, not a continuation of the command.
+fn claude_tool_call_command(rows: &[String], cols: usize) -> Option<&str> {
+    let index = rows.iter().rposition(|row| row.contains(CLAUDE_TOOL_CALL_PREFIX))?;
+    let row = rows[index].trim_end();
+    if row.chars().count() >= cols {
+        return None;
+    }
+    let next = rows.get(index + 1).map_or("", |next| next.trim());
+    if !(next.is_empty() || next.starts_with('⎿')) {
+        return None;
+    }
+    let start = row.find(CLAUDE_TOOL_CALL_PREFIX)? + CLAUDE_TOOL_CALL_PREFIX.len();
+    let command = row.strip_suffix(')')?.get(start..)?.trim();
+    (!command.is_empty()).then_some(command)
+}
+
+/// The command text the agent proposed, read off the screen rows above the
+/// reason line, which starts on screen row `reason_row`. `None` unless the
+/// screen shows the command whole.
 ///
-/// Two layouts, both measured (the catalogue's § "2.1.300 redraws this
+/// Two panel layouts, both measured (the catalogue's § "2.1.300 redraws this
 /// panel"), and the difference between them is exactly whether the panel is
 /// framed with dashed rules:
 ///
+/// - **2.1.300 and later**: `Bash command`, the description, a dashed rule,
+///   the command, a dashed rule. The command is whole when it is the one row
+///   between the two rules.
 /// - **2.1.272**: `Bash command`, a blank row, the command, the description.
-///   The command is the first content row under the header.
-/// - **2.1.300**: `Bash command`, the description, a dashed rule, the command,
-///   a dashed rule. The command is the row after the first dashed rule.
+///   Nothing marks where the command ends and the description begins, so the
+///   command is whole when it is the block's only row, or when the block has
+///   two rows and the tool-call line above shows the first one whole.
 ///
-/// A release that changes the panel again falls through to the tool-call line
-/// `● Bash(<command>)`, which both measured versions also draw; and when even
-/// that has scrolled away the answer is `None`. A caller logs what it got —
-/// it must never treat a missing command as a reason to say nothing.
-fn claude_proposed_command(logical: &[(usize, String)], reason_index: usize) -> Option<String> {
-    let header = logical[..reason_index]
-        .iter()
-        .rposition(|(_, line)| line.trim() == CLAUDE_COMMAND_PANEL_HEADER);
-    if let Some(header) = header {
-        let body: Vec<&str> =
-            logical[header + 1..reason_index].iter().map(|(_, line)| line.trim()).collect();
-        if let Some(row) = claude_command_row(&body) {
-            return Some(body[row].to_string());
-        }
+/// With no panel on the screen, the tool-call line `● Bash(<command>)` that
+/// both versions draw is read, when it holds the whole command.
+///
+/// Whole or nothing: a command drawn on several rows is not reported, because
+/// Claude Code marks neither its wrapped rows from its new lines nor the tabs
+/// it draws as spaces, and a part of a command would let the gate's text
+/// checks pass over the part it did not see (`specs/Agent-Safety-Prompts.md`
+/// § "Prompts parked by their text": a command the recognizer could not read
+/// whole is treated as matching). A caller logs what it got; it must never
+/// treat a missing command as a reason to say nothing.
+fn claude_proposed_command(lines: &[String], reason_row: usize, cols: usize) -> Option<String> {
+    let above = &lines[..reason_row];
+    let Some(header) = above.iter().rposition(|line| line.trim() == CLAUDE_COMMAND_PANEL_HEADER)
+    else {
+        return claude_tool_call_command(above, cols).map(str::to_string);
+    };
+    let body = &above[header + 1..];
+
+    if let Some(open) = body.iter().position(|line| is_claude_dashed_rule(line)) {
+        let close =
+            open + 1 + body[open + 1..].iter().position(|line| is_claude_dashed_rule(line))?;
+        let rows: Vec<&String> =
+            body[open + 1..close].iter().filter(|row| !row.trim().is_empty()).collect();
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        return claude_whole_command_row(row, cols).map(str::to_string);
     }
-    // Fall back to the tool-call line the agent printed before the panel.
-    logical[..reason_index].iter().rev().find_map(|(_, line)| {
-        let trimmed = line.trim();
-        let start = trimmed.find(CLAUDE_TOOL_CALL_PREFIX)? + CLAUDE_TOOL_CALL_PREFIX.len();
-        let end = trimmed.rfind(')')?;
-        (end > start).then(|| trimmed[start..end].to_string())
-    })
+
+    let block: Vec<&String> = body
+        .iter()
+        .skip_while(|row| row.trim().is_empty())
+        .take_while(|row| !row.trim().is_empty())
+        .collect();
+    let command = claude_whole_command_row(block.first()?, cols)?;
+    let whole = match block.len() {
+        1 => true,
+        2 => claude_tool_call_command(&lines[..header], cols) == Some(command),
+        _ => false,
+    };
+    whole.then(|| command.to_string())
 }
 
 /// The phrase on 2.1.300's countdown row, ahead of its `M:SS`.
@@ -3502,6 +3539,101 @@ mod tests {
         let recognized = recognize_claude_safety_prompt(parser.screen()).expect("a safety prompt");
         assert_eq!(recognized.proposed_command, None);
         assert_eq!(recognized.auto_deny_in, None);
+    }
+
+    /// A command the screen does not show whole is reported as no command,
+    /// never as the part that is visible.
+    ///
+    /// The gate parks on a delivery wrapper or an escaping shape anywhere in
+    /// the **full** proposed command, and on a command it could not read
+    /// whole. An excerpt defeats both: the wrapper on the row the recognizer
+    /// did not read is never judged, and nothing says the text is partial.
+    /// Claude Code 2.1.322 draws a multi-line command, and a long one it
+    /// wraps, as rows behind its `│ ` gutter with no mark telling a wrapped
+    /// row from a new line (measured on its tool-permission panel, which
+    /// shares this panel's frame), so a command on more than one row cannot
+    /// be read back exactly. The screens below are reconstructions on the
+    /// measured frames; the 2.1.272 multi-line layout is unmeasured, which is
+    /// the reason the recognizer must not claim to read it.
+    /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+    #[test]
+    fn safety_prompt_reports_no_command_it_cannot_read_whole() {
+        let rule = "╌".repeat(80);
+        let filled_token = "a".repeat(77);
+        let tail = concat!(
+            " Dangerous rm operation on critical path: /\n",
+            "\n",
+            " Do you want to proceed?\n",
+            " ❯ 1. Yes\n",
+            "   2. No\n",
+        );
+        let cases = [
+            (
+                "2.1.300 frame, a two-line command behind the gutter",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ rm -rf /tmp/x\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame, a filled first row whose break hides the next word",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n │ {filled_token}\n │ ssh host rm -rf /\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.300 frame whose closing rule is off the screen",
+                format!(" Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{tail}"),
+            ),
+            (
+                "2.1.272 layout, a two-line command with no description",
+                format!(
+                    "● Bash(rm -rf /tmp/x\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   ssh host rm -rf /\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a tool-call line that continues on the next row",
+                format!("● Bash(echo $(date)\n       ssh host rm -rf /)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ];
+        for (label, text) in cases {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command, None,
+                "{label}: only part of the command is on the screen"
+            );
+        }
+
+        // Vacuity guard: the same frames with a one-row command still read it,
+        // so the cases above fail on the multi-row command and nothing else.
+        for (label, text) in [
+            (
+                "2.1.300 frame",
+                format!(
+                    " Bash command\n S1 catalogue candidate\n{rule}\n rm -rf /tmp/x\n{rule}\n{tail}"
+                ),
+            ),
+            (
+                "2.1.272 layout",
+                format!(
+                    "● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n Bash command\n\n   rm -rf /tmp/x\n   S1 catalogue candidate\n\n{tail}"
+                ),
+            ),
+            (
+                "panel gone, a one-row tool-call line",
+                format!("● Bash(rm -rf /tmp/x)\n  ⎿  Waiting…\n\n{tail}"),
+            ),
+        ] {
+            let parser = frame(&text);
+            let recognized = recognize_claude_safety_prompt(parser.screen())
+                .unwrap_or_else(|| panic!("{label}: a safety prompt. Frame:\n{text}"));
+            assert_eq!(
+                recognized.proposed_command.as_deref(),
+                Some("rm -rf /tmp/x"),
+                "{label}"
+            );
+        }
     }
 
     /// The reason-line parser, which is the discriminator the whole

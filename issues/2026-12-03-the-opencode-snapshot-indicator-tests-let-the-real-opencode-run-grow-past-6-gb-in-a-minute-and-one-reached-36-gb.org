@@ -1,0 +1,72 @@
+#+TITLE: The OpenCode cells of =snapshot_indicator_integration= let the real =opencode run= grow past 6 GB in a minute, and one reached about 36 GB
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor @ 0aaae65891 (origin/agents, a clean worktree with submodules initialised) and the m3-open-tools tree based on it, nixos-ci-bare-002 (NixOS, x86_64), opencode-baseline 1.14.31 from the dev shell
+  :area: crates/ah-tui/tests/snapshot_indicator_integration.rs (=snapshot_indicator_opencode*=); the real =opencode= the test launches through =ah opencode= / =ah agent start --agent opencode= against the scenario LLM server
+  :severity: high for the host (an uncapped run nearly ran nixos-ci-bare-002 out of memory); the tests themselves fail
+  :END:
+
+* Observed
+
+  =snapshot_indicator_integration= drives the real =opencode= binary
+  (=require_binary!("opencode")=) through =ah= against the
+  =llm-api-proxy= scenario server. Its OpenCode cells make that process
+  grow without bound:
+
+  - During the M3 review's =ah-tui= package run (2026-12-03, about
+    12:30 EET, uncapped, =cargo nextest run -p ah-tui --profile single -j 8
+    --test=snapshot_indicator_integration=), an =opencode= process under
+    =~/.aht-1d053a8a/run-3123094= grew to about 36 GB in 7 minutes. The host
+    reached load ~500 close to OOM, and the driver stopped the run by PID.
+  - Rerun alone on a clean =origin/agents= worktree (0aaae65891) under a hard
+    cap, 2026-12-03 15:09-15:13 EET:
+
+    #+begin_src sh
+    ~/dotfiles/bin/heavy-slot --mem 8 -- systemd-run --user --scope \
+      -p MemoryMax=6G -p MemorySwapMax=0 -- \
+      just test-rust-package-focused ah-tui \
+        -E 'binary(=snapshot_indicator_integration) & test(/opencode/)'
+    #+end_src
+
+    =snapshot_indicator_opencode= failed after 165 s. In the next cell the
+    process =opencode run --dir <test workspace> …= (the
+    =ah agent start --agent opencode= path, under =ah agent record
+    --headless=) had 5.85 GB RSS at 58 s of age; the scope reached its 6 GB
+    limit and systemd reported "The kernel OOM killer killed some processes
+    in this unit". Only 2 of the 4 OpenCode cells ran. Nothing else in the
+    scope was above 180 MB (=ah agent record= 179 MB, =ah agent start=
+    146 MB).
+
+  So the growth is in =opencode= itself (its RSS, not the recorder's), and
+  it happens on an unmodified =agents= tree.
+
+* Expected
+
+  Not specified. Proposed: a test cell that runs a real agent stays bounded: the agent finishes the
+  scenario or the test fails within its timeout, without exhausting the
+  host. Until the cause is found, the OpenCode cells (or the whole binary)
+  should run only under a hard memory cap, as above.
+
+* Suggested direction
+
+  1. Find what =opencode run= keeps growing on (a retry loop against the
+     scenario server, a log or event buffer, a reconnect storm); its own
+     logs are in the test's temporary home.
+  2. Bound the test: a per-test memory cap (cgroup scope) for real-agent
+     cells, so a runaway agent fails one test instead of a host.
+
+* Evidence
+
+  The capped rerun quoted under Observed (the =heavy-slot= /
+  =systemd-run --scope -p MemoryMax=6G= command), on a clean
+  =origin/agents= worktree at 0aaae65891; the RSS figures are from that
+  run's process listing and systemd's OOM report.
+
+* Related
+
+  - =specs/AH-Test-Resource-Profile.md= (test-suite resource caps)
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3, whose
+    review found it

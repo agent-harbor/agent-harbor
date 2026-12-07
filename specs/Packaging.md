@@ -1460,10 +1460,22 @@ Build contract:
   packages job refuses the artifact unless the archive matches the manifest,
   the commit and the version are its own, and its own evaluation of those
   derivations names the same ones. It then unpacks the app where the unified
-  `agent-harbor` packages read it. After building them, it refuses a unified
-  package whose Electron tree does not have the manifest's digest. The unified
-  packages and the AppImage that `verify-electron-linux` checks therefore carry
-  one app, built once. Built in
+  `agent-harbor` packages read it. The manifest also records the SHA-256 of
+  each file in the app's `resources/cli/`, and the job copies those files,
+  each checked against its digest, into a directory from which the nFPM
+  packages take their `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `oq`
+  and `ah-mcp-connector` payloads (`AH_CLI_PAYLOAD_DIR`,
+  `scripts/build-lightweight-packages.sh`) instead of building them again.
+  The `*-portable-release` builds are not byte-reproducible: v0.6.18's run
+  built `ah-portable-release` in both jobs, got different bytes, and failed
+  the check below (release run 47553558733; the operator chose this fix on
+  2026-12-07).
+  After building them, it refuses a unified package whose Electron tree does
+  not have the manifest's digest. The unified packages and the AppImage that
+  `verify-electron-linux` checks therefore carry one app and one CLI, built
+  once. The portable and static tarballs still build their own CLI in this
+  job until the builds are reproducible
+  (`issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org`). Built in
   both jobs, the app took up to 10 of the Linux packages job's 18 hours
   (release dry run 44049785248, 2026-11-17) while the Electron x64 job built
   the same derivations; with only the pull credential of the binary cache

@@ -302,7 +302,10 @@ facet of the agent, not of a mode.
     dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms));
     for subagents, the definition kind and how it restricts tools (allow
     and deny lists, an allow list, a permission allow list, a read-only
-    switch, or none). Which native tool names spell each neutral tool is
+    switch, or none); for permission rules, where the rules go and how one is
+    spelled (Claude Code's `--settings` lists, Codex prefix rules, a Gemini
+    CLI policy file, OpenCode's `permission` object, Grok Build's flags),
+    which fixes how a shell pattern is matched. Which native tool names spell each neutral tool is
     the launcher's per-agent tool mapping, not the facet's
     ([Subagents.md § Neutral tool names](Shared-Agent-Configuration/Subagents.md#neutral-tool-names)).
     For scoped rules it is the rule file kind (`RuleFile`: folded into the
@@ -320,10 +323,13 @@ facet of the agent, not of a mode.
     per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
     instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
-    a sandbox's `network` field); a feature the entry does not list is
-    `unverified`. A `partial` `instructions` entry with no `native_form`
-    delivers only through its fallbacks (the Cursor CLI, Muse, MiniMax Code:
-    the first user turn);
+    a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
+    `path-pattern`, `web-fetch-domain`, `mcp`) and whether its rules hold
+    under the launcher's unattended flag (`unattended`), an approval mode's
+    five modes, a sandbox's `network` field); a feature the entry does not
+    list is `unverified`. A `partial` `instructions` entry with no
+    `native_form` delivers only through its fallbacks (the Cursor CLI, Muse,
+    MiniMax Code: the first user turn);
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema
@@ -336,7 +342,8 @@ facet of the agent, not of a mode.
   is spelled with the agent's `--agent` name. A `supported` entry with no
   `native_form` is a value the agent needs nothing for: an agent that already
   reads `AGENTS.md`, an agent that adds no commit attribution, and
-  `permissions.strict`, which Agent Harbor applies at launch.
+  `permissions.strict`, which Agent Harbor applies at launch (SAC-M6's
+  records keep it `supported` for every agent).
 
 - **Version scopes.** As the question registry's: `Any`, `Exact([…])`,
   `From`, `Except([…])`; `Exact` wins over `From`. A version no entry covers
@@ -383,7 +390,7 @@ facet of the agent, not of a mode.
     and the documented form: Codex before `0.118.0`, Qwen Code, GitHub
     Copilot CLI, Goose, Amp, ZCode, Antigravity CLI, and the Cursor and
     Antigravity GUI launchers.
-  - Every other key but `subagents` (SAC-M10, seeded 2026-12-04) from the
+  - Every other key but `subagents` and `permissions.*` (SAC-M10, seeded 2026-12-04) from the
     native-forms tables of Instructions-and-Rules.md, Hooks.md,
     Permissions.md and Session-Settings.md: `measured` where the survey's
     session-settings measurements
@@ -446,6 +453,29 @@ facet of the agent, not of a mode.
     MiniMax Code;
   - `unverified`, `Any`, with the documented form: Qwen Code, GitHub Copilot
     CLI, Antigravity CLI, Muse, and the Cursor and Antigravity GUI launchers.
+
+  The `permissions.allow`, `.ask`, `.deny`, `.approval-mode` and `.strict`
+  records are SAC-M6's (`PERMISSION_RECORDS`, measured 2026-12-06 on
+  nixos-ci-bare-003); they replace the ones SAC-M10 seeded from
+  Permissions.md's table:
+  - rules `supported` from the measured version, each listing its rule kinds
+    and `unattended`: Claude Code `2.1.322` (every kind but `web-fetch`
+    domains), Gemini CLI `0.68.0` and OpenCode `1.19.5` (bare tools and
+    shell patterns), Codex `0.167.1` (`deny` and `ask`, shell patterns only;
+    its `ask` holds as a refusal under approval `never`), Grok Build
+    `1.0.77` (`deny`, shell patterns); Codex's and Grok Build's `allow`
+    `unverified` (not observable headless), Grok Build's `ask`
+    `unsupported`;
+  - `approval-mode` `supported` for Claude Code, Gemini CLI and OpenCode,
+    with `ask` and `never-ask` measured and the other modes unverified or
+    unsupported; OpenCode's `ask` is `partial` and its `never-ask`
+    `unsupported` (its catch-all `"*"` also overrides OpenCode's own agent
+    rules, so `"*": "allow"` would be wider than asked); `unverified` for
+    Codex and Grok Build;
+  - every key `unverified`, `Any`, with the reason, for Qwen Code, GitHub
+    Copilot CLI, Goose (not installed), the Cursor CLI, Amp, Muse, ZCode,
+    MiniMax Code, Antigravity CLI and the two GUI launchers; `strict`
+    `supported` everywhere.
 
   ☐ The keys SAC-M11 promotes and SAC-M12's agent-specific keys, `native`
   (with Cursor's `known_paths`) and `native-files.<id>` get entries with

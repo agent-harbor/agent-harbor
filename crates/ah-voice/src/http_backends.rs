@@ -57,14 +57,16 @@ const MANIFEST_SCHEMA: &str = "agent-harbor.inference-node.manifest.v1";
 
 /// Where a backend's key comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum KeySource {
+pub(crate) enum KeySource {
     None,
     Env(String),
     File(PathBuf),
 }
 
 impl KeySource {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         match (&def.api_key_env, &def.api_key_file) {
             (Some(_), Some(_)) => Err("set api_key_env or api_key_file, not both".into()),
             (Some(var), None) => Ok(Self::Env(var.clone())),
@@ -76,7 +78,7 @@ impl KeySource {
     /// Reads the key at request time, so a rotated key file takes effect
     /// without a restart. A named source that is missing or empty is an
     /// error, never "no key".
-    fn read(&self) -> Result<Option<String>> {
+    pub(crate) fn read(&self) -> Result<Option<String>> {
         let key = match self {
             Self::None => return Ok(None),
             Self::Env(var) => {
@@ -95,14 +97,20 @@ impl KeySource {
 
 /// What both backends share: the server, its key and a client.
 #[derive(Debug)]
-struct Server {
-    base: String,
-    key: KeySource,
+pub(crate) struct Server {
+    pub(crate) base: String,
+    pub(crate) key: KeySource,
+    /// Where requests go when the configured URL is a node's control URL:
+    /// the same scheme and host on the port the manifest gives the
+    /// capability (IN-AREQ5). Unset, requests go to `base`.
+    engine_base: RwLock<Option<String>>,
     client: reqwest::Client,
 }
 
 impl Server {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         let url = def
             .url
             .as_deref()
@@ -120,10 +128,38 @@ impl Server {
             base: url.trim_end_matches('/').to_string(),
             key: KeySource::from_definition(def)?,
             client,
+            engine_base: RwLock::new(None),
         })
     }
 
-    fn request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    /// The base URL requests go to.
+    pub(crate) fn endpoint(&self) -> String {
+        self.engine_base
+            .read()
+            .expect("not poisoned")
+            .clone()
+            .unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Points requests at `port` on the configured scheme and host, when the
+    /// manifest found at the configured URL gives the capability a port
+    /// other than the configured one (the configured URL is then the node's
+    /// control URL).
+    pub(crate) fn follow_manifest_port(&self, cap: &serde_json::Value) {
+        let Some(port) = cap["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            return;
+        };
+        if let Some(engine) = with_port(&self.base, port) {
+            if engine != self.base {
+                *self.engine_base.write().expect("not poisoned") = Some(engine);
+            }
+        }
+    }
+
+    pub(crate) fn request(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
         Ok(match self.key.read()? {
             Some(key) => builder.bearer_auth(key),
             None => builder,
@@ -131,7 +167,7 @@ impl Server {
     }
 
     /// The manifest's entry for `capability`, if the server publishes one.
-    async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
+    pub(crate) async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
         let req = self.request(self.client.get(format!("{}/v1/node", self.base))).ok()?;
         let manifest: serde_json::Value =
             req.send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
@@ -144,6 +180,13 @@ impl Server {
             .find(|c| c["capability"] == capability)
             .cloned()
     }
+}
+
+/// `base` with its port replaced by `port`.
+pub(crate) fn with_port(base: &str, port: u16) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn http_error(what: &str, e: impl std::fmt::Display) -> VoiceError {
@@ -159,14 +202,14 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
 
 /// What configuration set that a manifest can also report (IN-AREQ5).
 #[derive(Debug, Clone, Default)]
-struct Configured {
-    model: Option<String>,
-    protocol: Option<String>,
-    limits: BTreeMap<String, LimitValue>,
+pub(crate) struct Configured {
+    pub(crate) model: Option<String>,
+    pub(crate) protocol: Option<String>,
+    pub(crate) limits: BTreeMap<String, LimitValue>,
 }
 
 impl Configured {
-    fn from_definition(def: &VoiceBackendDefinition) -> Self {
+    pub(crate) fn from_definition(def: &VoiceBackendDefinition) -> Self {
         Self {
             model: def.model.clone(),
             protocol: def.protocol.clone(),
@@ -177,7 +220,7 @@ impl Configured {
 
 /// One field on which configuration and a manifest disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Disagreement {
+pub(crate) struct Disagreement {
     field: String,
     configured: String,
     discovered: String,
@@ -198,7 +241,7 @@ impl Disagreement {
 
     /// Logs it. Discovery runs once per backend, so each disagreement is
     /// reported once (IN-AREQ5).
-    fn warn(&self, backend: &str) {
+    pub(crate) fn warn(&self, backend: &str) {
         tracing::warn!(
             backend = %backend,
             field = %self.field,
@@ -212,7 +255,7 @@ impl Disagreement {
 /// Compares a manifest capability with configuration. Returns the model to
 /// fill in when configuration has none (the manifest's alias), and every
 /// disagreement.
-fn reconcile(
+pub(crate) fn reconcile(
     cap: &serde_json::Value,
     configured: &Configured,
     speaks: &str,
@@ -321,6 +364,7 @@ impl OpenAiAudioAsrBackend {
                 let Some(cap) = self.server.manifest_capability("stt").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) =
                     reconcile(&cap, &self.configured, "openai-audio-transcriptions");
                 *self.discovered_model.write().expect("not poisoned") = model;
@@ -431,7 +475,7 @@ impl AsrBackend for OpenAiAudioAsrBackend {
         if let Some(prompt) = options.prompt.or_else(|| self.prompt.clone()) {
             form = form.text("prompt", prompt);
         }
-        let url = format!("{}/v1/audio/transcriptions", self.server.base);
+        let url = format!("{}/v1/audio/transcriptions", self.server.endpoint());
         let started = std::time::Instant::now();
         let response = self
             .server
@@ -511,6 +555,7 @@ impl OpenAiAudioTtsBackend {
                 let Some(cap) = self.server.manifest_capability("tts").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) = reconcile(&cap, &self.configured, "openai-audio-speech");
                 *self.discovered_model.write().expect("not poisoned") = model;
                 let voices = reconcile_list(
@@ -582,7 +627,7 @@ impl TtsBackend for OpenAiAudioTtsBackend {
         if let Some(model) = self.model() {
             body["model"] = serde_json::Value::String(model);
         }
-        let url = format!("{}/v1/audio/speech", self.server.base);
+        let url = format!("{}/v1/audio/speech", self.server.endpoint());
         let response = self
             .server
             .request(self.server.client.post(&url).json(&body))?
