@@ -1434,6 +1434,13 @@ This NixOS module is **NOT approved for production deployment** in its current s
 
 ### Quick Fix Patch for Critical Issues
 
+> [!WARNING]
+> The PgBouncer and PostgreSQL authentication hunks below are not a complete
+> login path: the pool gets `scram-sha-256` with no verifier source, and the
+> application role has no password. Do not apply them. The module's
+> authentication design is
+> [`nix/nixos-modules/README.md` § PgBouncer authentication](../nix/nixos-modules/README.md#pgbouncer-authentication).
+
 ```diff
 diff --git a/nix/nixos-modules/ah-postgresql.nix b/nix/nixos-modules/ah-postgresql.nix
 index xxxxx..xxxxx 100644
