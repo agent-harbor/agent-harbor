@@ -45,6 +45,7 @@ import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-contro
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
 import { TUI_CARD_STYLES, TUI_THEMES } from '../src/stories/tui/types';
+import { SESSION_UIS } from '../src/stories/tui/session-uis';
 import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
@@ -238,6 +239,18 @@ export const globalTypes = {
   // The TUI stories (WTA-AREQ15): the card style and TUI theme a capture is
   // drawn in, and the terminal palette the screen is shown with (it repaints only what the TUI
   // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiUi: {
+    name: 'UI',
+    description:
+      "What the TUI/Sessions stories play: the agent's own TUI or the Agent Harbor TUI (WebUI-Testing-Architecture.md WTA-AREQ16)",
+    defaultValue: 'native',
+    toolbar: {
+      title: 'UI',
+      icon: 'browser',
+      dynamicTitle: true,
+      items: SESSION_UIS.map(ui => ({ value: ui.value, title: ui.title })),
+    },
+  },
   tuiCardStyle: {
     name: 'Card style',
     description:
