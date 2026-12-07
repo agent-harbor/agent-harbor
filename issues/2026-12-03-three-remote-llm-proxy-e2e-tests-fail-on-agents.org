@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-03
   :owner: the remote proxy's lane (selection-and-accounts manager; ra-proxy-quiet)
   :observed_in: agents 886202e68a, nixos-ci-bare-002, under scripts/run-test-suite.sh with the default nextest profile
@@ -88,3 +88,36 @@
   - In the account-switch test, wait until the hub reports the proxy
     holding the target account before the vacuity-guard switch, with a
     bounded deadline, instead of switching at once.
+
+* Resolution
+
+  Each test is fixed at its cause, with no limit raised and no assertion
+  removed. Verified on nixos-ci-bare-003 at a load average of 17 to 35: the
+  three pass, and the whole =remote_llm_proxy_e2e= file runs in 273 s.
+
+  - =e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted=: the
+    product was right. The hint-named ordinary session was opened after
+    the pinned one, and a binding past =new_binding_bound= (the configured
+    cap, or min(cap, 2) while the account's gate has no limit data) spills
+    to another account (a4ea62df8e), so the operator switch found the
+    session on an account it may not leave for. The ordinary session now
+    opens first and the test checks that it opens on its hint's account;
+    every other assertion, the vacuity guard included, is unchanged.
+  - =e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub=:
+    the hub's poller-freshness window is the =ServerConfig= setting
+    =context_poller_fresh= (45 s by default), and a waiting long poll counts
+    as polling, so the window may be shorter than the proxy's 25 s poll
+    wait. The test runs its hub at 2 s and waits for the =503
+    holder_unreachable= within a deadline derived from the window and the
+    poll wait, instead of sleeping 47 s
+    ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]]).
+  - =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view=: a
+    product defect, recorded and fixed in
+    [[file:2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-up-to-five-minutes.org][2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-up-to-five-minutes.org]].
+    On =agents= after =9648d0039fc4= (2026-12-03, the new default
+    status-row layout) the test failed again for a second reason: the
+    runway is no longer in the default templates (SVSB-AREQ17, operator
+    2026-12-02), so the script's first step waited out its 90 s for the
+    =⟳= segment. The test now names the runway in the device user's
+    =[tui.status-bar] template=, as the spec allows; its assertions are
+    unchanged.
