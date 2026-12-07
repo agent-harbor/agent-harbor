@@ -88,3 +88,5 @@
     blanks; since the status row separates the widgets of a group with =•=
     ([[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]]),
     it now also ends it at the bullet. The empty segment had hidden this.
+
+  Landed on =agents= as =9c4b3626e3c0= (2026-12-07), in =15b895f76d41=.
