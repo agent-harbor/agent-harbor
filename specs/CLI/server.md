@@ -1115,6 +1115,7 @@ It never skips verification. The certificates the first-start init creates cover
 ```text
 ah server restore-barrier raise --restore-id <ID> --horizon <TIME|latest> [--json]
 ah server restore-barrier status [--json]
+ah server restore-barrier exclude --restore-id <ID> --account <ACCOUNT> --operator <NAME> [--note <TEXT>] [--json]
 ah server restore-barrier approve --restore-id <ID> --operator <NAME> [--note <TEXT>] [--json]
 ```
 
@@ -1151,14 +1152,30 @@ select a file).
   changes nothing and exits `0`; the same id with another
   horizon is refused with exit **3**, naming both horizons; another id while
   one is closed is refused with exit **3**, naming the open one.
-- `status`: the barrier's rows: each one's restore id, horizon, per-account
-  inventory progress, whether it is reconciled, and its approval. Exits `0`
+- `status`: the barrier's rows: each one's restore id, horizon, whether it
+  is reconciled, its approval, and every account the reconciler recorded,
+  with its state: inventoried; deferred, with the last deferral's reason and
+  the `exclude` command that would let the restore proceed if the operator
+  knows the deployment has nothing in that account; or excluded, with who,
+  when and the note. Exits `0`
   when the barrier is open and **4** while it is closed, so an operator or a
   script can wait on it after the restore. Never inside the restore hook:
   the node takes the leader key only once the hook exits, so no replica can
   reconcile before then, and a hook waiting on `status` would never finish.
+- `exclude`: records `--account` as excluded on the closed row, with
+  `--operator`, the time and `--note`, so the reconciler counts it toward
+  reconciled on its next pass and stays out of it on later ones. For an
+  account the reconciler cannot inventory and the operator knows holds
+  nothing of this deployment, such as `nomad-job` on its built-in default
+  endpoint where no Nomad runs. Logs the exclusion as an `ah_audit` event on
+  stderr; the row is its durable record. Refused (exit **3**) when
+  `--restore-id` is not the closed row, when the row is approved, and when
+  the reconciler has not recorded `--account` on the row (`status` lists the
+  accounts). Excluding an account that was inventoried changes nothing,
+  says so and exits `0`.
 - `approve`: the operator's step 5. Refused (exit **3**) unless
-  `--restore-id` names a closed row that is reconciled. Records `--operator`
+  `--restore-id` names a closed row that is reconciled, every account
+  inventoried or excluded. Records `--operator`
   and `--note` with the approval, advances the row's `deletion_enabled`
   generation, and logs the approval as an `ah_audit` event on stderr; the
   row is the approval's durable audit record. Destructive reconciliation

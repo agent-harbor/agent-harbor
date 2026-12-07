@@ -596,8 +596,10 @@ local configuration says.
 
 **The barrier row and its lifecycle (plan milestone M20).** The barrier is a
 `restore_barriers` row: `restore_id` (the key), `restored_horizon` (`latest`,
-or RFC-3339 UTC with microseconds, fixed width), `raised_at`, `inventory_progress` (one entry per provider
-account/region: inventoried or deferred, with when), `reconciled_at`,
+or RFC-3339 UTC with microseconds, fixed width), `raised_at`,
+`inventory_progress` (one entry per provider account/region: inventoried,
+deferred with the last deferral's reason, or excluded by an operator with
+who and the note; each with when), `reconciled_at`,
 `approved_by`, `approved_at`, and the `deletion_enabled` generation, which
 starts at 0 and advances when the row is approved. The barrier is **closed**
 while any row has no `approved_at`, and open when every row has one; no row
@@ -625,13 +627,31 @@ reconciled.
   restore while one is closed is refused, naming the open one.
 - **Reconcile.** While the barrier is closed, the reconciler's singleton
   holder runs steps 2-4 instead of a destructive pass (§ 10 FHA-AREQ8 keeps
-  it to one replica): it inventories every provider account/region, records
-  each one's progress in the row, compares creation times with the restored
-  horizon and reconstructs the leases it can prove. When every configured
-  account is inventoried with none deferred, it sets `reconciled_at`. A
-  replica restarted halfway resumes from the recorded progress.
+  it to one replica): it inventories every provider account/region it
+  resolves, records each one's progress in the row, compares creation times
+  with the restored horizon and reconstructs the leases it can prove. A
+  deferred account is recorded with the deferral's reason and logged at
+  warn with the account and the reason. When every account it resolves is
+  inventoried or excluded, it sets `reconciled_at`. A replica restarted
+  halfway resumes from the recorded progress.
+- **Exclude.** An account that cannot be inventoried keeps the restore
+  unreconciled, whatever the reason. That includes an orchestrator that
+  resolves only to its built-in default endpoint (`nomad-job` without
+  `NOMAD_ADDR`): the restore ignores the lease gate that skips it in a
+  normal pass, because a lease made after the horizon is exactly what the
+  restored database lacks, so "no lease names it" cannot excuse it. When the
+  operator knows the deployment has nothing there, `ah server
+restore-barrier exclude` records the account as excluded on the closed
+  row, with the operator, the time and a note. An excluded account counts
+  toward `reconciled_at` and stays excluded on later passes. Exclusion is
+  the operator's decision, recorded on the row like the approval; nothing
+  excludes an account by default. It is refused for a restore id that is
+  not the closed row, once the row is approved, and for an account the
+  reconciler has not recorded on the row; excluding an account that was
+  inventoried changes nothing.
 - **Approve.** `ah server restore-barrier approve` records the operator
-  (step 5) with the `restore_id`, refuses while `reconciled_at` is unset, and
+  (step 5) with the `restore_id`, refuses while `reconciled_at` is unset (so
+  while any account is deferred and not excluded), and
   in one transaction sets `approved_by`, `approved_at`, the note and
   advances `deletion_enabled`. The row is the approval's durable audit
   record (`approved_by`, `approved_at`, `approval_note`); the hub keeps no
