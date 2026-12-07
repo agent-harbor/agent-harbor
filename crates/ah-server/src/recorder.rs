@@ -847,7 +847,23 @@ impl RecordingAggregator {
         // an existing in-memory cursor (set by an earlier connection
         // within this daemon's lifetime) since it's strictly more
         // up-to-date than disk.
-        self.initialize_session_cursor(&session_id, claimed_last_seq).await;
+        let claim_gap = self.initialize_session_cursor(&session_id, claimed_last_seq).await.map(
+            |(claimed_last_seq, on_disk_max)| {
+                let runner = kind == "runner";
+                ClaimGap {
+                    session_id: session_id.clone(),
+                    claimed_last_seq,
+                    on_disk_max,
+                    registration: if runner { "runner" } else { "session" },
+                    runner_protocol_version: runner.then_some(runner_protocol_version),
+                    producer_exe: producer_exe_of(peer.pid()),
+                }
+            },
+        );
+        // Warned when the connection's first frame says how the producer
+        // delivers, at its end, or at the bound, whichever comes first.
+        let pending_claim_gap = Arc::new(Mutex::new(claim_gap));
+        let claim_gap_bound = arm_claim_gap_bound(&pending_claim_gap);
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
         self.adopt_reconnected_session(&session_id).await;
@@ -873,8 +889,25 @@ impl RecordingAggregator {
         // the session without a final status from its recorder: its
         // execution was lost, which the marker below writes as
         // `interrupted` (NI-OD5), never as an outcome.
+        let mut first_frame = true;
         loop {
-            match TaskManagerMessage::read_from(&mut reader).await {
+            let read = TaskManagerMessage::read_from(&mut reader).await;
+            if std::mem::take(&mut first_frame) {
+                if let Some(gap) = take_claim_gap(&pending_claim_gap) {
+                    gap.warn(match &read {
+                        // A producer that delivers with acknowledgements asks
+                        // for them in the write that registers it.
+                        Ok(TaskManagerMessage::SessionEventSeq(payload))
+                            if payload.is_delivery_acknowledgements_request() =>
+                        {
+                            "true"
+                        }
+                        Ok(_) => "false",
+                        Err(_) => "unknown",
+                    });
+                }
+            }
+            match read {
                 Ok(TaskManagerMessage::SessionEventSeq(payload))
                     if payload.is_delivery_acknowledgements_request() =>
                 {
@@ -933,6 +966,9 @@ impl RecordingAggregator {
         }
 
         acks.stop();
+        if let Some(bound) = claim_gap_bound {
+            bound.abort();
+        }
 
         // Close the session's events writer: its recorder is gone, and an
         // open writer per ended session would hold a descriptor for the
@@ -1928,9 +1964,18 @@ impl RecordingAggregator {
     /// and without the cursor lock every session's frames take: before, it
     /// held both an async worker and that lock for its whole length, and
     /// every other session's events waited behind it.
-    async fn initialize_session_cursor(&self, session_id: &str, claimed_last_seq: u64) {
+    ///
+    /// Returns the claim and the recording's event count when the claim is
+    /// past the recording: frames the previous daemon had not read when it
+    /// went away are lost, and the producer will not resend them. The caller
+    /// warns of it once it knows how the producer delivers ([`ClaimGap`]).
+    async fn initialize_session_cursor(
+        &self,
+        session_id: &str,
+        claimed_last_seq: u64,
+    ) -> Option<(u64, u64)> {
         if self.has_session_cursor(session_id) {
-            return;
+            return None;
         }
         let path = events_ahr_path(&self.inner.recordings_dir, session_id);
         // The recording's event count seeds the session's acknowledged-event
@@ -1970,17 +2015,7 @@ impl RecordingAggregator {
             }
         };
 
-        if claimed_last_seq > on_disk_max {
-            // The producer wrote more than the file holds: frames the previous
-            // daemon had not read when it went away are lost, and the producer
-            // will not resend them.
-            warn!(
-                session_id = %session_id,
-                claimed_last_seq,
-                on_disk_max,
-                "recorder claims more events than the recording holds; resuming after its claim"
-            );
-        }
+        let gap = (claimed_last_seq > on_disk_max).then_some((claimed_last_seq, on_disk_max));
 
         // Another connection of the session may have set the cursor while
         // the count ran; its cursor is this daemon's own and stays.
@@ -1996,6 +2031,7 @@ impl RecordingAggregator {
             Err(poisoned) => poisoned.into_inner(),
         };
         counts.entry(session_id.to_string()).or_insert(on_disk_max);
+        gap
     }
 
     fn session_event_count_from_disk(&self, session_id: &str) -> u64 {
@@ -3465,6 +3501,128 @@ fn is_eof(err: &std::io::Error) -> bool {
         err.kind(),
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionAborted
     )
+}
+
+/// A recorder that claims more events than its recording holds: the frames
+/// the previous daemon had not read when it went away are lost, and the
+/// producer will not resend them. Warned once, with what tells the cause
+/// apart: the producer's build and whether it delivers with acknowledgements
+/// (a producer without them counts a frame as delivered once it is flushed
+/// to the socket, so a daemon that dies with unread frames loses them).
+struct ClaimGap {
+    session_id: String,
+    claimed_last_seq: u64,
+    on_disk_max: u64,
+    /// `runner` (`RegisterRunner`) or `session` (the older `RegisterSession`).
+    registration: &'static str,
+    /// The `RegisterRunner` payload's; none for `RegisterSession`.
+    runner_protocol_version: Option<u16>,
+    /// [`producer_exe_of`].
+    producer_exe: String,
+}
+
+impl ClaimGap {
+    /// `acked_delivery`: `true` when the connection's first frame after the
+    /// registration asked for acknowledgements, `false` when it was anything
+    /// else, `unknown` when none came (the connection ended, or the bound
+    /// passed).
+    fn warn(self, acked_delivery: &'static str) {
+        let runner_protocol_version = self
+            .runner_protocol_version
+            .map_or_else(|| "none".to_string(), |version| version.to_string());
+        warn!(
+            session_id = %self.session_id,
+            claimed_last_seq = self.claimed_last_seq,
+            on_disk_max = self.on_disk_max,
+            registration = self.registration,
+            runner_protocol_version = %runner_protocol_version,
+            acked_delivery,
+            producer_exe = %self.producer_exe,
+            "recorder claims more events than the recording holds; resuming after its claim"
+        );
+    }
+}
+
+/// How long a registered connection's first frame is waited for before its
+/// claim gap is warned with `acked_delivery=unknown`.
+const CLAIM_GAP_ACK_BOUND: Duration = Duration::from_secs(5);
+
+/// [`CLAIM_GAP_ACK_BOUND`], which a test sets shorter.
+#[cfg(test)]
+static CLAIM_GAP_ACK_BOUND_MS: AtomicU64 = AtomicU64::new(CLAIM_GAP_ACK_BOUND.as_secs() * 1_000);
+
+fn claim_gap_ack_bound() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(CLAIM_GAP_ACK_BOUND_MS.load(Ordering::Relaxed))
+    }
+    #[cfg(not(test))]
+    {
+        CLAIM_GAP_ACK_BOUND
+    }
+}
+
+/// Take the pending claim gap, if no one has warned of it yet.
+fn take_claim_gap(pending: &Mutex<Option<ClaimGap>>) -> Option<ClaimGap> {
+    pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+}
+
+/// Warn of a pending claim gap with `acked_delivery=unknown` once
+/// [`claim_gap_ack_bound`] passes without a frame, so a producer that
+/// registers and stays silent is still reported. A timer of its own, not a
+/// timeout on the read: a read cut off mid-frame would lose the frame's
+/// first bytes. `None` when there is no gap.
+fn arm_claim_gap_bound(
+    pending: &Arc<Mutex<Option<ClaimGap>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none() {
+        return None;
+    }
+    let pending = Arc::clone(pending);
+    Some(tokio::spawn(async move {
+        tokio::time::sleep(claim_gap_ack_bound()).await;
+        if let Some(gap) = take_claim_gap(&pending) {
+            gap.warn("unknown");
+        }
+    }))
+}
+
+/// How many times [`producer_exe_of`] read a process's executable (tests).
+#[cfg(test)]
+static PRODUCER_EXE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// The producer's executable as a claim-gap warning names it: its Nix store
+/// path (`/nix/store/<hash>-<name>/bin/<program>`), which names its build;
+/// `other` for any other path, which is never logged (it may name a home
+/// directory); `unknown` when the kernel named no process or its link cannot
+/// be read (another user's process, a host without `/proc`). Read only for a
+/// warned gap.
+fn producer_exe_of(pid: Option<i32>) -> String {
+    #[cfg(test)]
+    PRODUCER_EXE_READS.fetch_add(1, Ordering::Relaxed);
+    let Some(pid) = pid else {
+        return "unknown".to_string();
+    };
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => store_exe_path(&path).unwrap_or_else(|| "other".to_string()),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// `path` when it is a program of a Nix store entry
+/// (`/nix/store/<entry>/bin/<program>`, the kernel's ` (deleted)` mark
+/// dropped), else `None`.
+fn store_exe_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    let text = text.strip_suffix(" (deleted)").unwrap_or(text);
+    let mut parts = text.strip_prefix("/nix/store/")?.split('/');
+    let (Some(entry), Some("bin"), Some(program), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let plain = |part: &str| !part.is_empty() && part != "." && part != "..";
+    (plain(entry) && plain(program)).then(|| text.to_string())
 }
 
 /// Default recordings root: honors `AH_RECORDINGS_DIR`, otherwise
@@ -8741,5 +8899,289 @@ mod tests {
         .await;
         aggregator.hold_registration_counts_for_tests(false);
         server.abort();
+    }
+
+    /// What a test's thread logged (S4), one line per event: its level, its
+    /// message and its fields as `name=value`.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn matching(&self, needle: &str) -> Vec<String> {
+            let lines = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            lines.iter().filter(|line| line.contains(needle)).cloned().collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value}", field.name()));
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value:?}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.0);
+        }
+    }
+
+    const CLAIM_GAP_WARNING: &str = "recorder claims more events than the recording holds";
+
+    /// An aggregator over `dir` serving one connection on `dir/agg.sock`.
+    fn claim_gap_server(dir: &std::path::Path) -> (PathBuf, tokio::task::JoinHandle<Result<()>>) {
+        let aggregator = RecordingAggregator::new(dir.to_path_buf());
+        let socket = dir.join("agg.sock");
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            aggregator.handle_connection_from(stream, peer).await
+        });
+        (socket, server)
+    }
+
+    /// A runner that registers and asks for acknowledgements in one write, as
+    /// `DaemonSessionClient` does, claiming 7 events of a recording that holds
+    /// none: one warning names the runner, its protocol version, its
+    /// acknowledged delivery and its executable (S4).
+    #[tokio::test]
+    async fn a_claim_gap_names_a_runner_that_asks_for_acknowledgements() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        let mut bytes = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: b"gap-runner".to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 7,
+        })
+        .to_length_prefixed_bytes();
+        bytes.extend(
+            TaskManagerMessage::SessionEventSeq(
+                SessionEventSeqPayload::delivery_acknowledgements_request(),
+            )
+            .to_length_prefixed_bytes(),
+        );
+        client.write_all(&bytes).await.unwrap();
+        eventually_within("the claim gap warning", Duration::from_secs(10), || {
+            !logs.matching(CLAIM_GAP_WARNING).is_empty()
+        })
+        .await;
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        let warning = &warnings[0];
+        for field in [
+            "claimed_last_seq=7".to_string(),
+            "on_disk_max=0".to_string(),
+            "registration=runner".to_string(),
+            format!("runner_protocol_version={RUNNER_PROTOCOL_VERSION_CURRENT}"),
+        ] {
+            assert!(warning.contains(&field), "{field} in {warning}");
+        }
+        assert!(
+            warning.contains("acked_delivery=true"),
+            "acked_delivery was not true for a producer that asked for acknowledgements: {warning}"
+        );
+        // The test binary is no store path: named `other`, never by its path.
+        assert!(
+            warning.contains("producer_exe=other") || warning.contains("producer_exe=/nix/store/"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("/home/"),
+            "no home path in the warning: {warning}"
+        );
+    }
+
+    /// The older handshake, then a numbered frame and no request: the warning
+    /// says `registration=session` and `acked_delivery=false` (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_producer_without_acknowledgements_says_so() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-session".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        let event = SessionEvent::status(SessionStatus::Running, 1);
+        TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(8, &event))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        eventually_within("the claim gap warning", Duration::from_secs(10), || {
+            !logs.matching(CLAIM_GAP_WARNING).is_empty()
+        })
+        .await;
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        for field in [
+            "registration=session",
+            "runner_protocol_version=none",
+            "acked_delivery=false",
+        ] {
+            assert!(warnings[0].contains(field), "{field} in {}", warnings[0]);
+        }
+    }
+
+    /// A producer that registers past its recording and closes at once: one
+    /// warning, `acked_delivery=unknown` (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_connection_that_ends_at_once_is_unknown() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-closed".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        assert!(
+            warnings[0].contains("acked_delivery=unknown"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// No gap, no warning, and the producer's executable is not read (S4).
+    #[tokio::test]
+    async fn a_registration_without_a_claim_gap_reads_no_executable() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let reads_before = PRODUCER_EXE_READS.load(Ordering::Relaxed);
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"no-gap".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        assert!(
+            logs.matching(CLAIM_GAP_WARNING).is_empty(),
+            "no warning without a gap"
+        );
+        assert_eq!(
+            PRODUCER_EXE_READS.load(Ordering::Relaxed),
+            reads_before,
+            "an executable was read for a registration with no claim gap"
+        );
+    }
+
+    /// A producer that registers past its recording and then sends nothing,
+    /// its connection open: the warning comes at the bound, `unknown`, and
+    /// once only, also when frames follow (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_silent_connection_is_warned_at_the_bound() {
+        CLAIM_GAP_ACK_BOUND_MS.store(200, Ordering::Relaxed);
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-silent".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        eventually_within(
+            "the claim gap warning at the bound",
+            Duration::from_secs(10),
+            || !logs.matching(CLAIM_GAP_WARNING).is_empty(),
+        )
+        .await;
+        TaskManagerMessage::SessionEventSeq(
+            SessionEventSeqPayload::delivery_acknowledgements_request(),
+        )
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "warned once: {warnings:#?}");
+        assert!(
+            warnings[0].contains("acked_delivery=unknown"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// Only a program of a Nix store entry is named; any other path is not
+    /// (it may be a home directory's) (S4).
+    #[test]
+    fn a_producer_executable_is_named_only_by_its_store_path() {
+        use std::path::Path;
+        let store = "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/bin/ah";
+        assert_eq!(store_exe_path(Path::new(store)).as_deref(), Some(store));
+        assert_eq!(
+            store_exe_path(Path::new(&format!("{store} (deleted)"))).as_deref(),
+            Some(store)
+        );
+        for other in [
+            "/home/someone/.cargo/bin/ah",
+            "/home/someone/ah/target/debug/ah",
+            "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/libexec/ah",
+            "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/bin/ah/more",
+            "/nix/store/../bin/ah",
+            "/nix/store/0a1b2c3d4e5f-x/bin/",
+            "/usr/bin/ah",
+        ] {
+            assert_eq!(store_exe_path(Path::new(other)), None, "{other}");
+        }
     }
 }
