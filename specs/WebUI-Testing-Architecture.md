@@ -1,6 +1,6 @@
 # WebUI Testing Architecture
 
-<!-- cspell:words pallete -->
+<!-- cspell:words pallete throught asciicast -->
 
 <!-- cspell:words lightbox -->
 
@@ -720,6 +720,58 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   changes the key; that a step whose expected text is missing fails the
   capture naming the step; and a story smoke test that renders every step of
   the default script in each TUI theme.
+
+#### WTA-AREQ16: Terminal sessions play back over time, one story per scenario, with a UI picker
+
+☐ Proposed (operator, 2026-12-07): "I would prefer something that also
+shows me how the session evolves over time. An asciinema recording would be
+good. [...] we can add one more picker here allowing me to choose between
+native TUI of each third-party agent (in interactive and non-interactive
+modes) and the agent harbor TUI. One story per scenario file perhaps." And:
+"You can cover all of the third-party agents that we support and can drive
+throught the proxy. You also need to demonstrate close to parity in terms of
+what is being displayed in the agent harbor TUI when instantiated to drive
+the different third-party agents."
+
+- **Stories.** `TUI/Sessions/<agent>/<scenario>`: one story per recordable
+  scenario file (WTA-AREQ13's list), for every third-party agent the
+  recorder can drive through the LLM proxy. A scenario that is not recorded
+  yet still has its story, which names the recipe that records it.
+- **UI picker** (toolbar, `tuiUi`):
+  - `native` — the agent's own TUI in interactive mode: the recording's
+    `terminal.cast`;
+  - `native-print` — the agent's non-interactive mode (`claude --print`,
+    `codex exec`, and each agent's equivalent): a recording of the same
+    scenario with the agent launched non-interactively;
+  - `ah-activity` and `ah-native` — the Agent Harbor TUI replaying the
+    recording in real time (`ah agent replay --viewer --ui activity|native`
+    in a PTY, WTA-AREQ15's capture without `--frozen`), with the key
+    script's keys sent at their times, written as an asciicast v2.
+    The TUI theme, card style and terminal palette pickers of WTA-AREQ15 apply
+    to the Agent Harbor casts; the palette also to the native ones.
+- **Player.** Plays the cast at its recorded pace: play/pause, a scrubber,
+  speed (0.5×–8×), idle gaps capped at 2 s, a mark on the scrubber for each
+  key-script step and each session event, and the current time. Seeking
+  draws the screen as it was at that time. The screen is xterm.js at the
+  cast's size.
+- **Readable back.** `scripts/cast-frames.mjs <cast> --at <t,...> | --every
+<s> --out <dir>` renders a cast at given times to PNG and to screen text,
+  so a review (human or agent) can study layouts and animation frame by
+  frame.
+- **Parity across agents.** For every agent and scenario, the information-
+  parity proof of
+  [Agent-Activity-TUI-PRD.md → AAT-AREQ4](Agent-Activity-TUI-PRD.md)
+  runs in both directions (facts from the session events found on both
+  screens; every significant line the native TUI drew found in the Agent
+  Harbor TUI), and its report is shown beside the story: coverage per
+  direction and the lines and facts not shown, each listed with its reason.
+- **Readability.** A test computes the contrast of every drawn cell of every
+  Agent Harbor cast (each TUI theme × card style, the `terminal` themes
+  under each terminal palette) and fails below WCAG 4.5:1 for body text and
+  3:1 for secondary text.
+- _Observed:_ a story per recordable scenario; seeking to a time draws the
+  same screen as playing up to it; the parity report and the contrast test
+  for each agent.
 
 ## Storybook Testing Layer
 

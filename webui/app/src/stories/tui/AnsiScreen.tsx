@@ -3,22 +3,23 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * A terminal screen in a story: an ANSI frame (SGR colours and attributes,
- * rows separated by line breaks) written into an `@xterm/xterm` terminal of
- * exactly the frame's size, read-only, with no cursor. The TUI stories
- * (WTA-AREQ15) and the promotion monitor's TUI band draw their frames with it.
- *
- * Without a palette the terminal takes its background, foreground and font
- * from the WebUI's design tokens and keeps xterm's standard 16 colours; with
- * one (the "Terminal palette" picker) it draws as a terminal with that
- * palette would.
+ * rows separated by line breaks) written into the stories' read-only
+ * terminal (story-terminal.ts) of exactly the frame's size, with no cursor.
+ * The TUI stories (WTA-AREQ15) and the promotion monitor's TUI band draw
+ * their frames with it.
  */
 
 import { createEffect, createSignal, onCleanup, onMount } from 'solid-js';
 import { disposeTerminal } from '../../lib/terminal-dispose';
-import { xtermTheme, type TerminalPalette } from './terminal-palettes';
+import {
+  HIDE_CURSOR,
+  openStoryTerminal,
+  storyTerminalTheme,
+  type XtermLike,
+} from './story-terminal';
+import type { TerminalPalette } from './terminal-palettes';
 
-/** Hide the cursor (DECTCEM reset): nobody types into a frame. */
-export const HIDE_CURSOR = '\u001b[?25l';
+export { HIDE_CURSOR };
 
 export interface AnsiScreenProps {
   /** The frame, rows separated by `\n` (or `\r\n`). */
@@ -29,18 +30,6 @@ export interface AnsiScreenProps {
   palette?: TerminalPalette;
   testId?: string;
 }
-
-/** Minimal surface of xterm's `Terminal` this component uses. */
-interface XtermLike {
-  open(el: HTMLElement): void;
-  write(data: string, callback?: () => void): void;
-  reset(): void;
-  resize(cols: number, rows: number): void;
-  options: Record<string, unknown>;
-  dispose(): void;
-}
-
-type XtermCtor = new (opts: Record<string, unknown>) => XtermLike;
 
 /** The frame as xterm takes it: every row break a CR LF, from the home position. */
 export function frameData(ansi: string): string {
@@ -55,35 +44,13 @@ export function AnsiScreen(props: AnsiScreenProps) {
   // which the screenshot capture waits on.
   const [drawn, setDrawn] = createSignal(false);
 
-  const theme = (): Record<string, unknown> => {
-    if (props.palette) return xtermTheme(props.palette);
-    const css = getComputedStyle(document.documentElement);
-    const token = (name: string): string => css.getPropertyValue(name).trim();
-    return { background: token('--surface-inset'), foreground: token('--text-primary') };
-  };
-
   onMount(async () => {
-    // xterm is CommonJS: import it on the client only and accept either the
-    // named or the default export (as TerminalPanel does).
-    const mod = (await import('@xterm/xterm')) as unknown as {
-      Terminal?: XtermCtor;
-      default?: { Terminal?: XtermCtor };
-    };
-    await import('@xterm/xterm/css/xterm.css').catch(() => undefined);
-    const Terminal = mod.Terminal ?? mod.default?.Terminal;
-    if (!Terminal || disposed) return;
-    const css = getComputedStyle(document.documentElement);
-    const created = new Terminal({
-      cols: props.cols,
-      rows: props.rows,
-      disableStdin: true,
-      cursorBlink: false,
-      scrollback: 0,
-      fontFamily: css.getPropertyValue('--font-mono').trim() || undefined,
-      theme: theme(),
-    });
-    created.open(host);
-    setTerm(created);
+    const created = await openStoryTerminal(
+      host,
+      { cols: props.cols, rows: props.rows, palette: props.palette },
+      () => disposed,
+    );
+    if (created) setTerm(created);
   });
 
   // The frame, the size and the palette follow the props (a picker changes
@@ -92,7 +59,7 @@ export function AnsiScreen(props: AnsiScreenProps) {
     const current = term();
     if (!current) return;
     const data = frameData(props.ansi);
-    current.options['theme'] = theme();
+    current.options['theme'] = storyTerminalTheme(props.palette);
     current.resize(props.cols, props.rows);
     current.reset();
     setDrawn(false);
