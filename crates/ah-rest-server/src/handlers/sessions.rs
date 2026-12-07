@@ -74,7 +74,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{convert::Infallible, pin::Pin};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::BroadcastStream;
@@ -15760,7 +15760,16 @@ pub(crate) async fn build_session_event_sse(
     } = load_session_events_with_ahr(state, session_id, "session_event_sse").await;
 
     let session_id = session_id.to_string();
-    let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
+    // Only the history's newest events, as hashes, and only until the first
+    // new live event or its window after the history was sent
+    // (HF-replay-filter): the filter kept the full JSON of every history event
+    // for the stream's whole life.
+    let replay_filter = live_receiver.as_ref().map(|_| {
+        Arc::new(std::sync::Mutex::new(LiveReplayFilter::of_history(
+            &history,
+        )))
+    });
+    let history_sent = replay_filter.clone();
     let history_is_terminal = history_has_terminal_status(&history);
 
     // `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the per-session
@@ -15793,11 +15802,16 @@ pub(crate) async fn build_session_event_sse(
         },
     ))
     .chain(stream::once(async move {
+        // The history is sent: the replay filter's window starts.
+        if let Some(filter) = history_sent {
+            lock_replay_filter(&filter).history_sent(Instant::now());
+        }
         session_event_to_sse(prevented_halts_initial, redact)
     }));
 
     let stream: SessionSseStream = if let Some(receiver) = live_receiver {
-        let mut replay_filter = replay_filter.unwrap_or_default();
+        let replay_filter = replay_filter
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(LiveReplayFilter::closed())));
         tracing::info!(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
@@ -15816,7 +15830,7 @@ pub(crate) async fn build_session_event_sse(
                     // nothing.
                     let publication = prevented_halts.publish_after(&event);
                     let mut frames = Vec::new();
-                    if consume_history_replay(&mut replay_filter, &event) {
+                    if lock_replay_filter(&replay_filter).consume(&event, Instant::now()) {
                         tracing::debug!(
                             "SSE: suppressing live replay already sent in history: {:?}",
                             event
@@ -15944,6 +15958,7 @@ fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
     counts
 }
 
+#[cfg(test)]
 fn consume_history_replay(
     replay_filter: &mut HashMap<Vec<u8>, usize>,
     event: &SessionEvent,
@@ -15963,6 +15978,123 @@ fn consume_history_replay(
 
 fn history_replay_key(event: &SessionEvent) -> Vec<u8> {
     serde_json::to_vec(event).unwrap_or_default()
+}
+
+/// How many of a history's newest events a live session-events stream keeps
+/// to recognise their replay on its live subscription (HF-replay-filter): an
+/// event broadcast while the history was read is one of its newest.
+const REPLAY_FILTER_EVENTS: usize = 1_024;
+
+/// How long after its history was sent a live session-events stream keeps
+/// its replay filter (HF-replay-filter).
+const REPLAY_FILTER_TTL: Duration = Duration::from_secs(60);
+
+/// The live events of a session-events stream that repeat history it already
+/// sent ([`build_session_event_sse`], HF-replay-filter): a 64-bit hash of each
+/// of the history's newest [`REPLAY_FILTER_EVENTS`] events, with how many
+/// times it occurs (an event can repeat). It is let go at the first live
+/// event that is not in it (every later one is new), when every replay was
+/// matched, or [`REPLAY_FILTER_TTL`] after the history was sent. It kept the
+/// full JSON of every history event, for the stream's whole life. Known
+/// limit: more than [`REPLAY_FILTER_EVENTS`] events broadcast during one
+/// history read can reach the client twice beyond that (their ids identify
+/// them).
+struct LiveReplayFilter {
+    counts: HashMap<u64, u32>,
+    window: ReplayWindow,
+}
+
+#[derive(Clone, Copy)]
+enum ReplayWindow {
+    /// The history is being sent; the window has not started.
+    Pending,
+    /// Kept until then.
+    Until(Instant),
+    /// Let go.
+    Closed,
+}
+
+impl LiveReplayFilter {
+    fn of_history(history: &[SessionEvent]) -> Self {
+        let newest = &history[history.len().saturating_sub(REPLAY_FILTER_EVENTS)..];
+        let mut counts = HashMap::with_capacity(newest.len());
+        for event in newest {
+            *counts.entry(history_replay_hash(event)).or_insert(0) += 1;
+        }
+        let window = if counts.is_empty() {
+            ReplayWindow::Closed
+        } else {
+            ReplayWindow::Pending
+        };
+        Self { counts, window }
+    }
+
+    /// A filter that matches nothing.
+    fn closed() -> Self {
+        Self {
+            counts: HashMap::new(),
+            window: ReplayWindow::Closed,
+        }
+    }
+
+    /// The history was sent at `now`: the window starts.
+    fn history_sent(&mut self, now: Instant) {
+        if matches!(self.window, ReplayWindow::Pending) {
+            self.window = ReplayWindow::Until(now + REPLAY_FILTER_TTL);
+        }
+    }
+
+    /// Whether `event`, received live at `now`, repeats a history event the
+    /// stream already sent: then it is not sent again.
+    fn consume(&mut self, event: &SessionEvent, now: Instant) -> bool {
+        match self.window {
+            ReplayWindow::Closed => return false,
+            ReplayWindow::Until(until) if now >= until => {
+                self.close();
+                return false;
+            }
+            ReplayWindow::Pending | ReplayWindow::Until(_) => {}
+        }
+        let key = history_replay_hash(event);
+        let Some(count) = self.counts.get_mut(&key) else {
+            self.close();
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&key);
+        }
+        if self.counts.is_empty() {
+            self.close();
+        }
+        true
+    }
+
+    fn close(&mut self) {
+        self.counts = HashMap::new();
+        self.window = ReplayWindow::Closed;
+    }
+
+    /// How many history events the filter holds (tests).
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.counts.values().map(|count| *count as usize).sum()
+    }
+}
+
+fn lock_replay_filter(
+    filter: &std::sync::Mutex<LiveReplayFilter>,
+) -> std::sync::MutexGuard<'_, LiveReplayFilter> {
+    filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A 64-bit hash of `event` as it is serialized (two different events with
+/// the same hash: one live event dropped as a replay, odds 1 in 2^64 a pair).
+fn history_replay_hash(event: &SessionEvent) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(&history_replay_key(event));
+    hasher.finish()
 }
 
 /// Stream PTY output for a session (backlog + live) via SSE.
@@ -21403,6 +21535,94 @@ mod tests {
             None,
             "a recovered running session must not retain the stale terminal ended_at; test log: {}",
             log_path.display()
+        );
+    }
+
+    /// HF-replay-filter: an event broadcast while the history was read (so
+    /// also in the history the stream sent) reaches the client once, with
+    /// the history's multiplicity; the first new live event lets the filter
+    /// go, so a later event like an old one is sent (it is new).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_live_event_sent_from_history_is_not_sent_again() {
+        let now = Instant::now();
+        let status = SessionEvent::status(SessionStatus::Running, 1_779_997_177_415);
+        let history_log = SessionEvent::log(SessionLogLevel::Info, "history".to_string(), None, 2);
+        let live_log = SessionEvent::log(SessionLogLevel::Info, "live".to_string(), None, 3);
+        let mut filter =
+            LiveReplayFilter::of_history(&[status.clone(), status.clone(), history_log.clone()]);
+        filter.history_sent(now);
+        assert!(
+            filter.consume(&status, now),
+            "a live event sent from history is sent again"
+        );
+        assert!(filter.consume(&status, now), "its second occurrence too");
+        assert!(!filter.consume(&live_log, now), "a new live event is sent");
+        assert!(
+            !filter.consume(&history_log, now),
+            "after a new event, an event like an old one is new"
+        );
+    }
+
+    /// HF-replay-filter: for a history of 50,000 events the filter holds at
+    /// most [`REPLAY_FILTER_EVENTS`] of them (the newest, hashed); a replay of
+    /// the newest is still recognised.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_replay_filter_is_bounded_for_a_long_history() {
+        let history: Vec<SessionEvent> = (0..50_000_u64)
+            .map(|index| {
+                SessionEvent::log(SessionLogLevel::Info, format!("line {index}"), None, index)
+            })
+            .collect();
+        let mut filter = LiveReplayFilter::of_history(&history);
+        assert!(
+            filter.held() <= REPLAY_FILTER_EVENTS,
+            "the replay filter holds {} entries for a 50000-event history",
+            filter.held()
+        );
+        let now = Instant::now();
+        filter.history_sent(now);
+        assert!(
+            filter.consume(history.last().unwrap(), now),
+            "a replay of the newest history event is recognised"
+        );
+    }
+
+    /// HF-replay-filter: after the first unmatched live event, or
+    /// [`REPLAY_FILTER_TTL`] after the history was sent, the filter is empty
+    /// and later live events all pass.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_replay_filter_is_dropped_after_its_window() {
+        let status = SessionEvent::status(SessionStatus::Running, 1_779_997_177_415);
+        let other = SessionEvent::log(SessionLogLevel::Info, "new".to_string(), None, 9);
+        let sent = Instant::now();
+        let history = [status.clone(), status.clone(), status.clone()];
+
+        let mut expiring = LiveReplayFilter::of_history(&history);
+        expiring.history_sent(sent);
+        assert!(
+            expiring.consume(&status, sent + Duration::from_secs(1)),
+            "within its window"
+        );
+        assert!(
+            !expiring.consume(&status, sent + REPLAY_FILTER_TTL + Duration::from_secs(1)),
+            "the replay filter is kept after its window"
+        );
+        assert_eq!(expiring.held(), 0, "empty after its window");
+
+        let mut unmatched = LiveReplayFilter::of_history(&history);
+        unmatched.history_sent(sent);
+        assert!(!unmatched.consume(&other, sent), "a new live event passes");
+        assert_eq!(
+            unmatched.held(),
+            0,
+            "the replay filter is kept after an unmatched live event"
+        );
+        assert!(
+            !unmatched.consume(&status, sent),
+            "later live events all pass"
         );
     }
 

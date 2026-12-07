@@ -1443,27 +1443,47 @@ pub(crate) struct TopicStreams {
 /// The session's event stream served from its topic: catch-up then live,
 /// every frame with its id, a `lagged` frame and a resume when the follower
 /// falls behind. `None` when the session has no topic this module can serve
-/// from; the caller then uses its legacy stream.
+/// from; the caller then uses its legacy stream, which reads the session's
+/// whole history: counted, by why, on
+/// `ah_hub_event_stream_history_replays_total` (HF-replay-filter).
 pub(crate) async fn topic_event_stream(
     state: &AppState,
     session_id: &str,
     cursor: StreamCursor,
     policy: RedactionPolicy,
 ) -> Option<TopicStreams> {
-    let topic = state.session_store.follower_topic(session_id).await?;
+    let Some(topic) = state.session_store.follower_topic(session_id).await else {
+        count_history_replay("no_topic");
+        return None;
+    };
     let warmth = warmth_stream(&topic);
-    let frames = follow_topic(
+    let declined = Arc::clone(&topic);
+    let Some(frames) = follow_topic(
         topic,
         state_history(state),
         state_positions(state),
         cursor,
         policy,
     )
-    .await?;
+    .await
+    else {
+        // The topic serves from history only, or its history gap could not
+        // be read ([`catch_up`]).
+        count_history_replay(
+            declined.history_only().map_or("page_failed", HistoryOnlyReason::as_str),
+        );
+        return None;
+    };
     Some(TopicStreams {
         timeline: Box::pin(frames.map(Frame::into_event)),
         warmth,
     })
+}
+
+/// `ah_hub_event_stream_history_replays_total{reason}`: one session-events
+/// stream served from the stored history instead of the topic.
+fn count_history_replay(reason: &'static str) {
+    ah_hub_metrics::hub().event_stream_history_replays_total.with(&[reason]).inc();
 }
 
 /// The `cache_warmth` frames of `topic`: every later change of its

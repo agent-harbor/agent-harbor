@@ -91,6 +91,12 @@ pub struct HubMetrics {
     pub job_duration_seconds: Family<Histogram>,
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
+    /// Session-events streams served from the session's stored history (the
+    /// legacy path) because the session's topic could not serve them, by
+    /// reason: `no_topic`, `gap`, `source_changed`, `producer_restarted`
+    /// (the topic serves from history only, `HistoryOnlyReason`), or
+    /// `page_failed` (reading the history gap failed) (HF-replay-filter).
+    pub event_stream_history_replays_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -397,6 +403,14 @@ impl HubMetrics {
                 "Whole-history reads of a session, by source (the recording, the database) and \
                  caller (the call site).",
                 &["source", "caller"],
+                Counter::default,
+            ),
+            event_stream_history_replays_total: Family::new(
+                "ah_hub_event_stream_history_replays_total",
+                "Session-events streams served from the stored history instead of the session's \
+                 topic, by reason (no_topic, gap, source_changed, producer_restarted, \
+                 page_failed).",
+                &["reason"],
                 Counter::default,
             ),
             topic_history_only_total: Family::new(
@@ -831,6 +845,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.history_loads_total,
+            &self.event_stream_history_replays_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
