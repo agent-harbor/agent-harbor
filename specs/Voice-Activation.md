@@ -43,6 +43,7 @@ by ZK. The sections moved here verbatim keep their anchors and their approvals._
   reached on another host over ssh and tmux has no path to the microphone of the user's device.
   Voice input runs on the device where the microphone is
   ([the issue](../issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org)).
+  _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Activation Modes
 
@@ -119,6 +120,7 @@ Microphone capture is one interface, defined once in the `ah-voice` crate
 and every surface that captures the microphone implements it: the desktop
 hold-to-talk, the Electron app and the WebUI. A surface supplies its platform's
 audio source; the capture path behind it is built once, not per surface.
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 Linux implementation details and measurements are tracked in
 [Linux-Desktop-Audio-Entry.md](../docs/research/Linux-Desktop-Audio-Entry.md). In

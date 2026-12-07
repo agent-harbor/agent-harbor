@@ -230,7 +230,7 @@ with overlapping records from one source is refused; baseline signals
 A request with a refused record is refused whole, naming the record's index and the reason
 ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)). The accepted records are
 sorted by `start_ms` and delivered with the transcript to the consumers below
-([Consumers](#consumers)).
+([Consumers](#consumers)). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ### Pairing utterances with gaze
 

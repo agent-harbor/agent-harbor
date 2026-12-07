@@ -331,9 +331,9 @@ Agent responses often contain code, tables, and technical content that does not 
 
 ## Crate Architecture
 
-Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the TUI, WebUI, Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
+Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the desktop hold-to-talk, the WebUI, the Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
 
-### `ah-audio` — Shared Audio Processing Library
+### `ah-voice` — Shared Audio Processing Library
 
 A Rust library crate that owns all audio concerns: recording, transcription, domain correction, TTS, and VAD. It exposes abstract traits for the ASR/TTS backends and a concrete pipeline that wires them together.
 
@@ -349,7 +349,7 @@ A Rust library crate that owns all audio concerns: recording, transcription, dom
 | Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                                                         |
 
 ```rust
-// crates/ah-audio/src/lib.rs
+// crates/ah-voice/src/lib.rs
 
 pub trait TranscriptionProvider: Send + Sync {
     fn transcribe(&self, audio: &AudioBuffer, options: &TranscriptionOptions)
@@ -386,13 +386,15 @@ Dependencies: `cpal` (audio I/O), `ort` (ONNX Runtime for Whisper/VAD), `rusqlit
 
 ### Integration Points
 
-| Consumer               | How it uses `ah-audio`                                                         |
+| Consumer               | How it uses `ah-voice`                                                         |
 | ---------------------- | ------------------------------------------------------------------------------ |
 | `ah-cli`               | `ah voice` subcommands: `start`, `memo`, `transcribe`, `correct`               |
-| `ah-tui`               | Inline voice input widget (mic icon, push-to-talk)                             |
-| WebUI (Electron)       | Voice button calls `ah-audio` via N-API native addon or subprocess             |
-| `ah-core`              | Wires `ah-audio`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
-| Communication channels | Any channel receiving voice streams delegates to `ah-audio` for transcription  |
+| WebUI (Electron)       | Voice button calls `ah-voice` via N-API native addon or subprocess             |
+| `ah-core`              | Wires `ah-voice`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
+| Communication channels | Any channel receiving voice streams delegates to `ah-voice` for transcription  |
+
+_The capture-interface row, `ah-voice` in place of the folded `ah-audio`, and no `ah-tui` voice
+input: approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 The voice-input specs that use the pipeline: [Voice Activation](Voice-Activation.md),
 [Voice Transcription](Voice-Transcription.md), [Voice Read-Back](Voice-Read-Back.md) and

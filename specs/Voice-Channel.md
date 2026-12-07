@@ -297,7 +297,7 @@ marked experimental (the engine labels it so in its talker list); it is not the
 built-in default
 ([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)).
 The hub's `prepare` names no talker, so every product call gets the engine's
-default.
+default. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 The surfaces never reach the engine directly. The hub authenticates each
 connection with a bearer token, which the engine checks in constant time; the
 token is a server secret, set only in the environment (`AH_VOICE_ENGINE_TOKEN`,
@@ -313,7 +313,7 @@ An engine runs **one call at a time**: it refuses another `prepare` as busy whil
 staged, ringing or in progress. This is the engine's limit, not a promise of the product: a
 speech-to-speech talker serves one conversation, and a GPU executor serves one call's models. A
 later engine may lift it. The hub does not yet act on the refusal; the second call's ring stays
-without a ready engine (`engineReady` false).
+without a ready engine (`engineReady` false). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 **The prepared opening.** The call's first words are made before it is answered.
 
@@ -384,7 +384,7 @@ talker, a brain and a conductor, and measured it:
   selectable per call for experiments, marked experimental, and is not the built-in default
   ([the call engine](#persistent-voice-call-contract)). Which models fill each stage is the
   engine's configuration. Why: in the operator's calls, the speech-to-speech talker's replies
-  still had noticeable gaps, where the cascade's did not.
+  still had noticeable gaps, where the cascade's did not. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -473,6 +473,8 @@ Every talker meets this contract, and the implementation tests each talker again
 5. **The first audio delta is not starved:** when a talker trims a reply's leading silence, the
    reply's first audio delta still carries at least the talker's first-chunk length of sound
    (`first_chunk_secs`) after the trim, so playback does not stall right after it starts.
+
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 #### Live Responder Prompt Contract
 
@@ -569,7 +571,7 @@ The prompt must contain:
 
   The call engine enforces this delegation contract; it does not rely on the talker following its
   prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
-  constrained-answer form met the contract reliably, with either kind of talker.
+  constrained-answer form met the contract reliably, with either kind of talker. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_

@@ -268,7 +268,7 @@ The bars a build must meet before it ships, as starting points that evidence may
 - **The model fallback for answers** ([Answering a Read-Back](#answering-a-read-back)), on answers
   no pattern matches: at least 80 % interpreted right (a correction, a confirmation or a cancel), at
   most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
-  1.5 s.
+  1.5 s. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Configuration
 

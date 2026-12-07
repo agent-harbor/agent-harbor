@@ -198,7 +198,7 @@ The bars a parser must meet before it ships, as starting points that evidence ma
 - **Intent accuracy:** at least 90 %, on typed and on spoken input each, and no project or spec
   draft approved by the parse alone.
 - **`TaskDraft` structuring:** at least 85 % of the key's fields right, and no invented value (a
-  field value that is in neither the dictation nor its context).
+  field value that is in neither the dictation nor its context). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Cross-References
 
