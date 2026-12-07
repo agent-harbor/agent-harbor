@@ -629,7 +629,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M7: Session settings
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2
 :END:
 
@@ -713,13 +713,6 @@ capture or the agent's recorded session, never only on the written file).
   superseded: its Grok headless memory part (the =GROK_MEMORY= exception paragraph of § Delivery of session settings) is superseded by the launch-mode entry below, which removes it; that part is not approved.
   approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
   approval-scope: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
-- spec: specs/3rd-Party-Agents/Grok-Build.md
-  sections: the launch options table
-  summary: adds the adapter's headless =--no-memory= default and its exception when the launch sets =GROK_MEMORY=.
-  why: the flag was undocumented; =auto-memory = true= must be in effect in headless launches.
-  commits: ccc7b04566db, 3de78a76c179
-  superseded: by the launch-mode entry below (the headless =--no-memory= default and its =GROK_MEMORY= exception are removed); not approved.
-  approval: pending
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   integration: the Records list gains the SAC-M7 session-settings entries, which carry the Session form (=NativeForm::Session=: the targets a value is written to and each shared value's native value) and replace the seeded entries of those agent and key pairs; =MODEL_EFFORT_LEVELS= and =ACP_LAUNCH_FLAGS= named beside them. Approval: pending.
@@ -740,7 +733,9 @@ capture or the agent's recorded session, never only on the written file).
   summary: Session-Settings.md states the rule once, at the top of § Delivery of session settings: the launch mode never changes a setting's value; each key alone decides its value in every launch mode (=auto-memory= the memory, =subagent-delegation= the subagents, =telemetry= the telemetry), an unset key leaves the agent's own default, and a launch mode can only limit which form a value takes (ACP). The Grok headless memory exception paragraph is removed. Grok-Build.md: =--no-subagents= is passed only for =subagent-delegation = false= (SAC-M11); memory is =GROK_MEMORY=0= / =1= from =auto-memory = false= / =true= and nothing when unset, and =--no-memory= is never passed; neither flag is a headless default. (Review, 2026-12-06: the first wording said =--no-memory= is passed for =auto-memory = false= in both specs, which the code never does; corrected to the delivered =GROK_MEMORY=.)
   why: operator decision of 2026-12-06 (ZK): "Why does headless imply no memory? We should have one knob for memory and a separate one for headless".
   commits: 6e8d53413308, 785bac0ffb42
-  approval: pending
+  approval: approved 2026-12-07 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-07 by ZK (SAC-M7 Grok memory text)._
+  replaces: the earlier Grok-Build.md entry (commit ccc7b04566db: the headless =--no-memory= default and its =GROK_MEMORY= exception), withdrawn 2026-12-07 because this revision rewrote that text in full; =git diff ccc7b04566db^ 785bac0ffb42 -- specs/3rd-Party-Agents/Grok-Build.md= shows only the two rows this entry's approval covers.
 
 ** SAC-M8: Real-agent end-to-end matrix (Linux)
 :PROPERTIES:
