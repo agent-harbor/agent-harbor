@@ -190,6 +190,7 @@ use super::gateway_policy::{
     CallLog, CallOutcome, CallRecord, GatewayClock, PolicyCache, PolicySource, READ_ONLY_TIER,
     SystemClock, WRITE_GATED_TIER,
 };
+use super::wrapped_mcp::{DRIFT_LOG_FILE, Lookup, WrappedTools, append_drift_record, drift_report};
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
 
@@ -241,6 +242,28 @@ pub trait ProposalSink {
         &self,
         request: CreateProposalRequest,
     ) -> impl std::future::Future<Output = std::result::Result<CreateProposalResponse, HoldRefusal>> + Send;
+
+    /// Tell the session's owner that the tools of a wrapped upstream MCP server
+    /// drifted from the Extension's classification (`report` says which tools
+    /// are held back). Called once per distinct drift. The default records it at
+    /// the `ah_audit` target, the gateway's audit record; a sink with a channel to
+    /// the owner overrides it.
+    fn report_drift(
+        &self,
+        extension: &str,
+        session: &str,
+        report: &str,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "wrapped_mcp_tool_drift",
+            extension = %extension,
+            session = %session,
+            report = %report,
+            "a wrapped upstream MCP server's tools drifted from the Extension's classification"
+        );
+        std::future::ready(())
+    }
 }
 
 /// What the proxy does with one line from the agent.
@@ -277,6 +300,10 @@ pub struct Interceptor {
     /// Where each forwarded read-tier call is recorded once it ends (shared
     /// with the relay, which sees the connector's answers).
     call_log: Arc<CallLog>,
+    /// For a wrapped upstream MCP server: what the latest `tools/list` showed
+    /// of its tools. Shared with the `tools/list` filter, which feeds it. `None`
+    /// for every other connector.
+    wrapped: Option<Arc<WrappedTools>>,
 }
 
 fn error_reply(id: &Value, code: i64, message: &str) -> LineAction {
@@ -341,18 +368,39 @@ impl Interceptor {
             trust_class: SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent),
             policy_cache,
             call_log: Arc::new(CallLog::new(None, clock)),
+            wrapped: None,
         })
+    }
+
+    /// The `tools/list` filter rebuilt for the current policy, copy and wrapped
+    /// server, so a builder that changes one of them keeps the others.
+    fn rebuild_filter(&mut self) {
+        let mut filter = ToolsListFilter::with_policy_cache(
+            self.extension.clone(),
+            self.policy.clone(),
+            Arc::clone(&self.policy_cache),
+        );
+        if let Some(wrapped) = &self.wrapped {
+            filter = filter.with_wrapped_state(Arc::clone(wrapped));
+        }
+        self.tools_list = Arc::new(filter);
+    }
+
+    /// This interceptor for a wrapped upstream MCP server (surface 3): the
+    /// agent sees the vendor's tool names, and `wrapped` maps each to its
+    /// operation, hides and refuses the tools it holds back, and refuses every
+    /// call before the first `tools/list`.
+    pub fn with_wrapped(mut self, wrapped: WrappedTools) -> Self {
+        self.wrapped = Some(Arc::new(wrapped));
+        self.rebuild_filter();
+        self
     }
 
     /// This interceptor measuring the copy's age, and timing its call-log
     /// records, with `clock` (tests drive the 30-second rule with it).
     pub fn with_clock(mut self, clock: Arc<dyn GatewayClock>) -> Self {
         self.policy_cache = Arc::new(PolicyCache::new(self.session.clone(), Arc::clone(&clock)));
-        self.tools_list = Arc::new(ToolsListFilter::with_policy_cache(
-            self.extension.clone(),
-            self.policy.clone(),
-            Arc::clone(&self.policy_cache),
-        ));
+        self.rebuild_filter();
         let path = self.call_log.path().map(std::path::Path::to_path_buf);
         self.call_log = Arc::new(CallLog::new(path, clock));
         self
@@ -403,6 +451,19 @@ impl Interceptor {
                 return error_reply(&Value::Null, PARSE_ERROR, &format!("not valid JSON: {err}"));
             }
         };
+        // A drift the relay found in the last `tools/list` answer is reported
+        // here, where the gateway has its channel to the daemon.
+        if let Some(report) = self.tools_list.take_drift_report() {
+            sink.report_drift(&self.extension, &self.session, &report).await;
+            if let Some(log) = self.call_log.path() {
+                let path = log.with_file_name(DRIFT_LOG_FILE);
+                if let Err(error) =
+                    append_drift_record(&path, &self.extension, &self.session, &report)
+                {
+                    tracing::warn!(path = %path.display(), error = %error, "the drift record could not be appended to");
+                }
+            }
+        }
         match &message {
             Value::Array(batch) => {
                 // A batched `tools/list` would be answered by a batch, which the
@@ -456,6 +517,38 @@ impl Interceptor {
         let params = message.get("params");
         let Some(tool) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
             return error_reply(id, INVALID_PARAMS, "tools/call needs params.name");
+        };
+        // A wrapped upstream server's tools carry the vendor's names; the call is
+        // judged as the operation the map gives that name, and a tool the map
+        // holds back (unmapped or drifted) or any call before the first
+        // `tools/list` is refused.
+        let operation;
+        let tool = match &self.wrapped {
+            None => tool,
+            Some(wrapped) => match wrapped.lookup(tool) {
+                Lookup::Operation(mapped) => {
+                    operation = mapped;
+                    operation.as_str()
+                }
+                Lookup::Held => {
+                    return tool_error(
+                        id,
+                        format!(
+                            "{tool} is not available: it is not classified by the Extension, or \
+                             it changed since the Extension classified it. It was not executed."
+                        ),
+                    );
+                }
+                Lookup::NotListed => {
+                    return tool_error(
+                        id,
+                        format!(
+                            "{tool} was not executed: this connector's tools have not been \
+                             listed yet. Send tools/list first."
+                        ),
+                    );
+                }
+            },
         };
         let decision = evaluate_connector_tool(&self.policy, tool);
         // M7f: in a `third_party_no_store` session nothing restores a token, so
@@ -777,6 +870,11 @@ pub struct ToolsListFilter {
     /// is not advertised. `None` for a filter that hides by the tiers alone.
     policy_cache: Option<Arc<PolicyCache>>,
     state: std::sync::Mutex<ListState>,
+    /// For a wrapped upstream MCP server: the tools it lists are the vendor's,
+    /// judged through this map instead of by name.
+    wrapped: Option<Arc<WrappedTools>>,
+    /// The drift of the latest answer, until the interceptor reports it.
+    pending_drift: std::sync::Mutex<Option<String>>,
 }
 
 /// Which `tools/list` answers the relay is waiting for, keyed by
@@ -918,7 +1016,21 @@ impl ToolsListFilter {
             policy,
             policy_cache: Some(policy_cache),
             state: std::sync::Mutex::new(ListState::default()),
+            wrapped: None,
+            pending_drift: std::sync::Mutex::new(None),
         }
+    }
+
+    /// This filter for a wrapped upstream MCP server.
+    fn with_wrapped_state(mut self, wrapped: Arc<WrappedTools>) -> Self {
+        self.wrapped = Some(wrapped);
+        self
+    }
+
+    /// The drift report of the latest answer, once: `None` when there is
+    /// none or it was taken.
+    fn take_drift_report(&self) -> Option<String> {
+        self.pending_drift.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, ListState> {
@@ -1094,14 +1206,49 @@ impl ToolsListFilter {
         let tools = result.get("tools").ok_or("its result.tools is missing")?;
         let tools: Vec<Box<RawValue>> = serde_json::from_str(tools.get())
             .map_err(|_| "its result.tools is not an array".to_string())?;
+        if let Some(wrapped) = &self.wrapped {
+            // The map is judged on the whole list: a page of it would look like
+            // a drift, so a paginated list is withheld.
+            if result.get("nextCursor").is_some_and(|cursor| cursor.get().trim() != "null") {
+                return Err(
+                    "a wrapped server's tools/list is paginated, which the gateway \
+                            does not support"
+                        .to_string(),
+                );
+            }
+            let objects: Vec<Value> = tools
+                .iter()
+                .filter_map(|tool| serde_json::from_str::<Value>(tool.get()).ok())
+                .filter(Value::is_object)
+                .collect();
+            match wrapped.observe(&objects) {
+                Ok(Some(drift)) => {
+                    *self.pending_drift.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(drift_report(wrapped.server(), &drift));
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    return Err(format!(
+                        "the wrapped server's tool list cannot be assessed ({why})"
+                    ));
+                }
+            }
+        }
         let kept: Vec<Box<RawValue>> = tools
             .into_iter()
             .filter(|tool| {
                 // Only an object with one string `name` can be classified (a
                 // derived struct would also accept the array `["name"]`).
                 tool.get().trim_start().starts_with('{')
-                    && serde_json::from_str::<ListedTool>(tool.get())
-                        .is_ok_and(|listed| self.advertises(&listed.name))
+                    && serde_json::from_str::<ListedTool>(tool.get()).is_ok_and(
+                        |listed| match &self.wrapped {
+                            None => self.advertises(&listed.name),
+                            Some(wrapped) => match wrapped.lookup(&listed.name) {
+                                Lookup::Operation(operation) => self.advertises(&operation),
+                                Lookup::Held | Lookup::NotListed => false,
+                            },
+                        },
+                    )
             })
             .collect();
         let encoding = |err: serde_json::Error| err.to_string();
@@ -1252,6 +1399,18 @@ pub fn load_connector_policy(name: &str) -> Result<ConnectorPolicy> {
 /// same name). The origin decides where the connector's server program is
 /// found ([`ah_extensions::gateway_launch::resolve_connector_server`]).
 pub fn load_connector(name: &str) -> Result<(ConnectorPolicy, ConnectorOrigin)> {
+    let (manifest, origin) = load_connector_manifest(name)?;
+    let policy = manifest
+        .connector_policy
+        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))?;
+    Ok((policy, origin))
+}
+
+/// The manifest of the connector `name` and where it resolved
+/// ([`load_connector`]).
+pub fn load_connector_manifest(
+    name: &str,
+) -> Result<(ah_extensions::ExtensionManifest, ConnectorOrigin)> {
     let store =
         InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots());
     let (manifest, source) = store
@@ -1265,10 +1424,17 @@ pub fn load_connector(name: &str) -> Result<(ConnectorPolicy, ConnectorOrigin)> 
         ExtensionSource::Builtin(_) => ConnectorOrigin::BuiltIn,
         ExtensionSource::Installed(_) => ConnectorOrigin::Installed,
     };
-    let policy = manifest
-        .connector_policy
-        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))?;
-    Ok((policy, origin))
+    Ok((manifest, origin))
+}
+
+/// The wrapped-server state of `manifest`, when its stdio server is a wrapped
+/// upstream MCP server (a `[[gate_mcp_tools]]` entry names it); `None` for any
+/// other connector.
+pub fn wrapped_tools_of(manifest: &ah_extensions::ExtensionManifest) -> Option<WrappedTools> {
+    manifest.mcp_servers.iter().find_map(|server| {
+        let map = ah_extensions::gate_mcp::ToolMap::for_server(manifest, &server.name);
+        (!map.is_empty()).then(|| WrappedTools::new(server.name.clone(), map))
+    })
 }
 
 /// The program the gateway starts for the connector `extension` whose server
@@ -1321,14 +1487,24 @@ impl GatewayArgs {
         // § "Every connector call has a session", item 2: before the
         // connector is loaded or its server started, so nothing is forwarded.
         let session = require_gateway_session(&self.extension, self.session.as_deref())?;
-        let (policy, origin) = load_connector(&self.extension)?;
+        let (manifest, origin) = load_connector_manifest(&self.extension)?;
+        let wrapped = wrapped_tools_of(&manifest);
+        let policy = manifest.connector_policy.with_context(|| {
+            format!(
+                "Extension '{}' declares no [connector_policy]",
+                self.extension
+            )
+        })?;
         // Before the daemon is reached, so a built-in connector whose server
         // did not ship beside `ah` is refused without side effects.
         let (program, arguments) = self.command.split_first().context("no server command given")?;
         let program = connector_server_program(&self.extension, origin, program)?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
-        let interceptor = Interceptor::new(self.extension.clone(), policy, &session)?
+        let mut interceptor = Interceptor::new(self.extension.clone(), policy, &session)?
             .with_trust_class(trust_class);
+        if let Some(wrapped) = wrapped {
+            interceptor = interceptor.with_wrapped(wrapped);
+        }
         // The call log's directory: the one the launch names, else the
         // session's own under the state root.
         let state_dir = match self.session_state_dir.clone() {
