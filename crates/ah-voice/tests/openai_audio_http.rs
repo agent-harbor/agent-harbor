@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 struct Seen {
     requests: Vec<(String, Option<String>, Vec<u8>)>,
     manifest: Option<serde_json::Value>,
+    manifest_hits: usize,
     speech_body: Option<Vec<u8>>,
 }
 
@@ -76,7 +77,9 @@ async fn speech(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Res
 }
 
 async fn manifest(State(s): State<Shared>) -> Response {
-    match s.lock().unwrap().manifest.clone() {
+    let mut seen = s.lock().unwrap();
+    seen.manifest_hits += 1;
+    match seen.manifest.clone() {
         Some(m) => axum::Json(m).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -215,6 +218,47 @@ async fn discovery_fills_only_what_configuration_leaves_unset() {
     let (plain, _) = start(Seen::default()).await;
     let asr = OpenAiAudioAsrBackend::from_backend_definition(&definition("d", &plain)).unwrap();
     assert!(!asr.discover().await);
+}
+
+/// IN-AREQ5 in use: discovery runs by itself on the first request, once,
+/// and an unset model is filled from the manifest's alias.
+#[tokio::test]
+async fn the_first_request_discovers_once_and_sends_the_manifest_alias() {
+    let manifest = serde_json::json!({
+        "schema": "agent-harbor.inference-node.manifest.v1",
+        "capabilities": [{
+            "capability": "tts",
+            "protocol": "openai-audio-speech",
+            "model": {"id": "kokoro-82m-v1.0", "alias": "kokoro"},
+            "limits": {"voices": ["af_heart"]}
+        }]
+    });
+    let (base, seen) = start(Seen {
+        manifest: Some(manifest),
+        ..Default::default()
+    })
+    .await;
+    let mut def = definition("lazy", &base);
+    def.voice = Some("af_heart".into());
+    let tts = OpenAiAudioTtsBackend::from_backend_definition(&def).unwrap();
+    assert_eq!(
+        seen.lock().unwrap().manifest_hits,
+        0,
+        "nothing is fetched before the first request"
+    );
+    for _ in 0..2 {
+        tts.synthesize("hello", TtsOptions::default()).await.unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.manifest_hits, 1, "discovery runs once");
+    let speech: Vec<_> = seen.requests.iter().filter(|r| r.0 == "/v1/audio/speech").collect();
+    assert_eq!(speech.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&speech[0].2).unwrap();
+    assert_eq!(
+        body["model"], "kokoro",
+        "the unset model is the manifest's alias"
+    );
+    assert_eq!(tts.capabilities().voices, vec!["af_heart"]);
 }
 
 #[test]
