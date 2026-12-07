@@ -6336,6 +6336,10 @@ the arguments the upstream tool takes (`$.amount`).
   again by an Extension update or by an
   [auto-updated resource](#auto-updated-classification-resources)
   (_Approved 2026-12-05 by ZK (SaaS M9 drift: per-tool schema digests)._).
+- **The list is judged whole.** A wrapped server's `tools/list` that is paginated
+  (`nextCursor`) is withheld from the agent, because a page of the list is not the list
+  the pin covers (agent-proposed, approval pending). A `tools/call` before the
+  agent has listed the tools is refused, since nothing is yet known about them.
 - **A stdio upstream** runs under the existing gateway and the existing M7e
   executor: held calls become proposals, and an approval starts the same
   server in the call's sandbox with the executor credential in its declared
