@@ -325,7 +325,7 @@ services.agent-harbor.access-point = {
   settings = {
     port = 3000;
     # Connect via PgBouncer for connection pooling
-    databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
+    databaseUrl = "postgresql://agent_harbor@/agent_harbor?host=/run/pgbouncer";
     deploymentMode = "multi-tenant";
 
     execution = {
@@ -429,14 +429,15 @@ above does.
 
 #### PgBouncer Options
 
-| Option                      | Type | Default       | Description                               |
-| --------------------------- | ---- | ------------- | ----------------------------------------- |
-| `pgbouncer.enable`          | bool | false         | Enable PgBouncer connection pooling       |
-| `pgbouncer.port`            | port | 6432          | PgBouncer port                            |
-| `pgbouncer.poolMode`        | enum | "transaction" | Pool mode (session/transaction/statement) |
-| `pgbouncer.maxClientConn`   | int  | 1000          | Maximum client connections                |
-| `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
-| `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
+| Option                      | Type | Default          | Description                                                             |
+| --------------------------- | ---- | ---------------- | ----------------------------------------------------------------------- |
+| `pgbouncer.enable`          | bool | false            | Enable PgBouncer connection pooling                                     |
+| `pgbouncer.port`            | port | 6432             | PgBouncer port                                                          |
+| `pgbouncer.poolMode`        | enum | "transaction"    | Pool mode (session/transaction/statement)                               |
+| `pgbouncer.maxClientConn`   | int  | 1000             | Maximum client connections                                              |
+| `pgbouncer.defaultPoolSize` | int  | 20               | Connections per database                                                |
+| `pgbouncer.reservePoolSize` | int  | 5                | Reserved connections                                                    |
+| `pgbouncer.peerClients`     | list | ["agent-harbor"] | OS accounts admitted by `peer` on the pool's socket, as `database.user` |
 
 Each hop to the database is protected on its own. PgBouncer reaches
 PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
@@ -448,6 +449,51 @@ TLS on the pool's own listener: a certificate and key for PgBouncer,
 refuses a non-loopback listener without them; PostgreSQL's
 `database.enableSSL` does not satisfy this, because it protects only
 PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
+#### PgBouncer authentication
+
+🚧 ([gap](../../issues/2026-12-07-the-postgresql-modules-pgbouncer-admits-no-login-for-the-application-role.org))
+
+PgBouncer authenticates a client by how it connects:
+
+- **Unix socket: `peer`.** The pool's HBA file admits
+  `local <database.name> <database.user> peer map=ah-pool`. Its ident file
+  (`auth_ident_file`) maps each operating-system account in
+  `pgbouncer.peerClients` to `database.user`. The default is the access point's
+  service account, `agent-harbor`. `postgres` keeps `peer` for the admin
+  console. No other role logs in over the socket.
+- **TCP (loopback, or a non-loopback listener with TLS as above):
+  `scram-sha-256`.** PgBouncer reads the role's SCRAM verifier from PostgreSQL
+  with `auth_query`. It calls `pgbouncer.get_auth($1)`, a `SECURITY DEFINER`
+  function, as `auth_user = pgbouncer_auth`. The function returns a verifier
+  only for a role that has `LOGIN` and is neither a superuser nor
+  `pgbouncer_auth`. A role with no password has no verifier, so it cannot log in
+  over TCP.
+
+The module provisions `pgbouncer_auth` and the function. `pgbouncer_auth` has
+`LOGIN`, no password, and no privilege except `EXECUTE` on that function. The
+same unit that ensures the application role creates both, idempotently, at
+every start, so a configuration applied to an existing cluster gets them as a
+fresh install does.
+
+PgBouncer runs as its own operating-system account, `pgbouncer`, and reaches
+PostgreSQL over the local socket. PostgreSQL's HBA admits that account by
+`peer` through the ident map `ah-pgbouncer`, as `pgbouncer_auth` and as
+`database.user`. A connection for a SCRAM client authenticates with the keys
+of the client's own SCRAM exchange.
+
+Passwords:
+
+- `database.user` needs no password for local use. The module never sets one,
+  and the README's production example (a socket URL with no password) logs in
+  as installed.
+- A role that logs in over TCP gets its password in PostgreSQL. Run `psql` as
+  `postgres` and use `\password <role>`, so the plaintext never reaches the
+  server log. `auth_query` reads the verifier at each login, so a new or
+  rotated password works at the next login, with no PgBouncer reload. Server
+  connections that are already open stay until `server_lifetime`.
+- On an existing cluster, a role keeps the password it has. Socket clients do
+  not use it; TCP clients may.
 
 #### Backup Options
 

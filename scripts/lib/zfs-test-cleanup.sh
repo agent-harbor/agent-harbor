@@ -431,6 +431,151 @@ cleanup_legacy_zfs_workspace_pairs_exact() {
   return "$failed"
 }
 
+# Remove the branch clones tests leave on the shared test dataset under the
+# current naming, with their origin snapshots:
+#
+#   <dataset>-ah_branch_<id>                 origin <dataset>@ah_snapshot_<id>
+#   <dataset>-ah_branch_<a>-ah_branch_<b>    origin <dataset>-ah_branch_<a>@ah_snapshot_*
+#
+# and the dataset's retained-snapshot allocations
+# (<dataset>@ah_snapshot_retained-snapshot-ah_*) that no clone uses.
+#
+# WHY
+#   cleanup_legacy_zfs_workspace_pairs_exact only knows the `-ah_clone_ah_*`
+#   naming from before branch ids, so an interrupted or failing test's
+#   `-ah_branch_branch-<uuid>` clone fell through every pass, and `ah gc`
+#   cannot reach the test tree by design. On one fleet host 88 clones and
+#   90 snapshots built up that way
+#   (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+#
+# A clone is accepted only when its origin is an `@ah_snapshot_*` snapshot of
+# the dataset itself or of an accepted clone whose name its own extends; a
+# clone of anything else, and everything cloned from it, is preserved. Clones
+# are destroyed deepest first, each after its own snapshots, never with -r/-R.
+cleanup_branch_zfs_workspace_chains_exact() {
+  local dataset="$1"
+  local filesystems="" snapshots="" origin parent snapshot clone clones
+  local failed=0 changed=1
+  local -A origin_of=()
+  local -A accepted=()
+  local -a candidates=()
+  local -a ordered=()
+
+  if ! zfs list -H -o name "$dataset" >/dev/null 2>&1; then
+    if zfs_test_dataset_is_confirmed_absent "$dataset"; then
+      return 0
+    fi
+    echo "WARNING: failed to inspect configured shared ZFS test dataset $dataset" >&2
+    return 1
+  fi
+  if ! snapshots="$(zfs list -H -t snapshot -o name 2>/dev/null)"; then
+    echo "WARNING: failed to inventory ZFS snapshots for branch test cleanup" >&2
+    return 1
+  fi
+  if ! filesystems="$(zfs list -H -t filesystem -o name 2>/dev/null)"; then
+    echo "WARNING: failed to inventory ZFS filesystems for branch test cleanup" >&2
+    return 1
+  fi
+
+  while IFS= read -r clone; do
+    case "$clone" in
+    "$dataset"-ah_branch_*) ;;
+    *) continue ;;
+    esac
+    if ! origin="$(zfs get -H -p -o value origin "$clone" 2>/dev/null)" ||
+      [[ "$origin" == *$'\n'* ]]; then
+      echo "WARNING: failed to inspect origin for branch-looking ZFS test clone $clone" >&2
+      failed=1
+      continue
+    fi
+    candidates+=("$clone")
+    origin_of["$clone"]="$origin"
+  done <<<"$filesystems"
+
+  # Accept from the dataset outwards until nothing changes, so a nested clone
+  # is accepted only when the clone it came from is.
+  while [ "$changed" -eq 1 ]; do
+    changed=0
+    for clone in "${candidates[@]}"; do
+      [ -z "${accepted[$clone]:-}" ] || continue
+      origin="${origin_of[$clone]}"
+      parent="${origin%%@*}"
+      case "${origin#*@}" in
+      ah_snapshot_*) ;;
+      *) continue ;;
+      esac
+      [ "$origin" != "$parent" ] || continue
+      if [ "$parent" = "$dataset" ] ||
+        { [ -n "${accepted[$parent]:-}" ] && [[ "$clone" == "$parent"-ah_branch_* ]]; }; then
+        printf '%s\n' "$snapshots" | grep -Fqx -- "$origin" || continue
+        accepted["$clone"]=1
+        changed=1
+      fi
+    done
+  done
+  for clone in "${candidates[@]}"; do
+    [ -n "${accepted[$clone]:-}" ] ||
+      echo "Preserving branch-looking ZFS test clone $clone with unrelated origin ${origin_of[$clone]}" >&2
+  done
+
+  while IFS= read -r clone; do
+    [ -n "$clone" ] && ordered+=("$clone")
+  done < <(for clone in "${!accepted[@]}"; do printf '%s\t%s\n' "${#clone}" "$clone"; done |
+    LC_ALL=C sort -t$'\t' -k1,1nr -k2,2 | cut -f2-)
+
+  if [ "${#ordered[@]}" -gt 0 ]; then
+    echo "Removing ${#ordered[@]} leftover AH test ZFS branch clone(s) of $dataset..."
+  fi
+  for clone in "${ordered[@]}"; do
+    # Its own snapshots first: they are the origins of the deeper clones,
+    # already gone, or snapshots nothing uses.
+    while IFS= read -r snapshot; do
+      [ -n "$snapshot" ] || continue
+      if ! run_test_zfs_privileged destroy "$snapshot"; then
+        echo "WARNING: failed to destroy ZFS test snapshot $snapshot of $clone" >&2
+        failed=1
+      fi
+    done < <(printf '%s\n' "$snapshots" | grep -F -- "$clone@" | grep -E "^${clone//./\\.}@")
+    run_test_zfs_privileged unmount "$clone" >/dev/null 2>&1 || true
+    if ! run_test_zfs_privileged destroy "$clone"; then
+      echo "WARNING: failed to destroy ZFS test branch clone $clone; preserving its origin" >&2
+      failed=1
+      continue
+    fi
+    origin="${origin_of[$clone]}"
+    if [ "${origin%%@*}" = "$dataset" ] && [[ "$origin" != *@ah_snapshot_retained-snapshot-ah_* ]]; then
+      # Another clone may still use it; the last one to go takes it along.
+      if ! clones="$(zfs get -H -p -o value clones "$origin" 2>/dev/null)"; then
+        echo "WARNING: failed to inspect clones of ZFS test snapshot $origin" >&2
+        failed=1
+        continue
+      fi
+      [ -z "$clones" ] || [ "$clones" = "-" ] || continue
+      if ! run_test_zfs_privileged destroy "$origin"; then
+        echo "WARNING: failed to destroy ZFS test branch snapshot $origin" >&2
+        failed=1
+      fi
+    fi
+  done
+
+  # Retained-snapshot allocations of the dataset itself that nothing clones.
+  while IFS= read -r snapshot; do
+    [ -n "$snapshot" ] || continue
+    if ! clones="$(zfs get -H -p -o value clones "$snapshot" 2>/dev/null)"; then
+      echo "WARNING: failed to inspect clones of ZFS test snapshot $snapshot" >&2
+      failed=1
+      continue
+    fi
+    [ -z "$clones" ] || [ "$clones" = "-" ] || continue
+    if ! run_test_zfs_privileged destroy "$snapshot"; then
+      echo "WARNING: failed to destroy retained ZFS test snapshot $snapshot" >&2
+      failed=1
+    fi
+  done < <(printf '%s\n' "$snapshots" | grep -F -- "$dataset@ah_snapshot_retained-snapshot-ah_" |
+    grep -E "^${dataset//./\\.}@")
+  return "$failed"
+}
+
 cleanup_scoped_zfs_test_residue_exact() {
   local dataset="$1"
   local candidate relative root clone origin origin_dataset

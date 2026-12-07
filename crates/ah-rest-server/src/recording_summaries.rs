@@ -134,6 +134,40 @@ pub const USAGE_LEDGERS_KEPT: usize = 256;
 /// session's whole history.
 pub const USAGE_WINDOW: usize = 256;
 
+/// A usage fill of a recording at least this long says its start at INFO,
+/// a smaller one at DEBUG (S4): many fills are of short recordings, and
+/// every long one is in the INFO log from its start.
+const USAGE_FILL_START_INFO_BYTES: u64 = 64 * 1024 * 1024;
+
+/// [`USAGE_FILL_START_INFO_BYTES`], which a test sets smaller.
+#[cfg(test)]
+static USAGE_FILL_START_INFO_BYTES_FOR_TESTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(USAGE_FILL_START_INFO_BYTES);
+
+fn usage_fill_start_info_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        USAGE_FILL_START_INFO_BYTES
+    }
+}
+
+/// A recording's length in a log line: its bytes, or `unknown` when it could
+/// not be read.
+struct RecordingBytes(Option<u64>);
+
+impl std::fmt::Display for RecordingBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "{bytes}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
 /// The pause between two background usage fills, each one recording folded
 /// from its start: the fill never takes more than one recording at a time.
 pub const USAGE_FILL_GAP: Duration = Duration::from_millis(250);
@@ -647,10 +681,11 @@ impl RecordingSummaryMaintainer {
             let Some(current) = maintainer.upgrade() else {
                 return;
             };
-            let next = {
+            let (next, queued) = {
                 let mut fill =
                     current.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
                 let next = fill.order.pop_front();
+                let queued = fill.order.len();
                 if let Some(session_id) = &next {
                     fill.queued.remove(session_id);
                     fill.began.insert(session_id.clone(), Instant::now());
@@ -662,7 +697,7 @@ impl RecordingSummaryMaintainer {
                         *fill.fills.entry(session_id.clone()).or_default() += 1;
                     }
                 }
-                next
+                (next, queued)
             };
             let Some(session_id) = next else {
                 // Waits without holding the maintainer, so that dropping it
@@ -682,6 +717,31 @@ impl RecordingSummaryMaintainer {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(session_id.clone());
+            // Said when it starts too: a fill of a long recording takes
+            // minutes, and its end line was the only one (S4, home-pc
+            // 2026-12-06). The level comes from the size, the only measure
+            // of its length known before it runs.
+            let recording_bytes = std::fs::metadata(ahr_events::events_ahr_path(
+                &current.recordings_dir,
+                &session_id,
+            ))
+            .ok()
+            .map(|metadata| metadata.len());
+            if recording_bytes.is_some_and(|bytes| bytes >= usage_fill_start_info_bytes()) {
+                tracing::info!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            } else {
+                debug!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            }
             let started = Instant::now();
             current.notify(&session_id);
             while current
@@ -702,12 +762,14 @@ impl RecordingSummaryMaintainer {
                 tracing::info!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             } else {
                 debug!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             }
@@ -2567,6 +2629,124 @@ mod tests {
         );
         assert!(registry.set_recording_summaries(Arc::clone(&maintainer)));
         (db, maintainer, registry)
+    }
+
+    /// What a test's thread logged (S4), one line per event: its level, its
+    /// message and its fields as `name=value`.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value:?}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.0);
+        }
+    }
+
+    /// A usage fill says when it starts, with its recording's size, before its
+    /// end line: at INFO for a recording at least
+    /// [`USAGE_FILL_START_INFO_BYTES`] long, at DEBUG for a smaller one (S4).
+    #[tokio::test]
+    async fn a_usage_fill_says_its_start_with_its_recording_size() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, maintainer, registry) = maintained(tmp.path()).await;
+        for (index, request) in (0_u32..).zip(["req_a", "req_b", "req_c"]) {
+            let event = usage(request, "local-proxy", 1_000, u64::from(index) + 1);
+            registry.write_event("long", &event, index).expect("write event");
+        }
+        registry
+            .write_event("short", &usage("req_a", "local-proxy", 1_000, 1), 0)
+            .expect("write event");
+        registry.flush_session("long");
+        registry.flush_session("short");
+        maintainer.settle().await;
+        let length = |session: &str| {
+            std::fs::metadata(ahr_events::events_ahr_path(tmp.path(), session))
+                .unwrap()
+                .len()
+        };
+        let (long, short) = (length("long"), length("short"));
+        assert!(short < long, "the short recording is shorter");
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.store(long, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(RecordingSummaryMaintainer::fill_usage(
+            Arc::downgrade(&maintainer),
+            Arc::clone(&maintainer.dropped),
+        ));
+        maintainer.want_usage("long", true);
+        maintainer.want_usage("short", false);
+        let ended = |session: &str| {
+            logs.lines().iter().any(|line| {
+                line.contains("filled a session's usage fold from its recording")
+                    && line.contains(&format!("session_id={session}"))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(ended("long") && ended("short")) {
+            assert!(
+                Instant::now() < deadline,
+                "both fills end: {:#?}",
+                logs.lines()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let lines = logs.lines();
+        let position = |session: &str, message: &str| {
+            lines.iter().position(|line| {
+                line.contains(message) && line.contains(&format!("session_id={session}"))
+            })
+        };
+        const START: &str = "filling a session's usage fold from its recording";
+        const END: &str = "filled a session's usage fold from its recording";
+        let start = position("long", START)
+            .unwrap_or_else(|| panic!("no start line before the fill's end: {lines:#?}"));
+        assert!(
+            start < position("long", END).unwrap(),
+            "the start line comes first"
+        );
+        assert!(lines[start].starts_with("INFO"), "{}", lines[start]);
+        assert!(
+            lines[start].contains(&format!("recording_bytes={long}")),
+            "{}",
+            lines[start]
+        );
+        let short_start = position("short", START).expect("the short fill's start line");
+        assert!(
+            lines[short_start].starts_with("DEBUG"),
+            "{}",
+            lines[short_start]
+        );
     }
 
     /// A usage record of `request_id`, from `source` (`local-proxy`,
