@@ -1161,7 +1161,7 @@ never the value.
   `user-config-location` (system only); every `[daemon]` key; `[servers.<name>]
 enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
-  `cloud.public-address` and `cloud.aws`; every
+  `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
   `default-priority`); the `[supervision]` runner keys (not `launch`). The
   complete table is
@@ -1180,7 +1180,8 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `remote-server`), the account limits scheduler, its hub relay and its
   importer (`[credentials.account-limits]`, the `[credentials]` registry
   keys, `enrollment.state-dir`), idle shutdown, the `[inbox]` ordering, the
-  `[manager]` settings, `[supervision]`, the semantic index's embedding
+  `[manager]` settings, `[supervision]`, the fleet balance model's
+  `[fleet-balance]` priors, the semantic index's embedding
   provider and the three machine-wide sections above. A `host` value set in a
   workspace, database or repository layer is refused; the loader's warning
   and the `refused:` line are how a user finds such a value. Nothing is
@@ -3743,9 +3744,11 @@ Starting-point selection and warm-cache policy
 Settings of the fleet balance model (`FleetBalanceConfig`,
 `crates/ah-config-types/src/fleet_balance.rs`;
 [Fleet-Balance/Balance-Model.md](Fleet-Balance/Balance-Model.md)). The daemon
-reads them from the host layers only (system, user, environment). One daemon
-serves every repository on the host, and the balance is per organization, not
-per workspace. It is a top-level table, and not `[fleet.balance]`, because
+reads them from the host layers only (system, user, environment): the section
+is `host` scope with process input admitted
+([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys); approval:
+pending). One daemon serves every repository on the host, and the balance is
+per organization, not per workspace. It is a top-level table, and not `[fleet.balance]`, because
 `fleet` is the `[[fleet]]` array of tables
 (decided 2026-11-27, agent-upgrades).
 
