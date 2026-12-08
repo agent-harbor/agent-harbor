@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (the spec amendment below awaits the operator)
+  :status: resolved (2026-12-08) by this commit; see Resolution
   :recorded: 2026-12-08
   :observed_in: gpu-server-002, 2026-12-07 19:55:58Z: a 0.6.22 predecessor (pid 3880065) drained for infra CD's =ah server activate-installed-version= of 0.6.17; code read at agent-harbor agents 0a1359e43e
   :area: =crates/ah-cli/src/daemon/runtime.rs= (shutdown phase =fleet-goodbye=, line 4839), =crates/ah-cli/src/server/enrollment_pool.rs= (=broadcast_goodbye=), =crates/ah-cli/src/daemon/upgrade.rs= and =upgrade_overlap.rs= (the hand-over drain)
@@ -46,7 +46,7 @@
   The shutdown sequence calls =broadcast_goodbye= unconditionally in phase
   =fleet-goodbye=. It does not know whether the shutdown is a hand-over drain.
 
-* Proposed spec amendment (for the operator; not approved)
+* Proposed spec amendment (approved: option 1, operator, 2026-12-08, relayed by agent-upgrades)
 
   Add to =specs/Auto-Daemonization.md= automatic fleet enrollment step 4 one of
   these:
@@ -74,3 +74,40 @@
   chosen option. Tests: a hand-over drain announces no =Goodbye= (option 1), or
   announces one only after =failed-after-commit= (option 2); an ordinary
   SIGTERM shutdown still announces it.
+
+* Resolution
+
+  The operator chose option 1. =specs/Auto-Daemonization.md= step 4 and
+  =specs/Daemon-Hot-Upgrades.md= step 5 now say it. Two changes make a
+  successful hand-over keep the executor on its servers:
+
+  - *The drained predecessor says nothing.* The shutdown sequence reads the
+    hand-over record (=daemon::handover::drained_for_handover=: the record
+    names this daemon as the predecessor, in =signalling= or a committed
+    phase). It then sends no =Goodbye= and does not close its enrollment
+    connections. The pool is never dropped, so the connections stay open until
+    the process exits. That was needed because a server releases an executor
+    on any closed enrollment connection, =Goodbye= or not.
+  - *A closing connection leaves what a newer one holds.* When an enrollment
+    connection closes after a newer connection of the same executor took it
+    over, the access point leaves the newer one's registry entry, host
+    registration, feature inventory and session routes alone
+    (=handle_executor_connection=, after the registry removal). Before, only
+    the lease (fenced by its epoch) and the presence row (fenced by its
+    connection) survived, and the older close wiped the inventory and dropped
+    the sessions' routes while the successor served.
+
+  Tests:
+  - =fleet_connect_m2_e2e::e2e_a_hand_over_keeps_the_executor_on_the_server=:
+    a real logged-in daemon, a real platform and a real
+    =activate-installed-version= of the same build. No decoded =Goodbye=, the
+    gateway is never released (107 polls, none released), and the successor
+    owns the executor. Red before: a =Goodbye= was sent. Mutation: closing the
+    connections gracefully without the =Goodbye= released the gateway in 89 of
+    145 polls.
+  - =executor_gateway_org_lease::an_older_connection_closing_after_a_newer_one_claimed_leaves_the_newer_ones_holdings=
+    (red before: =inventory=[] routed=false=) and
+    =an_older_connection_closing_before_a_newer_one_connects_is_released_and_reclaimed=
+    (the other order: released, then claimed afresh at epoch 2).
+  - =daemon::handover::tests::a_drain_for_a_hand_over_is_known_by_the_record_naming_this_predecessor=.
+
