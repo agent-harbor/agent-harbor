@@ -325,7 +325,8 @@ pub struct SessionDeliveryOperation {
     /// mirror and in-process projection.
     pub projection_completed_at: Option<String>,
     /// What confirmed the delivery ([`DELIVERY_EVIDENCE_STRUCTURED`],
-    /// [`DELIVERY_EVIDENCE_BOUNDARY`], [`DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED`]);
+    /// [`DELIVERY_EVIDENCE_BOUNDARY`], [`DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED`],
+    /// [`DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED`]);
     /// `None` while nothing has.
     pub delivery_evidence: Option<String>,
     /// When the session's recorder saw the agent start the turn the message
@@ -344,6 +345,11 @@ pub const DELIVERY_EVIDENCE_BOUNDARY: &str = "boundary";
 /// a recorder that predates boundary delivery; nothing confirms it reached
 /// the agent.
 pub const DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED: &str = "terminal_unverified";
+/// [`SessionDeliveryOperation::delivery_evidence`]: the session's recorder
+/// typed the message at the agent's prompt boundary and wrote its submit key,
+/// and could not read the agent's composer to confirm the submit. Accepted,
+/// never delivered, and never processed.
+pub const DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED: &str = "boundary_unconfirmed";
 
 /// How far a message got into the agent (`specs/REST-Service/API.md`,
 /// `promptStatus`, a proposed amendment).
@@ -369,7 +375,8 @@ impl PromptStatus {
 
 impl SessionDeliveryOperation {
     /// How far the message got into the agent, by what confirmed it: a raw
-    /// terminal write confirms nothing, so it stays accepted.
+    /// terminal write, or a boundary submit the recorder could not confirm,
+    /// confirms nothing, so it stays accepted.
     pub fn prompt_status(&self) -> PromptStatus {
         if self.processed_at.is_some() {
             return PromptStatus::Processed;
@@ -380,7 +387,9 @@ impl SessionDeliveryOperation {
         ) || (self.state == SessionDeliveryState::Reconciled
             && self.reconciliation_outcome.as_deref() == Some("delivered"));
         let evidence_confirms = match self.delivery_evidence.as_deref() {
-            Some(DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED) => false,
+            Some(
+                DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED | DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED,
+            ) => false,
             // A row from before the evidence column, or a route that records
             // none, keeps what its state says.
             _ => true,

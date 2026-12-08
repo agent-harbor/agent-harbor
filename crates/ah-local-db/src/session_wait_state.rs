@@ -683,17 +683,30 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
-    /// When `session_id`'s row was last written (`updated_at`, RFC 3339 in
-    /// UTC), without the rest of the row: the cache-warmth tracker's last
-    /// activity of an open session (production 0.6.18 HF-cold-open).
-    pub async fn updated_at_of(pool: &AnyPool, session_id: &str) -> crate::Result<Option<String>> {
+    /// The event times `session_id`'s row carries, without the rest of it:
+    /// its state's start (`state_since`, milliseconds since the Unix epoch)
+    /// and its wait's start (`entered_at`, RFC 3339), each `None` when the
+    /// fold knows none. The cache-warmth tracker's last activity of an open
+    /// session (production 0.6.18 HF-cold-open2). Not `updated_at`: that is
+    /// when the row was WRITTEN, and a backfill or a lazy derive writes an
+    /// idle session's row now, which made it look active (HF-cold-open).
+    pub async fn event_times_of(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<(Option<i64>, Option<String>)>> {
         let sql = portable(
             pool,
-            "SELECT updated_at FROM session_wait_state WHERE session_id = ?",
+            "SELECT state_since, entered_at FROM session_wait_state WHERE session_id = ?",
         )
         .await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
-        Ok(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?)
+        row.map(|row| -> crate::Result<_> {
+            Ok((
+                row.try_get::<Option<i64>, _>("state_since")?,
+                row.try_get::<Option<String>, _>("entered_at")?,
+            ))
+        })
+        .transpose()
     }
 
     /// The rows of `session_ids` that exist, in no particular order.
