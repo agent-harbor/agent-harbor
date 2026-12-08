@@ -796,6 +796,26 @@ async fn update_registered(
         .update_runtime_config(session_id, &runtime_config(registration))
         .await
         .map_err(internal)?;
+    // The start is the first registration's, never rewritten, except an
+    // epoch start, which is none: a daemon registered it when an event
+    // without a time of its own read as 1970-01-01. The first registration
+    // that knows the start replaces it.
+    if let Some(started_at) = registration
+        .started_at
+        .filter(|at| *at != chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+    {
+        let replaced = store
+            .replace_epoch_started_at(session_id, &started_at.to_rfc3339())
+            .await
+            .map_err(internal)?;
+        // Outside the journal, as the row write is: the roster's copy is
+        // told here, or the active list keeps the epoch.
+        if replaced {
+            if let Some(topics) = state.session_store.active_sessions() {
+                crate::roster::started_at_changed(&topics, session_id, started_at);
+            }
+        }
+    }
     store
         .update_status(session_id, &status, ended_at.as_deref())
         .await
