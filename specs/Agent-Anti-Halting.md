@@ -26,7 +26,7 @@ monitor cannot see has no stall detected at all. Observed:
 `test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
 (`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
 
-#### AAH-AREQ2: A stalled command is reported through `ah agent monitor`, and interrupted only as a last resort `[status:approved]`
+#### AAH-AREQ2: A stalled command is reported through `ah agent notifications`, and interrupted only as a last resort `[status:approved]`
 
 Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
 can't process monitor events during foreground command execution, we deliver the monitor event
@@ -36,7 +36,7 @@ like we do in the fallback). if the third party agent delivers monitor events wh
 foreground commands, there is no need to interrupt. If there is no monitor support, we use our
 fallback method".
 
-Stated as an outcome: a stall is delivered through `ah agent monitor` whenever the session has
+Stated as an outcome: a stall is delivered through `ah agent notifications` whenever the session has
 one. A foreground command is taken over only when the session has no monitor, or when the agent's
 own foreground timeout should have fired and did not. Rationale: a takeover replaces the tool
 result the agent waits for, and cuts off a misclassified healthy command. Observed (☐ not yet):
@@ -74,7 +74,9 @@ production interval among hundreds of unrelated processes make no process-table 
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
 
-#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:proposed]`
+#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:approved]`
+
+Approved by the operator, 2026-12-07.
 
 Operator requests (2026-12-03), verbatim: "Does agent harbor currently specify anything about
 commands started by the agent which get stuck in interactive inputs. This is also something that
@@ -87,12 +89,12 @@ agent is given `pty-snapshot`, `send-keys` and `kill`, and the command is termin
 timeout (5 min) if the agent does nothing. Nothing routes it to a person. Stated as an outcome:
 
 - **The agent hands it over.** `ah agent ask-user <COMMAND_ID> [--reason "<why a person is
-needed>"]` ([CLI/server.md](CLI/server.md#proposed-handing-a-command-to-a-person-ah-agent-ask-user))
+needed>"]` ([CLI/server.md](CLI/server.md#ah-agent-ask-user))
   makes the command an `interactive_command` item in the inbox
   ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
   auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
   its turn. When the person is done — the command exits, or they choose **Hand back to the agent**
-  — `ah agent monitor` (AAH-AREQ2) reports it with the command's last output and exit status; a
+  — `ah agent notifications` (AAH-AREQ2) reports it with the command's last output and exit status; a
   command handed back gets its timer again.
 - **The block tells the agent when.** The `[AH-ANTI-HALT]` block lists the command under its
   input alternatives, after `send-keys`:
@@ -1458,6 +1460,10 @@ SEND INPUT TO PROCESS:
   ah agent send-keys cmd-456 --ctrl-c             # Send Ctrl+C
   ah agent send-keys cmd-456 "y" --enter          # Send "y" then Enter
 
+ASK THE USER (secrets, trust confirmations, the user's own choices):
+  ah agent ask-user cmd-456 --reason "<why a person is needed>"
+  Never type a password, passphrase or one-time code yourself.
+
 TERMINATE PROCESS:
   ah agent kill cmd-456
 
@@ -1478,6 +1484,22 @@ RECOMMENDED ALTERNATIVES (to avoid non-terminating commands):
 
 Exit code: 119 (detached - still running, not a failure; do not re-run)
 ```
+
+**Asking the user is offered only where it can work.** The `ASK THE USER`
+section is AAH-AREQ5's input alternative, placed after `send-keys`
+([AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+The block shows it only for a command taken over on a pseudo-terminal, the only
+kind `ah agent ask-user` can hand to a person (§ "Handing a command to a
+person": a command on pipes, or taken over without a terminal, is refused with
+`no_terminal`). A pipe-backed command's block is the one above without that
+section. The takeover transport decides it, because only it knows whether the
+command's keeper handed over a pseudo-terminal or pipes
+(`AntiHaltBlock::on_pseudo_terminal`). The line names the block's own command
+id. Its `--reason` is the synopsis's placeholder `"<why a person is needed>"`,
+for the agent to replace. It is not a fixed sentence, because the reason is the
+first line the person reads on the inbox card and the block is rendered for
+every command. AAH-AREQ5's `"npm asks for the package name"` is the reason an
+agent would write for this `npm init` example.
 
 **Text Agent Harbor did not write is framed.** The model reads the block as
 part of its own tool result. The process's last output is untrusted (a hung
@@ -1916,6 +1938,198 @@ the recorder exports into every process it launches, so inside a session these w
 no flag; otherwise, for a command that names a process, whichever recorder on this host
 holds that id — refused when more than one does.
 
+#### Handing a command to a person
+
+☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved);
+the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), with its fallback
+routing (ICH1 D3, "Routing without the agent" below), and so are the two
+session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
+[CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
+`ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
+Background)"). The inbox item, the monitor event and the REST routes are not.
+
+A taken-over command is **the agent's** or **with a person**. The manager keeps the second
+state beside the command's containment handle and terminal:
+
+- **Hand-over** (`ask-user`) suspends the auto-termination deadline. The watchdog never
+  terminates a command with a person. `list-background` says the command is with a person
+  and since when, instead of a time left; its `--json` form reports the full timeout as
+  `auto_terminate_in_secs`, which is what the command gets back.
+- **Hand-back** makes the command the agent's again, with the **full** timeout counted from
+  the hand-back. The time it spent with the person is not held against it.
+- **Ending while with a person.** The command exits by itself, which the watchdog notices on
+  its next tick when no member of the tree is still running. Or Agent Harbor terminates it
+  (`kill`, removal, session end). Either way the command leaves the manager and its item
+  closes.
+
+A hand-over is refused, each reason with its own code, when the id names no background
+process (`unknown`) or more than one (`ambiguous`), when the command has ended (`ended`:
+no member of its tree is running, or its exit was recorded), when it has no terminal
+(`no_terminal`), and when it is already with a person (`already_with_person`, naming the
+command, its session and the time it was handed over). A command has no terminal when it
+was taken over without one, when it was registered rather than taken over, and when it
+runs on pipes. A pipe-backed command can be driven by `send-keys`, but a person cannot
+answer it: `sudo` and `ssh` prompt on `/dev/tty`, which it does not have, and the inbox
+card attaches to a PTY stream. A hand-back is refused for `unknown`, `ambiguous`, and a
+command that is not with a person (`not_with_person`).
+
+The hand-over records what the `interactive_command` item carries
+([REST-Service/API.md § Inbox](REST-Service/API.md)), so nothing has to be reconstructed
+later:
+
+- the session id, the command id and the time of the hand-over (`handed_over_at_ms`, in
+  milliseconds since the Unix epoch). A session can have several commands with a person
+  at once, so no two hand-overs of a session are recorded in the same millisecond. A
+  hand-over that falls in the millisecond of the previous one, or before it, is recorded at
+  the millisecond after it. A second hand-over after a hand-back is a new one, at a new
+  time.
+- the command line, and the classification the takeover was made under.
+- the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
+  with control characters removed. When the agent runs `ask-user` without `--reason`, it is
+  the command's last output line, and "The agent asked for a person" when the command
+  printed nothing. A command that reaches a person without the agent handing it over (the
+  fallback routing, "Routing without the agent" below, ICH1 D3) has the reason "The agent
+  did not hand it over" instead.
+- the last 10 non-empty screen lines.
+
+**Routing without the agent** (ICH1 D3, the fallback of AAH-AREQ5). The watchdog tick
+(`BackgroundProcessManager::cleanup_expired`, the monitor's sampling tick) hands a command
+to a person itself, instead of letting it be terminated: the same hand-over as `ask-user`
+— the same `HandedOver` transition and `command_handed_to_person` event, the same item
+fields, the deadline suspended — with the reason "The agent did not hand it over". Only a
+command on a **pseudo-terminal** is routed. One taken over without a terminal or on pipes
+cannot be answered by a person (the refusals above) and keeps its lifecycle: it is
+terminated at its deadline. A tick routes a command in two cases:
+
+- **A secret prompt.** The prompt is the line the command waits on: the **last non-empty
+  line** of its screen. It is a secret prompt when it contains, **ignoring case**,
+  `password:`, `passphrase`, `verification code`, `Are you sure you want to continue
+connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key` and
+  `Verification code:` match; a log line above the prompt that mentions a password does
+  not). The agent first gets **half its timeout, at most 60 s**, counted from the first tick
+  that saw the prompt, to hand the command over itself with its own `--reason`, as the
+  block tells it to; after that the tick routes it. A secret prompt still on the screen
+  when the deadline arrives is routed then, whatever the agent did before: a person could
+  answer it, so it is not terminated.
+- **The deadline, with no agent action in its window.** A command's **deadline window** is
+  the time since its timer last started: the takeover, the agent's latest action, or the
+  latest hand-back. At its deadline a command the agent took no action on **in that
+  window** is routed instead of terminated, whatever the agent did in earlier windows. An
+  **agent action** is keys sent to the command (`send-keys`) while it is the agent's, or
+  the agent handing it to a person (`ask-user`). Reading its screen (`pty-snapshot`) or
+  listing it (`list-background`) is not one, and `kill` ends the command. Keys the person
+  types while the command is with them are not the agent's. An agent action restarts the
+  timer (keys) or suspends it (`ask-user`), so a command the agent acts on is not routed
+  or terminated at the deadline it had before; it gets a new window with the full timeout.
+  A command the agent answered once and then left idle at a prompt (`Continue? [y/N]`)
+  reaches a person a full timeout after the agent's last keys. Every deadline that arrives
+  therefore ends a window with no agent action in it, so on a pseudo-terminal the deadline
+  routes the command and never terminates it, except after a hand-back with the same prompt
+  still on the screen (below). (ICH1 D3
+  first terminated a command the agent had acted on at any time; since 2026-12-07 only the
+  current window counts, so that a prompt a person could answer is not killed because the
+  agent once typed into the command, AAH-AREQ5.)
+
+**After a hand-back** the deadline restarts with the full timeout, and the window rule
+above applies again, bounded by progress: the deadline routes the command to a person again
+(with the fallback's reason and a new hand-over time) when the agent took no action in the
+window, **unless the same prompt is still on the screen**. The person already saw that prompt
+and gave it back, and the agent was told (`command_returned`), so a command still showing it
+at the deadline is terminated, as any command without a terminal is. **The same prompt**
+means the command's terminal wrote nothing since the hand-back: its byte counter (the one
+the tick reads, recorded at the hand-back) has not moved. Anything written since counts as
+a new prompt, including a prompt with the same text: the agent answers `Continue? [y/N]`
+and the command asks `Continue? [y/N]` again, so it is routed again. The terminal's echo of
+the agent's keys is written by the terminal too and counts the same way (a half-typed answer
+the agent left on the screen is one a person can finish). So every re-route needs the
+command's output to have moved since the person last had it, and the watchdog alone cannot
+bounce a command between the person and the agent: with nothing new, the next deadline
+terminates it. An agent action after the hand-back restarts the timer as above, and the
+deadline that ends the agent's last window decides the same way. (ICH1 D3 terminated every
+command at the deadline after a hand-back; since 2026-12-08 only one whose screen has not
+changed since is, so a prompt the command prints after the hand-back is not killed
+silently, AAH-AREQ5.)
+
+A secret prompt follows the same bound. One that was already on the screen at the hand-back
+is not routed again, at the grace or at the deadline. Only one the command prints **after**
+the hand-back is (its screen counts output past the hand-back), with the grace above. So a
+`sudo` that asks again after a wrong password reaches a person again, and a prompt the
+person chose to hand back does not.
+
+**Where it looks, and what it costs.** The check reads the command's own terminal screen,
+the `vt100` screen that `pty-snapshot` and the item's last output read; there is no second
+scraper. A tick renders a command's screen only when the command wrote bytes since the
+tick before (the terminal's byte counter). Otherwise the check costs one atomic load per
+command, so the tick stays within the watchdog's budget (§ "Membership refresh cost",
+`watchdog_scan_budget`). The item names the session the manager belongs to, which the
+owner gives it (`BackgroundProcessManager::with_session_id`); the live recorder does.
+
+**`list-background`** shows a routed command exactly like one the agent handed over: with
+a person, since `with_person_since_ms`. The fallback's reason is on the item, not in the
+list. Before its deadline, a command's `auto_terminate_in_secs` (`auto-terminated in Ns`)
+is the agent's time to act, whatever happens at its end. The listing does not say that a
+person will get the command then, because the agent is expected to act before (the block's
+guidance), not to wait for the fallback.
+
+Nothing in the manager, the control endpoint, the recorder or `ah agent ask-user` quotes
+an inbox item id. The inbox gives the `interactive_command` item its id when it folds the
+`command_handed_to_person` event (below), and that id is not always
+`<session_id>@<handed_over_at_ms>`: when that millisecond already names another item of
+the session (its own wait, or another item beside it), the inbox takes the next free one
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)). A hand-over
+is therefore named everywhere on this side by its session id, its command id and
+`handed_over_at_ms`.
+
+The control endpoint takes the two operations as `ask_user {id, reason?}` and
+`hand_back {id}`. Both are steering operations, refused to a sandboxed peer like `send-keys`
+and `kill`. Each is one request answered at once, and nothing waits for the person. The
+answers are `handed_to_person {id, item}`, where `item` is what the hand-over recorded
+(above, with `session_id`, `command_id` and `handed_over_at_ms`),
+`handed_back {id, session_id, handed_over_at_ms, auto_terminate_in_secs}`, naming the
+hand-over that ended, and `handover_refused {refusal, message}`, where `refusal` is one of
+the codes above.
+`list_background` gives each entry `with_person_since_ms`, its `handed_over_at_ms`, while
+it is with a person.
+
+The manager reports each transition to its owner through one observer
+(`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
+last_output, at_ms}`, and `Ended {item, exit_code, terminated, last_output, at_ms}`. Every `HandedOver`
+is followed for the same item by exactly one of the other two, so a consumer that turns
+them into inbox events and monitor events (ICH1 D0, D5) never leaves an item open for a
+command that is no longer with a person. `exit_code` is known only when the owner recorded
+the exit. The manager does not reap the command's root, so a tree it finds gone reports
+`None`.
+
+The live recorder installs that observer on the manager its anti-halting monitor owns
+(ICH1 D0, built). It records each transition as a session event, in the AHR and to the
+daemon, which uploads it to the hub like the session's other events. The two events were
+agreed on 2026-12-04 between the ask-user lane and the inbox lane (tmux-ah-buttons); the
+inbox folds them into the `interactive_command` item
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)), which is not
+built yet:
+
+- `HandedOver` is recorded as `command_handed_to_person`, with a `command` block (`id`,
+  `commandLine`, `classification`, `reason`, `lastOutput`, `pty`) and `ts`. `ts` is `handed_over_at_ms`, the item's
+  `enteredAt`, from which the inbox gives the item its id (above). `classification` is
+  empty when none was recorded. `pty` is the string path
+  `/api/v1/sessions/{sid}/commands/{cmdId}/pty`.
+- `HandedBack` is recorded as `command_returned` with `outcome` `handed_back`, with `ts` the hand-back's `at_ms` and `lastOutput` the screen at the
+  hand-back. `HandedBack` carries those lines (`last_output`) for this; ICH1 D0 added them.
+- `Ended` is recorded as `command_returned` with `outcome` `killed` when Agent Harbor
+  terminated the tree (`terminated`), and `exited` otherwise, with `exitStatus` when
+  `exit_code` is known.
+
+`lastOutput` is an array of strings in both events. The wire form is in
+[REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events), "Commands
+handed to a person". A command still with a person at session end is terminated by the
+teardown, which closes its item with `killed`, and both recorder shapes record that event
+before the AHR is finalized. The foreground recorder records it after the monitor stops.
+The headless passthrough recorder (`ah agent record --passthrough`, what the REST executor
+launches) closes its recording before it stops the monitor, so when the recorded agent exits
+its forwarder of the monitor's events first has the monitor terminate the taken-over
+commands (`LiveAntiHaltingInput::end_taken_over`), then records what that closed, and only
+then lets the recording close. The monitor still stops later, at the same point as before.
+
 #### Configuration
 
 ```toml
@@ -1935,9 +2149,9 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent notifications` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent notifications` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
-The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent notifications` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
 #### Interrupt only as a last resort (operator decision, 2026-11-13)
 
@@ -1947,7 +2161,7 @@ _Serves: `AAH-AREQ2`._
 agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy
 command is then cut off: on 2026-11-13 a `cargo` build with eight compilers running was
 reported as `deadlock` and taken over. So under `mode = "auto"` a stall is **reported through
-`ah agent monitor` whenever the session has one**, and the command is taken over only when the
+`ah agent notifications` whenever the session has one**, and the command is taken over only when the
 agent cannot be reached any other way. The capability record gains one fact per agent version,
 **`native_foreground_timeout`**: whether the agent's own tool bounds a foreground command, and
 the longest that bound can be. For Claude Code's Bash tool that is a timeout of 2 minutes by
@@ -1957,17 +2171,17 @@ returns the tool call ("Output is being written to: `<path>`").
 For a stalled foreground command, `mode = "auto"` resolves as follows:
 
 1. **The agent acts on monitor events during a foreground command**
-   (`acts_during_foreground_command`): the stall goes to `ah agent monitor`, and the command is
+   (`acts_during_foreground_command`): the stall goes to `ah agent notifications`, and the command is
    never taken over. The agent decides what to do with it.
 2. **The agent cannot act on them, but bounds its foreground commands itself**
-   (`native_foreground_timeout`): the stall goes to `ah agent monitor` at once, and Agent
+   (`native_foreground_timeout`): the stall goes to `ah agent notifications` at once, and Agent
    Harbor **waits for the agent's own timeout**. When that timeout fires, the agent reports the
    command as backgrounded (§ "Foreground or background" below), its tool call returns, and the
    agent reads the queued event. A **late timer** guards against the agent's timeout never
    firing, which third-party agents have been seen to do: if the command is still a foreground
    command `native_timeout_grace` (default 2 minutes) after the longest bound the record states,
    counted from the command's start, Agent Harbor takes it over as `auto_background` does.
-3. **The session has no `ah agent monitor`, or the agent has no verified stream tool, or its
+3. **The session has no `ah agent notifications`, or the agent has no verified stream tool, or its
    version is not verified**: the fallback, `auto_background`, as before.
 
 A command already in the background, and `mode = "monitor"` or `mode = "auto_background"` set
@@ -1977,21 +2191,21 @@ What is configurable under `[anti_halting.process_timeouts]`—and gated by the 
 
 1. **`monitor` mode (Notification Channel Delivery with Exponential Backoff)**:
    - The Anti-Halting Monitor publishes a Class 1 process timeout/stall event to the session's notification queue ([Agent-Notification-Channel.md § 1. Halting and stall detection](Agent-Notification-Channel.md#1-halting-and-stall-detection)), referencing the `HangEvidenceBundle` and `follow_up` commands (`ah agent pty-snapshot <id>`, `ah agent send-keys <id>`, `ah agent kill <id>`).
-   - **Periodic notifications with exponential backoff**: Because a live `ah agent monitor` stream advances its cursor as events are read, a single timeout notification would leave the session silent if the process remains stuck while the agent waits or works on other steps. While the non-terminating process remains alive without completing, the monitor emits periodic follow-up notifications on an exponential backoff schedule:
+   - **Periodic notifications with exponential backoff**: Because a live `ah agent notifications` stream advances its cursor as events are read, a single timeout notification would leave the session silent if the process remains stuck while the agent waits or works on other steps. While the non-terminating process remains alive without completing, the monitor emits periodic follow-up notifications on an exponential backoff schedule:
      $$\Delta t_k = \min\left(\text{initial\_timeout} \times \text{backoff\_multiplier}^k,\; \text{max\_notification\_interval}\right)$$
      Each emission appends a new event carrying `supersedes` for the prior timeout event of that process, with `supersession: replacement` — the stall still holds, which every reader says, unlike a retraction's `supersession: retraction` ([Agent-Notification-Channel.md § "Event shape"](Agent-Notification-Channel.md#event-shape)) — so a late-attaching reader sees only the latest standing entry, while a live stream reader receives bounded $O(\log T)$ reminders with updated elapsed duration and diagnostics. When the process finally terminates or is killed, the standing timeout event is retracted.
-   - **When used**: Selected when `process_timeouts.mode = "monitor"`, when the process was launched asynchronously or in the background (so no foreground tool call is blocked waiting on stdout EOF), or under `mode = "auto"` when the third-party agent's capability record establishes that it can receive and act on `ah agent monitor` events while a command is in flight.
+   - **When used**: Selected when `process_timeouts.mode = "monitor"`, when the process was launched asynchronously or in the background (so no foreground tool call is blocked waiting on stdout EOF), or under `mode = "auto"` when the third-party agent's capability record establishes that it can receive and act on `ah agent notifications` events while a command is in flight.
 
 2. **`auto_background` mode (Auto-Backgrounding + Synthetic Tool Completion)**:
    - The command shim / passthrough recorder moves the non-terminating foreground command into `BackgroundProcessManager`, detaches the foreground stdout/stderr pipe, returns a synthetic exit code (`119`), and writes the `[AH-ANTI-HALT]` diagnostic block directly into the command's `tool_result` output.
-   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent monitor` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
+   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent notifications` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
 
 ```toml
 [anti_halting.process_timeouts]
 # How process timeout / stall notifications are delivered:
 # - "auto": decided by the third-party agent's version-pinned capability record
 #           and whether the command is blocking a foreground tool call
-# - "monitor": publish Class 1 process timeout events to `ah agent monitor`
+# - "monitor": publish Class 1 process timeout events to `ah agent notifications`
 # - "auto_background": detach hung foreground command into BackgroundProcessManager
 #                      and return [AH-ANTI-HALT] in the tool result
 mode = "auto"
@@ -1999,7 +2213,7 @@ mode = "auto"
 # Initial timeout before the first process timeout intervention / notification
 initial_timeout = "60s"
 
-# Exponential backoff multiplier for periodic `ah agent monitor` notifications
+# Exponential backoff multiplier for periodic `ah agent notifications` notifications
 # while a non-terminating process remains alive (e.g., 60s -> 2m -> 4m -> 8m...)
 backoff_multiplier = 2.0
 
@@ -2063,7 +2277,7 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
   queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
   `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-AREQ2`) says: `monitor`
-  whenever the session has `ah agent monitor` and the agent either acts on it during a
+  whenever the session has `ah agent notifications` and the agent either acts on it during a
   foreground command or bounds its foreground commands itself (`native_foreground_timeout`),
   with the late timer as the only in-band takeover for the latter; in-band for every other
   agent, one with no verified stream tool, an unverified version, or that is not known.
@@ -2269,8 +2483,11 @@ relays every trace notification to it, so no bridge shadows another.
 
   A command whose first standard-output message is JSON-RPC — a stdio MCP or language server the
   agent launched through a shell — is released at that message, long before any deadline. A
-  command running Agent Harbor's own `ah agent monitor`, which waits for notifications by design,
-  is released too. User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
+  command running Agent Harbor's own `ah agent notifications`, which waits for notifications by design,
+  is released too. Agent Harbor's program is recognised as `ah`, as `ah.exe`, and as `.ah-wrapped`,
+  the binary a Nix install's `makeWrapper` script executes. A Nix-installed `ah` writes that name
+  into the commands it builds from its own `current_exe()` (the monitor bootstrap, the notification
+  hook). User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
   and the agents' sub-second internal probes (`/bin/sh -c 'ps -o ppid= -p N'`, `command -v git`)
   are monitored like commands: they are short-lived — hooks are bounded by the agents' own hook
   timeouts (Claude Code's default is 60 s) — and end long before the first deadline
@@ -2328,7 +2545,7 @@ relays every trace notification to it, so no bridge shadows another.
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
   (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
   conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
-  `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
+  `ah agent notifications` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
   REST executor hands each session's recorder its queue and the session's organization in
   those variables, replacing any operator override of them (with a warning). Every server
   keeps its sessions' queues, whatever its own database
@@ -2415,7 +2632,7 @@ Once a halt is diagnosed, the system takes action based on the classification an
 1. **Freeze the process group** (if supported) for consistent state capture.
 2. **Complete diagnostic capture** to the configured level.
 3. **Deliver intervention via the resolved process timeout delivery mode (`monitor` vs `auto_background`)**:
-   - In `monitor` mode (or for already-backgrounded/async processes), keep the process managed and publish periodic Class 1 process-timeout events with exponential backoff to the session notification queue for `ah agent monitor`.
+   - In `monitor` mode (or for already-backgrounded/async processes), keep the process managed and publish periodic Class 1 process-timeout events with exponential backoff to the session notification queue for `ah agent notifications`.
    - In `auto_background` mode (for interactive or non-terminating foreground processes), use [Interactive Process Background Management](#interactive-process-background-management) to detach the foreground wait and return the `[AH-ANTI-HALT]` block in the tool result (then transition subsequent reminders for the backgrounded process to the exponential-backoff `monitor` schedule).
 4. **For non-recoverable halts when termination is configured**: **Terminate the stuck process tree** using the process containment mechanism (`cgroup.kill` / Job Object close / macOS PPID-tree snapshot `SIGSTOP`+`SIGTERM`+`SIGKILL`).
 5. **Generate synthetic error output** with the evidence bundle:
@@ -2776,13 +2993,18 @@ max_total_size = "1GB"
 
 Until `output_dir`, `retention_hours` and `max_total_size` are honoured (M23; see "Not honoured
 yet" under the configuration reference), the guard writes each redirect log as
-`output-guard-<pid>-<millis>.log` in `/tmp`. `<pid>` is the process that wrote it, the log's
-_writer_: the `ah` process hosting the agent. Unbounded, these logs filled hosts' disks: a single
+`output-guard-<pid>-<millis>.log` in `agent-harbor/output-guard` under the user's cache directory
+(`${XDG_CACHE_HOME:-$HOME/.cache}`, `%LOCALAPPDATA%` on Windows), created `0700` if missing, or in
+the system temporary directory when there is no such directory or it cannot be created
+(`ah_output_guard::default_redirect_dir`). `<pid>` is the process that wrote it, the log's
+_writer_: the `ah` process hosting the agent. A sandboxed agent can read the log there, since the
+sandbox leaves paths outside the workspace readable. Unbounded, these logs filled hosts' disks: a single
 live log reached 9.3 GB, and one host held 92 GB of logs whose writers were gone
 (`issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org`).
 On a host whose `/tmp` is a 32 GB tmpfs, the logs used its quota and failed an unrelated release
-build. Four rules bound them, so that the default `/tmp` stays safe on such a host
-(`ah_output_guard::retention`):
+build, and later other lanes' compiles (`Disk quota exceeded`): a tmpfs holds the logs in RAM and
+counts them against the user's quota there, so they no longer go to `/tmp`. Four rules bound them
+wherever they go (`ah_output_guard::retention`):
 
 1. **Each log is capped**, at 64 MiB by default (`max_redirect_file_bytes`). The log is written in
    two halves: when the current half is full it moves to `<log>.1`, discarding the half before it,
@@ -2797,7 +3019,8 @@ build. Four rules bound them, so that the default `/tmp` stays safe on such a ho
 3. **A writer that exits normally removes its logs** (an exit handler: returning from `main` or
    calling `exit`). A log must outlive its command, since the agent is told to read it, but
    nothing reads it once its writer is gone.
-4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory. A
+4. **A dead writer's logs are swept** by the next guard that starts a log in the same directory,
+   and from `/tmp`, where builds before the move wrote them. A
    writer is dead when its pid no longer exists (`kill(pid, 0)` fails with `ESRCH`; another
    user's live process answers `EPERM` and counts as live). Of each dead writer's logs, the sweep
    keeps the newest, for diagnosing the death, until it is a day old by its last write, and
@@ -3731,7 +3954,7 @@ interactive_patterns = [
 
 [anti_halting.process_timeouts]
 # Delivery mechanism for process timeout / stall notifications:
-# "auto" (capability-driven), "monitor" (via `ah agent monitor`), or "auto_background"
+# "auto" (capability-driven), "monitor" (via `ah agent notifications`), or "auto_background"
 mode = "auto"
 initial_timeout = "60s"
 backoff_multiplier = 2.0

@@ -92,8 +92,9 @@
 //!
 //! Before confirmation the orchestrator reads the session's account handoff
 //! from the history it holds (the last `SessionAccountHandoff` the flushed
-//! recording carries, FM2 Spec Changes record 20; the session row's affinity
-//! for a recording that carries none), asks the [`TargetAccountPortability`] seam
+//! recording carries, FM2 Spec Changes record 20). A recording that carries
+//! none is refused there ([`SwitchOsError::RecordingCarriesNoAccountHandoff`],
+//! record 22); the handoff is never rebuilt from the session row. It then asks the [`TargetAccountPortability`] seam
 //! how each account's credential can reach the target executor, and runs
 //! [`ah_rest_api_contract::plan_switch_os_account`]. A `HostBound` associated
 //! account refuses the migration **before step 3** (the session stays on its
@@ -507,7 +508,9 @@ pub struct SwitchOsOutcome {
 /// Failures from carrying out a switch-os handoff.
 ///
 /// The **pre-confirmation** failures ([`Self::Unauthorized`],
-/// [`Self::FlushedHistoryNotHeld`]) are raised **before** the session is moved
+/// [`Self::FlushedHistoryNotHeld`],
+/// [`Self::RecordingCarriesNoAccountHandoff`], [`Self::AccountAffinity`],
+/// [`Self::AccountPortability`]) are raised **before** the session is moved
 /// off the current executor, so the session stays local and the agent continues
 /// unaffected (Deliverable 1 / the
 /// `test_switch_os_preconfirm_failure_keeps_session_local` verification). The
@@ -535,6 +538,15 @@ pub enum SwitchOsError {
     /// The session referenced by the request does not exist.
     #[error("switch-os target session {0} not found")]
     SessionNotFound(String),
+    /// The held, flushed recording of the session carries no account handoff
+    /// (one written before recordings carried it, or by no handoff writer),
+    /// so the exposure the target would be bound by is unknown
+    /// (pre-confirmation, step 2; FM2 Spec Changes record 22). The handoff is not rebuilt from the session row.
+    #[error(
+        "the recording of session {0} carries no account handoff, so its history exposure is \
+         unknown; refusing to migrate it"
+    )]
+    RecordingCarriesNoAccountHandoff(String),
     /// Provisioning the target executor failed (post-confirmation).
     #[error("failed to provision target executor: {0}")]
     Provision(String),
@@ -564,7 +576,13 @@ impl From<SwitchOsError> for ServerError {
             SwitchOsError::Unauthorized(msg) => ServerError::Forbidden(msg),
             SwitchOsError::FlushedHistoryNotHeld { .. } => ServerError::BadRequest(err.to_string()),
             SwitchOsError::SessionNotFound(id) => ServerError::SessionNotFound(id),
-            SwitchOsError::AccountAffinity(_) => ServerError::Conflict(err.to_string()),
+            // A step-2 account refusal: the session's recorded state, not the
+            // request, rules the migration out, as for an account that cannot
+            // follow it.
+            SwitchOsError::AccountAffinity(_)
+            | SwitchOsError::RecordingCarriesNoAccountHandoff(_) => {
+                ServerError::Conflict(err.to_string())
+            }
             SwitchOsError::AccountPortability(_) => {
                 ServerError::ServiceUnavailable(err.to_string())
             }
@@ -773,8 +791,8 @@ impl SwitchOsOrchestrator {
     }
 
     /// The session's account handoff (`RAR4`): the one its flushed recording
-    /// carries, else, for a recording that carries none, its durable row's
-    /// affinity. A session without either (a locally launched one) has none.
+    /// carries. A recording that carries none is refused
+    /// ([`SwitchOsError::RecordingCarriesNoAccountHandoff`]).
     async fn recorded_handoff(
         &self,
         session_id: &str,
@@ -788,18 +806,10 @@ impl SwitchOsOrchestrator {
             .get_session_events(session_id)
             .await
             .map_err(|e| SwitchOsError::Record(e.to_string()))?;
-        if let Some(handoff) = ah_rest_api_contract::replay_account_handoff(&held) {
-            return Ok(handoff);
-        }
-        // A recording written before the recording carried the handoff: the
-        // session row, as before record 20 (the spec leaves this case open).
-        let store = ah_local_db::SessionStore::new(&self.pool, &self.tenant);
-        let affinity = store
-            .account_affinity(session_id)
-            .await
-            .map_err(|e| SwitchOsError::Record(e.to_string()))?
-            .unwrap_or_default();
-        Ok(SwitchOsAccountHandoff::from_affinity(&affinity))
+        // FM2 Spec Changes record 22: a recording without a handoff is no
+        // source of the exposure, and nothing else stands in for it.
+        ah_rest_api_contract::replay_account_handoff(&held)
+            .ok_or_else(|| SwitchOsError::RecordingCarriesNoAccountHandoff(session_id.to_string()))
     }
 
     /// Plan the target's account before confirmation (`RAR4`).

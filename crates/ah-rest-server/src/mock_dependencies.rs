@@ -371,6 +371,7 @@ impl MockServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -900,6 +901,11 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -959,6 +965,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
@@ -970,6 +977,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1139,7 +1147,9 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => {
                         self.push_event(session_id, diff_event)?;
                     }
@@ -1371,6 +1381,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
+                        created_from_request: false,
                         extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,
@@ -1380,6 +1391,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        completion_criteria: None,
                     },
                     events: vec![],
                     logs: vec![],
@@ -2598,6 +2610,7 @@ impl RealAgentDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),

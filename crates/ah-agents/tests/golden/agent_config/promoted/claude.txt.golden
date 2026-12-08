@@ -1,0 +1,65 @@
+launch arguments:
+  --plugin-dir
+  <root>/session/claude-lsp-plugin
+  --settings
+  {"autoCompactEnabled":true,"autoCompactWindow":150000,"cleanupPeriodDays":21,"editorMode":"vim","fileCheckpointingEnabled":false,"outputStyle":"Explanatory","permissions":{"additionalDirectories":["/opt/shared"]},"sandbox":{"allowUnsandboxedCommands":false,"enabled":true,"filesystem":{"denyRead":["**/.env"],"denyWrite":["**/.env"]},"network":{"allowedDomains":["crates.io"],"strictAllowlist":true}},"showThinkingSummaries":true,"spinnerTipsEnabled":false,"tui":"default","viewMode":"default"}
+  --max-turns
+  8
+  --disallowedTools
+  AskUserQuestion,WebFetch,Agent,WebSearch
+environment:
+  CLAUDE_CODE_SHELL=/bin/bash
+  BASH_DEFAULT_TIMEOUT_MS=120000
+files:
+  -- <root>/session/claude-lsp-plugin/.claude-plugin/plugin.json (LaunchArgument)
+     {
+       "description": "Language servers from Agent Harbor's agent-config for this session",
+       "name": "agent-harbor-lsp",
+       "version": "0.0.0"
+     }
+  -- <root>/session/claude-lsp-plugin/.lsp.json (LaunchArgument)
+     {
+       "rust-analyzer": {
+         "args": [],
+         "command": "rust-analyzer",
+         "extensionToLanguage": {
+           ".rs": "rust"
+         }
+       }
+     }
+managed-home settings merged key by key:
+report:
+  checkpointing | delivered | `fileCheckpointingEnabled` = false in the session's Claude Code settings (`--settings`)
+  compaction.threshold | partial | tokens of the launch model's context window (`autoCompactWindow`, kept only between 100 000 and 1 000 000 tokens); `autoCompactWindow` = 150000 in the session's Claude Code settings (`--settings`) (150000 tokens of the 200000-token window the agent assumes when its model's own is not recorded (a model with a larger window compacts earlier))
+  compaction.auto | delivered | `autoCompactEnabled` = true in the session's Claude Code settings (`--settings`)
+  context-window | unsupported | Claude Code has no context-window setting for unknown models
+  max-turns | partial | `--max-turns` (hidden from `--help`) works only with `--print`; `--max-turns 8`
+  headless-timeout | unsupported | Claude Code has no run time limit
+  session-retention-days | delivered | `cleanupPeriodDays` = 21 in the session's Claude Code settings (`--settings`)
+  prompt-history | unsupported | Claude Code has no prompt-history switch
+  session-titles | unsupported | Claude Code has no session-title switch
+  ask-user | delivered | `AskUserQuestion` removed with `--disallowedTools`
+  output-style | delivered | `outputStyle` = "Explanatory" in the session's Claude Code settings (`--settings`)
+  context.read-other-agents | unsupported | Claude Code reads no other agent's files to switch off
+  disabled-tools web-fetch | delivered | `WebFetch` removed with `--disallowedTools`
+  subagent-delegation | delivered | `Agent` removed with `--disallowedTools`
+  web-search | delivered | `WebSearch` removed with `--disallowedTools`
+  shell | delivered | CLAUDE_CODE_SHELL=/bin/bash in the agent's environment
+  shell-timeout-secs | delivered | BASH_DEFAULT_TIMEOUT_MS=120000 in the agent's environment (120000 ms)
+  tool-environment.inherit | unsupported | Claude Code has no tool-environment policy (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` only strips credentials)
+  tool-environment.exclude | unsupported | Claude Code has no tool-environment policy (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` only strips credentials)
+  additional-directories /opt/shared | delivered | `permissions.additionalDirectories` gains ["/opt/shared"] in the session's Claude Code settings (`--settings`)
+  dangerous-command-guard | unsupported | Claude Code has no destructive-command confirmation
+  ui.vim-mode | delivered | `editorMode` = "vim" in the session's Claude Code settings (`--settings`)
+  ui.show-thinking | delivered | `showThinkingSummaries` = true in the session's Claude Code settings (`--settings`)
+  ui.show-costs | unsupported | Claude Code has no cost display setting
+  ui.tips | delivered | `spinnerTipsEnabled` = false in the session's Claude Code settings (`--settings`)
+  ui.screen | delivered | `tui` = "default" in the session's Claude Code settings (`--settings`)
+  ui.transcript-detail | delivered | `viewMode` = "default" in the session's Claude Code settings (`--settings`)
+  agent-sandbox.enabled | delivered | `sandbox.enabled` = true, `allowUnsandboxedCommands` = false in the session's Claude Code settings (`--settings`)
+  agent-sandbox.filesystem | delivered | holds with no setting: Claude Code's sandbox writes the workspace
+  agent-sandbox.denied-paths | delivered | `sandbox.filesystem.denyRead` and `denyWrite` gain ["**/.env"] in the session's Claude Code settings (`--settings`)
+  agent-sandbox.network | delivered | `sandbox.network.allowedDomains` = ["crates.io"], `strictAllowlist` = true in the session's Claude Code settings (`--settings`)
+  agent-sandbox.allowed-domains | delivered | holds with no setting: carried by the `network` line's `sandbox.network.allowedDomains`
+  lsp.enabled | unsupported | `ENABLE_LSP_TOOL` is listed, but how Claude Code reads it was not found
+  lsp.servers.rust-analyzer | delivered | `.lsp.json` of a session plugin (`--plugin-dir`)

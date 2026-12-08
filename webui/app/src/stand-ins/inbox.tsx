@@ -164,7 +164,7 @@ export function createFakeInbox(
   const [current, setCurrent] = createSignal<number | null>(null);
   const [visited, setVisited] = createSignal<number[]>([]);
   const itemFor = (sessionId: string) =>
-    items().find(item => item.session.id === sessionId) ?? null;
+    items().find(item => item.session?.id === sessionId) ?? null;
   const go = (index: number) => {
     const at = current();
     if (at !== null) setVisited(list => [...list, at]);
@@ -216,7 +216,9 @@ export function createFakeInbox(
     setPriority: async (sessionId: string, priority: SessionPriority) => {
       setItems(list =>
         list.map(item =>
-          item.session.id === sessionId ? { ...item, priority, effectivePriority: priority } : item,
+          item.session?.id === sessionId
+            ? { ...item, priority, effectivePriority: priority }
+            : item,
         ),
       );
       return priority;
@@ -226,7 +228,7 @@ export function createFakeInbox(
       items().find(
         item =>
           item.kind === 'budget_approval_required' &&
-          (item.session.id === sessionId || item.budget?.pausedSessions.includes(sessionId)),
+          (item.session?.id === sessionId || item.budget?.pausedSessions.includes(sessionId)),
       ) ?? null,
     approveBudget: () => Promise.reject(new Error('No budget approvals in the stories')),
     readStatus: () => options.readStatus ?? { state: 'current' },
@@ -318,6 +320,31 @@ export function storyInboxPageItems(count: number, now: number = Date.now()): In
       ...(index % 7 === 5 ? { server: 'hub-eu' } : {}),
     } as InboxItem;
   });
+}
+
+/**
+ * An unreviewed rough note's item (specs/Inbox-Prioritization.md § Inbox
+ * Items, `unreviewed_note`): no session, at the default `low`, named by its
+ * note. `excerpt` null is a note whose transcription failed.
+ */
+export function storyNoteItem(
+  noteId: string,
+  excerpt: string | null,
+  now: number = Date.now(),
+  waitedMinutes = 120,
+): InboxItem {
+  const captured = new Date(now - waitedMinutes * 60_000).toISOString();
+  const name = excerpt === null ? "Note · couldn't transcribe" : `Note · ${excerpt}`;
+  return {
+    id: `note:${noteId}`,
+    kind: 'unreviewed_note',
+    priority: 'low',
+    effectivePriority: 'low',
+    position: 1,
+    explanation: `${name} · waiting ${Math.floor(waitedMinutes / 60)} hours`,
+    enteredAt: captured,
+    note: { id: noteId, capturedAt: captured, surface: 'phone-app', excerpt },
+  };
 }
 
 /** A `GET /api/v1/inbox` answer over `items`, generated now. */

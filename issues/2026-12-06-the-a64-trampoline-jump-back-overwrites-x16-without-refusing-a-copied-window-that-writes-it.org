@@ -1,0 +1,77 @@
+#+TITLE: The A64 trampoline jump-back overwrites x16 without refusing a copied window that writes it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ c396eaabe5a8
+  :area: crates/ah-static-inject/csrc/stackable_linux_bodypatch_aarch64.c, crates/ah-static-inject/csrc/h1_installer_aarch64.c, crates/ah-static-inject/csrc/VENDORED.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r30d002), checked by an independent reader 2026-12-06
+  :END:
+
+* Observed
+
+  =stackable_linux_aarch64_build_original_trampoline= copies the patched
+  window, relocates its branches and ends with
+  =stackable_linux_aarch64_write_abs_jump= (=ldr x16,#8; br x16; .quad
+  back=). The decoder that bounds the window,
+  =stackable_linux_aarch64_decode_one=, refuses only the barrier group
+  (=svc=, =brk=, =br=, =blr=, =ret=, ...) and the PC-relative address forms
+  (=adr=, =adrp=, =ldr (literal)=). It never looks at destination registers.
+  A window holding =mov x16, #7= whose value the code after the window reads
+  runs with =x16= replaced by the jump-back address.
+
+  =x16= is IP0, dead at a function entry by AAPCS64, but compilers use it
+  as an ordinary temporary inside a body, and the first instructions of a
+  function are inside the body. The A64 H1 installer
+  (=h1_installer_aarch64.c=, =ah_h1_emit_stub_hook=) ends its replayed
+  post-=svc= tail the same way (=movabs x16,<back> ; br x16=), and its
+  prologue vet (=ah_a64_is_barrier=, =ah_a64_is_pcrel_addr=, local copies of
+  the vendored predicates) has no =x16= rule either.
+
+* Expected
+
+  =crates/ah-static-inject/csrc/VENDORED.md= § "What the A64 file provides":
+  the decoder "also refuses an instruction that writes =x16= (as its
+  destination, the second register of a load pair, or a written-back base):
+  the trampoline's jump-back loads its target into =x16= after the window
+  runs, so a value the window left there for the code that follows would be
+  lost."
+
+* Evidence
+
+  Demonstrated by a search of the decoder at =c396eaabe5a8= (=agents=): it
+  extracts no register field.
+
+  #+begin_example
+  $ git grep -n -E '0x1Fu|& 0x1F|== 16|rd ==|dest' -- crates/ah-static-inject/csrc/stackable_linux_bodypatch_aarch64.c
+  $ echo $?
+  1
+  #+end_example
+
+  The refusal predicates are =stackable_a64_is_barrier= and
+  =stackable_a64_is_pcrel_addr= (lines 165-182), and
+  =stackable_linux_aarch64_decode_one= (line 195) refuses only what they
+  match. Not run: a window that writes =x16= has not been observed at a
+  hooked site, hence =medium=.
+
+* Suggested direction
+
+  Add an =x16=-write predicate to the decoder (Rd/Rt at bits 4:0 for the
+  data-processing and load groups, Rt2 at bits 14:10 for load pairs, Rn for
+  pre- and post-index writeback) and the same rule to the H1 installer's
+  vet, so both stop the window before such an instruction.
+
+* Related
+
+  - =issues/2026-11-30-the-static-inject-trampoline-relocator-keeps-a-branch-target-inside-its-own-patch-window-which-the-body-patch-overwrites.org=
+    (the same trampoline, a different refusal).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test is a
+  decoder test in =src/bodypatch_aarch64.rs= that feeds =movz x16, #7= (and
+  an =ldp x15, x16= and a writeback to =x16=) and expects
+  =UNSUPPORTED_INSTRUCTION=; today it is accepted.

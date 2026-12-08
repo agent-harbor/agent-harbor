@@ -293,6 +293,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_listener: Default::default(),
         session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),
@@ -571,6 +572,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

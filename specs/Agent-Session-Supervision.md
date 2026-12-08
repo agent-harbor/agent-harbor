@@ -767,6 +767,10 @@ The details below were settled in implementing these requirements (M4 P3,
   under a sequence number of its own) is dropped on any connection, never
   stored, written, uploaded or served: it carries PIDs and a cgroup path,
   which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
+  A daemon stores no report of a runner it refused to adopt (§4,
+  "Validating a reconnecting runner"): a runner that is not the obligation's
+  validated execution must not keep it looking alive. _Amendment (M4
+  deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -897,6 +901,142 @@ sequence:
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
+
+_Operator decision 2026-12-06._ These three are authoritative requirements
+for a runner that survives the loss of its daemon:
+
+1. **Finding a surviving runner.** The obligation's `runner_manifest_id`
+   records the path of its runner's manifest. The path is keyed by the
+   session and stable across daemon restarts: it never names a daemon's
+   process. A restarted daemon finds a surviving runner through the ledger
+   and reads its manifest at that path, and the fence keeps cross-checking
+   the ledger's identity against the manifest. The manifest stays the
+   runner's own write-ahead evidence (its baseline, its identity and the
+   result it collected) and is not removed when the runner exits;
+   rehydration removes it. Rationale: the ledger is what a supervisor that
+   lost its memory reads first, so it must lead to the evidence, and the
+   evidence must outlive the daemon and the runner until it is consumed.
+   Satisfaction is observed in a restarted daemon that reads the surviving
+   runner's manifest at the path its obligation records, and in a manifest
+   that remains after its runner exits until rehydration consumes it.
+2. **Reconnect address.** The daemon gives every supervised runner it
+   launches the address of its stable task-manager socket, whose path does not
+   depend on the daemon's process id, and the runner reconnects to that
+   address. Rationale: a restarted daemon listens at the same path, so a
+   surviving runner reaches it, and the runner's reports reach the socket the
+   daemon stores them from (§3.3). Satisfaction is observed in a runner that
+   survives the daemon's `SIGKILL` and whose next heartbeat the restarted
+   daemon stores.
+3. **Adoption record.** Adopting a surviving execution (step 3) appends the
+   `execution_adopted` event (§10.1) and records the adopting daemon's boot
+   identity as the obligation's `daemon_boot_id`, in one transaction.
+   Rationale: a supervisor that lost its memory reads from the ledger which
+   daemon owns the execution, and the event and that ownership never disagree.
+   Satisfaction is observed in the ledger after an adoption: the event and the
+   new `daemon_boot_id` are both present, or neither is.
+
+**Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
+deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._ A runner
+writes its manifest before its agent starts
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
+at the path its obligation records (requirement 1): its PID, start time and
+host boot, the session, and the execution epoch and execution id the
+daemon's launch hands it (`--execution-epoch`, `--execution-id`), with the
+daemon's stable task-manager socket as the address its control link
+reconnects to (requirement 2). When a runner's recorder control link
+registers with a daemon that did not launch it (the obligation's
+`daemon_boot_id` names another daemon boot, or none is published for a
+session the daemon found at its start), the daemon validates the runner
+before treating it as the obligation's execution
+(`ah_session_supervision::runner_adoption`): the manifest at the recorded
+path is a regular, owner-only file of this user; it names the obligation's
+session, its current epoch and its published execution id; its PID and
+start time are the published `process_id` and `process_birth_identity`, the
+process holding that PID has that start time, and it is the process the
+kernel attests on the connection; the manifest's and the obligation's boot
+are this boot; the process runs the executable the manifest names; and the
+recorded agent execution, when there is one, is not outside its session
+cgroup or unreadable (§3.4). Adoption keeps the epoch and the execution
+identity as they are and makes no recovery instruction (§5, "Same
+current-epoch execution reconnects during salvage"); it writes the adoption
+record of requirement 3. A refused runner is logged
+(`execution_not_adopted`), its reports are not stored (§3.3), and its
+connection is still served: fencing it is the reconciliation's decision
+(milestone M5). A runner of a hand-over's later generation is not the
+identity the obligation published, so a daemon that restarted after a
+hand-over refuses it until the hand-over publishes its successor's identity.
+
+**Pausing and resuming a daemon-launched session.** _Operator decisions
+2026-12-08 (the first, which refused a session without a session cgroup, was
+changed the same day: pause must work on every operating system, also where
+cgroups cannot be used); this text approved by the operator on 2026-12-08,
+the per-thread reading marked below by the manager._ This is an authoritative
+requirement for every supervised session the daemon launched or adopted, on
+every platform:
+
+- **Outcome.** A pause stops every process of the session's containment, the
+  agent and the builds and helpers it started, and a resume lets all of them
+  continue. The session's containment controller (§9) performs both, behind
+  the same `ProcessContainer` pause contract on every platform, with the first
+  mechanism below that it can use for this session:
+  - **Linux, session cgroup.** The controller freezes the session cgroup of
+    §3.4 through the cgroup v2 `cgroup.freeze` interface, and thaws it on
+    resume. This is the preferred mechanism.
+  - **Linux, process tree.** Where the session cgroup cannot be used (no
+    cgroup v2, no delegated cgroup, a cgroup this user cannot write, or a
+    runner started without the containment of §3.4), the controller stops
+    the exact process tree with signals: `SIGSTOP` to the execution's
+    recorded process group and to every descendant of the recorded root,
+    found through pidfd or `/proc` and each checked against its birth
+    identity, repeated until a pass finds no member left running so that a
+    process forked during the pass is stopped too. A resume sends `SIGCONT`
+    to the same members. A member that has left both the process group and
+    the root's descendants cannot be found, the same limit as the
+    process-group tier of §3.4 rule 2.
+  - **macOS.** The macOS controller stops the same process tree the same way,
+    through its process-group and birth-identity containment (milestone M4m).
+  - **Windows.** The controller suspends every process of the session's Job
+    Object and resumes them on resume (milestone M4w).
+- **Answered only once verified.** A pause is answered as paused only after
+  the controller has observed every process of the containment stopped: the
+  kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
+  thread of every member found reads as stopped (state `T` in
+  `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
+  approved by the manager on the operator's decision of 2026-12-08, checked
+  against the diff: every thread, not only the main thread_,
+  where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
+  either; a process's own `/proc/<pid>/stat` shows only its main thread,
+  which can read `T` while another thread has not stopped; the equivalent
+  state on macOS), or every thread of every process
+  of the Job Object is suspended. A resume is answered as running only after
+  the controller has observed the same processes running again. The answer,
+  and the paused state the daemon records, name the mechanism used
+  (`cgroup-freeze`, `signal-stop` or `job-suspend`), and a resume, also one
+  after a daemon restart, undoes the mechanism the pause used.
+- **Refused only when nothing works.** Where no mechanism can stop the
+  containment, for example every signal is refused, or the processes are not
+  all observed stopped within the bound, the controller undoes what it did
+  (thaws the cgroup, sends `SIGCONT` to the members it stopped, resumes the
+  threads it suspended) and the pause is refused with an error that says why;
+  the session's recorded state is not changed. The daemon never answers that
+  a session is paused while any of its processes keeps running.
+- **Only the session's containment.** A pause touches nothing outside the
+  session's containment: not the runner's own unit or process, not the
+  daemon, not a process outside the recorded tree (a PID reused by another
+  process fails its birth-identity check and is not signalled), and not a
+  shared service prepared outside the session's containment (§9.1).
+- **Rationale.** A session's work is every process in its containment, so
+  signalling only the agent lets its builds and helpers run on, and a pause
+  that reports success while the work goes on misleads the operator. A pause
+  that works only where a cgroup can be written would leave sessions on
+  macOS, Windows and restricted Linux hosts without one.
+- **Observation.** Satisfaction is observed in a paused session whose whole
+  process tree, a child the agent started included, makes no progress while
+  it is paused and continues after the resume, once through the session
+  cgroup and once on Linux with the session cgroup made unusable (the
+  process-tree mechanism), each answer naming its mechanism; and in a pause
+  that no mechanism can perform, which is refused while the session keeps
+  running and its recorded state is unchanged.
 
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
@@ -1141,6 +1281,32 @@ such a row, "only if needed" means that the capability's `WakeBehavior` is
 selects the instruction whatever the wake behavior. An attach-only capability
 cannot restore and resume a lost execution.
 
+- **Delivery while awaiting input.** When a non-empty restart capture
+  selects the instruction for a capability whose `WakeBehavior` is
+  `ResumeAwaitingInput`, the instruction is delivered just before the next
+  authorized input, and never at once: it never starts a turn by itself.
+  Rationale: operator decision, 2026-12-05. An agent resumed into a wait for
+  input is idle, and an upgrade at an idle prompt delivers its summary the
+  same way
+  ([Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)),
+  so the agent reads the summary with the input that starts its next turn.
+  Satisfaction is observed in the recovery decision, which names the next
+  authorized input as the instruction's delivery point, and in the
+  instruction's delivery record (SS-12), which is consumed no earlier than
+  that input, with no turn between the resume and it.
+- **No prompt transport.** When the instruction is required (the
+  `WakeBehavior` is `ResumeWithPrompt`, or the restart capture is not empty)
+  but the capability declares no prompt transport, the session is resumed
+  without the instruction, and the drop is recorded as evidence of the
+  session: the instruction that would have been selected (its template, its
+  cause and the capture summary) and the reason, no prompt transport.
+  Rationale: operator decision, 2026-12-05. Resuming keeps the obligation
+  progressing instead of blocking it on a capability gap nobody can close at
+  recovery time, and the recorded drop keeps the missing instruction
+  visible. Satisfaction is observed in the recovery decision, which resumes
+  and selects no instruction to send, and in the durable record of the drop,
+  written before the resume (§5, "Persistence").
+
 ### SS-11: A turn end is a wait for the operator, never a completion
 
 A turn end is a wait for the operator. This includes an ACP prompt turn that
@@ -1224,6 +1390,15 @@ in the recovery decision, which starts nothing.
   through an authorized terminal action (SS-2 items 2 and 3). Nothing turns
   such a close into a committed terminal action yet, as for SS-11 (Outstanding
   Tasks of milestone M3).
+- **Unless the task declared completion criteria.** A session whose task
+  declared completion criteria
+  ([Task-Completion-Criteria.md](Task-Completion-Criteria.md)) has them
+  evaluated at that exit before this wait is published. A met verdict is the
+  authorized terminal action `complete`, decided in advance by the task's
+  creator: AH commits it and publishes `completed` (TCC-AREQ6). A verdict of
+  not met, or a validator that cannot run, publishes this wait under its own
+  request and reason (TCC-AREQ7, TCC-AREQ8). _Amendment (2026-12-05,
+  implemented): the first production caller of `commit_terminal`._
 - **Supervised sessions only.** It applies to a session with a managed
   obligation (§1). An unsupervised session's exit 0 stays `completed`
   ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
@@ -2047,7 +2222,12 @@ durable acceptance event identity, result/history durability evidence, stale
 claim/input decision, and prior-publisher fencing or absence decision. An
 authorized cancellation, abandonment, or deletion retains the equivalent
 session/epoch binding, authorization acceptance, durable event, staleness, and
-publisher-fencing decisions. Restored supervisors validate these bindings when
+publisher-fencing decisions.
+The authorized terminal actions are `cancel`, `abandon`, `delete` and
+`complete`. `complete` is the task creator's decision, exercised when the
+task's completion criteria are met
+([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ6,
+2026-12-05), and it is the only one that publishes `completed`. Restored supervisors validate these bindings when
 deserializing the record and reject stale, cross-session, mismatched,
 non-durable, superseded, or unfenced terminal evidence.
 
@@ -2120,6 +2300,20 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
+  _Amendment (M4, 2026-12-07), approved by the operator on 2026-12-08:_ it also
+  precedes the terminal commit that names the fence, as milestone M4's
+  deliverable states. The commit is refused until each launched replacement
+  of the current epoch carrying that fence is recorded stopped: the stop acts
+  only on the recorded fence, finds the replacement's runner from its
+  manifest, which must name the session and the attempt's epoch (a manifest
+  of another epoch is not the replacement's, and nothing is signalled through
+  it), retires the runner by its PID and start time (its unit's stop, or a
+  pidfd), fences the agent's recorded execution through the containment
+  controller, and records the confirmation with the boundary that proved
+  absence (§3.4 rule 3) on the attempt. A tree that is not confirmed gone
+  records nothing, and the commit stays refused (§4 step 6: an unreachable
+  execution is not assumed dead). A replacement of an earlier epoch needs its
+  fence only.
 - **Stale completion.** A proof for another execution epoch loses the swap.
   While an open in-place operation has fenced its source generation, the
   terminal commit is refused: a completion of that generation is stale, and
@@ -2127,9 +2321,14 @@ attempt and operation rows after a race.
   rollback (§7.8). A fork child records its own identities, so its source's
   proof names none of them and is refused.
 
-A refusal changes nothing. The store's implementation is `commit_terminal`
-and `fence_recovery_replacement` in
-`crates/ah-local-db/src/session_obligations.rs`.
+A refusal changes nothing. The store's implementation is `commit_terminal`,
+`fence_recovery_replacement` and `record_replacement_stop` in
+`crates/ah-local-db/src/session_obligations.rs` (migration
+`20261208130000_session_recovery_replacement_stop`); the physical stop is
+`stop_fenced_replacement` in
+`crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
+path it shares with an adopted runner's owner
+(`crates/ah-session-supervision/src/runner_stop.rs`).
 
 **Implementation.** The capability's decision is
 `RecoveryCapability::evaluate_completion` and `judge_execution_end` in

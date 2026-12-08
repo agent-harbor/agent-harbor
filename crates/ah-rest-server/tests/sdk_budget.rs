@@ -22,6 +22,17 @@
 //! No provider is reached and no agent is mocked: sessions are driven by pushing
 //! the status and `turn_complete` EVENTS a real executor pushes, which is the
 //! same seam M16's graph tests use (campaign test policy, M14).
+//!
+//! One stand-in, justified: the task-ceiling turn-gate tests
+//! ([`test_admitted_session_parks_when_the_task_ceiling_is_spent`]) send a
+//! session's model requests through a real `llm_api_proxy::LlmApiProxy` to a
+//! local provider-shaped SSE server ([`ScriptedUpstream`]) that answers each
+//! request with fixed token usage and counts the requests it receives. The
+//! assertion is about what the proxy sends upstream and what the ledger
+//! records, so the upstream must be one the test can count and script; a real
+//! provider would make the usage, and so the turn on which the ceiling is
+//! reached, unknowable. The proxy, its turn gate, the ledger, the server and
+//! its budget-pause coordinator are all real.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -696,6 +707,7 @@ fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -2048,9 +2060,8 @@ async fn get_budget_issues_a_bounded_number_of_event_log_reads() -> anyhow::Resu
 /// mutex belonging to loop-state, and `spawnSession` took no lock at all.
 ///
 /// M27 gives admission its own per-task lock, so within one daemon the answer is
-/// exactly one. The bound that remains is stated at `admission_lock`: across
-/// PROCESSES an in-process mutex does not span, and the over-admission is one
-/// reservation per racing process.
+/// exactly one. M9 puts the lock in the database on PostgreSQL, so across
+/// server processes too; `spend_admission_across_servers.rs` races two servers.
 #[tokio::test]
 async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -7806,5 +7817,398 @@ async fn paused_sessions_resume_with_the_breaker() -> anyhow::Result<()> {
     );
     assert_eq!(String::from_utf8_lossy(&approved.approved_by), "fiona");
     stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The task's own ceiling at the proxies' turn gate
+// (`Task-Orchestration-SDK.md` § "Spend budget", "Admitted work stays under the
+// ceiling"; `Spend-Circuit-Breakers.md` § "Boundary 1", item 1)
+// ---------------------------------------------------------------------------
+
+/// The model the scripted turns name: priced by the built-in table, so a turn
+/// settles with a cost as well as its tokens.
+const CEILING_TURN_MODEL: &str = "claude-sonnet-5-5";
+
+/// Tokens one scripted turn reports: 100,000 uncached input and 100,000
+/// output.
+const CEILING_TURN_TOKENS: u64 = 200_000;
+
+/// The ceiling the third scripted turn reaches exactly.
+const SPENT_ON_THE_THIRD_TURN: u64 = 3 * CEILING_TURN_TOKENS;
+
+/// One scripted Anthropic turn, streamed: 100,000 uncached input tokens
+/// (`message_start`) and 100,000 output tokens (`message_delta`).
+const CEILING_TURN_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ceiling\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Step done.\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":100000}}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+
+/// A local provider-shaped upstream that streams [`CEILING_TURN_STREAM`] for
+/// every request and counts the requests it receives (the stand-in the file
+/// header justifies).
+struct ScriptedUpstream {
+    addr: std::net::SocketAddr,
+    requests: Arc<AtomicUsize>,
+}
+
+impl ScriptedUpstream {
+    async fn start() -> anyhow::Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    // Read the request head, then its declared body, so a
+                    // request is counted only once it fully arrived.
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let read = match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => read,
+                        };
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{CEILING_TURN_STREAM}",
+                        CEILING_TURN_STREAM.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok(Self { addr, requests })
+    }
+
+    fn received(&self) -> usize {
+        self.requests.load(AtomicOrdering::SeqCst)
+    }
+}
+
+/// A proxy session of `api_key` routed to `upstream`, its turns gated by
+/// `gate` (the gate the server builds for the session).
+async fn gated_proxy(
+    upstream: &ScriptedUpstream,
+    api_key: &str,
+    gate: ah_spend_gate::SpendGate,
+) -> anyhow::Result<llm_api_proxy::LlmApiProxy> {
+    use llm_api_proxy::proxy::{ExtendedProviderDefinition, ProviderDefinition};
+    let proxy = llm_api_proxy::LlmApiProxy::new(llm_api_proxy::ProxyConfig::default()).await?;
+    proxy
+        .prepare_session_extended(
+            api_key.to_string(),
+            vec![ExtendedProviderDefinition {
+                provider: ProviderDefinition {
+                    name: "anthropic".into(),
+                    base_url: format!("http://{}", upstream.addr),
+                    headers: HashMap::from([("x-api-key".into(), "sk-ant-upstream".into())]),
+                    auth_mode: Default::default(),
+                    cloaking: false,
+                    browser_backend: None,
+                },
+                alternate_credentials: vec![],
+                dynamic_credential_source: None,
+            }],
+            vec![],
+            "anthropic".into(),
+            false,
+        )
+        .await?;
+    proxy.install_session_spend_gate(api_key, Some(gate)).await;
+    Ok(proxy)
+}
+
+/// One streamed model request of the session `api_key`.
+fn ceiling_turn(api_key: &str, request_id: &str) -> llm_api_proxy::proxy::ProxyRequest {
+    llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::ApiFormat::Anthropic,
+        mode: llm_api_proxy::proxy::ProxyMode::Live,
+        streaming: true,
+        payload: json!({
+            "model": CEILING_TURN_MODEL,
+            "stream": true,
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": "run the next step" }],
+        }),
+        headers: HashMap::from([("x-api-key".to_string(), api_key.to_string())]),
+        request_id: request_id.to_string(),
+    }
+}
+
+/// What the session's recorder writes for the breaker signals the proxy
+/// forwards over the notification socket: one `BudgetCircuitBreakerTripped`
+/// per ceiling (scope, window, unit, limit), built with the recorder's own
+/// constructor (`ah_tui::record::session_event_from_spend_signal`, kind 1,
+/// deduplicated as `BudgetTripDedupe` does). Returns the events and how many
+/// breaker signals arrived.
+fn recorded_trips(
+    signals: &[llm_api_proxy::notification_socket::SpendSignalData],
+) -> (Vec<SessionEvent>, usize) {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut seen = HashSet::new();
+    let mut trips = Vec::new();
+    let mut breakers = 0;
+    for data in signals.iter().filter(|data| data.kind == 1) {
+        breakers += 1;
+        let ceiling = (
+            text(&data.scope),
+            text(&data.window),
+            text(&data.unit),
+            data.limit,
+        );
+        if !seen.insert(ceiling) {
+            continue;
+        }
+        trips.push(SessionEvent::BudgetCircuitBreakerTripped(
+            ah_rest_api_contract::SessionBudgetCircuitBreakerTrippedEvent::new(
+                &text(&data.scope),
+                &text(&data.window),
+                &text(&data.unit),
+                data.limit,
+                data.spent,
+                data.hard_limit_percent,
+                data.recorded_at_ms,
+            ),
+        ));
+    }
+    (trips, breakers)
+}
+
+/// What one run of four model requests of an admitted sub-session did.
+struct CeilingRun {
+    server: RunningServer,
+    _temp: tempfile::TempDir,
+    task_id: String,
+    session_id: String,
+    /// The status the proxy answered each request with, in order.
+    statuses: Vec<u16>,
+    /// The fourth request's answer.
+    last: Value,
+    /// Requests the upstream received.
+    upstream_requests: usize,
+    /// Every spend signal the proxy forwarded to the recorder.
+    signals: Vec<llm_api_proxy::notification_socket::SpendSignalData>,
+    /// The task's `campaign` `per_campaign` ledger row, in tokens.
+    task_tokens: u64,
+}
+
+/// Create a task with a token ceiling of `ceiling`, admit one implementation
+/// sub-session into it (its 120,000-token role estimate far below the
+/// ceiling), and send four of the session's model requests through a real
+/// proxy holding the gate the server builds for the session. The recorder's
+/// events for the forwarded signals are stored as the recorder stores them.
+async fn run_four_turns_under_the_task_ceiling(ceiling: u64) -> anyhow::Result<CeilingRun> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let task_id =
+        create_task_with_budget(&server, &temp.path().join("w"), Some(ceiling as f64)).await?;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+    let estimate = budget::role_estimate_tokens("implementation") as u64;
+    anyhow::ensure!(
+        estimate * 4 <= ceiling,
+        "the role estimate ({estimate}) is far below the ceiling ({ceiling})"
+    );
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "implementation", "prompt": "Implement the change in steps." }),
+    )
+    .await?;
+    anyhow::ensure!(
+        status == StatusCode::CREATED,
+        "the sub-session is admitted: {status} {body}"
+    );
+    let session_id = body["sessionId"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("a spawned session carries its id: {body}"))?
+        .to_string();
+    server.end_session(&session_id, SessionStatus::Running).await;
+
+    let gate = Box::pin(ah_rest_server::test_harness::session_turn_gate(
+        &server.state,
+        &session_id,
+    ))
+    .await?;
+    let upstream = ScriptedUpstream::start().await?;
+    let api_key = format!("sk-task-ceiling-{ceiling}");
+    let proxy = Box::pin(gated_proxy(&upstream, &api_key, gate)).await?;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+
+    let mut statuses = Vec::new();
+    let mut last = Value::Null;
+    for turn in 1..=4 {
+        let response =
+            Box::pin(proxy.proxy_request(ceiling_turn(&api_key, &format!("req-{turn}")))).await?;
+        llm_api_proxy::spend_gate::send_signals(&tx, &response.spend_signals);
+        statuses.push(response.status);
+        last = response.payload.clone();
+    }
+    let mut signals = Vec::new();
+    while let Ok(request) = rx.try_recv() {
+        if let llm_api_proxy::notification_socket::ExpectedEventRequest::SpendSignal(data) = request
+        {
+            signals.push(data);
+        }
+    }
+    let (trips, _) = recorded_trips(&signals);
+    for trip in trips {
+        server.session_store.add_session_event(&session_id, trip).await?;
+    }
+
+    let db = open_server_db(&temp.path().join("rest.sqlite")).await?;
+    let key = ah_local_db::SpendRollupKey {
+        scope_kind: ah_domain_types::spend::SpendScopeKind::Campaign,
+        scope_id: task_id.clone(),
+        window_kind: ah_domain_types::spend::SpendWindowKind::PerCampaign,
+        window_id: task_id.clone(),
+        window_start_ms: 0,
+    };
+    let task_tokens = ah_local_db::SpendLedgerStore::new(db.pool())
+        .rollup(
+            ah_local_db::TenantContext::default().org_id().as_str(),
+            &key,
+        )
+        .await?
+        .map_or(0, |row| row.spent_tokens);
+
+    Ok(CeilingRun {
+        server,
+        _temp: temp,
+        task_id,
+        session_id,
+        statuses,
+        last,
+        upstream_requests: upstream.received(),
+        signals,
+        task_tokens,
+    })
+}
+
+/// Spend Circuit-Breakers M10: a task's own ceiling is a scope of the
+/// proxies' turn gate. An implementation sub-session is admitted against its
+/// 120,000-token role estimate under a 600,000-token ceiling; each of its
+/// turns reports 200,000 tokens, so the third reaches the ceiling. That turn
+/// streams to completion, the fourth request is not sent upstream and is
+/// answered `429 budget_exhausted` naming the task's scope (`campaign`,
+/// `per_campaign`, tokens), and the session parks in `paused_by_budget`, one
+/// budget item naming the same ceiling.
+#[tokio::test]
+async fn test_admitted_session_parks_when_the_task_ceiling_is_spent() -> anyhow::Result<()> {
+    let run = Box::pin(run_four_turns_under_the_task_ceiling(
+        SPENT_ON_THE_THIRD_TURN,
+    ))
+    .await?;
+
+    // Vacuity guard: three turns reached the upstream and were answered, and
+    // the ledger's task row holds exactly the ceiling.
+    assert_eq!(run.statuses, [200, 200, 200, 429], "{}", run.last);
+    assert_eq!(
+        run.upstream_requests, 3,
+        "the fourth request was never forwarded upstream"
+    );
+    assert_eq!(
+        run.task_tokens, SPENT_ON_THE_THIRD_TURN,
+        "the task's committed spend reached the ceiling on the third turn"
+    );
+
+    let error = &run.last["error"];
+    assert_eq!(error["type"], "budget_circuit_breaker_tripped", "{error}");
+    assert_eq!(error["code"], "budget_exhausted", "{error}");
+    assert_eq!(error["scope"], "campaign", "{error}");
+    assert_eq!(error["window"], "per_campaign", "{error}");
+    assert_eq!(error["unit"], "tokens", "{error}");
+    assert_eq!(error["limit"], SPENT_ON_THE_THIRD_TURN, "{error}");
+    assert_eq!(error["spent"], SPENT_ON_THE_THIRD_TURN, "{error}");
+    assert_eq!(error["campaignId"], run.task_id.as_str(), "{error}");
+    assert_eq!(error["sessionId"], run.session_id.as_str(), "{error}");
+
+    // The third turn's settlement armed the breaker and the fourth's refusal
+    // raised it again: two signals of one ceiling, one trip recorded.
+    let (trips, breakers) = recorded_trips(&run.signals);
+    assert_eq!(breakers, 2, "armed on turn 3, refused on turn 4");
+    assert_eq!(trips.len(), 1, "one trip per ceiling");
+
+    wait_paused(&run.server, &run.session_id).await?;
+    let items = budget_items_eventually(&run.server, 1).await?;
+    assert_eq!(items.len(), 1, "one budget item: {items:#?}");
+    let pause = &items[0]["budget"]["pause"];
+    assert_eq!(pause["scope"], "campaign", "{pause}");
+    assert_eq!(pause["window"], "per_campaign", "{pause}");
+    assert_eq!(pause["unit"], "tokens", "{pause}");
+    assert_eq!(pause["limitValue"], SPENT_ON_THE_THIRD_TURN, "{pause}");
+    assert_eq!(pause["spentValue"], SPENT_ON_THE_THIRD_TURN, "{pause}");
+    assert_eq!(
+        items[0]["budget"]["pausedSessions"],
+        json!([run.session_id]),
+        "{}",
+        items[0]
+    );
+
+    stop(run.server).await;
+    Ok(())
+}
+
+/// Negative control: the same session under a ceiling above the scripted
+/// total (four turns, 800,000 tokens) completes all four turns, raises no
+/// breaker and stays running.
+#[tokio::test]
+async fn test_admitted_session_parks_when_the_task_ceiling_is_spent_negative_control()
+-> anyhow::Result<()> {
+    let run = Box::pin(run_four_turns_under_the_task_ceiling(
+        4 * CEILING_TURN_TOKENS + 1,
+    ))
+    .await?;
+    assert_eq!(run.statuses, [200, 200, 200, 200], "{}", run.last);
+    assert_eq!(run.upstream_requests, 4, "every turn reached the upstream");
+    assert_eq!(run.task_tokens, 4 * CEILING_TURN_TOKENS);
+    let (trips, breakers) = recorded_trips(&run.signals);
+    assert_eq!(
+        (trips.len(), breakers),
+        (0, 0),
+        "no breaker under the ceiling"
+    );
+    assert_eq!(rest_status(&run.server, &run.session_id).await?, "running");
+    stop(run.server).await;
     Ok(())
 }

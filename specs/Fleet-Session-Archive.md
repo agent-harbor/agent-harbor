@@ -318,6 +318,15 @@ for each session file:
     and changes nothing, so a host running an older `ah` cannot undo a
     re-import made by a newer one. The body names the stored
     `converter_version`.
+  - `converter_version` is raised when the frames a native session converts
+    to change for the same input: a new mapping, a changed payload, a
+    record that used to be carried raw and is now mapped. The reason stored
+    with a record carried raw (`not_understood`, `no_session_event`,
+    `partially_mapped`) is diagnostic and not covered by the version: a
+    converter that learns a record type it carried raw, and still carries
+    it raw with another reason, keeps the version, and nothing is
+    re-uploaded. _Approved 2026-12-06 by ZK (session-owner records without
+    a converter-version bump)._
   - Registering an existing key whose recording is finalized reopens the
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
@@ -612,7 +621,7 @@ for each session file:
     The conversion reports each cut as a warning. This is the only place the
     import drops native bytes, and only past 32 MiB in one record. It changes
     no frame a server can already hold (no append of a frame over the old
-    2 MiB limit ever succeeded), so `converter_version` stays 1.
+    2 MiB limit ever succeeded), so it does not raise `converter_version`.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
@@ -638,6 +647,16 @@ for each session file:
     information too: `pr_url`, `pr_number`, `pr_repository`, the keys of the
     session-file reader's `SessionInfo`, so the index reads it as session
     metadata (§4); the `pr-link` record is also kept raw.
+  - Frame 2 is the session's account handoff, a `SessionAccountHandoff`
+    event ([Persistent Agents](Persistent-Agents.md) § Seeding a session, "A
+    seeded parent's history exposure"). An imported session ran under no
+    Agent Harbor account, so the handoff is that of a session with no
+    account: no associated account, no allow-list, and an empty exposure
+    set. Its workspace facts are the import's: the repository the native
+    file names for the session's working directory (none when it names
+    none), and a view that is the whole workspace, since no Agent Harbor
+    workspace parked anything. The handoff is derived from the native file
+    alone, so converting the same file twice gives the same frames.
   - A native record without a `SessionEvent` mapping is a `Log` event at
     `debug` level whose message is the native record verbatim, with
     `ah_import` `{"record": "native", "native_type", "reason"}`. The reason is
@@ -661,9 +680,9 @@ for each session file:
     such a record is carried as `not_understood`.
 
 - **`converter_version`** is the integer constant `CONVERTER_VERSION` in
-  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 1
-  as of FSA3. It is raised whenever the frames a native session converts to
-  change, so that the server re-imports what an older converter produced.
+  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 2
+  (version 2 adds the account handoff, frame 2). It is raised whenever the
+  frames a native session converts to change, so that the server re-imports what an older converter produced.
   The AHR format version (`AHR_VERSION`) is not a substitute: it changes only
   with the file format.
 - **Authentication.**
@@ -786,7 +805,11 @@ for each session file:
 
     The working directory is the first one the session records, the one
     the agent started in (a later `cd /tmp` does not count); for a session
-    of a SQLite store it is the session row's. Paths are compared lexically,
+    of a SQLite store it is the session row's. Such a session is excluded
+    whether or not it converts: when its conversion fails, the facts are
+    read from its native records instead (an early scenario-mock rollout
+    converts to no conversation event and is still excluded, not reported
+    `unconvertible`). Paths are compared lexically,
     with `\` read as `/` and a Windows verbatim or device prefix ignored
     (`\\?\C:\Windows\Temp` is `C:\Windows\Temp`, `\\?\UNC\server\share` is
     `\\server\share`).
@@ -985,9 +1008,22 @@ for each session file:
     changed at or after the date. A session file named on the command line
     is imported alone, whatever its time. `--agents` limits the formats.
   - **`--dry-run`** contacts no server and writes nothing: it reports each
-    session in scope as `would-upload` (`new`, `changed`, or `finalize` for
-    a grown session whose file is now quiet) or `unchanged` by the per-file
-    state, after the same exclusions. After a complete run
+    session in scope as `would-upload` (`new`, or `changed`), `growing` or
+    `unchanged` by the per-file state, after the same exclusions. A session
+    whose finalize the per-file state records as deferred (step 5,
+    "Finalize of a grown session") is `growing`, with `finalize_deferred`,
+    never `would-upload`: the server holds every frame the import uploaded
+    and its recording is not finalized. Its detail says what a run would
+    do: none when it would do nothing (held as it is, the file not yet
+    quiet), `changed` when the session changed since (the run uploads its
+    new frames), `finalize` when it is held as it is and its file is now
+    quiet (the run finalizes it). It is the dry-run counterpart of
+    `--count`'s `growing`, so a census that reads the dry run (FSA8) never
+    takes a deferred session for one the server lacks (requested by fsa-mgr
+    via session-search-mgr, 2026-12-05, for FSA8's census). A run that
+    uploads reports these sessions `appended` or `unchanged`. Observed by
+    `a_dry_run_reports_a_session_whose_finalize_waits_as_growing`
+    (`crates/ah-cli/tests/session_import_upload.rs`). After a complete run
     it therefore reports nothing left to import. "Writes nothing" covers
     the native stores too, as §6 "Read-only on native stores" requires of
     every reader, the import's included. Its diagnostics go where every
@@ -1039,13 +1075,17 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     `unconvertible` and skipped until its file changes, or `--all` retries
     it, so one bad session cannot end every later run (it ends two).
   - **Report.** Per session: the action (`created`, `appended`,
-    `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
-    its reason, `unconvertible`, `failed`), the server's session, the frames
-    and bytes sent and the high-water mark before them, and
-    `finalize_deferred` when its recording is left unfinalized while its
-    file is not yet quiet; and counts per action, exclusion and left-out
-    reason, and of the deferred finalizes (`finalize_deferred`; JSON schema
-    `ah.session-import-upload.v1`). The exit status is non-zero when an
+    `reimported`, `resumed`, `unchanged`, `would-upload`, `growing`
+    (`--dry-run` only: its finalize deferred, the dry-run counterpart of
+    `--count`'s `growing`; requested by fsa-mgr via session-search-mgr,
+    2026-12-05, for FSA8's census), `excluded` with its reason,
+    `unconvertible`, `failed`), the server's session, the frames and bytes
+    sent and the high-water mark before them, and `finalize_deferred` when
+    its recording is left unfinalized while its file is not yet quiet (a
+    dry run's `growing` sessions included); and counts per action,
+    exclusion and left-out reason, and of the deferred finalizes
+    (`finalize_deferred`; JSON schema `ah.session-import-upload.v1`, to
+    which `growing` is an added value). The exit status is non-zero when an
     upload failed; a session the converter refuses does not fail the run,
     and is not retried before its file changes or `--all`.
   - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
@@ -1712,6 +1752,18 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   transcripts cost seconds on 173 sessions and grows with the candidates;
   the latency target is in that section.
 
+  **Replaced by SDS-AREQ17 (approved 2026-12-03 and 2026-12-05):** one ranking
+  serves chat-history and session search
+  ([Encrypted-Chat-History-Database.md § "One ranking for chat-history and
+  coding-session search"](Encrypted-Chat-History-Database.md#one-ranking-for-chat-history-and-coding-session-search)).
+  A session's score is the sum over the query words of its best
+  class-weighted match: FTS5 `bm25()` on SQLite, `ts_rank_cd` on
+  PostgreSQL. The class weights are created 4, authored 2, observed 1 and
+  the URL list ½, so a session that created a pull request still ranks
+  ahead of one that listed it. Ties go to the most recently updated
+  session, then the id. A hit still reports its tier and phrase flag as
+  above.
+
 - **`GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`:** the turns
   around the first `max` (default 3, at most 20) turns of one session that
   match `around`, with `context` turns (default 2, at most 10) on each side;
@@ -2239,7 +2291,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     session whose read or conversion finds only the agent's own
     non-conversational records, or a store session with no record
     (Native-Session-Migration.md R2), as the upload excludes it (§3
-    "Exclusions"). The audit does not apply the "recorded by Agent Harbor"
+    "Exclusions"). A ZCode store, read as one source until it is planned
+    session by session, is `empty` when its most recently updated session
+    holds no message; one with no session is left out as `empty-store`.
+    The audit does not apply the "recorded by Agent Harbor"
     rules; the upload does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is

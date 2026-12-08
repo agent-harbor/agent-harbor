@@ -369,6 +369,46 @@ pub enum TaskManagerMessage {
     /// registers it too. Appended last to keep every prior SSZ union selector
     /// stable.
     RegisterTurnControl(Vec<u8>),
+    /// Daemon → recorder: a person's decision on a sudo or egress request the
+    /// session's launcher parked (`specs/Sandboxing/Sudo-Broker.md`
+    /// § Approval transport). The recorder hands it to the launcher over the
+    /// gate link. Sent on the recorder's attested control link only, never
+    /// its session socket, which followers reach. Its credential is never
+    /// logged ([`GateDecisionPayload`]'s `Debug` hides it). A recorder that
+    /// predates it cannot decode it and drops its control link (which it then
+    /// reconnects), so a sender must not resend it to such a recorder.
+    /// Appended last to keep every prior SSZ union selector stable.
+    GateDecision(GateDecisionPayload),
+}
+
+/// Payload of [`TaskManagerMessage::GateDecision`].
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GateDecisionPayload {
+    /// `sudo` or `egress`, UTF-8.
+    pub gate: Vec<u8>,
+    /// The broker's request id.
+    pub request_id: u64,
+    /// 0 allow, 1 deny, 2 allow and persist, 3 deny and persist.
+    pub verdict: u8,
+    /// For a persisting verdict: 0 session, 1 user, 2 project, 3
+    /// organization.
+    pub scope: u8,
+    /// Whether [`Self::credential`] is set.
+    pub has_credential: bool,
+    /// The fallback backend's transient credential, UTF-8. Never logged.
+    pub credential: Vec<u8>,
+}
+
+impl std::fmt::Debug for GateDecisionPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateDecisionPayload")
+            .field("gate", &String::from_utf8_lossy(&self.gate))
+            .field("request_id", &self.request_id)
+            .field("verdict", &self.verdict)
+            .field("scope", &self.scope)
+            .field("credential", &self.has_credential.then_some("<redacted>"))
+            .finish()
+    }
 }
 
 /// The only version of [`TaskManagerMessage::InterruptTurn`] defined today.
@@ -751,8 +791,11 @@ pub struct PromptOperationPayload {
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct PromptDeliveryAckPayload {
     pub operation_id: Vec<u8>,
-    /// `1` accepted, `0` explicitly rejected before dispatch, `2` ambiguous
-    /// after dispatch may have begun.
+    /// `1` accepted ([`PROMPT_ACK_DELIVERED`]), `0` explicitly rejected
+    /// before dispatch ([`PROMPT_ACK_NOT_DELIVERED`]), `2` ambiguous after
+    /// dispatch may have begun ([`PROMPT_ACK_AMBIGUOUS`]). A recorder typing at
+    /// the prompt boundary also sends `3` ([`PROMPT_ACK_PROCESSED`]) after a
+    /// `1`, when the agent started the turn the prompt submitted.
     pub accepted: u8,
     pub detail: Vec<u8>,
 }
@@ -801,6 +844,32 @@ pub const DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ: u64 = 0;
 /// is no SSZ union selector `SessionEvent` uses, so a reader that decodes it
 /// as an event fails and drops it rather than storing anything.
 pub const DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER: &[u8] = b"\xffah-delivery-acknowledgements-v1";
+
+/// The sequence number of a boundary-prompts offer
+/// ([`SessionEventSeqPayload::boundary_prompts_offer`]): 0, as for the
+/// delivery-acknowledgements request and for the same reason. A daemon that
+/// predates the offer drops the frame (unread as a duplicate, or undecodable
+/// as an event), so it never sends a recorder a prompt operation.
+pub const BOUNDARY_PROMPTS_OFFER_SEQ: u64 = 0;
+
+/// The body of a boundary-prompts offer. Its first byte, `0xff`, is no SSZ
+/// union selector `SessionEvent` uses, so a reader that decodes it as an event
+/// fails and drops it rather than storing anything.
+pub const BOUNDARY_PROMPTS_OFFER_MARKER: &[u8] = b"\xffah-boundary-prompts-v1";
+
+/// [`PromptDeliveryAckPayload::accepted`] from a recorder typing at the
+/// prompt boundary (`specs/Session-Lifecycle.md` § Unified Delivery): the
+/// prompt was never pasted, so it can be sent again.
+pub const PROMPT_ACK_NOT_DELIVERED: u8 = 0;
+/// [`PromptDeliveryAckPayload::accepted`]: the prompt was submitted, as a turn
+/// of its own (or, from a structured consumer, accepted as a new turn).
+pub const PROMPT_ACK_DELIVERED: u8 = 1;
+/// [`PromptDeliveryAckPayload::accepted`]: the outcome is ambiguous (pasted,
+/// and its submit key could not be written), so it is never retried blindly.
+pub const PROMPT_ACK_AMBIGUOUS: u8 = 2;
+/// [`PromptDeliveryAckPayload::accepted`]: a second answer for a delivered
+/// prompt, sent by a recorder when the agent started the turn it submitted.
+pub const PROMPT_ACK_PROCESSED: u8 = 3;
 
 /// Payload for the M9 sequence-numbered SessionEvent. `seq` is the
 /// recorder-assigned monotonic counter; `event_bytes` is the SSZ-encoded
@@ -882,6 +951,25 @@ impl SessionEventSeqPayload {
     pub fn is_delivery_acknowledgements_request(&self) -> bool {
         self.seq == DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ
             && self.event_bytes == DELIVERY_ACKNOWLEDGEMENTS_REQUEST_MARKER
+    }
+
+    /// The frame a PTY recorder sends on its control connection, right after
+    /// it was accepted, to say that it takes
+    /// [`TaskManagerMessage::SendPromptOperation`] and types the prompt at the
+    /// agent's prompt boundary, answering with
+    /// [`TaskManagerMessage::PromptDeliveryAck`]
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery, "Recorders that
+    /// predate it").
+    pub fn boundary_prompts_offer() -> Self {
+        Self {
+            seq: BOUNDARY_PROMPTS_OFFER_SEQ,
+            event_bytes: BOUNDARY_PROMPTS_OFFER_MARKER.to_vec(),
+        }
+    }
+
+    /// Whether this frame is [`Self::boundary_prompts_offer`].
+    pub fn is_boundary_prompts_offer(&self) -> bool {
+        self.seq == BOUNDARY_PROMPTS_OFFER_SEQ && self.event_bytes == BOUNDARY_PROMPTS_OFFER_MARKER
     }
 
     /// Wrap a typed `SessionEvent` with a sequence number.

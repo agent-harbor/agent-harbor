@@ -1820,18 +1820,6 @@ pub(crate) struct IndexRank {
     pub(crate) classes: ClassMask,
 }
 
-impl IndexRank {
-    /// In `[0, 1)`: `(2 × tier + phrase + ½ × event) / 8`, so the tier
-    /// decides first, a phrase beats words within it, and the session's own
-    /// events beat the URL list.
-    pub(crate) fn score(self) -> f32 {
-        (2.0 * f32::from(self.tier as u8)
-            + f32::from(u8::from(self.phrase))
-            + 0.5 * f32::from(u8::from(self.event)))
-            / 8.0
-    }
-}
-
 /// The rank of a candidate with `evidence` (the ranking both index stores
 /// share; `specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
 /// index"): the highest tier whose classes hold every query word as a word
@@ -1910,25 +1898,30 @@ pub(crate) fn capped_candidates(
     (candidates, found, found > SESSION_SEARCH_MAX_CANDIDATES)
 }
 
-/// The candidates of `query` ranked from the index, best first: agent
-/// filter, [`index_rank`], then the most recently updated, then the id; at
-/// most `query.limit`.
+/// The candidates of `query` ranked from the index, best first
+/// (SDS-AREQ17, `specs/Encrypted-Chat-History-Database.md` § "One ranking
+/// for chat-history and coding-session search"): the agent filter, then the
+/// score each store read from its index (`scores`: on SQLite the sum over the
+/// query words of the best class-weighted FTS5 `bm25()`, on PostgreSQL of the
+/// best class-weighted `ts_rank_cd`; 0 for a candidate with none), then the
+/// most recently updated, then the id; at most `query.limit`. Each keeps its
+/// [`index_rank`] (tier and phrase), which the hit reports.
 pub(crate) fn rank_index_candidates(
     candidates: Vec<IndexCandidate>,
+    scores: &BTreeMap<String, f64>,
     query: &SessionIndexQuery,
-) -> Vec<(IndexCandidate, IndexRank)> {
-    let mut ranked: Vec<(IndexCandidate, IndexRank)> = candidates
+) -> Vec<(IndexCandidate, IndexRank, f64)> {
+    let mut ranked: Vec<(IndexCandidate, IndexRank, f64)> = candidates
         .into_iter()
         .filter(|candidate| query.agent.as_ref().is_none_or(|agent| &candidate.agent == agent))
         .map(|candidate| {
             let rank = candidate.rank;
-            (candidate, rank)
+            let score = scores.get(&candidate.session_id).copied().unwrap_or(0.0);
+            (candidate, rank, score)
         })
         .collect();
-    ranked.sort_by(|(a, ra), (b, rb)| {
-        rb.score()
-            .partial_cmp(&ra.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
+    ranked.sort_by(|(a, _, sa), (b, _, sb)| {
+        sb.total_cmp(sa)
             .then_with(|| {
                 parse_chat_timestamp(&b.updated_at).cmp(&parse_chat_timestamp(&a.updated_at))
             })
@@ -1936,6 +1929,20 @@ pub(crate) fn rank_index_candidates(
     });
     ranked.truncate(query.limit.max(1));
     ranked
+}
+
+/// The sum over a query's words of each word's scores (`per_word`: for each
+/// word, each candidate's score for it), for [`rank_index_candidates`]. A
+/// candidate the lookup found through another alternative of a word (a
+/// vocabulary term, an identifier phrase) gains nothing for that word.
+pub(crate) fn summed_word_scores(per_word: Vec<BTreeMap<String, f64>>) -> BTreeMap<String, f64> {
+    let mut total: BTreeMap<String, f64> = BTreeMap::new();
+    for scores in per_word {
+        for (id, score) in scores {
+            *total.entry(id).or_insert(0.0) += score;
+        }
+    }
+    total
 }
 
 /// Whether `text` holds `needle` (ASCII, lowercase) ignoring ASCII case: a
@@ -1959,10 +1966,11 @@ fn contains_ascii_ci(text: &str, needle: &str) -> bool {
 /// what the ranking decided, nothing read from the entry.
 ///
 /// [`SessionIndexStore::rank_session_index`]: crate::history::SessionIndexStore::rank_session_index
-pub(crate) fn ranked_hit(session_id: &str, rank: IndexRank) -> SessionIndexHit {
+pub(crate) fn ranked_hit(session_id: &str, rank: IndexRank, score: f64) -> SessionIndexHit {
     SessionIndexHit {
         session_id: session_id.to_string(),
-        score: rank.score(),
+        #[allow(clippy::cast_possible_truncation)] // a score, reported, never compared exactly
+        score: score as f32,
         tier: rank.tier,
         phrase: rank.phrase,
         matched_turn_index: None,
@@ -1978,17 +1986,18 @@ pub(crate) fn has_details(hit: &SessionIndexHit) -> bool {
     !hit.metadata.updated_at.is_empty()
 }
 
-/// The rank a ranked hit was given, read back from its tier, phrase flag and
-/// score (the score's event half tells whether the URL list was needed).
+/// The rank a ranked hit was given, read back from its tier and phrase
+/// flag: where its details look for its turn. The score is the index's
+/// (SDS-AREQ17) and no longer says whether an observed match needed the URL
+/// list, so an observed hit looks in every class but the URL list first
+/// ([`index_hit`] then falls back to the first turn holding the query's
+/// first word, which finds a URL-list match).
 pub(crate) fn rank_of_hit(hit: &SessionIndexHit) -> IndexRank {
-    let base = 2.0 * f32::from(hit.tier as u8) + f32::from(u8::from(hit.phrase));
-    let event = hit.score * 8.0 - base > 0.25;
-    let step = match (hit.tier, event) {
-        (MatchTier::Created, _) => Some(0),
-        (MatchTier::Authored, _) => Some(1),
-        (MatchTier::Observed, true) => Some(2),
-        (MatchTier::Observed, false) => Some(3),
-        (MatchTier::Scattered, _) => None,
+    let step = match hit.tier {
+        MatchTier::Created => Some(0),
+        MatchTier::Authored => Some(1),
+        MatchTier::Observed => Some(2),
+        MatchTier::Scattered => None,
     };
     index_rank_at(step, hit.phrase)
 }
@@ -2033,6 +2042,7 @@ pub(crate) fn index_hit(
     session: &DecryptedChatSession,
     plan: &QueryPlan,
     rank: IndexRank,
+    score: f32,
 ) -> SessionIndexHit {
     let kinds = turn_kinds(session);
     let in_classes = |kind: IndexedTurnKind| {
@@ -2100,7 +2110,7 @@ pub(crate) fn index_hit(
     });
     SessionIndexHit {
         session_id: session.session_id.clone(),
-        score: rank.score(),
+        score,
         tier: rank.tier,
         phrase: rank.phrase,
         matched_turn_index: turn_index,
@@ -2573,21 +2583,6 @@ mod tests {
         let substring_only = rank(&[0], 0);
         assert_eq!(substring_only.tier, MatchTier::Scattered);
         assert_eq!(rank(&[], 0).tier, MatchTier::Scattered);
-        // The score orders tier, then phrase, then event: the URL list's
-        // phrase outranks an observed match of the words alone.
-        let mut scores = [observed, url, authored, created].map(IndexRank::score).to_vec();
-        let sorted = {
-            let mut copy = scores.clone();
-            copy.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            copy
-        };
-        assert_eq!(scores, sorted);
-        scores.push(substring_only.score());
-        assert!(scores.iter().all(|score| (0.0..1.0).contains(score)));
-        assert!(
-            index_rank_at(Some(1), true).score() > index_rank_at(Some(1), false).score(),
-            "a phrase beats words within a tier"
-        );
     }
 
     #[test]
@@ -2595,8 +2590,11 @@ mod tests {
         for step in [Some(0), Some(1), Some(2), Some(3), None] {
             for phrase in [false, true] {
                 let rank = index_rank_at(step, phrase);
-                let hit = ranked_hit("s", rank);
-                assert_eq!(rank_of_hit(&hit), rank, "{step:?} {phrase}");
+                let hit = ranked_hit("s", rank, 1.5);
+                // An observed match that needed the URL list reads back as
+                // one that did not: the score no longer carries that bit.
+                let expected = index_rank_at(if step == Some(3) { Some(2) } else { step }, phrase);
+                assert_eq!(rank_of_hit(&hit), expected, "{step:?} {phrase}");
                 assert!(!has_details(&hit));
             }
         }
@@ -2612,7 +2610,7 @@ mod tests {
     }
 
     #[test]
-    fn index_candidates_rank_by_rank_then_recency_then_id() {
+    fn index_candidates_rank_by_score_then_recency_then_id() {
         let candidate =
             |id: &str, updated: &str, agent: &str, step: Option<usize>| IndexCandidate {
                 session_id: id.to_string(),
@@ -2632,11 +2630,26 @@ mod tests {
             candidate("s-a", "2026-02-01T00:00:00Z", "codex", Some(1)),
             candidate("s-scattered", "2026-04-01T00:00:00Z", "codex", None),
         ];
-        let order = |ranked: Vec<(IndexCandidate, IndexRank)>| {
-            ranked.into_iter().map(|(c, _)| c.session_id).collect::<Vec<_>>()
+        // The index's scores (SDS-AREQ17); the scattered candidate has
+        // none, so 0. The older created candidate outscores the newer ones.
+        let scores: BTreeMap<String, f64> = [
+            ("s-old-created", 8.0),
+            ("s-a", 4.0),
+            ("s-b", 4.0),
+            ("s-new-observed", 2.0),
+        ]
+        .into_iter()
+        .map(|(id, score)| (id.to_string(), score))
+        .collect();
+        let order = |ranked: Vec<(IndexCandidate, IndexRank, f64)>| {
+            ranked.into_iter().map(|(c, _, _)| c.session_id).collect::<Vec<_>>()
         };
         assert_eq!(
-            order(rank_index_candidates(all.clone(), &query(None, 10))),
+            order(rank_index_candidates(
+                all.clone(),
+                &scores,
+                &query(None, 10)
+            )),
             [
                 "s-old-created",
                 "s-a",
@@ -2648,12 +2661,13 @@ mod tests {
         assert_eq!(
             order(rank_index_candidates(
                 all.clone(),
+                &scores,
                 &query(Some("claude-code"), 10)
             )),
             ["s-b"]
         );
         assert_eq!(
-            order(rank_index_candidates(all, &query(None, 2))),
+            order(rank_index_candidates(all, &scores, &query(None, 2))),
             ["s-old-created", "s-a"]
         );
     }

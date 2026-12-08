@@ -98,6 +98,9 @@ impl CommandTakeover for RelayTakeover {
                     DetachedIo::Pipes { .. } => ah_background_proc::pty_screen::DEFAULT_COLS,
                 };
                 let mut block = block.clone();
+                // Only a command on a pseudo-terminal can be handed to a
+                // person, so only its block offers `ah agent ask-user`.
+                block.on_pseudo_terminal = matches!(detachment.io, DetachedIo::Terminal { .. });
                 if block.last_output.is_empty() {
                     block.last_output = ah_background_proc::pty_screen::rendered_lines(
                         &detachment.tail,

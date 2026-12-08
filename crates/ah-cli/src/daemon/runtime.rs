@@ -77,6 +77,13 @@ use super::{
 pub struct UnifiedServerConfig {
     /// Where to publish the PID file. Already absolutized.
     pub pid_file_path: PathBuf,
+    /// This start is the per-user startup service (`ah server start
+    /// --at-startup`). It never waits on the instance lock: a daemon that
+    /// holds it, serving, starting or draining for a hand-over, makes the
+    /// service exit at once, and a hand-over that began meanwhile makes it
+    /// let go of a lock it just took (Auto-Daemonization.md § Toggling
+    /// afterwards, "A hand-over in progress").
+    pub startup_service: bool,
     /// Control socket path. Already absolutized.
     pub control_sock_path: PathBuf,
     /// ACP IPC path. `None` disables the ACP listener.
@@ -1540,6 +1547,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     let UnifiedServerConfig {
         pid_file_path,
+        startup_service,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
@@ -1705,6 +1713,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     startup.step("taking the daemon instance lock");
     let mut instance_lock = if is_upgrade_successor {
         None
+    } else if startup_service {
+        // The startup service takes the lock only if it is free now, and
+        // keeps it only if no hand-over began meanwhile: waiting would let it
+        // take the lock from a predecessor draining for a hand-over, ahead of
+        // the successor, or from a successor that failed.
+        let lock = acquire_daemon_instance_lock(&pid_file_path, Duration::ZERO).await?;
+        if let Some(successor) = super::handover::handover_in_progress(&pid_file_path) {
+            drop(lock);
+            return Err(DaemonAlreadyRunning {
+                pid_file: pid_file_path.clone(),
+                holder: Some(successor),
+            }
+            .into());
+        }
+        Some(lock)
     } else {
         Some(acquire_daemon_instance_lock(&pid_file_path, DAEMON_INSTANCE_LOCK_WAIT).await?)
     };
@@ -1799,6 +1822,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     "publishing the salvage-window extension (opens and migrates the daemon database)",
                 );
                 startup.report_into(handover.clone());
+                super::upgrade::exit_after_commit_if_asked().await?;
 
                 // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
                 // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
@@ -2538,11 +2562,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Agent Session Supervision §3.3: the `[supervision]` keys of the
         // runners this daemon starts, from the host's own layers, once.
         let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        // The address a supervised runner reconnects to (Agent Session
+        // Supervision §4, operator decision 2026-12-06, requirement 2): the
+        // task-manager socket this daemon serves at a path that does not
+        // depend on its process, `run/` where it is served, else the one
+        // socket it binds.
+        let daemon_task_manager_socket =
+            task_manager_socks.run().or_else(|| task_manager_socks.advertised()).cloned();
         let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
             server_config.clone(),
             cloud_vm_image_backend.clone(),
             per_host_database_path,
             runner_supervision,
+            daemon_task_manager_socket,
         )
         .await
         .context("constructing REST server dependencies")?;
@@ -2570,6 +2602,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // FBAL-M2: the fleet balance is computed here, by the server's
+        // aggregator, for `GET /api/v1/fleet/balance` and the fleet event
+        // stream. Ready work comes from the daemon's workspace index
+        // (`HostedCheckoutReadyWork`), and is reported under `unknown` only
+        // when the server hosts no checkout. The inputs no code measures yet
+        // (host room, the operator signals) are reported under `unknown`
+        // (`ah_rest_server::fleet_balance::providers`). The burn priors are
+        // `[fleet-balance]`'s, from the host's layers.
+        state.fleet_balance = Some(ah_rest_server::fleet_balance::FleetBalanceSource::computed(
+            ah_rest_server::fleet_balance::FleetBalanceSettings {
+                burn_priors: super::serve::configured_fleet_balance_priors(),
+                ..ah_rest_server::fleet_balance::FleetBalanceSettings::default()
+            },
+        ));
         // The sessions whose launch narrowed the browser's network below
         // their stored request keep it narrowed across a restart
         // (`ah_rest_server::browser_network`). A ledger that cannot be read
@@ -3712,7 +3758,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // user is logged in, an auto-spawned daemon enables session persistence and
     // workspace proxying automatically even when `--remote-server` was not
     // passed on the CLI).
-    let loaded_config = match crate::config::load_config(None, None, None) {
+    let loaded_config = match daemon_configuration() {
         Ok(cfg) => {
             heal_stale_autostart_registration(&cfg);
             Some(cfg)
@@ -3871,7 +3917,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // The declarations (`[servers.<name>] enroll = true`,
                     // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
                     // poke after a configuration change applies the change.
-                    match crate::config::load_config(None, None, None) {
+                    match daemon_configuration() {
                         Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
@@ -4550,6 +4596,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if let Some(handle) = &account_limits_handle {
         account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
     }
+    // Hub Hot-Path Performance A1: the built-in manifest reads, every
+    // ten minutes while they change.
+    crate::daemon::manifest_reads_log::start();
     // Account limits (AL16): the server synchronization worker, in a device
     // daemon only, like the scheduler. It does nothing but publish `local`
     // until the user configuration names a `sync-server`, which it re-reads
@@ -4835,7 +4884,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // runtime's bounded shutdown covers it.
     #[cfg(unix)]
     lease_sweeper.abort();
-    {
+    //
+    // A daemon drained for a hand-over says nothing (step 4, amended
+    // 2026-12-08): no `Goodbye`, and its enrollment connections are not
+    // closed either, because a server releases the executor on any closed
+    // connection, `Goodbye` or not. They stay open until this process exits;
+    // the successor's enrollment claims the executor meanwhile, and the
+    // server times the old connection out, as it would a crash's. A
+    // successful hand-over thus never drops the executor, or its sessions,
+    // from the server.
+    if super::handover::drained_for_handover(&pid_file_path, std::process::id()) {
+        info!(
+            "drained for a hand-over: no Goodbye, and the fleet enrollment connections stay open for the successor to take over"
+        );
+        // Never dropped: dropping the pool's live connections would close
+        // them.
+        std::mem::forget(fleet_pool);
+    } else {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),
             "daemon shutting down",
@@ -5109,6 +5174,18 @@ fn resolve_operations_worker_orchestrators_blocking()
         }
     }
     orchestrators
+}
+
+/// The configuration the daemon reads its own settings from: the autostart
+/// self-heal (`daemon.autostart`), fleet reconciliation
+/// (`daemon.accept-remote-tasks`, the `[servers.<name>]` declarations) and the
+/// remote-server resolution. The host's configuration
+/// ([`crate::config::load_host_config`]), never the configuration of the
+/// directory the daemon was started in (`specs/Configuration.md` § "Key
+/// scopes": the daemon applies the same host values whatever workspace it
+/// serves).
+pub(crate) fn daemon_configuration() -> anyhow::Result<crate::config::ConfigResult> {
+    crate::config::load_host_config()
 }
 
 /// Rewrite a stale login registration in place, once, at daemon start.
@@ -5908,6 +5985,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let config = UnifiedServerConfig {
             pid_file_path: dir.path().join("server.pid"),
+            startup_service: false,
             control_sock_path: dir.path().join("daemon.sock"),
             acp_sock_path: None,
             task_manager_sock_path: None,

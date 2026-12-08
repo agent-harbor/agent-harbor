@@ -235,6 +235,7 @@ pub(crate) async fn paused_session(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &session.id,
+        "budget_approval",
     )
     .await;
     let fold = WaitFold::of(&history);

@@ -1,0 +1,31 @@
+#+TITLE: The capture listener holds a task for a connection that never sends a byte
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor =agents= at =477cf0fe572f= (SAC-M8 review on arch); found by reading the code
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=handle_tcp_mitm_connection=, the first =stream.peek= of the 8-byte prefix)
+  :END:
+
+* Observed
+
+  =handle_tcp_mitm_connection= first peeks 8 bytes to tell a =CONNECT=
+  request from a redirected TLS connection. That peek has no deadline. A client
+  that connects to the capture listener and sends nothing keeps its task (and
+  its socket) alive for as long as the connection stays open. The later
+  ClientHello read is bounded (10 s, SAC-M8), but it is never reached.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= (Transparent interpose/MITM path, step 4)
+  bounds the ClientHello read so a stalled client cannot hold the listener.
+  The prefix read is the same kind of read and should have the same kind of
+  bound: a connection that has sent no complete prefix within the deadline is
+  closed, and a test shows it.
+
+* Notes
+
+  - The listener binds loopback for one launch, so the reach is local
+    processes of that host; it is a resource leak, not an interception gap.
+  - Not introduced by SAC-M8; recorded during its review.

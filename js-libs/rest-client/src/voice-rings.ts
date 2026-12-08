@@ -221,7 +221,25 @@ export interface VoiceCallVerdict {
   state: string;
   text?: string | undefined;
   error?: string | undefined;
+  /** The assistant's confidence: `high`, `medium` or `low`. */
   confidence?: string | undefined;
+  /** The turns the confidence cites, ascending. */
+  confidenceTurns?: number[] | undefined;
+}
+
+const CONFIDENCE_LEVELS = ['high', 'medium', 'low'];
+
+/** A verdict's confidence: the hub's `{level, turns}`, or a bare level. */
+function readConfidence(value: unknown): { level: string; turns: number[] } | undefined {
+  if (typeof value === 'string') {
+    return CONFIDENCE_LEVELS.includes(value) ? { level: value, turns: [] } : undefined;
+  }
+  if (!isRecord(value) || typeof value['level'] !== 'string') return undefined;
+  if (!CONFIDENCE_LEVELS.includes(value['level'])) return undefined;
+  const turns = Array.isArray(value['turns'])
+    ? value['turns'].filter((turn): turn is number => Number.isInteger(turn))
+    : [];
+  return { level: value['level'], turns };
 }
 
 /** What the user does with a verdict. */
@@ -233,9 +251,14 @@ export function readVoiceCallVerdict(value: unknown): VoiceCallVerdict | null {
   const n = value['n'];
   if (n !== null && typeof n !== 'number') return null;
   const verdict: VoiceCallVerdict = { n, state: value['state'] };
-  for (const key of ['text', 'error', 'confidence'] as const) {
+  for (const key of ['text', 'error'] as const) {
     const field = value[key];
     if (typeof field === 'string') verdict[key] = field;
+  }
+  const confidence = readConfidence(value['confidence']);
+  if (confidence) {
+    verdict.confidence = confidence.level;
+    if (confidence.turns.length > 0) verdict.confidenceTurns = confidence.turns;
   }
   return verdict;
 }

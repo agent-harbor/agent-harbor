@@ -79,7 +79,8 @@ pub async fn get_inbox(
         .as_deref()
         .map(|name| cursor_key(&state, &tenant_ctx, principal.as_deref(), name))
         .transpose()?;
-    let mut inbox = read_caller_inbox(&state, &tenant_ctx, &team_ctx, scope).await?;
+    let mut inbox =
+        read_caller_inbox(&state, &tenant_ctx, &team_ctx, principal.as_deref(), scope).await?;
     if let Some(key) = key {
         let walk = crate::inbox_cursors::read_cursor(&state.db, &key).await.map_err(|error| {
             ServerError::Internal(format!("the inbox cursor could not be read: {error:#}"))
@@ -94,12 +95,14 @@ pub async fn get_inbox(
 }
 
 /// The caller's inbox, as `GET /api/v1/inbox` lists it: scoped like the
-/// session list and narrowed by `scope`, with a fleet's items on a daemon
-/// that has one. The cursor routes walk this same order.
+/// session list and narrowed by `scope`, with the caller's unreviewed notes
+/// (`crate::inbox::NoteReader`), and with a fleet's items on a daemon that
+/// has one. The cursor routes walk this same order.
 pub(crate) async fn read_caller_inbox(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team_ctx: &ah_local_db::TeamContext,
+    principal: Option<&AuthenticatedTenantPrincipal>,
     scope: InboxQuery,
 ) -> ServerResult<InboxResponse> {
     // The same scoping as the session list: the tenant's sessions, the
@@ -116,9 +119,19 @@ pub(crate) async fn read_caller_inbox(
         project_id: scope.project_id,
         ..FilterQuery::default()
     };
-    let inbox = crate::inbox::inbox_for(state, &filters, &org_id, team, allow_unscoped)
-        .await
-        .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
+    let notes = crate::inbox::NoteReader {
+        user: crate::handlers::voice_notes::note_user(state, principal),
+    };
+    let inbox = crate::inbox::caller_inbox_for(
+        state,
+        &filters,
+        &org_id,
+        team,
+        allow_unscoped,
+        Some(&notes),
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
     // A daemon with a fleet serves its servers' items too
     // (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
     // daemon"); a server without one serves its own unchanged.
@@ -255,7 +268,14 @@ async fn move_inbox_cursor(
             ServerError::BadRequest(format!("not an inbox cursor move: {error}"))
         })?
     };
-    let inbox = read_caller_inbox(state, &caller.tenant_ctx, &caller.team_ctx, scope).await?;
+    let inbox = read_caller_inbox(
+        state,
+        &caller.tenant_ctx,
+        &caller.team_ctx,
+        caller.principal.as_ref(),
+        scope,
+    )
+    .await?;
     let order = item_ids(&inbox);
     let outcome = crate::inbox_cursors::move_cursor(&state.db, &key, &order, dir, &request)
         .await
@@ -362,7 +382,6 @@ async fn consented_item_session(
     let Some(item) = inbox.items.into_iter().find(|item| item.id == item_id) else {
         return Ok(None);
     };
-    let session_id = item.session.id;
     let kind = crate::inbox::inbox_kind(item.kind);
     let Some(act) = crate::manager_consent::act_for_item(kind, item.question.is_some()) else {
         return Err(ServerError::Forbidden(format!(
@@ -370,6 +389,11 @@ async fn consented_item_session(
              consent lets a Manager claim it",
             kind.as_str()
         )));
+    };
+    // Every kind a Manager may claim is raised by a session; an item without
+    // one (an unreviewed note) was refused above as a person's.
+    let Some(session_id) = item.session.map(|session| session.id) else {
+        return Ok(None);
     };
     crate::manager_consent::enforce_manager_consent(
         state,
@@ -408,6 +432,30 @@ async fn waiting_item_session(
     // An item id names its session (`<session>@<millis>`), so the one-item
     // read (HHP-M3) answers which session waits without listing the inbox.
     Ok(crate::inbox_claims::item_session(item_id).filter(|_| waits).map(str::to_string))
+}
+
+/// Whether `item_id` is an item of the inbox of the caller's organization,
+/// whatever its team: what a feedback request's `reframes` must name
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-AREQ55). The same
+/// one-item read a claim makes ([`waiting_item_session`]), at the
+/// organization's scope.
+pub(crate) async fn item_in_organization(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    item_id: &str,
+) -> ServerResult<bool> {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    Box::pin(crate::inbox::item_waits(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        None,
+        allow_unscoped,
+        item_id,
+    ))
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))
 }
 
 /// The contract form of a claim.

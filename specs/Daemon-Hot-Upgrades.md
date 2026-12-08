@@ -629,6 +629,27 @@ the execution, fence it, and collect its OOM evidence
 ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
 _Amendment (Agent Session Supervision M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
 
+The manifest also names the execution the runner serves and the boot it
+counts in, written before the agent starts: `host_boot_id`, and, for a
+runner of a supervised launch, `execution_epoch` and `execution_id` (from
+the runner's `--execution-epoch` and `--execution-id`, which the daemon's
+launch passes from the consumed launch fence and its allocation), with
+`substrate` `{"kind": "local_process"}` (a runner has no native or remote
+substrate identity of its own). The manifest is owner-only (`0600`, written
+through a temporary file renamed into place) and secret-free: the agent's
+arguments are redacted as a launch capsule's are
+(`ah_local_db::redact_launch_arguments`: an inline key, token or credential
+option is absent) and no environment value is written. For a supervised
+launch the daemon passes the manifest's path with `--runner-manifest` and
+records it as the obligation's `runner_manifest_id`: the default path
+above, keyed by the session, never a directory named after a daemon's
+process. The runner does not remove it when it exits; rehydration does. A
+daemon that restarts finds the runner through that record and validates it
+against the manifest
+([Agent-Session-Supervision.md §4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery),
+"Validating a reconnecting runner"). _Amendment (Agent Session Supervision
+M4 deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
+
 The runner's reports
 ([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports))
 may also be spooled, in `{session_id}.reports.jsonl` beside the manifest or
@@ -892,6 +913,11 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    the standard log directory, which the successor writes like an auto-spawned
    daemon), and that stopping it makes the next `ah` command start a fresh
    daemon.
+   The drained predecessor says nothing to the fleet servers it is enrolled
+   with: no `Goodbye`, and its enrollment connections stay open until it
+   exits, so the successor takes the executor over without the servers
+   dropping it ([Auto-Daemonization.md](Auto-Daemonization.md) § _Automatic
+   fleet enrollment_, step 4).
 6. **Activation pointer.** Commit makes the activation the successor's. The
    coordinator publishes the activation pointer (`current.json`) as soon as it
    sees `committed` (or a later phase), which the successor records only once
@@ -1794,6 +1820,24 @@ only arranges for it to run:
   (`daemon_runs_installed_version`), so a system must export the same
   `AH_*` activation variables to login shells as the Home Manager module's
   `home.sessionVariables` do, or every switch replaces a healthy daemon.
+  The same switch also starts the per-user startup service when it is wanted
+  and inactive (a daemon running outside the unit leaves it inactive). That
+  start never competes with the hand-over: a startup service that finds a
+  hand-over in progress exits at once (Auto-Daemonization.md § _Toggling
+  afterwards_). Recovery is the activation script's, and comes after the
+  hand-over has ended. When `ah server activate-installed-version` fails and
+  no daemon serves, the script starts the startup service once
+  (`systemctl --user start agent-harbor-daemon.service`), which starts a
+  daemon if run at startup is on, and waits for a daemon to publish its PID
+  file. If none does, the script fails and says that the hand-over and its
+  recovery both failed and no daemon serves, so `nixos-activation.service`
+  fails and the switch reports it. A failed hand-over that the startup
+  service recovered is logged as a warning, and the script succeeds. With run
+  at startup off, the script says that no daemon serves until the next `ah`
+  command, and succeeds: that is the configured behaviour.
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A)): the switch started the
+  unit while the hand-over ran, and nothing reported a hand-over that left no
+  daemon._
 - **nix-darwin.** `darwinModules.ah-user-daemon`
   (`services.agent-harbor.user-daemon`) does as root only what needs root: the
   activation-store and log directories and the daemon's indirect Nix GC root,

@@ -49,7 +49,7 @@ pub mod manager_prefix_norm_poc;
 pub mod manager_seed;
 pub mod metrics;
 pub mod mitm;
-/// Agent Notification Channel M9: the first-response `ah agent monitor`
+/// Agent Notification Channel M9: the first-response `ah agent notifications`
 /// bootstrap and the fold of its synthesized turn into upstream requests.
 pub mod monitor_bootstrap;
 pub mod notification_injection;

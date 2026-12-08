@@ -106,6 +106,22 @@
      shim's owner. That is a question about the shim's unconfigured mode, not
      a part of this fix.
 
+* Note: a spec line that claims path-preserving views (2026-11-29)
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= (the "Adaptations vs the
+  legacy plan" list, line 15) says "AgentHarborFS provides copy-on-write
+  branches and path-preserving views on Linux (FUSE), macOS (FSKit) and
+  Windows (WinFsp)". A direct launch does not present one on Linux: its agent
+  runs in the branch directory of the transport's mount
+  (=/run/user/<uid>/agentharborfs-<hash>/branches/<id>=), and an interpose
+  launch's in the daemon's branch view, not at the source path. That line
+  belongs to the snapshot specs' owners and was left as it is. TUI Workspace
+  Tools M2 records that branch directory as the session's workspace path, and
+  =ah session run= runs workspace tools there (manager decision, ah-fleet-mgmt,
+  2026-11-29, option C), so the tools see the paths the agent sees today. A fix
+  that moves the agent to the source path must move that record with it
+  (=AgentStartArgs::record_agentharborfs_launch_workspace=).
+
 * Cross-references
   - =issues/2026-11-29-a-direct-agentharborfs-interpose-launch-runs-its-agent-unbound-in-the-daemons-branch-view-instead-of-bound-at-the-source-path.org=
     (the interpose counterpart: the shim is loaded there too, without the
@@ -113,4 +129,5 @@
   - =issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org=
     (the same launch leaves its branch behind)
   - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=
-    (direct AgentHarborFS launches record no workspace; still open there)
+    (direct AgentHarborFS launches now record their branch directory; see its
+    Progress)

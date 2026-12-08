@@ -26,25 +26,70 @@
 //!   on it;
 //! * `kill` terminates the tree, and the command is gone;
 //! * an id no session has, and an id belonging to **another** session, are
-//!   both refused with a non-zero exit rather than acting on something else.
+//!   both refused with a non-zero exit rather than acting on something else;
+//! * (ICH1 D0) a command handed to a person and still with the person when a
+//!   headless passthrough session ends is recorded as `command_returned`
+//!   `killed`, after its `command_handed_to_person`;
+//! * (ICH1 D1) `ah agent ask-user` hands a command on a terminal to a person
+//!   and returns at once naming the session, the command and the time of the
+//!   hand-over (never an inbox item id, which the inbox may assign another
+//!   millisecond), `list-background` then says it is with a person, and every
+//!   refusal — an id no session has, an id more
+//!   than one session holds, a command on pipes, a command that has ended, a
+//!   command already with a person — exits non-zero with its own message.
 //!
-//! **The one deviation from the real tool, and what it does and does not
-//! prove.** Claude Code's Bash tool always appends `< /dev/null` to the
-//! command it `eval`s, so the command it runs never reads the standard input
-//! the tool gave the shell — and neither do the other three surveyed
-//! harnesses, which spawn with stdin ignored or `/dev/null`. The stand-in
-//! harness is therefore asked for `stdinFromAgent` here (see `write_harness`
-//! in `common/takeover_session.rs`), which drops that one redirection so the
-//! command reads the pipe the keeper gave it. What that makes observable is
-//! the **path**: `ah agent send-keys` → the recorder's control socket → the
-//! monitor task → the manager → the keeper's descriptor, which is
-//! harness-independent. What it does **not** claim is that typing at a real
-//! Claude Code command's `eval`-level `/dev/null` would unblock it; for a
-//! command spawned that way `send-keys` reaches the taken-over shell, not the
-//! program under it, and the useful keys are the ones with a signal behind
-//! them (`--ctrl-c`) or a terminal under them (a harness that gives the
-//! command a PTY, covered by `ah-agents`'
-//! `test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended`).
+//! The recorder, the shim, `ah-command-relay`, the hang diagnosis, the
+//! takeover and the `ah` commands are the real ones. Two things stand in for
+//! something else; each is listed with what it does and does not prove.
+//!
+//! **The stand-in agents.** No real agent runs here: an agent needs a model
+//! behind it, and what is under test is the recorder's side of a tool call,
+//! not the model's choices. The agents are scripts that make one tool call
+//! the way a real harness does and write its result for the test to read.
+//!
+//! * `write_harness` (`common/takeover_session.rs`, Node.js) reproduces the
+//!   tool-call contract of each surveyed harness — how it spawns the shell,
+//!   which streams it gives it, and when it considers the call complete —
+//!   from those harnesses' sources.
+//! * `write_terminal_agent` (Python) runs its command on a **terminal of its
+//!   own**: a new session whose controlling terminal is a pseudo-terminal
+//!   slave, which is how a harness that gives its commands a PTY spawns
+//!   them. Python because Node.js cannot open a pseudo-terminal without a
+//!   native module, and none of the `write_harness` shapes uses a terminal:
+//!   `ask_user` refuses a pipe-backed command, since a person answers a
+//!   prompt on a terminal. It deliberately does not claim to be Claude Code
+//!   (no `AI_AGENT`), whose Bash tool never gives a command a terminal and
+//!   whose commands the relay leaves in place for that reason. It does not
+//!   prove that any particular harness gives its commands a terminal.
+//!
+//! **`stdinFromAgent`.** Claude Code's Bash tool always appends `< /dev/null`
+//! to the command it `eval`s, so the command it runs never reads the standard
+//! input the tool gave the shell — and neither do the other three surveyed
+//! harnesses, which spawn with stdin ignored or `/dev/null`. The Node.js
+//! harness is therefore asked for `stdinFromAgent` in the `send-keys` test,
+//! which drops that one redirection so the command reads the pipe the keeper
+//! gave it. What that makes observable is the **path**: `ah agent send-keys`
+//! → the recorder's control socket → the monitor task → the manager → the
+//! keeper's descriptor, which is harness-independent. What it does **not**
+//! claim is that typing at a real Claude Code command's `eval`-level
+//! `/dev/null` would unblock it; for a command spawned that way `send-keys`
+//! reaches the taken-over shell, not the program under it, and the useful
+//! keys are the ones with a signal behind them (`--ctrl-c`) or a terminal
+//! under them (a harness that gives the command a PTY, covered by
+//! `ah-agents`'
+//! `test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended`
+//! and by the passthrough hand-over test here).
+//!
+//! What is **not** reached here: a command the recorder merely registered
+//! without taking it over. The recorder only ever registers a command by
+//! taking it over (`take_over_as`), so no session can hold one; that refusal
+//! is covered against the manager itself, through the same `answer_control`
+//! the endpoint calls (`ah-background-proc`'s
+//! `ask_user_and_hand_back_refusals_are_distinct`). Both ambiguities are
+//! reached: every command id is `cmd-<uuid>` and ids are resolved by prefix,
+//! so `cmd-` names both commands of a session that took two over (the
+//! recorder refuses it), and the commands of two sessions (the CLI refuses
+//! it before asking either).
 //!
 //! Every process — the recorder, the agent, the command and every `ah` the
 //! test runs — is a root of the test's `ah_test_process_tree::ProcessTree`,
@@ -420,6 +465,8 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
         auto_terminate_in: Duration::from_secs(300),
         alternatives: Vec::new(),
         show_alternatives: false,
+        // On a terminal, so the block also names `ah agent ask-user`.
+        on_pseudo_terminal: true,
     }
     .render();
 
@@ -460,27 +507,766 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
 
     let mut named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for argv in &advertised {
-        // `ah agent <verb> …` — the verb and the flags are what must exist;
-        // the id and any text argument are values.
+        // `ah agent <verb> …` — the verb and the flags are what must exist.
+        // The whole line is parsed, with `--help` appended so nothing runs:
+        // the id and any text argument are values, and a flag that takes one
+        // (`ask-user --reason "<why a person is needed>"`) needs its value
+        // beside it to parse.
         let verb = argv.get(2).cloned().unwrap_or_default();
         named.insert(verb.clone());
-        let flags: Vec<&str> =
-            argv.iter().filter(|word| word.starts_with("--")).map(String::as_str).collect();
         let mut help = Command::new(env!("CARGO_BIN_EXE_ah"));
-        help.args(["agent", &verb]).args(&flags).arg("--help").stdin(Stdio::null());
+        help.args(&argv[1..]).arg("--help").stdin(Stdio::null());
         let output = help.reliable_output().expect("run ah --help");
         assert!(
             output.status.success(),
-            "`ah agent {verb} {flags:?} --help` must be accepted — the block or a follow-up \
-             names it: {}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-            argv.join(" ")
+            "`{} --help` must be accepted — the block or a follow-up names it: {}",
+            argv.join(" "),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    for verb in ["pty-snapshot", "send-keys", "kill", "list-background"] {
+    for verb in [
+        "pty-snapshot",
+        "send-keys",
+        "ask-user",
+        "kill",
+        "list-background",
+    ] {
         assert!(
             named.contains(verb),
             "the block and the follow-ups name `ah agent {verb}`: {named:?}"
         );
     }
+}
+
+/// A stand-in agent whose tool calls each run a command on a **terminal**
+/// of the agent's own — a new session with the pseudo-terminal's slave as
+/// its controlling terminal, the way a harness that gives its commands a
+/// PTY spawns them — reads that terminal while the call runs, writes the
+/// call's result (exit code and what it saw) as JSON, and once every call
+/// has returned idles until the test unblocks it. `command`/`result` make one
+/// call; `commands`/`results` make one per command, each after the previous
+/// one returned.
+///
+/// Python rather than the Node.js stand-in of `write_harness`: Node.js has no
+/// pseudo-terminal of its own, and every `write_harness` shape runs its
+/// command on pipes, which `ask_user` refuses (a person answers a prompt on a
+/// terminal). Nothing else about the tool call differs.
+fn write_terminal_agent(dir: &Path) -> std::path::PathBuf {
+    let python = takeover_session::tool_from_path("python3");
+    let bash = takeover_session::tool_from_path("bash");
+    let path = dir.join("terminal-agent.py");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!{python}
+import fcntl, json, os, subprocess, sys, termios, threading, time
+spec = json.load(open(sys.argv[1]))
+# One tool call per command, in turn, as an agent makes them: the next starts
+# once the previous call has returned (here, once it was taken over).
+commands = spec.get('commands') or [spec['command']]
+results = spec.get('results') or [spec['result']]
+def own_terminal():
+    # After `start_new_session`'s setsid: the slave (standard input by now)
+    # becomes the command's controlling terminal.
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+for command, result in zip(commands, results):
+    master, slave = os.openpty()
+    os.set_inheritable(master, False)
+    child = subprocess.Popen(
+        ['{bash}', '-c', command],
+        stdin=slave, stdout=slave, stderr=slave,
+        start_new_session=True, preexec_fn=own_terminal,
+        # Not Claude Code: its Bash tool never gives a command a terminal, and
+        # the relay leaves such a command in place (`check_claude_code_bash_tool`).
+        env={{key: value for key, value in os.environ.items() if key != 'AI_AGENT'}},
+    )
+    os.close(slave)
+    seen = bytearray()
+    def read_terminal(master=master, seen=seen):
+        while True:
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            seen.extend(data)
+    reader = threading.Thread(target=read_terminal, daemon=True)
+    reader.start()
+    code = child.wait()
+    reader.join(2)
+    tmp = result + '.tmp'
+    with open(tmp, 'w') as out:
+        json.dump({{'code': code, 'signal': None, 'text': seen.decode('utf-8', 'replace')}}, out)
+    os.rename(tmp, result)
+while not os.path.exists(spec['unblock']):
+    time.sleep(0.05)
+sys.exit(0)
+"#,
+            python = python.display(),
+            bash = bash.display()
+        ),
+    )
+    .expect("write the terminal stand-in agent");
+    takeover_session::make_executable(&path);
+    path
+}
+
+/// The time of a hand-over as `ah agent ask-user` and `list-background`
+/// print it (RFC 3339, UTC, milliseconds), in milliseconds since the Unix
+/// epoch.
+fn printed_ms(text: &str) -> Option<u64> {
+    let at = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    u64::try_from(at.timestamp_millis()).ok()
+}
+
+/// One `ah agent record --headless` started for a test, and where its
+/// output goes.
+struct Recorder {
+    pid: u32,
+    stderr: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+impl Recorder {
+    /// Start the real recorder of `session_id` around `agent <spec>`, with
+    /// the fixture's `AH_HOME` and home, so every recorder a test starts
+    /// binds its control socket where the test's `ah agent …` looks.
+    fn start(
+        fixture: &mut Fixture,
+        config: &Path,
+        session_id: &str,
+        agent: &Path,
+        spec: &Path,
+        passthrough: bool,
+    ) -> Self {
+        let dir = fixture.dir().join(session_id);
+        std::fs::create_dir_all(&dir).expect("create the recorder's directory");
+        let stderr = dir.join("recorder.stderr");
+        let log = dir.join("recorder.log");
+        let mut command_line = Command::new(env!("CARGO_BIN_EXE_ah"));
+        scratch_home::isolate_home(&mut command_line, &fixture.home);
+        command_line.arg("--config").arg(config).args(["agent", "record", "--headless"]);
+        if passthrough {
+            command_line.arg("--passthrough");
+        }
+        command_line
+            .args(["--session-id", session_id])
+            .args(["--agent-software", "claude"])
+            .arg("--repo")
+            .arg(&fixture.work)
+            .arg("--out-file")
+            .arg(dir.join("recording.ahr"))
+            .arg("--")
+            .arg(agent)
+            .arg(spec)
+            .current_dir(&fixture.work)
+            .env("AH_HOME", &fixture.ah_home)
+            .env("AH_TENANT_ID", ORG)
+            .env("AH_LOG_FILE", &log)
+            .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+            .env_remove("AH_DAEMON_DB_PATH")
+            .env_remove("AH_SESSION_ID")
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_CMDTRACE_SOCKET")
+            .env_remove("AH_RECORDINGS_DIR")
+            .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+            .env_remove("AH_SANDBOX_TOOLS_DIR")
+            .env_remove("AI_AGENT")
+            .stdin(Stdio::null())
+            .stdout(File::create(dir.join("recorder.stdout")).expect("recorder stdout"))
+            .stderr(File::create(&stderr).expect("recorder stderr"));
+        let pid = fixture.tree.spawn(&mut command_line).expect("spawn ah agent record").id();
+        Self { pid, stderr, log }
+    }
+
+    /// The tail of the recorder's stderr and log, for a failure message.
+    fn diagnostics(&self) -> String {
+        let tail = |path: &Path| {
+            let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "--- recorder {} stderr ---\n{}\n--- recorder log ({}) ---\n{}",
+            self.pid,
+            tail(&self.stderr),
+            self.log.display(),
+            tail(&self.log),
+        )
+    }
+}
+
+/// A command that prints `prompt`, records its pid in `pidfile`, waits for
+/// one line on its standard input (or terminal) and then exits: blocked at a
+/// prompt until something answers it.
+fn write_prompt_command(dir: &Path, name: &str, prompt: &str, pidfile: &Path) -> String {
+    let script = dir.join(format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             echo $$ > {}\n\
+             printf '{prompt}'\n\
+             read answer\n",
+            pidfile.display()
+        ),
+    )
+    .expect("write the command script");
+    format!("/bin/sh {}", script.display())
+}
+
+/// The time of the hand-over `ah agent ask-user`'s text output names
+/// (`… to a person at <time>`), in milliseconds since the Unix epoch.
+fn handed_at_in_text(run: &Run) -> Option<u64> {
+    let (_, rest) = run.stdout.split_once(" to a person at ")?;
+    printed_ms(rest.split_whitespace().next()?.trim_end_matches(['.', ',', ';']))
+}
+
+/// The pid a command wrote to `pidfile`.
+fn pid_in(pidfile: &Path) -> Option<u32> {
+    std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()
+}
+
+/// ICH1 D1: `ah agent ask-user`'s exit statuses
+/// (`specs/CLI/server.md` → `ah agent ask-user`, EXIT STATUS), against two
+/// real recorders that really took a command over each:
+///
+/// * session P runs its command on a **terminal** (the stand-in of
+///   `write_terminal_agent`), so it can be handed to a person;
+/// * session Q runs its command on **pipes** (`write_harness`'s Claude Code
+///   shape), which a person cannot answer a `/dev/tty` prompt on.
+///
+/// The good case returns at once naming the hand-over, while the command it
+/// handed over is still running; each refusal exits non-zero with a message
+/// of its own, and touches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_user_cli_exit_statuses() {
+    require_fresh_helper_binaries();
+    let mut fixture = Fixture::new("ask_user_cli_exit_statuses");
+    let mut log = TestLog::new("ask_user_cli_exit_statuses");
+    let on_terminal = "ses_ask_user_pty";
+    let on_pipes = "ses_ask_user_pipes";
+    let _store_p = prepare_session_database(&fixture.ah_home, on_terminal).await;
+    let _store_q = prepare_session_database(&fixture.ah_home, on_pipes).await;
+    let config = write_takeover_config(fixture.dir(), &fixture.evidence);
+
+    // P: a password prompt on the agent's terminal, then — in a second tool
+    // call — a passphrase prompt, so P holds two taken-over commands.
+    let pid_p = fixture.dir().join("p.pid");
+    let result_p = fixture.dir().join("p-tool-call.json");
+    let result_p2 = fixture.dir().join("p2-tool-call.json");
+    let spec_p = fixture.dir().join("p-spec.json");
+    let command_p = write_prompt_command(fixture.dir(), "p", "Password: ", &pid_p);
+    let command_p2 = write_prompt_command(
+        fixture.dir(),
+        "p2",
+        "Enter passphrase: ",
+        &fixture.dir().join("p2.pid"),
+    );
+    std::fs::write(
+        &spec_p,
+        serde_json::json!({
+            "commands": [command_p, command_p2],
+            "results": [result_p, result_p2],
+            "unblock": fixture.unblock,
+        })
+        .to_string(),
+    )
+    .expect("write P's specification");
+    let terminal_agent = write_terminal_agent(fixture.dir());
+    let recorder_p = Recorder::start(
+        &mut fixture,
+        &config,
+        on_terminal,
+        &terminal_agent,
+        &spec_p,
+        true,
+    );
+
+    // Q: a confirmation prompt on the pipe the tool gave the shell
+    // (`stdinFromAgent`, as the first test here, so `send-keys` can answer
+    // it and it ends).
+    let pid_q = fixture.dir().join("q.pid");
+    let result_q = fixture.dir().join("q-tool-call.json");
+    let spec_q = fixture.dir().join("q-spec.json");
+    let command_q = write_prompt_command(fixture.dir(), "q", "Proceed? [y/N] ", &pid_q);
+    std::fs::write(
+        &spec_q,
+        serde_json::json!({
+            "shape": "claude",
+            "command": command_q,
+            "result": result_q,
+            "unblock": fixture.unblock,
+            "outputFile": fixture.dir().join("q-tasks-output"),
+            "cwdFile": fixture.dir().join("q-cwd"),
+            "stdinFromAgent": true,
+        })
+        .to_string(),
+    )
+    .expect("write Q's specification");
+    let harness = write_harness(fixture.dir());
+    let recorder_q = Recorder::start(&mut fixture, &config, on_pipes, &harness, &spec_q, false);
+
+    let diagnostics = |log: &TestLog| {
+        format!(
+            "{log}\n{}\n{}",
+            recorder_p.diagnostics(),
+            recorder_q.diagnostics()
+        )
+    };
+
+    // Every tool call completes: every command was taken over.
+    let mut ids = Vec::new();
+    for result in [&result_p, &result_q, &result_p2] {
+        assert!(
+            poll_for(Duration::from_secs(90), || result.is_file()),
+            "the tool call must complete once its command is taken over: {}",
+            diagnostics(&log)
+        );
+        let call: ToolCall =
+            serde_json::from_str(&std::fs::read_to_string(result).expect("read the result"))
+                .expect("the result is JSON");
+        log.line(format!(
+            "tool output ({}):\n{}",
+            result.display(),
+            call.text
+        ));
+        assert_eq!(call.code, Some(119), "taken over: {}", diagnostics(&log));
+        ids.push(
+            command_id_in(&call.text)
+                .unwrap_or_else(|| panic!("the block names the id: {}", diagnostics(&log))),
+        );
+    }
+    let (id_p, id_q, id_p2) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+    let command_pid_p = pid_in(&pid_p).expect("P recorded its pid");
+    let command_pid_q = pid_in(&pid_q).expect("Q recorded its pid");
+    let mut refusals: Vec<(&str, Run)> = Vec::new();
+
+    // More than one session holds the id: with no session named and none
+    // ambient, the start both ids share is found in both, and refused
+    // rather than guessed at.
+    let shared: String = id_p
+        .chars()
+        .zip(id_q.chars())
+        .take_while(|(p, q)| p == q)
+        .map(|(p, _)| p)
+        .collect();
+    assert!(
+        shared.starts_with("cmd-"),
+        "both ids are command ids: {id_p} {id_q}"
+    );
+    let ambiguous = ah_agent(&mut fixture, None, &["ask-user", &shared]);
+    log.line(format!("ambiguous: {ambiguous}"));
+    assert!(
+        !ambiguous.ok()
+            && ambiguous
+                .stderr
+                .contains("sessions have a backgrounded process whose id starts")
+            && ambiguous.stderr.contains("--session"),
+        "an id two sessions hold is refused, saying how to pick one: {ambiguous}\n{}",
+        diagnostics(&log)
+    );
+    refusals.push(("ambiguous across sessions", ambiguous));
+
+    // More than one command of the named session has an id that starts with
+    // it: every id is `cmd-<uuid>`, so `cmd-` names both of P's. The recorder
+    // refuses it, and the CLI says so differently from the case above.
+    assert!(
+        id_p.starts_with("cmd-") && id_p2.starts_with("cmd-") && id_p != id_p2,
+        "P holds two commands: {id_p} {id_p2}"
+    );
+    let in_session = ah_agent(
+        &mut fixture,
+        None,
+        &["ask-user", "cmd-", "--session", on_terminal],
+    );
+    log.line(format!("ambiguous in one session: {in_session}"));
+    assert!(
+        !in_session.ok()
+            && in_session.stderr.contains("more than one background process of this session")
+            && in_session.stderr.contains("give more of the id")
+            && in_session
+                .stderr
+                .contains(&format!("ah agent list-background --session {on_terminal}"))
+            && !in_session.stderr.contains("sessions have a backgrounded process"),
+        "an id two commands of one session start with is refused by the recorder: \
+         {in_session}\n{}",
+        diagnostics(&log)
+    );
+    refusals.push(("ambiguous in one session", in_session));
+
+    // No session has the id.
+    let unknown = ah_agent(
+        &mut fixture,
+        Some(on_terminal),
+        &["ask-user", "cmd-nonexistent"],
+    );
+    log.line(format!("unknown: {unknown}"));
+    assert!(
+        !unknown.ok()
+            && unknown.stderr.contains("cmd-nonexistent")
+            && unknown.stderr.contains("ah agent list-background"),
+        "an id no command has is refused, naming it and where to look: {unknown}"
+    );
+    refusals.push(("unknown", unknown));
+
+    // On pipes: no terminal a person could type into.
+    let no_terminal = ah_agent(&mut fixture, Some(on_pipes), &["ask-user", &id_q]);
+    log.line(format!("no terminal: {no_terminal}"));
+    assert!(
+        !no_terminal.ok()
+            && no_terminal.stderr.contains(&id_q)
+            && no_terminal.stderr.contains("no terminal")
+            && no_terminal.stderr.contains(&format!("ah agent kill {id_q}")),
+        "a command on pipes is refused, saying what to do instead: {no_terminal}\n{}",
+        diagnostics(&log)
+    );
+    refusals.push(("no terminal", no_terminal));
+
+    // The good case: it returns at once with the item, and the command it
+    // handed over is still waiting at its prompt — the command blocks until
+    // somebody answers it, so a CLI that waited for the person would not
+    // have returned at all.
+    let started = std::time::Instant::now();
+    let handed = ah_agent(
+        &mut fixture,
+        Some(on_terminal),
+        &[
+            "ask-user",
+            &id_p,
+            "--reason",
+            "needs the user's password",
+            "--json",
+        ],
+    );
+    let took = started.elapsed();
+    log.line(format!("ask-user ({took:?}): {handed}"));
+    assert!(
+        handed.ok(),
+        "ask-user hands the command over: {handed}\n{}",
+        diagnostics(&log)
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "ask-user returns at once, not when the person is done: it took {took:?}"
+    );
+    assert!(
+        !process_gone(command_pid_p),
+        "the command handed over is still running after ask-user returned"
+    );
+    let answer: serde_json::Value =
+        serde_json::from_str(&handed.stdout).expect("ask-user --json prints JSON");
+    assert_eq!(answer["session_id"], on_terminal, "{handed}");
+    assert_eq!(answer["id"], id_p.as_str(), "{handed}");
+    // The hand-over is named by its session, command and millisecond; no
+    // inbox item id is quoted, since the inbox may give the item another
+    // millisecond than this one.
+    let handed_at_ms = answer["handed_over_at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("ask-user --json names the time of the hand-over: {handed}"));
+    assert!(
+        answer.get("item_id").is_none() && !handed.stdout.contains(&format!("{on_terminal}@")),
+        "ask-user quotes no inbox item id: {handed}"
+    );
+    let handed_at_text =
+        chrono::DateTime::from_timestamp_millis(i64::try_from(handed_at_ms).unwrap_or_default())
+            .map(|at| at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .unwrap_or_default();
+
+    // `list-background` says the command is with a person, not when it
+    // will be auto-terminated.
+    let listed = ah_agent(&mut fixture, Some(on_terminal), &["list-background"]);
+    log.line(format!("list-background: {listed}"));
+    let line_of = |id: &str| {
+        listed
+            .stdout
+            .lines()
+            .find(|line| line.starts_with(id))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (line_p, line_p2) = (line_of(&id_p), line_of(&id_p2));
+    assert!(
+        listed.ok()
+            && line_p.contains(&format!(
+                "with a person since {handed_at_text}, no auto-termination"
+            ))
+            && !line_p.contains("auto-terminated in")
+            && !line_p.contains(&format!("{on_terminal}@")),
+        "list-background says the command is with a person: {listed}"
+    );
+    assert!(
+        line_p2.contains("auto-terminated in") && !line_p2.contains("with a person"),
+        "the session's other command is still the agent's: {listed}"
+    );
+
+    // Already with a person.
+    let again = ah_agent(&mut fixture, Some(on_terminal), &["ask-user", &id_p]);
+    log.line(format!("already with a person: {again}"));
+    assert!(
+        !again.ok()
+            && again.stderr.contains("already with a person")
+            && again.stderr.contains(&id_p)
+            && again.stderr.contains(&handed_at_ms.to_string())
+            && !again.stderr.contains("inbox item")
+            && !again.stderr.contains(&format!("{on_terminal}@"))
+            && again.stderr.contains("ah agent notifications"),
+        "a second hand-over is refused, naming the command and since when it is with a person: \
+         {again}"
+    );
+    refusals.push(("already with a person", again));
+
+    // Ended: Q answers its prompt and exits; until the watchdog removes it
+    // (its timeout, 5 minutes) it is still listed, and handing it over is
+    // refused because it has ended.
+    let typed = ah_agent(
+        &mut fixture,
+        Some(on_pipes),
+        &["send-keys", &id_q, "y", "--enter"],
+    );
+    assert!(typed.ok(), "send-keys answers Q: {typed}");
+    assert!(
+        poll_for(Duration::from_secs(30), || process_gone(command_pid_q)),
+        "Q exits once answered: {}",
+        diagnostics(&log)
+    );
+    let mut ended = ah_agent(&mut fixture, Some(on_pipes), &["ask-user", &id_q]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // The tree's last member may outlive the script by a moment (the shell
+    // the tool spawned runs `pwd` after it); until it is gone the command
+    // is refused for having no terminal, which hands nothing over.
+    while !ended.stderr.contains("has ended") && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        ended = ah_agent(&mut fixture, Some(on_pipes), &["ask-user", &id_q]);
+    }
+    log.line(format!("ended: {ended}"));
+    assert!(
+        !ended.ok() && ended.stderr.contains(&id_q) && ended.stderr.contains("has ended"),
+        "an ended command is refused as ended: {ended}\n{}",
+        diagnostics(&log)
+    );
+    refusals.push(("ended", ended));
+
+    // Every refusal has a message of its own.
+    for (index, (what, run)) in refusals.iter().enumerate() {
+        assert_eq!(run.status, Some(1), "{what} exits 1: {run}");
+        for (other, other_run) in &refusals[index + 1..] {
+            assert_ne!(
+                run.stderr, other_run.stderr,
+                "{what} and {other} must not share a message"
+            );
+        }
+    }
+    assert!(
+        !process_gone(command_pid_p),
+        "no refusal touched the command with the person"
+    );
+
+    // Let both sessions end.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agents");
+    for recorder in [&recorder_p, &recorder_q] {
+        assert!(
+            poll_for(Duration::from_secs(60), || process_gone(recorder.pid)),
+            "the recording ends once its agent exits: {}",
+            diagnostics(&log)
+        );
+    }
+}
+
+/// ICH1 D0: a command still **with a person** when a headless passthrough
+/// recording ends — the shape the REST executor launches every session as —
+/// is terminated by session-end teardown, and its `command_returned`
+/// `killed` is in the recording, after its `command_handed_to_person`. The
+/// inbox closes the command's item on that event, so without it the item
+/// would stay open for a session that has ended.
+///
+/// The real recorder (`ah agent record --headless --passthrough`), the real
+/// shim and `ah-command-relay`, the real takeover of a command blocked at a
+/// prompt on its terminal, and the real `ah agent ask-user` handing it over.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_command_with_a_person_when_a_passthrough_session_ends_is_recorded_as_killed() {
+    use ah_recorder::{AhrEvent, AhrReader};
+    use ah_rest_api_contract::{CommandReturnOutcome, SessionEvent};
+
+    require_fresh_helper_binaries();
+    let mut fixture = Fixture::new("hand_over_passthrough_end");
+    let test = "hand_over_passthrough_end";
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let _store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_takeover_config(fixture.dir(), &fixture.evidence);
+    let agent = write_terminal_agent(fixture.dir());
+
+    let pidfile = fixture.dir().join("command.pid");
+    let result = fixture.dir().join("tool-call.json");
+    let spec_path = fixture.dir().join("spec.json");
+    // A command at a password prompt, waiting on its terminal.
+    let script = fixture.dir().join("command.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             echo $$ > {}\n\
+             printf 'Password: '\n\
+             read answer\n\
+             sleep 100000\n",
+            pidfile.display()
+        ),
+    )
+    .expect("write the command script");
+    std::fs::write(
+        &spec_path,
+        serde_json::json!({
+            "command": format!("/bin/sh {}", script.display()),
+            "result": result,
+            "unblock": fixture.unblock,
+        })
+        .to_string(),
+    )
+    .expect("write the agent's specification");
+
+    let recording = fixture.dir().join("recording.ahr");
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let stdout = fixture.dir().join("recorder.stdout");
+    let mut command_line = Command::new(env!("CARGO_BIN_EXE_ah"));
+    scratch_home::isolate_home(&mut command_line, &fixture.home);
+    command_line
+        .arg("--config")
+        .arg(&config)
+        .args(["agent", "record", "--headless", "--passthrough"])
+        .args(["--session-id", &session_id])
+        .args(["--agent-software", "claude"])
+        .arg("--repo")
+        .arg(&fixture.work)
+        .arg("--out-file")
+        .arg(&recording)
+        .arg("--")
+        .arg(&agent)
+        .arg(&spec_path)
+        .current_dir(&fixture.work)
+        .env("AH_HOME", &fixture.ah_home)
+        .env("AH_TENANT_ID", ORG)
+        .env("AH_LOG_FILE", &recorder_log)
+        .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_RECORDINGS_DIR")
+        .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+        .env_remove("AH_SANDBOX_TOOLS_DIR")
+        .env_remove("AI_AGENT")
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).expect("stdout"))
+        .stderr(File::create(&stderr).expect("recorder stderr"));
+    let recorder_pid = fixture.tree.spawn(&mut command_line).expect("spawn ah agent record").id();
+
+    let tail = |path: &Path| {
+        let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(60)..].join("\n")
+    };
+    let diagnostics = |log: &TestLog| {
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ({}) ---\n{}",
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log),
+        )
+    };
+
+    // The tool call completes: the command was taken over, on its terminal.
+    assert!(
+        poll_for(Duration::from_secs(90), || result.is_file()),
+        "the tool call must complete once its command is taken over: {}",
+        diagnostics(&log)
+    );
+    let call: ToolCall =
+        serde_json::from_str(&std::fs::read_to_string(&result).expect("read the agent's result"))
+            .expect("the agent's result is JSON");
+    log.line(format!("tool output:\n{}", call.text));
+    assert_eq!(call.code, Some(119), "taken over: {}", diagnostics(&log));
+    let id = command_id_in(&call.text)
+        .unwrap_or_else(|| panic!("the block names the command id: {}", diagnostics(&log)));
+    let command_pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("the command recorded its pid ({error})"));
+
+    // The agent hands it to a person, as it would: inside the session. The
+    // text form names the time of the hand-over (not an inbox item id) and
+    // tells the agent what happens next.
+    let handed = ah_agent(
+        &mut fixture,
+        Some(&session_id),
+        &["ask-user", &id, "--reason", "needs the password"],
+    );
+    log.line(format!("ask-user: {handed}"));
+    assert!(
+        handed.ok()
+            && handed.stdout.contains(&id)
+            && handed.stdout.contains("waits for a person")
+            && handed.stdout.contains("ah agent notifications"),
+        "the command is handed to a person: {handed}\n{}",
+        diagnostics(&log)
+    );
+    let handed_at_ms = handed_at_in_text(&handed).unwrap_or_else(|| {
+        panic!(
+            "ask-user names the time of the hand-over: {handed}\n{}",
+            diagnostics(&log)
+        )
+    });
+    assert!(
+        !handed.stdout.contains("inbox item") && !handed.stdout.contains(&format!("{session_id}@")),
+        "ask-user quotes no inbox item id: {handed}"
+    );
+
+    // The session ends with the command still with the person.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agent");
+    assert!(
+        poll_for(Duration::from_secs(60), || process_gone(recorder_pid)),
+        "the recording ends once the agent exits: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        process_gone(command_pid),
+        "session end terminates the command with the person: {}",
+        diagnostics(&log)
+    );
+
+    let events: Vec<SessionEvent> = AhrReader::new(&recording)
+        .and_then(|mut reader| reader.read_all_events())
+        .unwrap_or_else(|error| panic!("read the recording: {error}: {}", diagnostics(&log)))
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::AgentEvent { payload, .. } => serde_json::from_slice(&payload).ok(),
+            _ => None,
+        })
+        .filter(|event| {
+            matches!(
+                event,
+                SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_)
+            )
+        })
+        .collect();
+    log.line(format!("hand-over events in the recording: {events:?}"));
+    let [
+        SessionEvent::CommandHandedToPerson(over),
+        SessionEvent::CommandReturned(returned),
+    ] = events.as_slice()
+    else {
+        panic!(
+            "the recording holds the hand-over and its `killed` return: {events:?}\n{}",
+            diagnostics(&log)
+        );
+    };
+    assert_eq!(over.ts, handed_at_ms, "{}", diagnostics(&log));
+    assert_eq!(over.command.id, id.as_bytes());
+    assert_eq!(over.command.reason, b"needs the password");
+    assert_eq!(returned.command_id, id.as_bytes());
+    assert_eq!(returned.outcome, CommandReturnOutcome::Killed);
+    assert!(returned.ts >= over.ts);
 }

@@ -437,6 +437,9 @@ fn a_route_added_to_the_router_is_denied_until_allowlisted() {
 /// approval-request decision route is on it (the operator decides those).
 /// `POST /sessions/:id/messages` is on it with no consent check (approved
 /// 2026-11-28 by operator, relayed by fm-mgr; B33: a briefing may be ignored).
+/// Every feedback route, `/tasks/:id/feedback…`, is on it, as any session
+/// token has it (FM-AREQ55, approved 2026-11-27 by ZK (ah-manager-questions
+/// q2), the full routes 2026-12-02 by ZK; `tests/manager_feedback_requests.rs`).
 #[test]
 fn the_allowlist_is_exactly_the_documented_set() {
     let mut got: Vec<String> = MANAGER_TOKEN_ALLOWLIST
@@ -487,7 +490,15 @@ fn the_allowlist_is_exactly_the_documented_set() {
         "POST /sessions/:id/prompt",
         "POST /sessions/:id/sudo-approvals/:rid/decision",
         "POST /tasks",
+        "POST /tasks/:id/feedback",
         "POST /tasks/:id/feedback/:fid/respond",
+        "DELETE /tasks/:id/feedback/:fid",
+        "PUT /tasks/:id/feedback/:fid/exploration",
+        "GET /tasks/:id/feedback/:fid/content",
+        "GET /tasks/:id/feedback/:fid/content/",
+        "GET /tasks/:id/feedback/:fid/content/*path",
+        "PUT /tasks/:id/feedback/:fid/content/*path",
+        "DELETE /tasks/:id/feedback/:fid/content/*path",
     ]
     .iter()
     .map(|entry| entry.to_string())
@@ -501,6 +512,92 @@ fn the_allowlist_is_exactly_the_documented_set() {
             entry.method,
             entry.pattern
         );
+    }
+}
+
+/// A Manager token may call every feedback route (FM-AREQ55, approved
+/// 2026-12-02 by ZK): create, list, read, withdraw, the exploration record and
+/// the content routes, whose catch-all takes one or more plain segments and
+/// nothing else. Odd spellings of them, and the routes beside them that are
+/// not feedback routes (stop, delete, the terminal), are denied by the rule
+/// before any handler runs.
+///
+/// Mutation: drop any feedback allowlist entry and its allowed case goes red;
+/// let `*path` match zero segments, an empty or a dot segment and those
+/// denied cases go red; add `POST /tasks/:id/stop`, `DELETE /tasks/:id` or
+/// the terminal to the allowlist and those denied cases go red.
+#[test]
+fn the_manager_may_call_every_feedback_route_and_nothing_beside_them() {
+    for (method, path) in [
+        (Method::POST, "/api/v1/tasks/t-1/feedback"),
+        (Method::GET, "/api/v1/tasks/t-1/feedback"),
+        (Method::GET, "/api/v1/tasks/t-1/feedback/7"),
+        (Method::DELETE, "/api/v1/tasks/t-1/feedback/7"),
+        (Method::POST, "/api/v1/tasks/t-1/feedback/7/respond"),
+        (Method::PUT, "/api/v1/tasks/t-1/feedback/7/exploration"),
+        (Method::GET, "/api/v1/tasks/t-1/feedback/7/content"),
+        (Method::GET, "/api/v1/tasks/t-1/feedback/7/content/"),
+        (
+            Method::GET,
+            "/api/v1/tasks/t-1/feedback/7/content/index.html",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/content/index.html",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/content/assets/mockup.png",
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/tasks/t-1/feedback/7/content/index.html",
+        ),
+    ] {
+        assert!(may(method.clone(), path), "{method} {path} must be allowed");
+    }
+    for (method, path) in [
+        (Method::PUT, "/api/v1/tasks/t-1/feedback"),
+        (Method::DELETE, "/api/v1/tasks/t-1/feedback"),
+        (Method::POST, "/api/v1/tasks//feedback"),
+        (Method::POST, "/api/v1/tasks/t-1/feedback/"),
+        (Method::POST, "/api/v1/tasks/t-1/feedback/7"),
+        (
+            Method::POST,
+            "/api/v1/tasks/t-1/feedback/7/content/index.html",
+        ),
+        (Method::PUT, "/api/v1/tasks/t-1/feedback/7/content"),
+        (Method::PUT, "/api/v1/tasks/t-1/feedback/7/content/"),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/content//index.html",
+        ),
+        (Method::PUT, "/api/v1/tasks/t-1/feedback/7/content/a/"),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/content/../../stop",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/content/./index.html",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback//content/index.html",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/tasks/t-1/feedback/7/contents/index.html",
+        ),
+        (Method::GET, "/api/v1/feedback-deliveries"),
+        (Method::POST, "/api/v1/tasks/t-1/stop"),
+        (Method::DELETE, "/api/v1/tasks/t-1"),
+        (Method::POST, "/api/v1/sessions/s-1/stop"),
+        (Method::DELETE, "/api/v1/sessions/s-1"),
+        (Method::GET, "/api/v1/sessions/s-1/terminal"),
+        (Method::GET, "/api/v1/sessions/s-1/pty"),
+    ] {
+        assert!(!may(method.clone(), path), "{method} {path} must be denied");
     }
 }
 
@@ -577,7 +674,10 @@ fn odd_spellings_of_a_path_do_not_widen_the_allowlist() {
         (Method::POST, "/api/v1/sessions/s-1/prompt/x"),
         (Method::GET, "/api/v1/sessions/s-1;x/terminal"),
         (Method::GET, "/api/v1/sessions/s-1/events/stream"),
-        (Method::GET, "/api/v1/tasks/t-1/feedback/f-1/content/secret"),
+        (
+            Method::GET,
+            "/api/v1/tasks/t-1/feedback/f-1/content/../../stop",
+        ),
         (Method::GET, "/api/v1/executors/e-1"),
         (Method::DELETE, "/api/v1/sessions/s-1/prompt"),
         (Method::PATCH, "/api/v1/tasks"),

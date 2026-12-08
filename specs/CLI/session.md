@@ -49,7 +49,7 @@ The rest of this page describes the commands as they are today.
 - ✓ **`ah session show <id>`** prints the session's consent to the Manager
   (its `manager` block, `GET /api/v1/sessions/{id}` `manager`,
   [Manager-Agent.md](../Manager-Agent.md) FM-AREQ8) as a `Manager:` line: `may
-  answer <categories>`, then `(timing: <mode>; question automation: <mode>)`
+answer <categories>`, then `(timing: <mode>; question automation: <mode>)`
   for what is not the default (`elapsed`, `manager`). An empty set reads "the
   engine's default set", a set of only `none` reads "drafts only". A session
   without a block shows no line, since an older server sends none either.
@@ -329,7 +329,7 @@ SESSION IDENTIFIERS:
   still counts zero, and the exit status is 0. `--json` prints the empty page
   unchanged (`{"items":[],"total":0}`) and adds nothing to stderr.
 - Every `<SESSION_ID>` argument of the `ah session` commands (and
-  `ah agent monitor --session`) accepts a unique prefix of the id, as git
+  `ah agent notifications --session`) accepts a unique prefix of the id, as git
   accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).
 
 #### Session id prefixes
@@ -394,7 +394,7 @@ Where candidates come from:
   server or an already-running daemon, never starting one.
 - `ah session view` and `ah session attach` stay local-first: a session socket
   on this machine for the argument as given is used with no network call.
-- `ah agent monitor --session` resolves against the session records of the
+- `ah agent notifications --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate _listing_ is bounded by a short timeout, so an unreachable
   server cannot stall a command before its normal path. The resolver is not a
@@ -634,18 +634,23 @@ ah session run <SESSION_ID> <PROCESS> [ARGS...]
 ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
-  Launch a process (e.g., VS Code, debugger) inside the session namespace to
-  inspect the filesystem and running processes safely.
+  Launch a process (e.g., VS Code, debugger) in the session's workspace and
+  runtime context, as the `--` form below describes, to inspect the filesystem
+  and running processes.
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
-  with the session's workspace as its working directory: directly for a local
-  session (for a snapshot session, whose workspace is a clone bound over the
-  source path, in a path-preserving view of that workspace, where `sudo` is
-  unavailable), inside the container or VM for a devcontainer or VM session, and on
-  the session's executor over its terminal channel for a remote one. `--tty`
-  allocates a terminal for an interactive tool. It runs with the caller's
-  rights, not under the agent's sandbox policy. This is how the session TUI's
-  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+  with the session's workspace as its working directory: for a local session,
+  where its agent sees the workspace (for a session whose workspace is bound
+  over the source path — a ZFS or Btrfs clone, or on Linux an AgentHarborFS
+  branch made through the kernel transport — in the same path-preserving view,
+  at the source path, where `sudo` is unavailable; for any other AgentHarborFS
+  session, interpose or off Linux, in the branch directory its agent works in,
+  with no namespace; otherwise directly in the workspace), inside the container or VM
+  for a devcontainer or VM session, and on the session's executor over its
+  terminal channel for a remote one. `--tty` allocates a terminal for an
+  interactive tool. It runs with the caller's rights, not under the agent's
+  sandbox policy. This is how the session TUI's workspace tools run
+  (TUI-PRD.md "Task Window and Workspace Tools").
 
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
@@ -698,7 +703,7 @@ DESCRIPTION
   [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)) and the failure text, and one `session.finished` published
   on the session's queue. Holding the terminal is not a reason to publish
   nothing: the caller of a foreground launch may itself be an agent waiting on
-  `ah agent monitor`.
+  `ah agent notifications`.
 
   An ID with no stored report is refused, and the refusal says which of two
   things it is. When this installation's daemon database holds a session row
@@ -1507,21 +1512,30 @@ OPTIONS
 ```
 
 The report counts sessions per action (`created`, `appended`, `reimported`,
-`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
-`failed`), exclusions per reason and files left out per reason, and the
-sessions whose finalize waits for their file to be quiet
-(`finalize_deferred`, also set on each such session's result). The exit
-status is non-zero when a session failed to upload; a session the converter
-refuses does not fail the run. Bandwidth, concurrency and IO priority are
-the `[import]` section's (Configuration.md).
+`resumed`, `unchanged`, `would-upload`, `growing`, `excluded`,
+`unconvertible`, `failed`), exclusions per reason and files left out per
+reason, and the sessions whose finalize waits for their file to be quiet
+(`finalize_deferred`, also set on each such session's result). With
+`--dry-run`, a session whose finalize the per-file state records as deferred
+is reported `growing`, never `would-upload`: the server holds every frame
+the import uploaded and its recording is not finalized. Its `detail` says
+what a run would do: none when it would do nothing, `changed` when the
+session grew since (the run uploads its new frames), `finalize` when its
+file is now quiet (the run finalizes it). It is the dry-run counterpart of
+`--count`'s `growing`, so a census of the dry run never takes such a session
+for one the server lacks (requested by fsa-mgr via session-search-mgr,
+2026-12-05, for FSA8's census). A run that uploads reports the same sessions
+`appended` or `unchanged`. The exit status is non-zero when a session failed
+to upload; a session the converter refuses does not fail the run. Bandwidth,
+concurrency and IO priority are the `[import]` section's (Configuration.md).
 
 With `--count`, counts this host's sessions that the import would upload
 against what the server holds of each (Fleet-Session-Archive.md §3, "Which of
 a host's sessions the server holds"). It enumerates the sessions with the
 import's own dry run over every session (`--upload --all --dry-run`). It asks
-the server about the sessions the import would upload or holds as unchanged,
-through `POST /api/v1/sessions/import/held`, in batches under this host's own
-origin node. Each session falls into one category:
+the server about the sessions the import would upload, holds as unchanged
+or reports `growing`, through `POST /api/v1/sessions/import/held`, in batches
+under this host's own origin node. Each session falls into one category:
 
 - `held_current`: held, with its recording finalized, from the session as it
   is now (converter version, length and SHA-256 of the covered native bytes);
@@ -1541,9 +1555,10 @@ origin node. Each session falls into one category:
 
 Neither `growing` nor `upload_unfinished` counts as held.
 
-A session that the dry run reports `unchanged` is compared using the values
-the import state recorded. A session that it would upload and the server
-holds is converted once more to compute its values. The report also gives the
+A session that the dry run reports `unchanged`, or `growing` with no detail,
+is compared using the values the import state recorded. A session that it
+would upload and the server holds is converted once more to compute its
+values. The report also gives the
 import's local markers: sessions whose upload failed in an earlier run (the
 retry marker), sessions the converter refused, and sessions the import
 excludes. The last two are not counted as local sessions. It lists a bounded
@@ -1625,7 +1640,8 @@ sessions sends one empty lookup.
 ah session-file list <PATH> [--agent <AGENT>] [--json]
 ah session-file inspect <PATH> [--agent <AGENT>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
-ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+ah session-file inspect-ahr <AHR_FILE> [--events | --raw-records] [--limit <N>] [--json]
+ah session-file inspect-ahr <AHR_FILE> --prevented-halts [--json]
 ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
 ```
 
@@ -1639,6 +1655,63 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+`inspect-ahr --prevented-halts` is the developer tool of
+[Prevented-Halts-Metric.md § The developer tool](../Prevented-Halts-Metric.md#the-developer-tool).
+It folds the recording's session events through the same
+`SessionPreventedHalts` the `ah replay` host publishes the session's level
+with, and lists every counted episode in the order it was first counted: its
+time (the source event's `timestamp` field, printed unconverted), its leaf
+key and name, the source event (the Counted-Events row it was selected by)
+and its dedup key. An episode a later refinement moved is listed in the leaf it ends in. The
+per-leaf totals follow, written `<count> × <name> (<key>)` in the order of the
+leaf table; they are the session's published `leaves`. It cannot be combined
+with `--events`, `--raw-records` or `--limit`. A file that is missing or is
+not an AHR recording fails with an error naming the file and a non-zero exit;
+a 0-byte file, or one shorter than an AHR block header, is not an AHR
+recording.
+
+With `--json` it prints one object, with the fields in this order:
+
+```json
+{
+  "session_id": "sess-1",
+  "count": 2,
+  "episodes": [
+    {
+      "timestamp": 13,
+      "leaf": "proxy.overload",
+      "name": "Provider overload waited out",
+      "source": "proxy_rate_limit",
+      "dedup_key": ["req-7"]
+    },
+    {
+      "timestamp": 14,
+      "leaf": "stall.deadlock",
+      "name": "Command deadlocked",
+      "source": "anti_halting",
+      "dedup_key": ["iv-1"]
+    }
+  ],
+  "leaves": [
+    { "leaf": "proxy.overload", "name": "Provider overload waited out", "count": 1 },
+    { "leaf": "stall.deadlock", "name": "Command deadlocked", "count": 1 }
+  ]
+}
+```
+
+- `session_id`: the id the recording's `session_metadata` event names, or
+  `null`.
+- `count`: the published count, the sum of `leaves[].count`.
+- `episodes`: one entry per counted episode, in the order the fold first
+  counted them; empty when nothing was prevented. `timestamp` is the source
+  event's `timestamp` field, unconverted. `source` is the
+  Counted-Events row (`proxy_rotation`, `proxy_rate_limit`,
+  `dispatcher_restart`, `manager_resume` or `anti_halting`); `dedup_key` holds
+  the components of the row's dedup key after the session id (two for
+  `proxy_rotation` and `dispatcher_restart`, one otherwise).
+- `leaves`: the non-zero leaves in the order of the leaf table, each with its
+  name; empty when nothing was prevented.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
@@ -1827,8 +1900,11 @@ the home dataset bound over the canonical workspace path
 (`--home-isolation`/`--working-copy auto` resolving to a snapshot provider) —
 `show` additionally prints an `Isolated:` line naming the clone's
 dataset/subvolume identifier and the path it is bound at, so an operator (or a
-coordinator watching `ah agent monitor`) can tell a safely isolated run from one
-running in place. A provider recorded as `unrecorded` is rendered distinctly
+coordinator watching `ah agent notifications`) can tell a safely isolated run from one
+running in place. An AgentHarborFS workspace has no dataset, so for an
+AgentHarborFS session, bound over the source path or not, the line names the
+branch id and the transport the branch was made through instead
+(`Isolated:  agentharborfs branch <id> (fuse)`; operator, 2026-12-04). A provider recorded as `unrecorded` is rendered distinctly
 from a confirmed `in_place`, so an unrecorded provider is never presented as a
 confirmed in-place run.
 
@@ -2790,7 +2866,7 @@ Launch (`ah session new` and every launcher sharing its options):
 No owner or label is recorded: selection uses the mechanically tracked launcher and
 executor only.
 
-Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
+Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent notifications`) with the
 same meaning in each. `--launched-by` and `--executor` are defined once, in the
 "ah session list (additions)" block above; this adds:
 
@@ -2833,7 +2909,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
+The call is recorded with the caller. `--since` on `ah agent notifications` takes a cursor a monitor line carried.
 
 ---
 

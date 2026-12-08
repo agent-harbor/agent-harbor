@@ -185,7 +185,7 @@ automate this.
 
 **The Manager's watches live on the Agent Harbor side** (approved by the operator,
 2026-11-24). The watches a Manager session arms are Agent Harbor monitors
-(`ah agent monitor`), not background processes inside the agent's process, so every
+(`ah agent notifications`), not background processes inside the agent's process, so every
 fork of the Manager session and every restart of it sees them. A fork is a new
 process, and a monitor armed inside the forked session's process would not carry
 over.
@@ -201,7 +201,7 @@ Other tools can build on the inbox instead of re-implementing it: they can follo
 inbox items as a stream (added, updated, resolved, with their priority) and ask which
 session to show next and previous by the inbox priority order. Managers receive
 streaming notifications when the sessions they manage need input. The stream is
-`ah agent monitor` over the sessions the manager launched, on every executor
+`ah agent notifications` over the sessions the manager launched, on every executor
 ([Fleet-Monitoring.md](Fleet-Monitoring.md), draft, awaiting operator approval).
 
 ### FM-AREQ17: The session window is the task-details page of the terminal
@@ -285,7 +285,7 @@ entries relevant to their campaign or repositories instead of a workspace-wide
 firehose.
 
 _Superseded (operator decision, 2026-11-13): this requirement delivered the deltas
-live, by an `ah agent monitor` command in the canonical Manager session. There is no
+live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
 ### FM-AREQ24: Zero-compaction rolling restart: when to start the cached prefix over
@@ -404,7 +404,7 @@ Setting manager-event-forking-ttl to 0 produces the design where each event gets
 a fresh fork."
 
 _Superseded: until 2026-11-13 each of these forked the latest state of the canonical
-Manager session that received `ah agent monitor` updates (operator decision of
+Manager session that received `ah agent notifications` updates (operator decision of
 2026-11-11, "one long-lived canonical session"). Until 2026-11-18 this
 requirement read "Each event spawns a Manager session from the journal" and
 stated a fresh session per event as the design; it is now the
@@ -1186,10 +1186,11 @@ Manager-only application of C, keyed on the signed claim): the reads `ah session
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes, the consent-guarded acts above, `POST /sessions/{id}/messages`
 to any session of its tenant, its own claim on an inbox item (_Approved 2026-12-06 by ZK (Manager session's own claim)._; [REST-Service/API.md → A Manager session's own
-claim](REST-Service/API.md#a-manager-sessions-own-claim)); ☐ creating a feedback request (`POST /tasks/{id}/feedback` and its
-content upload), whose `reframes` the server stamps from the item the Manager evaluates
-(approved 2026-11-27 by ZK (ah-manager-questions q2): "The manager should be able to create
-feedback requests", FM-AREQ55); no secret-bearing read, no terminal, no stop or delete. General scoped
+claim](REST-Service/API.md#a-manager-sessions-own-claim)); every feedback route (`/tasks/{id}/feedback…`), as for any
+session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
+"The manager should be able to create feedback requests", FM-AREQ55;
+_Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+routes)._); no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1203,10 +1204,11 @@ variables so no override can substitute them. The executor never holds the signi
 else the first owner who talked to the tenant's Manager (recorded by the conversation routes before the
 Manager's session is launched; only a caller whose role is `owner` is recorded, because the token carries the
 owner role and a member must not obtain it by talking to the Manager), else, on a single-user server, its owner; a multi-tenant server with no
-recorded installer mints nothing. `org_id` is the Manager's tenant. The token lives exactly as long as the
-session's capability token (`AH_SESSION_TOKEN`), and every launch of the session, a relaunch after a park or a
-restart included, mints a fresh one: a running process's environment cannot change, so there is no live
-refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
+recorded installer mints nothing. `org_id` is the Manager's tenant. The installer is stored with the Manager session's durable record
+(`manager_session_installers`, below), so it is known after a restart. A local launch's token lives
+as long as the session's capability token, a placed session's until its placement deadline (below), and every launch of the session, a relaunch after a park or a restart included, mints a
+fresh one: a running process's environment cannot change, so there is no live refresh, and the launch is
+the renewal, as it is for the session's capability token. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
@@ -1228,16 +1230,62 @@ format changes. The token travels only in the dispatch: the placement's stored r
 single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
 §4), in which the token is sealed with the executor credential key no database holds until the executor
 redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
-fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
-credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
-talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
-continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+fresh one, for the installer stored with the session (below). Any other placed session gets neither
+variable. A dispatch that cannot carry one (no executor credential key, no signing key, no installer, a
+session whose lifetime has ended) goes without and logs why.
 
 `AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
 default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
-(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
-approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
-chosen how an executor reaches a self-hosted hub).
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it
+(FM23 step 5, Q1: executors reach the hub at `platform.canonical_origin`; approved 2026-11-29 by operator,
+relayed by fm-mgr).
+
+**The token's lifetime, its renewal, a restart and a resume** (FM23 step 5; Q2, Q3 and Q4 approved
+2026-11-29 by operator, relayed by fm-mgr).
+
+- _Lifetime._ The token lives the session's lifetime, which differs by where the session runs
+  (approved 2026-11-29 by operator, relayed by fm-mgr).
+  - A session placed on an executor (a dispatch, a dispatch recovered after a restart, a resume): the
+    token's `exp` is the placement's hard deadline, the placement time plus the deployment's maximum
+    session lifetime (`platform.max_session_lifetime_secs`, `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by
+    default; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), D5). It is the
+    deadline the `ExecuteAgent` carries as `session_deadline_unix` and past which the reaper ends the
+    session, so the session never outlives its token.
+  - A session the hub launches on its own executor: the token lives as long as the session's capability
+    token (`AH_SESSION_TOKEN`, 30 days by default), counted from each launch or relaunch, as before
+    step 5. Such a session has no placement deadline, and nothing ends it at the maximum session
+    lifetime (the reaper's deadline covers session-instance leases and placements only), so a token
+    bounded by that lifetime would expire under a Manager session that is still running.
+- _Renewal._ The token is minted again at the session's renewal points, the same ones as before: every
+  launch and relaunch of a local session, every dispatch of a placed session (a dispatch recovered after
+  a hub restart included), and every resume (below). There is no channel into a running process's
+  environment (`AH_SESSION_TOKEN` has none either), so nothing is pushed to a running session; a placed
+  session needs none, since its token expires with it. A live refresh into a running local Manager
+  process is a follow-up
+  ([issue](../issues/2026-11-29-a-running-manager-process-gets-no-fresh-credential-before-its-token-expires.org)).
+- _Restart._ The installer is stored with the Manager session's durable record: when the hub launches a
+  Manager session it writes the installer it resolved into `manager_session_installers` (one row per
+  session, first writer wins; on hosted PostgreSQL a request-signed tenant relation,
+  [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)), and whenever it mints the session's token it
+  reads the installer from there before the in-memory record, which stays as a cache (an installer found
+  only in memory is written back then). So a hub restarted with nothing in memory still mints the token
+  of a Manager session it recovers. Only an owner is ever recorded, as before: the row is written from
+  the installer the conversation routes recorded, never from a member.
+- _Resume._ The continuation of a Manager session (`POST /sessions/{id}/continuations/launch` of an
+  archived session whose execution contract was admitted for the launch caller `manager`) is sent a
+  fresh token in its `ResumeAgent` request, exactly as a dispatch is: the request's `credential_env`
+  holds `AH_JWT` and `AH_API_BASE_URL`, the durable command carries only the single-use
+  `credential_reference` of a sealed grant, the placement's stored request never holds them, and the
+  executor redeems the reference and gives the variables to the resumed agent. The token names the
+  resumed Manager session (the source), whose contract makes it a Manager's (the
+  continuation itself has no execution contract), its `sub` is that session's installer, and it expires
+  at the continuation's lifetime. _Approved 2026-12-01 by ZK (which session a resumed Manager's token
+  names)._ A continuation of any other session, and a native resume, gets none.
+  The two fields are a versioned addition to `ResumeAgent`: an executor redeems them from
+  `sessions.resume` version 1.1.0 on ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#68-capability-advertisement)), and the hub
+  sends them only to an executor that advertises `^1.1`; an executor that advertises 1.0.0 is sent the
+  request it always decoded, without them, and the resumed Manager session runs without a credential
+  (logged). An executor accepts a request without them from an older hub.
 
 **Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
 any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
@@ -1267,7 +1315,7 @@ _Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28
 
 ☒ **Withdrawn** (decided 2026-11-26 by operator, relayed by fm-mgr: B31). The number stays so that
 references to it still resolve; nothing is specified here. The deliverable it proposed, "a worker's
-ended turn becomes a turn in its conversation", is not needed: `ah agent monitor` already covers a
+ended turn becomes a turn in its conversation", is not needed: `ah agent notifications` already covers a
 worker's progress, its final report and stall detection
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md), "spawned session finished or became
 blocked"; [Sub-Session-Reporting.md](Sub-Session-Reporting.md), how the result reaches the parent).
@@ -1576,7 +1624,7 @@ retired. The **Manager visualizer** (planned; [Fleet and Campaign Manager plan, 
 shows every active spawned session at once.
 
 _Superseded (operator decision, 2026-11-13): a long-lived manager session bounded by a
-rolling restart, whose canonical session stayed warm on `ah agent monitor` deltas and
+rolling restart, whose canonical session stayed warm on `ah agent notifications` deltas and
 was forked by every conversation, wake evaluation and investigation, with a cold
 stateless session per decision only as the fallback. Spawning a session per decision
 from the journal is now the model itself, and `--loop smart` spawns one at each
@@ -1873,8 +1921,10 @@ agent's environment ahead of those the launch sets itself, which win),
 `appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
 after its own arguments) and `pinnedExecutor` (the executor every process runs on,
 without executor selection: a resume or a fork finds the baseline's transcript only
-on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
-default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
+on the host and in the directory that wrote it), `sandbox` (`"local"`, the
+default, or `"none"`; § The seed script, "The sandbox") and `account` (the stored
+account every process runs on, as `--account` names it: the event forks' task
+requests carry it as `settings.account`; § The seed script, "One account"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
 carries a launch configuration runs in the launching user's own home
@@ -1970,7 +2020,9 @@ form:
     }
   ],
   "handoff": { "text": "Seeded. …" },
-  "watches": [{ "name": "Monitor", "input": { "command": "ah agent monitor", "description": "…" } }]
+  "watches": [
+    { "name": "Monitor", "input": { "command": "ah agent notifications", "description": "…" } }
+  ]
 }
 ```
 
@@ -1992,7 +2044,7 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   thinking block, which a scripted turn can't carry. The text tells the Manager that
   the calls up to here were made by Agent Harbor's launcher on its behalf, so it
   doesn't take them for its own judgement.
-- **`watches`**: the Manager's `ah agent monitor` readers (`FM-AREQ14`). They are not
+- **`watches`**: the Manager's `ah agent notifications` readers (`FM-AREQ14`). They are not
   played in S. A watch armed inside S's process would end with that process while
   S's transcript still said it was running, and every fork would believe it. They
   are armed in the **operator's conversation fork**, the long-lived one whose
@@ -2021,13 +2073,15 @@ request gets which step, failure, what the launcher reads): _Approved 2026-12-04
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
-first main-loop request (it offers tools, and its last user turn carries no seed
-tool result).
+first main-loop request (it offers tools or holds the start prompt as a text block of
+its own, and its last user turn carries no seed tool result); one that offers no
+tools fails the seed at step 1 (_Approved 2026-12-05 by ZK (FM20 follow-up 4: a
+tool-less first seed turn fails visibly)._).
 Step _k + 1_ answers the request whose last user turn carries the results of step
 _k_'s calls (by their ids). The hand-off turn answers the request carrying the last
 step's results; a script with no steps answers the first main-loop request with
 the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
-feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+feed stage's fixed reply. Before it plays a step, the proxy checks that
 every call's tool is in the request's `tools`.
 
 **Failure.** A step fails when any of its calls' results is `is_error: true` (Claude
@@ -2079,7 +2133,7 @@ and a `[manager_agent.seed]` table:
 ```toml
 [manager_agent.seed]
 system-prompt-path = ".ah/manager/system-prompt.md"   # optional
-watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
+watches = [ { name = "fleet-events", command = "ah agent notifications" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
 operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
 sandbox = "local"   # the default; "none" turns the sandbox off
@@ -2116,6 +2170,28 @@ anywhere else wouldn't find S. S's own requests never reach the model, but its w
 calls do, and they warm only the prefix the forks share if S was launched the same
 way.
 
+<a id="the-seeded-launch-account"></a>
+
+**One account** (operator ruling, 2026-12-07). Anthropic's prompt cache is per account, so
+a fork reads S's cached prefix only on S's account (§ "The native fork works
+only on one account"). The launcher runs S, the operator's fork and every event
+fork on one stored account. `ah manager tui --account <NAME>` names it. Without
+it, in local mode, the launcher chooses it before S starts, by the selection
+policy a host-home launch of Claude Code in the same sandbox posture uses
+(`--accounts-strategy`, else the configured strategy, `balanced` for the
+prompting default; [Credentials-Management.md § Stored accounts with the host
+HOME](Credentials-Management.md#stored-accounts-with-the-host-home)). It passes `--account` to S and the operator's
+fork and registers the account in the launch configuration (`launchConfig.account`), so the
+host starts each event fork on it. When there is no stored account to choose,
+nothing is pinned and every process keeps Claude Code's own login; the command
+says so. In remote
+mode the fleet proxy chooses, and keeps each continuation on the account that
+served the conversation it continues (decision Q119 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#decisions)),
+so the launcher pins an account only when `--account` names one.
+
+_Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
+
 <a id="the-seeded-launch-sandbox"></a>
 
 **The sandbox** (operator ruling, 2026-12-04: "The default in agent harbor should
@@ -2126,7 +2202,7 @@ remote-mode launch (decision Q93). The posture is part of the launch
 configuration (`launchConfig.sandbox`), so the forks the host starts match S:
 `"local"` makes their task request ask for the sandbox with `allow-network`, and
 `"none"` runs them unsandboxed. The launcher states the posture on every process
-it starts (`--sandbox-type local --allow-network true`, or `--no-sandbox`) rather
+it starts (`--sandbox-profile local --allow-network true`, or `--no-sandbox`) rather
 than leaving it to the launching user's defaults. The workspace may turn the
 sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
 --no-sandbox` does it for one launch: the operator's own launcher starts the
@@ -2253,7 +2329,10 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). The mode is `--acp-stdio`
+  so the account is pinned for its life). An agy Manager requires it: agy runs
+  in the ACP agent's own isolated home, which holds no login but the account's,
+  projected there as for `ah agy --account`; a Manager on agy without
+  `manager.account` is not installed, and the error names the key. The mode is `--acp-stdio`
   (`specs/CLI/server.md`, "ACP stdio"): the launch is
   `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
   which runs the agent through `ah tui acp-client --stdio-bridge`, so the
@@ -2504,7 +2583,7 @@ of the previous spawn plus the entries and deltas written since.
 **Scoped seeds** (`FM-AREQ23`). The fleet manager's seed holds every entry. A focused
 campaign manager's (`@<plan-slug>`) holds only the entries matching its campaign, its
 governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter that
-`ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
+`ah agent notifications --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
 before. Spawns of the same scope share a prefix; spawns of different scopes do not.
 
 **What a focused scope admits** (approved by the operator 2026-11-27, relayed by fm-mgr;
@@ -2521,7 +2600,7 @@ only" above: a scope filter never hides an entry it cannot read, and `ah lint`
 reports the entry.
 
 _Superseded (operator decision, 2026-11-13): live delta delivery into the canonical
-Manager session by an automatically started `ah agent monitor` command
+Manager session by an automatically started `ah agent notifications` command
 (`[MANAGER-JOURNAL-ENTRY]` turns, index and behavior diff hunks). The deltas now reach
 the next spawn's seed._
 
@@ -2645,7 +2724,7 @@ prefix.
 
 _Superseded (operator decision, 2026-11-13): this section was "Fork-From-Main-Manager
 Execution". The canonical Manager session was a warm-cache receiver holding the three
-file groups and the `ah agent monitor` deltas, and each conversation, wake and
+file groups and the `ah agent notifications` deltas, and each conversation, wake and
 investigation ran in an ephemeral fork of it._
 
 <a id="event-forks-and-their-lifetime"></a>
@@ -2891,7 +2970,7 @@ When a live session's workspace holds the card, the action is routed to that
 session's executor, which edits the card in place in the session's spec file
 with optimistic concurrency (a card the agent changed since the operator read
 it is a conflict the operator sees), and tells the session's agent through
-`ah agent monitor`; the card lands with the session's branch. An unreachable
+`ah agent notifications`; the card lands with the session's branch. An unreachable
 session refuses the action, and nothing is recorded. When no live session holds
 the card, the server prepares the edit itself, and it lands the way any change
 to that repository lands: through the landing queue for a repository with an
@@ -3462,10 +3541,26 @@ descriptions, and the one optional way to relate options, `requires`
    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
 4. **Citations**: the URLs of the online sources that informed the options without
    settling them, each with what it showed.
-5. **`reframes`**: the original item, its session and its request. The server stamps it
-   from the item the scheduler spawned the fork for, and refuses a `reframes` that names any
-   other item, so a fork links only the item it was given and routes nothing to another
-   session.
+5. **`reframes`**: the original item, its session and its request, sent by the Manager
+   itself. The server checks only that the named item is waiting in the caller's
+   organization's inbox; a `reframes` naming no such item is `400`.
+
+   _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+   routes)._
+   - **A Manager token has the full feedback routes,** as any session token has: create,
+     content upload, list, read, delete, withdraw and record an exploration
+     (§ The consent boundary).
+
+   _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+   - **The reframed question is the Manager's own wait.** It is created on the original
+     item's task, so it shows beside the original, and raised as the Manager's session: the
+     server sets `sessionId` to the Manager session the credential names, and refuses (`403`)
+     a request whose `sessionId` names any other session, since the answer to a request is
+     routed to its session.
+
+   - **An item of another server is not reframed.** Its session's task is on its owning
+     server, so the Manager has no task there to create the request on (§ The evaluation
+     scheduler, "Sessions on other servers").
 
 **Ownership.** While a reframed question is open, the Manager **owns** the original item.
 Ownership is not a claim: the claim keeps its rules (§ Its claim) and is released when the
@@ -3502,7 +3597,7 @@ terminal".
 reason, the spec references, the sources and, for `reframed`, the reframed request's id;
 [REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
 the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
-stay with `ah agent monitor`.
+stay with `ah agent notifications`.
 
 ### Autonomy bias
 
@@ -4489,11 +4584,15 @@ thinking assistants** for exploration, context gathering, and safe intervention
 planning.
 
 A call is always prepared: the Manager, or a session through it, writes a call
-brief, and the call is offered as a call request or, when the Manager judges a
-matter urgent, as an urgent call
+brief, names the conversation or session it raises the call for (its origin,
+where the user's confirmed verdict comes back as a Manager turn), and the call
+is offered as a call request or, when the Manager judges a matter urgent, as an
+urgent call
 ([Voice Channel → The Prepared Call](Voice-Channel.md#the-prepared-call),
 [→ Urgent Calls](Voice-Channel.md#urgent-calls)). Only the Manager decides an
-urgent call (approved 2026-11-21 by Zahary Karadjov).
+urgent call (approved 2026-11-21 by Zahary Karadjov). The origin, and the
+confirmed verdict coming back to it as a Manager turn: approved 2026-12-05 by ZK
+(call-surfaces q8).
 
 The live responder inherits the Manager Agent's workspace scope, memory model,
 communication-channel access, and orchestration boundaries, but its prompt is
@@ -4783,14 +4882,14 @@ This is the operator's proposal. A **real agent instance stays running as the
 baseline**, and its LLM requests go through Agent Harbor's
 [LLM API Proxy](Active-Proxy.md).
 
-- **Feeding the journal.** The proxy starts `ah agent monitor` on the journal
+- **Feeding the journal.** The proxy starts `ah agent notifications` on the journal
   in the baseline session. A new entry reaches the agent as a monitor
   notification, the agent asks the model to act on it, and **the proxy answers
   that request itself with a fixed reply that takes no action**, without
   calling the provider. The baseline's in-memory conversation is thus only the
   journal, the notification events and fixed replies. No model reasoning or
   tool use ever enters it, and feeding costs no tokens. An agent without a
-  stream tool for `ah agent monitor` is fed each entry as a prompt instead
+  stream tool for `ah agent notifications` is fed each entry as a prompt instead
   ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-proxy-fed-baseline)).
 - **Forking.** For an event, the running baseline is asked to fork **in
   process**: ACP `session/fork`, the app-server's `thread/fork`, or agy's

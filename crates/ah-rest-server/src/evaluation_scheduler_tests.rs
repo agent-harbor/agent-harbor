@@ -634,3 +634,150 @@ fn the_scheduler_claimant_names_its_server_and_a_session_hold_still_works() {
         "and the other server may not"
     );
 }
+
+/// FM-AREQ55: what each decision the scheduler carries out records on the
+/// item. A delivered answer or product decision is `answered`; a reframe is
+/// `reframed`, naming the reframed request the server found over the one
+/// the Manager named, and the Manager's only when the server found none; a
+/// pass-on is `passed_on`. A `continue`, with or without an async question,
+/// records nothing.
+///
+/// @tag unit
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[test]
+fn each_decision_records_its_disposition_on_the_item() {
+    use ah_manager_agent::decision::ManagerAction;
+    use ah_rest_api_contract::{InboxManagerDisposition, ManagerDispositionKind};
+    let at = chrono::DateTime::from_timestamp_millis(ENTERED as i64).expect("time");
+    let parse = |json: &str| ManagerAction::parse(json).expect("parse");
+    let expected = |kind, reason: &str, reframed: Option<&str>| InboxManagerDisposition {
+        kind,
+        at,
+        fork_session_id: "mgr-fork-1".to_string(),
+        reason: reason.to_string(),
+        spec_refs: vec!["specs/Build.md#cache".to_string()],
+        sources: vec!["https://example.com/caching".to_string()],
+        reframed_request_id: reframed.map(str::to_string),
+    };
+    let audit = r#""spec_refs":["specs/Build.md#cache"],"sources":["https://example.com/caching"]"#;
+
+    for steer in [
+        r#"{"action":"continue","message":"go on"}"#,
+        r#"{"action":"continue_while_asking_async","message":"go on","feedback_question":"DB?"}"#,
+    ] {
+        assert_eq!(
+            disposition_for(&parse(steer), at, "mgr-fork-1", Some("88")),
+            None,
+            "{steer}"
+        );
+    }
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"answer_blocking_question","answer":"Yes.","rationale":"Settled by the spec.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            None,
+        ),
+        Some(expected(
+            ManagerDispositionKind::Answered,
+            "Settled by the spec.",
+            None
+        ))
+    );
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"make_product_decision","decision":"Adopt B.","reason":"B is in the AREQs.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            None,
+        ),
+        Some(expected(
+            ManagerDispositionKind::Answered,
+            "B is in the AREQs.",
+            None
+        ))
+    );
+    let reframe = parse(&format!(
+        r#"{{"action":"reframe","reason":"The specs leave the policy open.","reframed_request_id":"7",{audit}}}"#
+    ));
+    assert_eq!(
+        disposition_for(&reframe, at, "mgr-fork-1", Some("88")),
+        Some(expected(
+            ManagerDispositionKind::Reframed,
+            "The specs leave the policy open.",
+            Some("88")
+        )),
+        "the request the server found wins over the Manager's"
+    );
+    assert_eq!(
+        disposition_for(&reframe, at, "mgr-fork-1", None),
+        Some(expected(
+            ManagerDispositionKind::Reframed,
+            "The specs leave the policy open.",
+            Some("7")
+        )),
+        "the Manager's request when the server found none"
+    );
+    assert_eq!(
+        disposition_for(
+            &parse(&format!(
+                r#"{{"action":"pass_on","reason":"The developer's call.",{audit}}}"#
+            )),
+            at,
+            "mgr-fork-1",
+            Some("88"),
+        ),
+        Some(expected(
+            ManagerDispositionKind::PassedOn,
+            "The developer's call.",
+            None
+        )),
+        "only a reframe names a reframed request"
+    );
+}
+
+/// A reframe or a pass-on ends the scheduler's work on the wait as a
+/// delivery does: nothing is planned again, and the disposition is kept in
+/// the item's record, so a restarted scheduler neither decides the item
+/// again nor loses what the Manager did with it.
+///
+/// @tag unit
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[test]
+fn a_disposed_item_plans_nothing_and_keeps_its_disposition_across_a_restart() {
+    use ah_rest_api_contract::{InboxManagerDisposition, ManagerDispositionKind};
+    let disposition = InboxManagerDisposition {
+        kind: ManagerDispositionKind::PassedOn,
+        at: chrono::DateTime::from_timestamp_millis((ENTERED + ACTING) as i64).expect("time"),
+        fork_session_id: "mgr-fork-1".to_string(),
+        reason: "The developer's call.".to_string(),
+        spec_refs: Vec::new(),
+        sources: Vec::new(),
+        reframed_request_id: None,
+    };
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    let planned = timer.plan(&schedule(), None).expect("planned");
+    timer.start();
+    timer.disposed(
+        timer.elapsed_at(planned.evaluation.at_ms),
+        planned,
+        disposition.clone(),
+    );
+    assert_eq!(
+        timer.plan(&schedule(), None),
+        None,
+        "nothing more is planned"
+    );
+    assert_eq!(timer.disposition(), Some(&disposition));
+
+    let record = timer.record();
+    assert_eq!(record.disposition.as_ref(), Some(&disposition));
+    let mut restarted = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    restarted.resume(record);
+    assert_eq!(restarted.plan(&schedule(), None), None);
+    assert_eq!(restarted.disposition(), Some(&disposition));
+}

@@ -604,6 +604,7 @@ mod tests {
             execution_profile: None,
             allowed_tools: None,
             sandbox_ro_paths: Vec::new(),
+            completion_criteria: None,
         }
     }
 

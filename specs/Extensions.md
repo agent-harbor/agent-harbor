@@ -1258,14 +1258,19 @@ Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
 host skills, but Agent Harbor writes none for them yet, so their skill facet is
 _unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
 the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
-MiniMax Code. The authoritative table is
-`AgentSoftware::extra_translation_capability` in `crates/ah-domain-types`,
-pinned to the survey by the test `sac_m0_capability_facets_match_survey`.
+MiniMax Code. The authoritative records of skills and MCP servers are the
+`skills` and `mcp-servers` entries of the
+[Agent Capability Model's configuration facet](Agent-Capability-Model.md#configuration-facet)
+(`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`),
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`;
+the plugin facet stays in `AgentSoftware::extra_translation_capability` in
+`crates/ah-domain-types`.
 
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
-(`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
-that cannot host a piece yields an honest _unsupported_ result, surfaced
-to the user, never a silent no-op.
+(`extension_piece_support`: the configuration facet for skills and MCP
+servers, read at the version in `extra_translation_capability`, and the
+plugin facet) to decide feasibility; an agent that cannot host a piece yields
+an honest _unsupported_ result, surfaced to the user, never a silent no-op.
 
 The Shared Agent Configuration pieces (`[[commands]]`, `[[instructions]]`,
 `[[subagents]]`, `[[hooks]]`) are translated with the implicit `agent-config`
@@ -2609,3 +2614,11 @@ each declares its default enablement, which is the lowest-precedence value of it
 - A built-in whose manifest is missing, ambiguous, invalid, reserved or named
   differently from its directory is left out and reported by
   `ah extensions list`.
+- **Parsed once per text.** Every configuration resolution discovers the
+  built-ins, and a daemon resolves its configuration every few seconds, so a
+  process parses and validates each manifest text once and reuses the result
+  while that text is unchanged (an edited manifest is parsed again; a manifest
+  that does not parse is reported on every discovery with the same message).
+  The daemon logs its reads every ten minutes while they change
+  (`built-in manifest reads since the start`, `hits` and `misses`, on the
+  `ah_hub_perf` target).

@@ -128,6 +128,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_listener: Default::default(),
         session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),
@@ -403,6 +404,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -627,6 +629,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "InvestigationVerdict",
         SessionEvent::SessionActivityObservation(_) => "SessionActivityObservation",
         SessionEvent::SessionAwaitingInputKind(_) => "SessionAwaitingInputKind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "ProxyRateLimitAbsorbedReason",
+        SessionEvent::SessionResumedKind(_) => "SessionResumedKind",
         SessionEvent::SessionGitCommitAttributed(_) => "SessionGitCommitAttributed",
         SessionEvent::SessionPullRequestAttributed(_) => "SessionPullRequestAttributed",
         SessionEvent::SessionRepoInventorySample(_) => "SessionRepoInventorySample",
@@ -643,6 +647,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
+        SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
+        SessionEvent::CommandReturned(_) => "CommandReturned",
+        SessionEvent::SessionSupervision(_) => "SessionSupervision",
     }
 }
 

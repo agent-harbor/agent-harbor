@@ -77,6 +77,13 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
         api_state.with_session_resolver(std::sync::Arc::new(SessionHandlesRecipientResolver {
             state: state.clone(),
         }));
+    // Agent-Notification-Channel.md ANC-AREQ3: when the digests of a
+    // responsibility change, the holder's daemon is sent its standing entry.
+    let api_state = api_state.with_holder_feed(std::sync::Arc::new(
+        crate::responsibility_feed::DaemonHolderFeed {
+            state: state.clone(),
+        },
+    ));
     let routes = routes_router(nr_state);
     let inbox = notifications_router(api_state);
     // Notification-Routing A.10c: the push-subscription surface, served from
