@@ -13247,9 +13247,11 @@ pub struct TaskControlAffectedSession {
     /// Session status after the operation.
     pub status: SessionStatus,
     /// The mechanism that paused a supervised session the daemon launched or
-    /// adopted: `cgroup-freeze` (its session cgroup was frozen) or
-    /// `signal-stop` (its process tree was stopped with signals). Present
-    /// only in the answer of a pause of such a session.
+    /// adopted, one of the containment controller's mechanism names:
+    /// `cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its
+    /// process tree was stopped with signals) or `job-suspend` (every
+    /// process of its Job Object was suspended). Present only in the answer
+    /// of a pause of such a session.
     #[serde(
         rename = "pauseMechanism",
         default,

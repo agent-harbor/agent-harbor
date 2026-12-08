@@ -35171,7 +35171,7 @@
               "string",
               "null"
             ],
-            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted: `cgroup-freeze` (its session cgroup was frozen) or\n`signal-stop` (its process tree was stopped with signals). Present\nonly in the answer of a pause of such a session."
+            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted, one of the containment controller's mechanism names:\n`cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its\nprocess tree was stopped with signals) or `job-suspend` (every\nprocess of its Job Object was suspended). Present only in the answer\nof a pause of such a session."
           },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",

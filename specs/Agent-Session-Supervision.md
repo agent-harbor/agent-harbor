@@ -969,9 +969,10 @@ hand-over refuses it until the hand-over publishes its successor's identity.
 **Pausing and resuming a daemon-launched session.** _Operator decisions
 2026-12-08 (the first, which refused a session without a session cgroup, was
 changed the same day: pause must work on every operating system, also where
-cgroups cannot be used); this text is pending the operator's review of this
-edit._ This is an authoritative requirement for every supervised session the
-daemon launched or adopted, on every platform:
+cgroups cannot be used); this text approved by the operator on 2026-12-08,
+except the per-thread reading marked below._ This is an authoritative
+requirement for every supervised session the daemon launched or adopted, on
+every platform:
 
 - **Outcome.** A pause stops every process of the session's containment, the
   agent and the builds and helpers it started, and a resume lets all of them
@@ -1000,10 +1001,12 @@ daemon launched or adopted, on every platform:
   the controller has observed every process of the containment stopped: the
   kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
   thread of every member found reads as stopped (state `T` in
-  `/proc/<pid>/task/<tid>/stat` on Linux, where a thread stopped by its tracer
-  (`t`) or exited (`Z`) cannot run either; a process's own `/proc/<pid>/stat`
-  shows only its main thread, which can read `T` while another thread has not
-  stopped; the equivalent state on macOS), or every thread of every process
+  `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
+  pending the operator's review: every thread, not only the main thread_,
+  where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
+  either; a process's own `/proc/<pid>/stat` shows only its main thread,
+  which can read `T` while another thread has not stopped; the equivalent
+  state on macOS), or every thread of every process
   of the Job Object is suspended. A resume is answered as running only after
   the controller has observed the same processes running again. The answer,
   and the paused state the daemon records, name the mechanism used
@@ -2296,7 +2299,7 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
-  _Amendment (M4, 2026-12-07), pending the operator's review:_ it also
+  _Amendment (M4, 2026-12-07), approved by the operator on 2026-12-08:_ it also
   precedes the terminal commit that names the fence, as milestone M4's
   deliverable states. The commit is refused until each launched replacement
   of the current epoch carrying that fence is recorded stopped: the stop acts
