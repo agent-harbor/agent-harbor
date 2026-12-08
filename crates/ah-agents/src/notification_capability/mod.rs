@@ -15,7 +15,7 @@
 //!   (the tier is not used and the session falls back) rather than assuming
 //!   the contract holds.
 //! - [`stream`] — the `native-stream` tier (milestone M9): the agent's
-//!   background stream-watching tool, the bound `ah agent monitor` command,
+//!   background stream-watching tool, the bound `ah agent notifications` command,
 //!   and the [`MonitorBootstrapSpec`](ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec)
 //!   the launcher hands the LLM API proxy so it can start the monitor under
 //!   that tool on the session's first request.
