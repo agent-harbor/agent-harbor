@@ -1157,6 +1157,150 @@ async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
     );
 }
 
+/// Backdate `session_id`'s wait row to `at` (a fixture row, its other
+/// columns minimal).
+async fn wait_row_at(db: &ah_local_db::Database, session_id: &str, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO session_wait_state (session_id, fold, fold_version, origin, updated_at) \
+         VALUES (?, '{}', 1, 'fixture', ?)",
+    )
+    .bind(session_id)
+    .bind(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    .execute(db.pool())
+    .await
+    .expect("a wait row");
+}
+
+/// Give `session_id` a recording summary modified at `at` (a fixture row).
+async fn recording_row_at(db: &ah_local_db::Database, session_id: &str, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO recording_summaries (session_id, org_id, fold_version, file_identity, \
+         head_bytes, boundary_bytes, folded_offset, recording_len, recording_modified_ms, \
+         agent_event_count, fold_state, updated_at) \
+         VALUES (?, 'org', 1, 'fixture', x'', x'', 0, 0, ?, 0, '{}', ?)",
+    )
+    .bind(session_id)
+    .bind(at.timestamp_millis())
+    .bind(at.to_rfc3339())
+    .execute(db.pool())
+    .await
+    .expect("a recording row");
+}
+
+/// Production 0.6.18 HF-cold-open: an OPEN session (no `ended_at`; on
+/// production about 1,010 `interrupted` and 178 `stopped` rows, most long
+/// dead) idle for longer than [`cold_after`] (1 h) is installed cold, its
+/// history not read, whatever its status. Its last activity is the latest of
+/// its record's `updated_at`, its wait row's `updated_at` and its recording's
+/// modification time, read from the database
+/// ([`DatabaseSessionActivity`]). Each of those alone keeps a session active
+/// within the hour warm: it is still built from its history. A detail read
+/// of a stale open session reads no history either.
+///
+/// Revert check: [`open_cold_by_age`] always `false` (the ended-only rule):
+/// every open session is read, and the stale ones' assertions fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_listing_open_sessions_idle_over_an_hour_reads_no_history() {
+    use crate::handlers::sessions::history_loads_of;
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("a database"));
+    let store: Arc<dyn SessionStore> =
+        Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder()
+        .session_activity(Arc::new(DatabaseSessionActivity::new(Arc::clone(&db))))
+        .build();
+    tracker.watch_store(&store);
+    let now = Utc::now();
+    let ago = |minutes: i64| now - ChronoDuration::minutes(minutes);
+    let open = |id: &str, status: SessionStatus, updated: DateTime<Utc>| {
+        let mut session = claude_session(id, false);
+        session.status = status;
+        session.started_at = Some(ago(600));
+        session.ended_at = None;
+        session.updated_at = updated;
+        session
+    };
+
+    // Stale: every source over an hour old, or absent.
+    let stale_interrupted = open(
+        "hf-co-stale-interrupted",
+        SessionStatus::Interrupted,
+        ago(180),
+    );
+    wait_row_at(&db, &stale_interrupted.id, ago(120)).await;
+    recording_row_at(&db, &stale_interrupted.id, ago(90)).await;
+    let stale_running = open("hf-co-stale-running", SessionStatus::Running, ago(180));
+    wait_row_at(&db, &stale_running.id, ago(75)).await;
+    let stale_stopped = open("hf-co-stale-stopped", SessionStatus::Stopped, ago(180));
+    // Active within the hour by one source each.
+    let fresh_wait = open("hf-co-fresh-wait", SessionStatus::Running, ago(180));
+    wait_row_at(&db, &fresh_wait.id, ago(5)).await;
+    let fresh_recording = open(
+        "hf-co-fresh-recording",
+        SessionStatus::Interrupted,
+        ago(180),
+    );
+    wait_row_at(&db, &fresh_recording.id, ago(120)).await;
+    recording_row_at(&db, &fresh_recording.id, ago(5)).await;
+    let fresh_record = open("hf-co-fresh-record", SessionStatus::Running, ago(10));
+
+    let stale = [stale_interrupted, stale_running, stale_stopped];
+    let fresh = [fresh_wait, fresh_recording, fresh_record];
+    let mut listed: Vec<Session> = stale.iter().chain(fresh.iter()).cloned().collect();
+    let cold_before = tracker.cold_installs();
+
+    tracker.attach_held(&mut listed, true);
+    eventually("every listed session is built", || {
+        listed.iter().all(|session| tracker.hydrated_warmth(&session.id).is_some())
+    })
+    .await;
+    tracker.settled().await;
+
+    for session in &stale {
+        assert_eq!(
+            history_loads_of(&session.id),
+            0,
+            "{}: open, idle over an hour, its history is not read",
+            session.id
+        );
+    }
+    for session in &fresh {
+        assert_eq!(
+            history_loads_of(&session.id),
+            1,
+            "{}: active within the hour, still built from its history",
+            session.id
+        );
+    }
+    assert_eq!(tracker.cold_installs() - cold_before, 3, "installed cold");
+
+    // Built for good: a second list reads nothing.
+    tracker.attach_held(&mut listed, true);
+    tracker.settled().await;
+    for session in stale.iter().chain(fresh.iter()) {
+        assert!(
+            history_loads_of(&session.id) <= 1,
+            "{}: read at most once",
+            session.id
+        );
+    }
+
+    // A detail read of a stale open session the tracker has not seen reads
+    // no history either.
+    let detail = open("hf-co-stale-detail", SessionStatus::Interrupted, ago(180));
+    wait_row_at(&db, &detail.id, ago(100)).await;
+    let read = std::sync::atomic::AtomicBool::new(false);
+    let _ = tracker
+        .session_warmth(&detail, || async {
+            read.store(true, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .await;
+    assert!(
+        !read.load(std::sync::atomic::Ordering::SeqCst),
+        "a detail read of a stale open session reads no history"
+    );
+}
+
 /// A history source over fixed records that counts its history reads.
 struct CountingHistory {
     sessions: HashMap<String, Session>,
