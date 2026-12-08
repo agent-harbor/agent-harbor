@@ -481,9 +481,12 @@ async fn a_control_link_back_within_the_grace_keeps_the_session_running() {
 }
 
 /// What ended stays ended: a session whose recording ended by its own
-/// terminal status, by the disconnect marker after its live recorder left,
-/// or by its agent's exit is not made running by a recorder connecting for
-/// it after the restart.
+/// terminal status, by a pre-NI-OD5 disconnect marker's `stopped`, or by its
+/// agent's exit is not made running by a recorder connecting for it after the
+/// restart. (A session the disconnect marker interrupted is revived by its
+/// returning recorder: `specs/Auto-Daemonization.md` § Adoption, step 3,
+/// amended 2026-12-08; see
+/// [`a_live_recorder_that_reconnects_after_the_disconnect_marker_runs_again`].)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_ended_is_not_revived_by_a_reconnecting_recorder() {
     let mut log = TestLog::new("not-revived");
@@ -495,17 +498,11 @@ async fn a_session_that_ended_is_not_revived_by_a_reconnecting_recorder() {
             vec![SessionEvent::status(SessionStatus::Completed, t)],
             vec![SessionStatus::Running, SessionStatus::Completed],
         ),
-        // A disconnect marker as a daemon before NI-OD5 wrote it, and as
-        // one writes it now.
+        // A disconnect marker as a daemon before NI-OD5 wrote it.
         (
             "sess-disconnect-marker",
             vec![SessionEvent::status(SessionStatus::Stopped, t)],
             vec![SessionStatus::Running, SessionStatus::Stopped],
-        ),
-        (
-            "sess-disconnect-marker-interrupted",
-            vec![SessionEvent::status(SessionStatus::Interrupted, t)],
-            vec![SessionStatus::Running, SessionStatus::Interrupted],
         ),
         (
             "sess-agent-exited",
@@ -1171,4 +1168,218 @@ async fn a_restart_during_a_long_first_history_open_keeps_live_sessions_running(
         "the first history open migrates"
     );
     assert_eq!(host.row(session_id).await, ("running".to_string(), None));
+}
+
+/// A live recorder's connections can close while the daemon runs on (the
+/// daemon too busy to read them, a link that backs off for longer than the
+/// disconnect grace) and come back later. The disconnect marker then appends
+/// `interrupted`, and when the recorder reconnects nothing revives the
+/// session: it reads `interrupted` over REST, on its own and in the list,
+/// while its agent runs on, and its daemon registers it with its hub as
+/// interrupted and ended, so the hub's list of running sessions drops it
+/// (home-pc, 2026-12-07: llm-ha@main-manager, recorder alive since
+/// 2026-11-21, spared by every start's reconciliation and reconnected, row
+/// and upload `interrupted`; needs-input false-negative sweep 2026-12-08,
+/// pattern 1). Expected as after a restart
+/// ([`a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects`]):
+/// a session whose recorder process lives (its `recorder-process.json`) and
+/// reconnects reads plain `running` again, in REST and in its recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_recorder_that_reconnects_after_the_disconnect_marker_runs_again() {
+    let mut log = TestLog::new("reconnect-after-marker");
+    let harness = RestHarness::start(std::sync::Arc::new(TestTaskController::default())).await;
+    let host = Host::with_database(Some(harness.db.clone())).await;
+    let session_id = "sess-live-recorder-reconnects-after-marker";
+    host.previous_daemon_left(session_id, &[]).await;
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // The recorder's process: alive for the whole test.
+    let recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(
+        &host.recordings,
+        session_id,
+        recorder.0.id(),
+    )
+    .unwrap();
+
+    let daemon = host
+        .restart_daemon_with_window(
+            Some(Duration::from_millis(300)),
+            harness.reconnect_window.clone(),
+        )
+        .await;
+    let http = reqwest::Client::new();
+    let running = ("running".to_string(), false);
+
+    // The recorder is back within the start's grace: the session runs.
+    let control = control_link_reconnects(&daemon.socket, session_id).await;
+    let producer = event_producer_reconnects(&daemon.socket, session_id).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            rest_view(&http, &harness, session_id).await == (running.clone(), running.clone())
+        })
+        .await,
+        "the session runs once its recorder is back: {:?}",
+        rest_view(&http, &harness, session_id).await
+    );
+
+    // Its connections close while its process lives on, longer than the
+    // disconnect grace (200 ms here): the marker appends `interrupted`.
+    drop(control);
+    drop(producer);
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            host.statuses(session_id).last() == Some(&SessionStatus::Interrupted)
+        })
+        .await,
+        "the disconnect marker ran: {:?}",
+        host.statuses(session_id)
+    );
+    log.write(format!(
+        "after the marker: statuses={:?} row={:?} rest={:?}",
+        host.statuses(session_id),
+        host.row(session_id).await,
+        rest_view(&http, &harness, session_id).await
+    ));
+
+    // The live recorder reconnects, its control link and then its producer
+    // with its next event.
+    let _control = control_link_reconnects(&daemon.socket, session_id).await;
+    let mut producer = ah_ipc::connect(&daemon.socket).await.unwrap();
+    TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 3,
+    })
+    .write_to(&mut producer)
+    .await
+    .unwrap();
+    let event = SessionEvent::log(
+        SessionLogLevel::Info,
+        "the operator typed again".into(),
+        None,
+        now_ms(),
+    );
+    TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(4, &event))
+        .write_to(&mut producer)
+        .await
+        .unwrap();
+
+    let revived = wait_until(Duration::from_secs(10), || async {
+        rest_view(&http, &harness, session_id).await == (running.clone(), running.clone())
+    })
+    .await;
+    let view = rest_view(&http, &harness, session_id).await;
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!(
+        "after the reconnection: rest={view:?} statuses={statuses:?} row={row:?}"
+    ));
+    assert!(
+        revived,
+        "a session whose live recorder reconnected after the disconnect marker reads plain \
+         running, on its own and in the list: {view:?} (statuses {statuses:?}, row {row:?})"
+    );
+    assert_eq!(
+        statuses.last(),
+        Some(&SessionStatus::Running),
+        "its recording reads running again: {statuses:?}"
+    );
+
+    // What its daemon registers with its hub (`DirectUpstream`) is this view
+    // as `registration_of` makes it: running and not ended, so the hub's
+    // list of running sessions keeps it (home-pc registered llm-ha as
+    // "status=interrupted ended=true").
+    let detail: ah_rest_api_contract::Session = http
+        .get(format!("{}/api/v1/sessions/{session_id}", harness.rest_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let registration = ah_server::direct_upstream::registration_of(&detail, None, None, false);
+    assert_eq!(
+        (registration.status.clone(), registration.ended_at),
+        (SessionStatus::Running, None),
+        "the hub must be told the session runs and has not ended: {registration:?}"
+    );
+}
+
+/// The negative control of
+/// [`a_live_recorder_that_reconnects_after_the_disconnect_marker_runs_again`]:
+/// after the disconnect marker interrupted the session, an operator stopped
+/// it (its row `stopped`). When the live recorder then reconnects, the
+/// deliberate stop stays: the recording gets no `running` and the row keeps
+/// its stop (`specs/Auto-Daemonization.md` § Adoption, step 3, amended
+/// 2026-12-08: not when "its row holds an operator's stop").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operators_stop_after_the_disconnect_marker_stays_when_the_recorder_reconnects() {
+    let mut log = TestLog::new("operator-stop-after-marker");
+    let harness = RestHarness::start(std::sync::Arc::new(TestTaskController::default())).await;
+    let host = Host::with_database(Some(harness.db.clone())).await;
+    let session_id = "sess-operator-stop-after-marker";
+    host.previous_daemon_left(session_id, &[]).await;
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(
+        &host.recordings,
+        session_id,
+        recorder.0.id(),
+    )
+    .unwrap();
+    let daemon = host
+        .restart_daemon_with_window(
+            Some(Duration::from_millis(300)),
+            harness.reconnect_window.clone(),
+        )
+        .await;
+
+    let control = control_link_reconnects(&daemon.socket, session_id).await;
+    let producer = event_producer_reconnects(&daemon.socket, session_id).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(control);
+    drop(producer);
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            host.statuses(session_id).last() == Some(&SessionStatus::Interrupted)
+        })
+        .await,
+        "the disconnect marker ran: {:?}",
+        host.statuses(session_id)
+    );
+
+    // The operator stops the session.
+    host.sessions()
+        .update_status(session_id, "stopped", Some("2026-12-08T00:00:00Z"))
+        .await
+        .unwrap();
+
+    // The live recorder comes back.
+    let _control = control_link_reconnects(&daemon.socket, session_id).await;
+    let _producer = event_producer_reconnects(&daemon.socket, session_id).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!("statuses={statuses:?} row={row:?}"));
+    assert_eq!(
+        statuses.last(),
+        Some(&SessionStatus::Interrupted),
+        "an operator's stop is not revived: {statuses:?}"
+    );
+    assert_eq!(
+        row.0, "stopped",
+        "the row keeps the operator's stop: {row:?}"
+    );
 }

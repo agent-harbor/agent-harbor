@@ -1411,11 +1411,10 @@ impl RecordingAggregator {
     /// The startup reconciliation's rule decides whether the recorder is gone
     /// for good: neither its recorded process nor its runner lives. A
     /// recorder still running can reconnect after the marker's grace (its
-    /// control link backs off for up to seconds), and the session it
-    /// reconnects is not revived from this marker, so ending its row would
-    /// free the name of a session that runs on. Its row stays as it was, as
-    /// before; the recording holds the marker, which the session view does
-    /// not let decide while the recorder lives.
+    /// control link backs off for up to seconds), and ending its row would
+    /// free the name of a session that runs on. Its row stays as it was; the
+    /// recording holds the marker, and the recorder's return revives the
+    /// session ([`Self::adopt_reconnected_session`]).
     ///
     /// The check and the write are made under the adoption lock, after
     /// checking again that no recorder connection registered in the
@@ -1671,6 +1670,31 @@ impl RecordingAggregator {
             }
         };
         let Some(stopped_at) = lifecycle.stopped_by_startup_reconciliation_at else {
+            // A session the disconnect marker interrupted while this daemon
+            // ran: its recorder's connections closed for longer than the
+            // grace, and now its recorder is back. The execution was not lost
+            // after all, so the session runs again, as one the start
+            // interrupted does (`specs/Auto-Daemonization.md` § Adoption, step
+            // 3, amended 2026-12-08). Not when the agent's exit is recorded
+            // (it ended) or an operator stopped it (a deliberate stop stays).
+            if lifecycle.latest_status == Some(SessionStatus::Interrupted)
+                && !lifecycle.exited_since_running
+                && !self.session_row_holds_an_operators_stop(session_id).await
+            {
+                let ts = chrono::Utc::now().timestamp_millis() as u64;
+                self.write_event(
+                    session_id,
+                    &SessionEvent::status(SessionStatus::Running, ts),
+                );
+                self.update_session_row(session_id, SessionRowChange::Revived).await;
+                self.sync_recordings_index(session_id).await;
+                tracing::info!(
+                    event = "recorder_reconnected_session_revived",
+                    session_id = %session_id,
+                    "revived a session the disconnect marker had interrupted: its recorder is back, so it runs again"
+                );
+                return AdoptionOutcome::Revived;
+            }
             let status = known.or(lifecycle.latest_status);
             if let Some(status) = status.as_ref() {
                 self.record_session_status_if_unknown(session_id, status.clone());
