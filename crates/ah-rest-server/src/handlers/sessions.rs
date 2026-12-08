@@ -3968,8 +3968,14 @@ pub(crate) fn event_timestamp_to_ms(timestamp: u64) -> u64 {
 }
 
 /// An event timestamp as a time: legacy recordings carry seconds, current
-/// events milliseconds.
+/// events milliseconds. `0` is an event without a time of its own (the
+/// usage gap marker, built from defaults), not 1970-01-01: `None`, so it
+/// moves neither a session's start (the earliest event's time) nor its
+/// latest update.
 pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+    if timestamp == 0 {
+        return None;
+    }
     let seconds = timestamp < SECONDS_TIMESTAMP_BOUND;
     let timestamp = i64::try_from(timestamp).ok()?;
     if seconds {
