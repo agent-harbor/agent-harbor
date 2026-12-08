@@ -31,6 +31,8 @@ pub mod runner_stop;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod session_oom;
+#[cfg(target_os = "linux")]
+pub mod session_pause;
 
 pub use canonical_launch::{
     CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,

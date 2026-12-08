@@ -2901,7 +2901,7 @@ Response `200 OK`:
 
 Idempotency: pausing an already-paused task or stopping an already-stopped one returns `200 OK` with `status: "unchanged"` and the appropriate skipped list — never `4xx`.
 
-Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result.
+Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result. Response `409 Conflict` when no session was affected and every per-session failure is a refusal that changed nothing: a pause or resume of a session the daemon launched or adopted that has no session cgroup to freeze ([Agent Session Supervision §4](../Agent-Session-Supervision.md), "Pausing and resuming a daemon-launched session"). Each refused session is listed in `failedSessions` with its unchanged `status` and an `error` that says the session cannot be paused (or resumed) and why; the body has the same shape as for `502`.
 
 #### Close a Task
 

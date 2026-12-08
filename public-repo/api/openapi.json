@@ -35221,7 +35221,7 @@
             "items": {
               "$ref": "#/components/schemas/TaskControlFailedSession"
             },
-            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502."
+            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session without a session cgroup)."
           },
           "id": {
             "type": "string",

@@ -13289,7 +13289,9 @@ pub struct TaskControlResponse {
     #[serde(rename = "skippedSessions", default)]
     pub skipped_sessions: Vec<TaskControlSkippedSession>,
     /// Per-session failures. A non-empty list is returned with aggregate
-    /// `status = "partial"` and HTTP 502.
+    /// `status = "partial"` and HTTP 502, or HTTP 409 when no session was
+    /// affected and every failure is a refusal that changed nothing (a pause
+    /// or resume of a daemon-launched session without a session cgroup).
     #[serde(rename = "failedSessions", default)]
     pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result

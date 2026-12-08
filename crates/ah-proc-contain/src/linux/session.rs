@@ -820,6 +820,70 @@ impl SessionContainer {
         self.memory_events
     }
 
+    /// Freeze every process of the session cgroup, and return only once the
+    /// kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`)
+    /// within `timeout` (Agent Session Supervision §4, "Pausing and resuming
+    /// a daemon-launched session", operator decision 2026-12-08). Nothing
+    /// outside the session cgroup is touched: the freeze is the cgroup v2
+    /// `cgroup.freeze` of this one directory, which the kernel applies to its
+    /// descendants only
+    /// (<https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files>).
+    ///
+    /// When the kernel does not confirm the freeze in time, the freeze is
+    /// undone (`cgroup.freeze` back to `0`) before the error is returned, so
+    /// a refused pause leaves the session running rather than half frozen.
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::FreezeNotSupported`] for the process-group tier and a
+    /// cgroup without `cgroup.freeze` (a `SIGSTOP` sweep is not a freeze: it
+    /// misses what forks meanwhile), [`ContainError::Timeout`] when the kernel
+    /// did not report `frozen 1` in time, and the write or read error
+    /// otherwise.
+    pub fn freeze_session(&self, timeout: Duration) -> Result<(), ContainError> {
+        let dir = self.freezable_dir()?;
+        match super::cgroup::freeze::freeze_cgroup_with_timeout(dir, timeout) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Undo a freeze the kernel did not confirm; a failure of the
+                // undo is logged, the original error is what the caller acts on.
+                if let Err(undo) = super::cgroup::freeze::thaw_cgroup_with_timeout(dir, timeout) {
+                    warn!(container = %self.label, %error, %undo, "an unconfirmed freeze could not be undone");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Thaw the session cgroup, and return only once the kernel reports it
+    /// thawed (`frozen 0` in its `cgroup.events`) within `timeout`. Thawing a
+    /// cgroup that is not frozen succeeds at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::freeze_session`].
+    pub fn thaw_session(&self, timeout: Duration) -> Result<(), ContainError> {
+        let dir = self.freezable_dir()?;
+        super::cgroup::freeze::thaw_cgroup_with_timeout(dir, timeout)
+    }
+
+    /// Whether the kernel reports the session cgroup frozen now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::freeze_session`], without the timeout.
+    pub fn session_frozen(&self) -> Result<bool, ContainError> {
+        super::cgroup::freeze::is_frozen(self.freezable_dir()?)
+    }
+
+    /// The session cgroup, when it can be frozen.
+    fn freezable_dir(&self) -> Result<&Path, ContainError> {
+        match &self.boundary {
+            Boundary::Cgroup { dir } if self.freeze_available => Ok(dir),
+            _ => Err(ContainError::FreezeNotSupported),
+        }
+    }
+
     /// Confirm the previous execution gone and the boundary empty, or say
     /// what is still present. [`Self::spawn_owned`] checks this itself; a
     /// caller that must take a reading of the boundary that belongs to the
@@ -1949,6 +2013,109 @@ mod tests {
             "the adopted execution was not confirmed gone"
         );
         session.require_previous_gone().expect("a replacement may start now");
+        session.remove().expect("remove the session cgroup");
+    }
+
+    /// The libtest name of [`a_session_is_frozen_and_thawed_whole`], which
+    /// re-executes itself isolated.
+    const FROZEN: &str = "linux::session::tests::a_session_is_frozen_and_thawed_whole";
+
+    /// Agent Session Supervision §4, "Pausing and resuming a daemon-launched
+    /// session" (operator decision 2026-12-08): freezing a session cgroup,
+    /// reattached from its recorded path as a supervisor that did not start
+    /// it does, returns once the kernel reports `frozen 1`, and then neither
+    /// the root nor the helper it started makes progress; thawing returns
+    /// once the kernel reports `frozen 0`, and both go on. The process-group
+    /// tier has nothing to freeze and refuses. Real processes in a real
+    /// session cgroup, isolated as the contract suite is (this test's own
+    /// process is outside the session cgroup, so it is never frozen).
+    #[test]
+    fn a_session_is_frozen_and_thawed_whole() {
+        use crate::contract::TestLog;
+        use crate::contract::linux::{Isolation, isolated};
+        let Some(env) = isolated(FROZEN, Isolation::DelegatedScopeAndPidNamespace) else {
+            return;
+        };
+        let mut log = TestLog::new("a_session_is_frozen_and_thawed_whole").expect("log");
+        assert!(
+            matches!(
+                SessionContainer::process_group_only("frozen-pg")
+                    .expect("pg")
+                    .freeze_session(Duration::from_secs(1)),
+                Err(ContainError::FreezeNotSupported)
+            ),
+            "the process-group tier must refuse a freeze it cannot make"
+        );
+        let session =
+            SessionContainer::with_cgroup(&env.delegated_root, "frozen").expect("session cgroup");
+        let dir = session.cgroup_dir().expect("cgroup tier").to_path_buf();
+        let procs = session.join_target().expect("join target");
+        let ticks = tempfile::NamedTempFile::new().expect("ticks");
+        let helper = tempfile::NamedTempFile::new().expect("helper ticks");
+        // The root joins the session cgroup, starts a helper that ticks on
+        // its own, and ticks itself.
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"printf 0 > "$1"
+                   ( while :; do printf h >> "$3"; sleep 0.05; done ) &
+                   while :; do printf t >> "$2"; sleep 0.05; done"#,
+            )
+            .arg("sh")
+            .arg(&procs)
+            .arg(ticks.path())
+            .arg(helper.path())
+            .spawn()
+            .expect("root");
+        let adopted = session.adopt_spawned_root(root.id()).expect("adopt");
+        assert_eq!(
+            adopted.wait_joined(Duration::from_secs(10)),
+            Ok(true),
+            "the root did not join the session cgroup"
+        );
+        let size =
+            |file: &tempfile::NamedTempFile| fs::metadata(file.path()).map_or(0, |m| m.len());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size(&ticks) < 3 || size(&helper) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "the root or its helper never ticked"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        let reattached = SessionContainer::reattach_cgroup(&dir).expect("reattach");
+        reattached.freeze_session(Duration::from_secs(10)).expect("freeze");
+        let events = fs::read_to_string(dir.join("cgroup.events")).unwrap_or_default();
+        log.record(format!("events after the freeze: {events:?}"));
+        assert!(
+            events.lines().any(|line| line.trim() == "frozen 1"),
+            "the freeze returned before the kernel reported the cgroup frozen: {events:?}"
+        );
+        assert_eq!(reattached.session_frozen(), Ok(true));
+        let frozen_at = (size(&ticks), size(&helper));
+        std::thread::sleep(Duration::from_millis(600));
+        let still = (size(&ticks), size(&helper));
+        log.record(format!("frozen at {frozen_at:?}, 600 ms later {still:?}"));
+        assert_eq!(still, frozen_at, "a frozen session made progress");
+
+        reattached.thaw_session(Duration::from_secs(10)).expect("thaw");
+        assert_eq!(reattached.session_frozen(), Ok(false));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size(&ticks) <= still.0 + 2 || size(&helper) <= still.1 + 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the thawed session did not go on"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        // Thawing a session that is not frozen is a no-op.
+        reattached.thaw_session(Duration::from_secs(1)).expect("thaw again");
+
+        adopted.kill().expect("kill");
+        let status = root.wait().expect("reap the root");
+        log.record(format!("root status: {status:?}"));
+        assert_eq!(adopted.wait_empty(Duration::from_secs(10)), Ok(true));
         session.remove().expect("remove the session cgroup");
     }
 

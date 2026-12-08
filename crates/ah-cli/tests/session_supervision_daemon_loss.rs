@@ -39,6 +39,19 @@
 //! because no provider is reachable from the test (no credentials, no
 //! network). The only process the test signals is the daemon it started,
 //! by the PID of its own unit's main process.
+//!
+//! The same binary holds the M4 rehydration tests of the adopted runner's
+//! controls (see the section comment below), among them pause and resume
+//! (Agent Session Supervision §4, "Pausing and resuming a daemon-launched
+//! session", operator decision 2026-12-08). The only cgroup those tests
+//! cause to be frozen is the session cgroup of the session they launched,
+//! frozen by the daemon under test; the test process is never in it. One
+//! more environment setting, and why it is allowed:
+//! `test_session_supervision_pause_without_session_cgroup_is_refused` gives
+//! its daemon and CLI an `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`
+//! that reach no user manager, which is how a host without one looks to the
+//! daemon; the production fallback then runs the agent without a session
+//! cgroup. Nothing is mocked: it is the real daemon, runner and fallback.
 
 #![cfg(target_os = "linux")]
 
@@ -430,7 +443,8 @@ fn world_daemon_pid(world: &World) -> u32 {
 // operator decision 2026-12-06). Each then drives one control through the
 // restarted daemon's REST service, as a client does, and observes its effect
 // on the real processes: REST input reaches the agent, a PTY subscriber gets
-// the agent's output, pause and resume stop and continue the agent, stop and
+// the agent's output, pause and resume freeze and thaw the agent's session
+// cgroup with everything in it, stop and
 // cancel end the runner's exact tree, and a viewer that detaches stops
 // nothing. Agent Session Supervision M4: "Rehydrate RunningAgent/TaskExecutor
 // projections from an adopted runner so REST input, PTY subscription,
@@ -443,7 +457,9 @@ fn world_daemon_pid(world: &World) -> u32 {
 // so that a paused agent can be told from a running one by what it does, not
 // only by its process state. Its reader is a second process of its tree, so
 // the stop tests can see that the whole tree went, not only the agent's main
-// process.
+// process. A helper it starts in the background ticks to a file of its own,
+// as a build the agent started would work on, so the pause tests can see
+// that the whole tree stops, not only the agent's main process.
 // ---------------------------------------------------------------------------
 
 /// What the rehydration tests drive: a session whose runner the restarted
@@ -458,20 +474,38 @@ struct Adopted {
     agent_start: u64,
     /// The agent's terminal reader, the second process of its tree.
     reader_pid: u32,
+    /// The helper the agent started in the background, a third process of
+    /// its tree.
+    helper_pid: u32,
     execution_epoch: i64,
     rest: String,
     /// The lines the agent read from its terminal, one per line.
     inputs: std::path::PathBuf,
     /// One line per tick of the agent's main loop.
     ticks: std::path::PathBuf,
+    /// One line per tick of the helper the agent started.
+    helper_ticks: std::path::PathBuf,
+}
+
+/// The files the stand-in agent of the rehydration tests writes.
+struct AgentFiles {
+    /// The lines the agent read from its terminal.
+    inputs: std::path::PathBuf,
+    /// One line per tick of the agent's main loop.
+    ticks: std::path::PathBuf,
+    /// One line per tick of a helper the agent started in the background,
+    /// as an agent starts a build: a process of its tree other than itself.
+    helper_ticks: std::path::PathBuf,
 }
 
 /// Replace the world's stand-in agent with the one the rehydration tests
-/// drive (see the section comment above) and return its input and tick files.
-fn write_interactive_agent(world: &World) -> (std::path::PathBuf, std::path::PathBuf) {
+/// drive (see the section comment above) and return the files it writes.
+fn write_interactive_agent(world: &World) -> AgentFiles {
     let root = world.world.path();
     let inputs = root.join("inputs");
     let ticks = root.join("ticks");
+    let helper_ticks = root.join("helper-ticks");
+    let helper = root.join("helper");
     let reader = root.join("reader");
     let diag = root.join("agent-terminal");
     // Its standard input is not its terminal: a task's Claude runs in print
@@ -489,6 +523,12 @@ fn write_interactive_agent(world: &World) -> (std::path::PathBuf, std::path::Pat
              printf 'agent-got:%s\\r\\n' \"$line\" >&3\n\
            done; echo reader-ended >> '{diag}' ) &\n\
          printf '%s\\n' \"$!\" > '{reader}'\n\
+         ( j=0; while [ ! -e '{stop}' ] && [ $j -lt 3000 ]; do\n\
+             printf 'h\\n' >> '{helper_ticks}'\n\
+             sleep 0.2\n\
+             j=$((j+1))\n\
+           done ) &\n\
+         printf '%s\\n' \"$!\" > '{helper}'\n\
          i=0\n\
          while [ ! -e '{stop}' ] && [ $i -lt 3000 ]; do\n\
            printf 't\\n' >> '{ticks}'\n\
@@ -500,16 +540,26 @@ fn write_interactive_agent(world: &World) -> (std::path::PathBuf, std::path::Pat
         inputs = inputs.display(),
         reader = reader.display(),
         ticks = ticks.display(),
+        helper_ticks = helper_ticks.display(),
+        helper = helper.display(),
         stop = world.stop.display(),
     ));
-    (inputs, ticks)
+    AgentFiles {
+        inputs,
+        ticks,
+        helper_ticks,
+    }
 }
 
 /// Launch a supervised session, `SIGKILL` the daemon, start it again and
 /// wait until it has adopted the surviving runner: it stored a heartbeat of
 /// the runner and recorded itself as the obligation's daemon.
 fn adopt_after_daemon_loss(world: &mut World, log: &mut FailureLog) -> Adopted {
-    let (inputs, ticks) = write_interactive_agent(world);
+    let AgentFiles {
+        inputs,
+        ticks,
+        helper_ticks,
+    } = write_interactive_agent(world);
     world.start_daemon(log);
     let output = world
         .ah()
@@ -532,6 +582,11 @@ fn adopt_after_daemon_loss(world: &mut World, log: &mut FailureLog) -> Adopted {
     let (session, agent_pid) = world.started_agent().expect("the agent started");
     let agent_start = start_ticks(agent_pid).expect("the agent's start time");
     let reader_pid = read_pid(&reader_file).expect("the reader's pid");
+    let helper_file = world.world.path().join("helper");
+    world.wait("the agent's helper to start", PATIENCE, log, || {
+        read_pid(&helper_file).is_some()
+    });
+    let helper_pid = read_pid(&helper_file).expect("the helper's pid");
     log.note(&format!(
         "at start: agents {:?}, agent terminal {:?}, reader alive {}",
         world.started_agents(),
@@ -644,10 +699,12 @@ fn adopt_after_daemon_loss(world: &mut World, log: &mut FailureLog) -> Adopted {
         agent_pid,
         agent_start,
         reader_pid,
+        helper_pid,
         execution_epoch: before.execution_epoch,
         rest,
         inputs,
         ticks,
+        helper_ticks,
     }
 }
 
@@ -902,19 +959,42 @@ fn test_session_supervision_adopted_runner_streams_pty() {
     );
 }
 
-/// Pause stops the adopted agent and resume continues it, through the task's
-/// lifecycle routes.
+/// Whether the kernel reports the cgroup `pid` is in frozen (`frozen 1` in
+/// its `cgroup.events`); `None` when it cannot be read.
+fn cgroup_frozen(pid: u32) -> Option<bool> {
+    let cgroup = cgroup_of(pid);
+    if cgroup.is_empty() {
+        return None;
+    }
+    let events = std::fs::read_to_string(
+        std::path::Path::new("/sys/fs/cgroup")
+            .join(cgroup.trim_start_matches('/'))
+            .join("cgroup.events"),
+    )
+    .ok()?;
+    events
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("frozen "))
+        .map(|value| value.trim() == "1")
+}
+
+/// Pause freezes the adopted session's cgroup and resume thaws it, through
+/// the task's lifecycle routes (Agent Session Supervision §4, "Pausing and
+/// resuming a daemon-launched session", operator decision 2026-12-08). Each
+/// part of the decision's observation, on the real processes:
 ///
-/// Ignored until the operator decides what pause does to a session the
-/// daemon launched (milestone M4, Outstanding Tasks, "M4-REHYDRATE BLOCKED
-/// (pause)"): the executor asks the runner for `SIGSTOP` over its control
-/// link, but such a session is recorded by the headless passthrough recorder,
-/// whose link carries no signals (`crates/ah-tui/src/passthrough_control_bridge.rs`),
-/// so the request answers `paused` and the agent keeps running, before a
-/// daemon restart as after one. Run it with `--run-ignored all` once pause
-/// has a decided mechanism.
+/// - the pause answers `200` only once the kernel reports the agent's
+///   session cgroup frozen: `frozen 1` is read right after the answer, with
+///   no wait, and the session is `paused`;
+/// - while paused, the agent's tree makes no progress: neither the agent's
+///   own ticks nor those of the helper it started advance;
+/// - nothing outside the session cgroup is frozen: the runner's cgroup is
+///   not, the runner keeps sending heartbeats the daemon stores, and the
+///   daemon keeps serving;
+/// - the resume answers `200` once the cgroup is thawed, the session is
+///   `running`, both the agent and its helper go on, and the execution is the
+///   one that was adopted.
 #[test]
-#[ignore = "M4-REHYDRATE BLOCKED (pause), milestone Outstanding Tasks: open operator question, what pause of a daemon-launched (passthrough) session does; today it reaches no process"]
 fn test_session_supervision_adopted_runner_pauses_and_resumes() {
     let mut log = FailureLog::new(
         SUITE,
@@ -923,43 +1003,98 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
     require_user_manager();
     let mut world = World::new("ahrr");
     let adopted = adopt_after_daemon_loss(&mut world, &mut log);
+    world.wait("the agent's helper to tick", PATIENCE, &mut log, || {
+        line_count(&adopted.helper_ticks) > 2
+    });
+    log.note(&format!(
+        "agent cgroup {}, runner cgroup {}",
+        cgroup_of(adopted.agent_pid),
+        cgroup_of(adopted.runner_pid)
+    ));
+    assert_ne!(
+        cgroup_of(adopted.agent_pid),
+        cgroup_of(adopted.runner_pid),
+        "the agent is not in a session cgroup of its own; log: {}",
+        log.path().display()
+    );
 
     let (status, body) = rest_call(
         reqwest::Method::POST,
         &format!("{}/api/v1/tasks/{}/pause", adopted.rest, adopted.task),
         Some(serde_json::json!({})),
     );
-    log.note(&format!("POST pause: {status} {body}"));
+    // Read at once: the answer must come only after the kernel's.
+    let frozen_at_answer = (
+        cgroup_frozen(adopted.agent_pid),
+        cgroup_frozen(adopted.reader_pid),
+    );
+    log.note(&format!(
+        "POST pause: {status} {body}; frozen at the answer {frozen_at_answer:?}"
+    ));
     assert_eq!(
         status,
         200,
         "pause failed: {body}; log: {}",
         log.path().display()
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while process_state(adopted.agent_pid) != Some('T') {
-        if std::time::Instant::now() >= deadline {
-            log.note(&format!(
-                "the runner's tree after the pause:\n{}",
-                unit_tree(&adopted.unit)
-            ));
-            world.note_diagnostics(&mut log);
-            panic!(
-                "timed out waiting for the agent to be stopped; log: {}",
-                log.path().display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    if frozen_at_answer != (Some(true), Some(true)) {
+        log.note(&format!(
+            "the runner's tree after the pause:\n{}",
+            unit_tree(&adopted.unit)
+        ));
+        world.note_diagnostics(&mut log);
     }
-    let paused_at = line_count(&adopted.ticks);
-    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        frozen_at_answer,
+        (Some(true), Some(true)),
+        "the pause was answered before the kernel reported the session cgroup frozen; log: {}",
+        log.path().display()
+    );
+    assert_eq!(
+        session_status(&world, &adopted.session),
+        "paused",
+        "the frozen session is not recorded paused; log: {}",
+        log.path().display()
+    );
+    let paused_at = (
+        line_count(&adopted.ticks),
+        line_count(&adopted.helper_ticks),
+    );
+    // Long enough for the runner to beat (every 5 s) while its agent is
+    // frozen.
+    let beat_at_pause = latest_heartbeat_at(&world, &adopted.session);
+    world.wait(
+        "the runner to beat while its session is frozen",
+        Duration::from_secs(60),
+        &mut log,
+        || latest_heartbeat_at(&world, &adopted.session) != beat_at_pause,
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let still = (
+        line_count(&adopted.ticks),
+        line_count(&adopted.helper_ticks),
+    );
+    log.note(&format!(
+        "ticks (agent, helper) at the pause {paused_at:?}, later {still:?}; runner frozen {:?}, \
+         runner state {:?}",
+        cgroup_frozen(adopted.runner_pid),
+        process_state(adopted.runner_pid)
+    ));
+    assert_eq!(
+        still,
+        paused_at,
+        "the paused agent or its helper kept running; log: {}",
+        log.path().display()
+    );
     assert_eq!(
         (
-            line_count(&adopted.ticks),
-            session_status(&world, &adopted.session)
+            cgroup_frozen(adopted.runner_pid),
+            start_ticks(adopted.runner_pid) == Some(adopted.runner_start),
+            unit_active(&world.daemon_unit),
+            session_status(&world, &adopted.session),
         ),
-        (paused_at, "paused".to_string()),
-        "the paused agent kept running, or the session is not paused; log: {}",
+        (Some(false), true, true, "paused".to_string()),
+        "the pause reached outside the session cgroup, or the session is not paused; log: {}",
         log.path().display()
     );
 
@@ -968,17 +1103,31 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
         &format!("{}/api/v1/tasks/{}/resume", adopted.rest, adopted.task),
         Some(serde_json::json!({})),
     );
-    log.note(&format!("POST resume: {status} {body}"));
+    let frozen_at_resume = cgroup_frozen(adopted.agent_pid);
+    log.note(&format!(
+        "POST resume: {status} {body}; frozen at the answer {frozen_at_resume:?}"
+    ));
     assert_eq!(
         status,
         200,
         "resume failed: {body}; log: {}",
         log.path().display()
     );
-    world.wait("the agent to tick again", PATIENCE, &mut log, || {
-        process_state(adopted.agent_pid).is_some_and(|state| state != 'T')
-            && line_count(&adopted.ticks) > paused_at + 3
-    });
+    assert_eq!(
+        frozen_at_resume,
+        Some(false),
+        "the resume was answered before the kernel reported the session cgroup thawed; log: {}",
+        log.path().display()
+    );
+    world.wait(
+        "the agent and its helper to tick again",
+        PATIENCE,
+        &mut log,
+        || {
+            line_count(&adopted.ticks) > still.0 + 3
+                && line_count(&adopted.helper_ticks) > still.1 + 3
+        },
+    );
     assert_eq!(
         session_status(&world, &adopted.session),
         "running",
@@ -990,6 +1139,155 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
         "pause and resume replaced the adopted execution; log: {}",
         log.path().display()
     );
+}
+
+/// A daemon-launched session whose runner has no session cgroup cannot be
+/// paused (Agent Session Supervision §4, "Pausing and resuming a
+/// daemon-launched session", refused fallback): the pause is refused with an
+/// error that says the session cannot be paused, its recorded state is not
+/// changed, and its agent and the helper it started keep running.
+///
+/// The session gets no session cgroup the way a host without a reachable
+/// systemd user manager gives it none: the daemon and the CLI run with
+/// `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` naming a directory of
+/// the test's own that holds no user manager's socket, so `systemctl --user`
+/// answers no one. The daemon then starts the runner as its own child
+/// (`specs/Live-Upgrades.md` § Who starts the runner, rule 3), and the
+/// runner, which cannot read whether its unit is delegated, runs the agent
+/// without a session cgroup and records why in its manifest. This is the
+/// production fallback path, not a stand-in; the daemon itself is still
+/// started in a unit of the real user manager by this test.
+#[test]
+fn test_session_supervision_pause_without_session_cgroup_is_refused() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "test_session_supervision_pause_without_session_cgroup_is_refused",
+    );
+    require_user_manager();
+    let mut world = World::new("ahrn");
+    let no_manager = world.world.path().join("no-user-manager");
+    std::fs::create_dir_all(&no_manager).expect("the directory without a user manager");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&no_manager, std::fs::Permissions::from_mode(0o700))
+            .expect("mode");
+    }
+    world.extra_env = vec![
+        (
+            "XDG_RUNTIME_DIR".into(),
+            no_manager.clone().into_os_string(),
+        ),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            format!("unix:path={}", no_manager.join("bus").display()).into(),
+        ),
+    ];
+    let files = write_interactive_agent(&world);
+    world.start_daemon(&mut log);
+    let output = world
+        .ah()
+        .args(["claude", "--supervised", "--detach", "--no-sandbox"])
+        .args(["--working-copy", "in-place", "--cwd"])
+        .arg(&world.repo)
+        .arg("say something")
+        .reliable_output()
+        .expect("run ah claude --supervised --detach");
+    log.output("ah claude --supervised --detach", &output);
+    assert!(
+        output.status.success(),
+        "the supervised launch failed; log: {}",
+        log.path().display()
+    );
+    world.wait(
+        "the agent and its helper to tick",
+        PATIENCE,
+        &mut log,
+        || world.started_agent().is_some() && line_count(&files.helper_ticks) > 2,
+    );
+    let (session, agent_pid) = world.started_agent().expect("the agent started");
+    world.wait("the obligation to be live", PATIENCE, &mut log, || {
+        world.obligation(&session).is_some_and(|row| row.observed_execution == "live")
+    });
+    let manifest_path = std::path::PathBuf::from(column(&world, "runner_manifest_id", &session));
+    let mut containment = serde_json::Value::Null;
+    world.wait(
+        "the runner to record its containment",
+        PATIENCE,
+        &mut log,
+        || {
+            containment = std::fs::read(&manifest_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .map(|manifest| manifest["containment"].clone())
+                .unwrap_or_default();
+            containment["status"].is_string()
+        },
+    );
+    log.note(&format!(
+        "session {session}, agent {agent_pid} in {}, containment {containment:#}",
+        cgroup_of(agent_pid)
+    ));
+    assert_eq!(
+        containment["status"].as_str(),
+        Some("unavailable"),
+        "the runner has a session cgroup after all; log: {}",
+        log.path().display()
+    );
+    let task = world
+        .ledger_texts("SELECT task_id FROM sessions WHERE id = ?", &session)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let status_before = session_status(&world, &session);
+    let rest = rest_base(&world);
+
+    let (status, body) = rest_call(
+        reqwest::Method::POST,
+        &format!("{rest}/api/v1/tasks/{task}/pause"),
+        Some(serde_json::json!({})),
+    );
+    log.note(&format!("POST pause: {status} {body}"));
+    let ticks_at_refusal = (line_count(&files.ticks), line_count(&files.helper_ticks));
+    assert_eq!(
+        status,
+        409,
+        "the pause of a session without a session cgroup was not refused: {body}; log: {}",
+        log.path().display()
+    );
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let error = answer["failedSessions"][0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains(&format!("session {session} cannot be paused"))
+            && error.contains("no session cgroup"),
+        "the refusal does not say the session cannot be paused: {body}; log: {}",
+        log.path().display()
+    );
+    assert_eq!(
+        (status_before.as_str(), session_status(&world, &session)),
+        ("running", "running".to_string()),
+        "the refused pause changed the session's recorded state; log: {}",
+        log.path().display()
+    );
+    world.wait(
+        "the agent and its helper to keep ticking",
+        PATIENCE,
+        &mut log,
+        || {
+            line_count(&files.ticks) > ticks_at_refusal.0 + 3
+                && line_count(&files.helper_ticks) > ticks_at_refusal.1 + 3
+        },
+    );
+    assert_eq!(
+        (
+            cgroup_frozen(agent_pid),
+            session_status(&world, &session),
+            world.started_agents().len()
+        ),
+        (Some(false), "running".to_string(), 1),
+        "the refused pause froze something or changed the session; log: {}",
+        log.path().display()
+    );
+    let _ = std::fs::write(&world.stop, b"");
 }
 
 /// What stop and cancel of an adopted runner must leave: the runner's exact
@@ -1094,6 +1392,137 @@ fn test_session_supervision_adopted_runner_cancels_its_exact_tree() {
         log.path().display()
     );
     assert_ended_exactly(&world, &adopted, "cancelled", &mut log);
+}
+
+/// How long a stop or cancel of a frozen session may take: well under the
+/// runner unit's stop timeout (systemd's default `TimeoutStopSec=` of 90 s),
+/// so an answer that only came after the user manager escalated to `SIGKILL`
+/// over processes that cannot act on `SIGTERM` while frozen fails.
+const FROZEN_END_BOUND: Duration = Duration::from_secs(45);
+
+/// Pause the adopted session, require the kernel to report its session
+/// cgroup frozen, then end it with `end` (a stop or a cancel) and require the
+/// same as the stop and cancel tests, plus: the request answers within
+/// [`FROZEN_END_BOUND`], the helper the agent started is gone too, and
+/// nothing is left frozen (the session cgroup is removed, or reports
+/// `frozen 0`). The frozen tree is not thawed first: thawing would let the
+/// agent run work after the operator asked it to stop.
+fn end_frozen_session(
+    world: &World,
+    adopted: &Adopted,
+    end: (reqwest::Method, String),
+    row_status: &str,
+    log: &mut FailureLog,
+) {
+    world.wait("the agent's helper to tick", PATIENCE, log, || {
+        line_count(&adopted.helper_ticks) > 2
+    });
+    let session_cgroup = std::path::Path::new("/sys/fs/cgroup")
+        .join(cgroup_of(adopted.agent_pid).trim_start_matches('/'));
+    let (status, body) = rest_call(
+        reqwest::Method::POST,
+        &format!("{}/api/v1/tasks/{}/pause", adopted.rest, adopted.task),
+        Some(serde_json::json!({})),
+    );
+    log.note(&format!("POST pause: {status} {body}"));
+    assert_eq!(
+        (
+            status,
+            cgroup_frozen(adopted.agent_pid),
+            cgroup_frozen(adopted.helper_pid)
+        ),
+        (200, Some(true), Some(true)),
+        "the session was not frozen before its end: {body}; log: {}",
+        log.path().display()
+    );
+    let ticks_frozen = (
+        line_count(&adopted.ticks),
+        line_count(&adopted.helper_ticks),
+    );
+
+    let started = std::time::Instant::now();
+    let (method, url) = end;
+    let (status, body) = rest_call(method.clone(), &url, None);
+    let took = started.elapsed();
+    log.note(&format!("{method} {url}: {status} {body} after {took:?}"));
+    assert!(
+        (200..300).contains(&status),
+        "ending the frozen session failed: {status} {body}; log: {}",
+        log.path().display()
+    );
+    assert!(
+        took < FROZEN_END_BOUND,
+        "ending the frozen session took {took:?}, not under {FROZEN_END_BOUND:?}; log: {}",
+        log.path().display()
+    );
+    assert_ended_exactly(world, adopted, row_status, log);
+    let events = std::fs::read_to_string(session_cgroup.join("cgroup.events")).ok();
+    log.note(&format!(
+        "session cgroup {} after the end: {events:?}",
+        session_cgroup.display()
+    ));
+    assert!(
+        start_ticks(adopted.helper_pid).is_none()
+            && events
+                .as_deref()
+                .is_none_or(|events| !events.lines().any(|line| line.trim() == "frozen 1")),
+        "the frozen session's helper outlived its end, or its cgroup is left frozen; log: {}",
+        log.path().display()
+    );
+    // Nothing of the tree ran between the freeze and its end: it was killed
+    // frozen, not thawed first.
+    assert_eq!(
+        (
+            line_count(&adopted.ticks),
+            line_count(&adopted.helper_ticks)
+        ),
+        ticks_frozen,
+        "the frozen tree ran again before it was ended; log: {}",
+        log.path().display()
+    );
+}
+
+/// `POST /sessions/{id}/stop` of a paused (frozen) adopted session ends its
+/// exact tree, frozen, before it answers and well under the unit's stop
+/// timeout, and leaves nothing frozen.
+#[test]
+fn test_session_supervision_adopted_runner_stops_while_paused() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "test_session_supervision_adopted_runner_stops_while_paused",
+    );
+    require_user_manager();
+    let mut world = World::new("ahps");
+    let adopted = adopt_after_daemon_loss(&mut world, &mut log);
+    let url = format!("{}/api/v1/sessions/{}/stop", adopted.rest, adopted.session);
+    end_frozen_session(
+        &world,
+        &adopted,
+        (reqwest::Method::POST, url),
+        "stopped",
+        &mut log,
+    );
+}
+
+/// `DELETE /tasks/{id}` (cancel) of a paused (frozen) adopted session ends
+/// its exact tree as the stop does.
+#[test]
+fn test_session_supervision_adopted_runner_cancels_while_paused() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "test_session_supervision_adopted_runner_cancels_while_paused",
+    );
+    require_user_manager();
+    let mut world = World::new("ahpc");
+    let adopted = adopt_after_daemon_loss(&mut world, &mut log);
+    let url = format!("{}/api/v1/tasks/{}", adopted.rest, adopted.task);
+    end_frozen_session(
+        &world,
+        &adopted,
+        (reqwest::Method::DELETE, url),
+        "cancelled",
+        &mut log,
+    );
 }
 
 /// A viewer that detaches from the adopted session's terminal stops nothing:
