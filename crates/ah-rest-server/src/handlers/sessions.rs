@@ -6284,10 +6284,18 @@ fn legacy_recording_summary(
     let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
     legacy_recording_events_metadata(&events_path)?;
     let mut summary = LegacySessionEventSummary::default();
-    match ahr_events::visit_session_info_events(&events_path, |event| summary.observe(&event)) {
-        Ok(0) => None,
-        Ok(agent_event_count) => {
+    let visited = ahr_events::visit_session_info_events_and_latest_record(&events_path, |event| {
+        summary.observe(&event)
+    });
+    match visited {
+        Ok((0, _)) => None,
+        Ok((agent_event_count, latest_record_ns)) => {
             summary.event_count = agent_event_count;
+            // When the recording last grew, as its recording summary's fold
+            // keeps it (`latest_activity_at`).
+            summary.latest_record_at = latest_record_ns
+                .and_then(|ns| i64::try_from(ns).ok())
+                .map(DateTime::<Utc>::from_timestamp_nanos);
             Some(summary)
         }
         Err(err) => {
