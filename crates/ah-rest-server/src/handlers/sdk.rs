@@ -633,7 +633,9 @@ pub async fn discover_sdk(
 ///
 /// Sub-sessions cannot reintroduce it — [`create_sub_session`] refuses a spawn
 /// carrying a budget label — so the only writer is task creation.
-fn task_budget_ceiling(sessions: &[Session]) -> ServerResult<crate::budget::BudgetCeiling> {
+pub(crate) fn task_budget_ceiling(
+    sessions: &[Session],
+) -> ServerResult<crate::budget::BudgetCeiling> {
     for session in sessions {
         match crate::budget::BudgetCeiling::from_labels(&session.task.labels) {
             Ok(Some(ceiling)) => return Ok(ceiling),
