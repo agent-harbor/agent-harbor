@@ -10287,6 +10287,14 @@
           "attribution"
         ]
       },
+      "ContinuousSnapshots": {
+        "type": "string",
+        "description": "A session's continuous-snapshot opt-in as its workspace record carries it\n(`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).",
+        "enum": [
+          "on",
+          "off"
+        ]
+      },
       "ContractClosure": {
         "type": "object",
         "description": "The dependency closure an admitted contract pins.",
@@ -36804,6 +36812,24 @@
               }
             ]
           },
+          "branchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the `ah branch` id of the branch the\nagent works in: the provider metadata a launch records beside\n[`Self::transport`] as the workspace record's `branchId`\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). `ah session\nshow` names it on the session's `Isolated:` line. It only reads the\nrecord back; the session's own `agentharborfsBranchId`\n([`Session::agentharborfs_branch_id`]) is a separate field and keeps\nits meaning. `None` for every other provider and for a record that\npredates the key."
+          },
+          "continuousSnapshots": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContinuousSnapshots",
+                "description": "Whether the session opted into continuous snapshots: the launch's own\ndecision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),\nor, for a session the REST server creates from a request, `on` when\nthe request names a provider in `snapshot_provider`\n(`specs/CLI/README.md` § \"Session Workspace Recording\",\n`specs/FS-Snapshots/FS-Snapshots-Overview.md` § \"Continuous snapshots\nare opt-in\"). The REST server's automatic per-event snapshots read\nthis, never `snapshot_provider`. Absent (a record written before the\nkey existed, or one that names neither value) means off\n([`Self::continuous_snapshots_on`])."
+              }
+            ]
+          },
           "devcontainerDetails": {
             "oneOf": [
               {
@@ -36832,6 +36858,13 @@
           },
           "snapshotProvider": {
             "type": "string"
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the transport its branch was made\nthrough (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),\nprovider metadata recorded beside the branch id\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). Consumers\nthat label the session's snapshots or report what they capture read\nit. `None` for every other provider and for a record that predates\nthe key."
           }
         }
       },

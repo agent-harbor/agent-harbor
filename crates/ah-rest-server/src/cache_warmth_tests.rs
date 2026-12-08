@@ -94,6 +94,9 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/tmp/warmth".to_string(),
