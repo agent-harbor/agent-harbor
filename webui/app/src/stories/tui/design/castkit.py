@@ -279,6 +279,8 @@ def _sgr_color(c: Color, fg: bool) -> list[str]:
         return []
     if c == DEFAULT:
         return ["39" if fg else "49"]
+    if isinstance(c, int) and c >= 16:
+        return [f"{38 if fg else 48};5;{c}"]  # the 256-colour cube and grey ramp
     if isinstance(c, int):
         base = (30 if fg else 40) if c < 8 else (90 if fg else 100)
         return [str(base + c % 8)]

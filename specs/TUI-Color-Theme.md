@@ -137,11 +137,53 @@ that can be used to override just the TUI."
 - A terminal without true colour (no `COLORTERM=truecolor|24bit` and no
   terminfo `Tc`/`RGB`) gets the same theme reduced to the 256-colour cube,
   never the 16 colours. `[tui]` `color_depth = "truecolor" | "256"` forces
-  either.
+  either; TCT-AREQ4 adds the lower rungs (`16`, `none`) and the ASCII glyphs.
 - _Observed by:_ a test that each GUI theme resolves to a TUI theme whose
   roles match its tokens; a TestBackend test that under `account` every
   drawn cell has an RGB background; the TUI stories' theme picker, which
   lists every GUI theme.
+
+<a id="tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder"></a>
+
+### TCT-AREQ4: Every indicator has a form at each rung of the fallback ladder `[status:proposed]`
+
+Operator, 2026-12-08: "your indicator system need to have fallbacks for no
+colors, no unicode, etc". The TUI picks a colour depth and a glyph set at
+start, each detected and each overridable, and draws every indicator in the
+form its rung defines
+([TUI-Activity-Design-Directions.md §26](Design-System/TUI-Activity-Design-Directions.md#26-the-fallback-ladder)):
+
+| Rung        | Colour                                                         | Glyphs  |
+| :---------- | :------------------------------------------------------------- | :------ |
+| `truecolor` | the account's theme in 24-bit colour (TCT-AREQ3)               | Unicode |
+| `256`       | the same theme reduced to the xterm 256-colour cube            | Unicode |
+| `16`        | the terminal's own palette, the `terminal` mapping (TCT-AREQ2) | Unicode |
+| `none`      | no colour at all: shape and SGR attributes carry every state   | Unicode |
+| `ascii`     | any of the above                                               | ASCII   |
+
+- **Colour depth**, first match wins: `NO_COLOR` set and not empty, or
+  `TERM=dumb` → `none`; `[tui]` `color_depth = "truecolor" | "256" | "16" |
+"none"`; `COLORTERM=truecolor|24bit` or terminfo `Tc`/`RGB` →
+  `truecolor`; terminfo `colors` ≥ 256 → `256`; `colors` ≥ 8 → `16`;
+  otherwise `none`. `theme = "terminal"` (TCT-AREQ2) is `16` at any depth.
+- **Glyphs**: `[tui]` `glyphs = "auto" | "unicode" | "ascii"`; `auto` is
+  `unicode` when the locale's character set (`LC_ALL`, then `LC_CTYPE`, then
+  `LANG`) is UTF-8 and `TERM` is not `linux` (the Linux console's fonts lack
+  braille), `ascii` otherwise. In `ascii` each glyph is drawn as its ASCII
+  form from the vocabulary table, block elements (rounded corners, half
+  cells) become full cells (square corners) and nothing non-ASCII is
+  written.
+- **At `none`** the TUI writes no colour SGR (30–49, 90–107, `38;…`,
+  `48;…`): a state is told by the glyph's shape and by bold, reverse video
+  and underline, never by colour alone. Reverse video marks what a surface
+  marked (the selected item of a menu, the pinned message, the shown view's
+  button, a question's label).
+- **Motion** composes with every rung: `ui.motion = reduced` draws each
+  state's static glyph (TUI-Activity-Design-Directions.md §24).
+- _Observed by_ (planned): TestBackend tests that under `color_depth =
+"none"` no cell carries a colour and under `glyphs = "ascii"` no cell
+  holds a non-ASCII character; the design stories' ladder picker (casts for
+  each rung, `design-directions-4.test.ts` checks the bytes).
 
 ## Color Palette (Catppuccin Mocha)
 

@@ -1,0 +1,100 @@
+[
+  {
+    "glyph": "⡐ ⠌ ⠊ ⠑ ⠡ ⢂ ⢄ ⡠",
+    "name": "the swell",
+    "meaning": "Something runs now: two dots ride a wave across one braille cell, 8 frames x 110 ms",
+    "fallback": "_ . - ' ' - . _",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "⠤",
+    "name": "level water",
+    "meaning": "Something runs (motion reduced: the swell at rest)",
+    "fallback": "-",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◉",
+    "name": "waiting",
+    "meaning": "The session waits for you; its colour eases (2.4 s), it never blinks",
+    "fallback": "@",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◦",
+    "name": "idle",
+    "meaning": "Nothing runs and nothing waits",
+    "fallback": "o",
+    "missing": ""
+  },
+  {
+    "glyph": "✓",
+    "name": "done",
+    "meaning": "A turn or step finished",
+    "fallback": "v",
+    "missing": "Liberation Mono, Noto Sans Mono"
+  },
+  {
+    "glyph": "✕",
+    "name": "failed",
+    "meaning": "A call failed (non-zero exit, error)",
+    "fallback": "x",
+    "missing": "Cascadia Mono, Liberation Mono, Noto Sans Mono"
+  },
+  {
+    "glyph": "◆",
+    "name": "bullet",
+    "meaning": "A call, thought, monitor or question, in its kind's colour (Dock's bullet; East-Asian Ambiguous: its ASCII form under a CJK locale)",
+    "fallback": "*",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "›",
+    "name": "prompt, pointer",
+    "meaning": "The composer's prompt; the selection pointer",
+    "fallback": ">",
+    "missing": ""
+  },
+  {
+    "glyph": "▸ ▾",
+    "name": "chevrons",
+    "meaning": "A card that opens: closed, open (the right column, as in Dock)",
+    "fallback": "> v",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "∙",
+    "name": "separator",
+    "meaning": "Between items of one line",
+    "fallback": ".",
+    "missing": ""
+  },
+  {
+    "glyph": "▪ ▫",
+    "name": "priority pips",
+    "meaning": "Priority: lit pips of three",
+    "fallback": "* .",
+    "missing": ""
+  },
+  {
+    "glyph": "▐",
+    "name": "half cell",
+    "meaning": "Half a cell of the deliverables' waterline (surfaces have square ends)",
+    "fallback": "(a full cell)",
+    "missing": ""
+  },
+  {
+    "glyph": "−",
+    "name": "minus",
+    "meaning": "Lines removed",
+    "fallback": "-",
+    "missing": ""
+  },
+  {
+    "glyph": "⏎",
+    "name": "enter",
+    "meaning": "The Enter key on the composer's send button",
+    "fallback": "(omitted)",
+    "missing": "Liberation Mono, Noto Sans Mono"
+  }
+]

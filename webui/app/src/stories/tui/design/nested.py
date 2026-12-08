@@ -51,6 +51,19 @@ def sidebar_width(t: float, m: Motion, cols: int) -> int:
     return int(full * m.progress(t, S.CLICK_AT, 160))
 
 
+def context_sidebar(c: Canvas, x: int, cols: int, top: int, bottom: int, th: Theme, close_hint: bool = True) -> None:
+    """The Context Sidebar from column `x`, rows [top, bottom): its tabs and the opened file's diff."""
+    for r in range(top, bottom):
+        c.fill(r, x, cols, th.card)
+    tabs = [(" Context ", Style(fg=th.muted)),
+            (" src/lib.rs ", Style(fg=ink_on(th, th.text, th.hover), bg=th.hover, bold=True))]
+    c.spans(top, x + 1, tabs)
+    if close_hint:
+        c.right(top, cols - 1, [("Esc ", Style(fg=ink_on(th, th.text, th.card), bold=True)), ("close", Style(fg=th.muted))])
+    for i, rr in enumerate(diff_rows(th, x, cols - x, th.card)):
+        rr.paint(c, top + 2 + i)
+
+
 def render(t: float, th: Theme, m: Motion, cols: int = 120, rows: int = 40):
     c = Canvas(cols, rows)
     for r in range(rows):
@@ -90,15 +103,7 @@ def render(t: float, th: Theme, m: Motion, cols: int = 120, rows: int = 40):
         rr.paint(c, feed_top + i)
     # The context sidebar with the opened diff.
     if sw:
-        x = cols - sw
-        for r in range(2, rows - 1):
-            c.fill(r, x, cols, th.card)
-        tabs = [(" Context ", Style(fg=th.muted)),
-                (" src/lib.rs ", Style(fg=ink_on(th, th.text, th.hover), bg=th.hover, bold=True))]
-        c.spans(2, x + 1, tabs)
-        c.right(2, cols - 1, [("Esc ", Style(fg=ink_on(th, th.text, th.card), bold=True)), ("close", Style(fg=th.muted))])
-        for i, rr in enumerate(diff_rows(th, x, sw, th.card)):
-            rr.paint(c, 4 + i)
+        context_sidebar(c, cols - sw, cols, 2, rows - 1, th)
     # Status bar (the session viewer's): left the actions, right the session's figures.
     left = [("n", "New"), ("?", "Shortcuts")]
     waiting = S.state(t) == "waiting"

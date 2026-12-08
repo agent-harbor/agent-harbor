@@ -1,8 +1,8 @@
-<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark Menlo Cascadia Iosevka Noto -->
+<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark Menlo Cascadia Iosevka Noto COLORTERM terminfo -->
 
 # Agent Activity TUI — design directions
 
-Status: proposal, round 3 (2026-12-08). Nothing here is implemented; the
+Status: proposal, round 4 (2026-12-08). Nothing here is implemented; the
 mockups are hand-authored, not captures. Round 1 (§1–§7, 2026-12-07) proposed
 Gutter, Feed and Slabs; round 2 (§8–§14) proposes Tide, Ribbon and Dock as
 animated casts after a study of twelve agents' own TUIs
@@ -10,7 +10,11 @@ animated casts after a study of twelve agents' own TUIs
 recommendation (§14) replaces §7. Round 3 (§16–§22) builds on round 2 with
 Agent Harbor's own indicator vocabulary, the GUI themes in true colour, and
 two versions of the TUI (nested, and the native multiplexer that replicates
-the WebUI's task details page); its recommendation (§22) replaces §14. Round 1
+the WebUI's task details page); its recommendation (§22) replaces §14.
+Round 4 (§23–§29) answers the operator's review of round 3: Dock's feed, no
+blinking, the dock line, the pinned message and questions at the top, the
+status bar's TUI and LLM buttons, and a fallback ladder for every indicator;
+its recommendation (§29) replaces §22. Round 1
 answered the operator's review of
 the TUI stories:
 
@@ -691,3 +695,273 @@ title and status bars of a session viewer.
 
 Round 2's Dock (§12) is the ancestor of the live area and the tide strip;
 Tide's (§10) soft surfaces became the hulls.
+
+## 23. Round 4: what changed
+
+The operator on round 3 (2026-12-08): the screen is promising; the feed read
+better in Dock; less blinking ("You can animate the color of elements as an
+alternative to animating their size or symbol"); discreet activity
+indicators; no timeline at the top; the status bar instead of labels under
+the composer; Dock's send button inside the composer and its live area above
+it, one line when one thing runs; the pinned latest user message and the
+async questions at the top, as in the WebUI; TUI and LLM buttons in the
+centre of the status bar. And, later: "animating symbols in similar to how
+some agent harnesses animate braille is discreet enough for me … your
+indicator system need to have fallbacks for no colors, no unicode, etc".
+On the first round-4 casts: no uneven left and right borders on rectangular
+areas; Dock's input area directly under its current-activity area; Dock's
+symbols (the bullets on the left, the chevrons on the right); items opening
+as in Tide, with an empty row above the opened rectangle; the right column
+slightly dimmer, so the content on the left leads.
+
+Each point, decided:
+
+| Feedback                         | Decision                                                                                                                                                                                                                                             |
+| :------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dock's feed was better           | The feed is drawn as Dock's (§12): prose with its time right, one row per call `◆ Verb subject … meta ▸` (verb bold in the text colour, subject in secondary text), a blank row between items. No work-strip surfaces.                               |
+| Dock's symbols                   | Calls and the question carry Dock's bullet `◆` in the kind's colour (`✕` when a call failed); the right column ends in Dock's chevrons, `▸` closed and `▾` open (§24).                                                                               |
+| Symmetric rectangles             | Every surface (question, pin, dock, composer, menu, well, sidebar rows) is a plain band with square ends and the same margin and padding on its left and right; no half-cell caps.                                                                   |
+| Expansion as in Tide             | An opened card leaves one empty row under its header, then its well (a band with a padding row above and below its lines), then one empty row (§25).                                                                                                 |
+| A dimmer right column            | Times, counts, `+A −D`, chevrons and states on the right are drawn in the meta ink, a step below the secondary text (80 % of its contrast, never under 4.6:1); `exit 1` keeps the failure colour.                                                    |
+| Less blinking                    | Nothing blinks or flashes: the lamp's characteristics are gone, the cursor is steady. Motion is a glyph cycling in one cell (the swell) or a colour easing in place.                                                                                 |
+| Colour instead of size or symbol | A row that lands, an opened card's well and the expiring menu change colour, never size: cards and the sidebar open at once. The dock's height changes only when the number of running things does.                                                  |
+| Discreet indicators              | One moving glyph per running thing, only in the dock; the title, sidebars and feed marks are static. The knot (two cells) became the swell (one).                                                                                                    |
+| No timeline at the top           | The tide strip is removed from both versions; the multiplexer keeps the row under its top bar as space.                                                                                                                                              |
+| Status bar instead of labels     | The Instructions Card's bottom row is removed: the view switch moves to the status bar's centre, the chips to its right (SVSB order), the focus's hints to its left.                                                                                 |
+| Dock's send button               | `⏎ Send` sits inside the composer on its last line (`Stop` while the agent works and the composer is empty); no `Enter send` hint anywhere. `Shift+Enter newline` is the status bar's hint while typing.                                             |
+| Live area above the composer     | The dock (§25), directly on top of the composer with no gap, the two reading as one unit: one line per running thing, a single line of the session's state when nothing runs; calls, background commands and monitors, not the per-session monitors. |
+| Pinned user message              | The latest user message above the top of the feed is pinned under the questions (FST-B-30).                                                                                                                                                          |
+| Questions at the top             | Open questions are rows at the very top of the session column (TDP-AREQ22); opened, a row grows over the feed into its form.                                                                                                                         |
+| TUI and LLM buttons              | The status bar's new centre section (SVSB-AREQ19); TUI opens an expiring menu: Agent Harbor or the agent's own TUI.                                                                                                                                  |
+| Fallbacks                        | Every indicator has a form at five rungs: true colour, 256 colours, the terminal's 16, no colour, ASCII (§26, TCT-AREQ4).                                                                                                                            |
+
+**Casts:** Storybook `TUI/Design Directions 4` (stories `Nested`,
+`Multiplexer`, `Multiplexer120`, `NestedVersusDock`, `FallbackLadder`,
+`GlyphTable`; pickers for version,
+theme, ladder rung, motion and "compare with": round 3's cast of the same
+version, Dock, the WebUI story, or a native agent). Written by
+`webui/app/src/stories/tui/design/generate4.py` (`harbor4.py` the indicators,
+the vocabulary and the ladder's last pass; `session4.py` the timeline;
+`feed4.py` the session column, status bar and TUI menu; `nested4.py`,
+`mux4.py` the versions, which reuse round 3's title bar, sidebars and diff)
+into `design/nested4/` and `design/mux4/`. **Check:**
+`webui/app/src/stories/tui/__tests__/design-directions-4.test.ts`.
+
+The cast's 56 s: a long prompt is typed (the composer grows) and sent; the
+agent thinks and works (each call in the dock, then landing in the feed);
+it asks where the changelog entry goes as an async question (a row at the
+top) and runs `cargo test` in the background with a monitor on its output
+(the dock goes from one line to two and back to one); the feed scrolls, the
+prompt is pinned. The operator clicks TUI (the menu opens and expires after
+3 s), clicks it again and then outside it (closed at once), scrolls up to the
+prompt (the pin goes) and back, opens and closes a card, clicks `src/lib.rs`
+(its diff opens in the sidebar), opens the question, picks an answer and
+sends it; the agent writes `CHANGELOG.md` and the turn ends. A reversed cell
+marks the mouse pointer where it clicks.
+
+## 24. The vocabulary (round 4)
+
+Round 3's table (§17) holds for `›` (the prompt and the selection pointer),
+`∙`, the pips, the waterline's half cell and `−`; its kind triangles, `⌄`,
+the hull corners, the lamp's characteristics, the knot and the tide strip are
+retired. The table is the `GlyphTable` story, from `design/vocabulary4.json`.
+Every glyph is East-Asian-width Neutral except Dock's bullet `◆`
+(Ambiguous): under a CJK locale (`LC_CTYPE` naming `zh`, `ja` or `ko`), or
+`[tui]` `ambiguous_wide = true`, the bullet takes its ASCII form so the grid
+holds.
+
+| Glyph      | Name        | Meaning                                                    | ASCII      | Missing from    |
+| :--------- | :---------- | :--------------------------------------------------------- | :--------- | :-------------- |
+| `⡐⠌⠊⠑⠡⢂⢄⡠` | the swell   | something runs now: two dots ride a wave in one cell       | `_.-''-._` | Liberation Mono |
+| `⠤`        | level water | something runs (motion reduced)                            | `-`        | Liberation Mono |
+| `◉`        | waiting     | the session waits for you; its colour eases                | `@`        | Liberation Mono |
+| `◦`        | idle        | nothing runs, nothing waits                                | `o`        |                 |
+| `✓` / `✕`  | done/failed | a turn or step finished / a call failed                    | `v` / `x`  | (§17)           |
+| `◆`        | bullet      | a call, thought, monitor or question, in its kind's colour | `*`        | Liberation Mono |
+| `▸` / `▾`  | chevrons    | a card that opens, closed / open (right column)            | `>` / `v`  | Liberation Mono |
+| `⏎`        | enter       | the composer's send button                                 | (omitted)  | (§17)           |
+
+The kind is the bullet's colour and the verb's word (`Read`, `Ran`, `Wrote`,
+`Edited`, `Watched`, `Thought`), so a rung without colour still names it.
+
+**The indicators** (base intervals scaled by `ui.motionSpeed` ×1.5 / ×1 /
+×0.6 on a 20 ms grid):
+
+| Indicator       | What it tells                    | How it is drawn                                                                                 | Motion                             | Reduced        |
+| :-------------- | :------------------------------- | :---------------------------------------------------------------------------------------------- | :--------------------------------- | :------------- |
+| **Swell**       | this runs now                    | one braille cell in the working colour, at the start of its dock line                           | 8 frames × 110 ms                  | `⠤`            |
+| **State marks** | a session's or turn's state      | `◦` idle, `⠤` working (static outside the dock), `◉` waiting, `✓` done, `✕` failed; shape alone | none                               | same           |
+| **Waiting**     | the session waits for you        | the status bar's `◉ N` (the inbox)                                                              | colour eases toward the bar, 2.4 s | steady         |
+| **Landing**     | this just finished               | the landed row's background starts at the hover tint                                            | fades to the page over 400 ms      | none           |
+| **Dock**        | what runs now, and for how long  | §25                                                                                             | the swell; seconds tick            | seconds tick   |
+| **Questions**   | the agent asked you              | rows at the top of the column (§25)                                                             | none                               | same           |
+| **Pin**         | the message the feed answers     | one row in the user's tint under the questions                                                  | none                               | same           |
+| **TUI menu**    | where the TUI button switches to | §25                                                                                             | fades out in its last 400 ms       | closes at once |
+| **Bullets**     | what a call does                 | `◆` in the kind's colour (`✕` failed); the verb names the kind                                  | none                               | same           |
+| **Chevrons**    | a card opens / is open           | `▸` / `▾` at the right edge, in the meta ink                                                    | none                               | same           |
+| **Waterline**   | bounded progress (deliverables)  | §17                                                                                             | grows with the value               | same           |
+
+The swell's frames are two dots, the right one two steps behind the left, on
+the heights 3 2 1 0 0 1 2 3 of a braille cell: a wave passing, not a
+rotation (the common braille spinners chase one gap around the cell's rim).
+Its ASCII form follows the left dot's height.
+
+## 25. The session column, the status bar and the TUI menu
+
+Both versions draw the same column (the nested screen's whole width, the
+multiplexer's centre), top to bottom:
+
+- **Questions** (TDP-AREQ22): each open question is one row on the waiting
+  tint at the very top: `Question` (the label in the waiting ink; reverse
+  video without colour), who asks, the question in the heading weight, `▸`
+  (`▾` open).
+  At most three rows; more page as `Questions 1–3 of N`. A click or Enter
+  opens one in place: its form (the options numbered, "or write another
+  answer in the composer", a `⏎ Send` button) grows down over the feed and
+  the pin, which do not move; `1`–`9` pick, Esc closes. Sent, the row goes,
+  and the answer lands in the feed as the user's message. The feed keeps an
+  `◆ Asked you <question>` row (the bullet in the waiting colour) where it
+  was asked, `open` or `answered`.
+- **Pin** (FST-B-30): while the latest user message whose first row is above
+  the top of the feed exists, it is one row under the questions: its text on
+  one line in the user's tint (reverse video where the theme has no tint)
+  with its time and author right; a click scrolls to it. While the message
+  itself is visible at the top, no copy is shown. It takes the feed's first
+  row (the feed is bottom-anchored, so nothing visible moves).
+- **Feed** in Dock's manner (§23). The right column (times, counts, `+A −D`,
+  chevrons) is in the meta ink. The selected row is on the hover tint with
+  `›` in column 0. An opened card opens as in Tide (§10): one empty row under
+  its header, then a well (the inset surface, the column's margin plus two
+  cells on both sides) with a padding row above and below its lines, then
+  one empty row before the next item; the rows above it stay put.
+- **Surfaces** are plain bands: each spans the column less one cell on each
+  side and keeps two cells of padding inside on each side, with square ends;
+  no half-cell caps or rounded corners anywhere in the column, the menu or
+  the sidebars.
+- **Dock**: a raised band directly on top of the composer (no gap: the two
+  read as one unit, as in Dock), one line per running thing,
+  in start order: the swell, the activity in the present tense (`Running`,
+  `Reading`, `Thinking`, `Watching` with a static `◆` for a monitor), the subject in
+  secondary text, its latest output line, its seconds right. When nothing
+  runs it is one line of the session's state (`◦ Ready`, `⠤ Writing ∙ N
+tokens`, `◉ Waiting for you ∙ 1 question, at the top`, `✓ Turn complete ∙
+your turn`; the turn's totals are the feed's `Done` row, not repeated). At
+  most four lines; more read `+N more` on the fourth. Monitors that
+  run in every session, `ah agent monitor`
+  ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)) by
+  default, are not listed (`[tui]` `dock.hidden_monitors`, a list of command
+  prefixes).
+- **Composer**: a band under the dock with a padding row above and below its lines,
+  which wrap and grow upwards with the bottom edge fixed; `›` the prompt; the
+  send button right on its last line. The cursor does not blink.
+
+**Status bar** ([SVSB-AREQ14](../Session-Viewer-Status-Bar.md#svsb-areq14),
+[SVSB-AREQ19](../Session-Viewer-Status-Bar.md#svsb-areq19)):
+
+- left: the leader caption, `n New conversation` (only under Agent Harbor's
+  own multiplexer, SVSB-AREQ18), `? All shortcuts`, the inbox `◉ N` while a
+  question waits, `Alt+] Next in inbox`, then the hint for the focus (`Shift+Enter
+newline` while typing, `Esc interrupt` while the agent works, `1 2 pick
+Esc close` in a question's form, `y copy Esc close` on an open card, `End
+latest` when scrolled up, `Enter opens <path> in the sidebar` on a link);
+- centre, anchored at the row's middle: `TUI` (the shown view, on the hover
+  surface) and `LLM`;
+- right: model, cost, rate, context, halts prevented, changes recorded.
+
+Widgets give up their space by priority (SVSB-AREQ15) before they come
+within three columns of the centre; at 120 columns the leader caption and
+`? All shortcuts` go first, then the rate.
+
+**The TUI menu**: a click on TUI opens it right above the button, on the
+button's own surface so the two read as one shape: `› Agent Harbor
+current` (on a tint of the link colour) and `Claude Code TUI F4`. Enter or
+a click picks; it expires 3 s after it opened unless the pointer is over it
+(fading out over its last 400 ms, at once with motion reduced), and any click
+outside it or any other key closes it at once without acting.
+
+**The LLM button** shows the session's LLM traffic view in place of the
+column (the terminal view of
+[LLM-Traffic-Visualizer.md](../LLM-Traffic-Visualizer.md#terminal-ui-and-command),
+as `ah session traffic` opens it), the last exchange at or before the TUI's
+moment selected (LTV-AREQ7); TUI or `T` returns. It has no menu: there is one
+LLM view, as in the WebUI's GUI / TUI / LLM switch (TDP-AREQ24).
+
+## 26. The fallback ladder
+
+What the terminal can draw is detected at start and overridable
+([TUI-Color-Theme.md TCT-AREQ4](../TUI-Color-Theme.md#tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder):
+`NO_COLOR`, `COLORTERM`, terminfo `Tc`/`RGB`/`colors`, the locale's
+character set, `[tui]` `color_depth` and `glyphs`). Each indicator at each
+rung:
+
+| Indicator    | True colour (theme)                | 256 colours          | 16 colours (palette)       | No colour                         | ASCII              |
+| :----------- | :--------------------------------- | :------------------- | :------------------------- | :-------------------------------- | :----------------- |
+| Swell        | braille in working colour          | nearest cube colour  | ANSI 6 (dark) / 4 (light)  | braille, bold                     | `_.-''-._`         |
+| State marks  | `◦ ⠤ ◉ ✓ ✕` in state colours       | nearest cube colours | ANSI 6 / 3 / 2 / 1 (dark)  | the shapes, `◉ ✓ ✕` bold          | `o - @ v x`        |
+| Waiting ease | colour toward the bar              | steady               | steady                     | steady, bold                      | as its colour rung |
+| Bullets      | `◆` in kind colours                | nearest cube colours | ANSI accents               | `◆` bold; the verb names the kind | `*`                |
+| Chevrons     | `▸ ▾` in the meta ink              | nearest cube colour  | ANSI 7 dim (dark); default | `▸ ▾`                             | `> v`              |
+| Right column | the meta ink                       | nearest cube colour  | ANSI 7 dim on the page     | default                           | as its colour rung |
+| Failure      | `✕` red, `exit 1` red bold         | the same, nearest    | ANSI 1                     | `✕` and `exit 1` bold, `!` line   | `x`                |
+| Surfaces     | square bands: raised, input, tints | nearest cube colours | ANSI 0 bands (dark); none  | none: blank rows and `›` separate | the same bands     |
+| Selection    | hover tint + `›`                   | the same, nearest    | `›` (bold)                 | `›` (bold)                        | `>`                |
+| User's turn  | the user's tint                    | the same, nearest    | ANSI 0 (dark); `›` (light) | `›` in column 2                   | `>`                |
+| Pin          | one row in the user's tint         | the same, nearest    | ANSI 0 (dark); reverse     | reverse video                     | as its colour rung |
+| Question row | waiting tint, label in ink         | the same, nearest    | ANSI 0, label ANSI 7 bold  | label in reverse video            | as its colour rung |
+| TUI button   | hover surface, bold                | the same, nearest    | reverse video              | reverse video                     | as its colour rung |
+| TUI menu     | button surface, link tint          | the same, nearest    | ANSI 0; current reversed   | current item reversed             | as its colour rung |
+| Links        | underline (link colour)            | the same             | underline                  | underline                         | underline          |
+| Diff         | `+` and green rows                 | the same, nearest    | `+` in ANSI 2              | `+` / `−` signs                   | `+` / `-`          |
+
+In ASCII a mark whose form is a letter (`o`, `v`, `x`) is drawn bold in the
+text colour, since a letter needs the text contrast. The 256-colour rung picks each cell's nearest cube colours, moving the
+foreground to the next nearest that keeps its contrast floor on the
+reduced background. The no-colour rung writes no colour SGR at all. With
+`ui.motion = reduced` every rung draws the static forms (`⠤` or `-`, no
+ease, no fades). The `FallbackLadder` story plays one cast per rung (Graphite for
+the colour rungs; the ASCII rung on the 16-colour dark palette).
+
+## 27. The WebUI's task details page, element by element (round 4)
+
+Round 3's map (§20) holds except:
+
+| WebUI element                                        | (a) Nested                                           | (b) Native multiplexer                     |
+| :--------------------------------------------------- | :--------------------------------------------------- | :----------------------------------------- |
+| Top bar: pie (state + progress)                      | title bar: the static state mark                     | static state mark + deliverables waterline |
+| Activity strip                                       | (none)                                               | (none; the row is space)                   |
+| Left sidebar: rows with pie rings                    | (the outer multiplexer's)                            | rows with static state marks; rail at 120  |
+| Question strip (TDP-AREQ22)                          | rows at the top of the column, opening into the form | the same                                   |
+| Sticky user message (FST-B-30)                       | the pin, under the questions                         | the same                                   |
+| Feed: work strip with guide                          | consecutive call rows, no surface (Dock)             | the same                                   |
+| Feed: tool row                                       | `◆`, bold verb, secondary subject, meta, `▸`         | the same                                   |
+| Feed: expand one level in place                      | Tide's well: an empty row, the band, an empty row    | the same                                   |
+| Feed: running row with elapsed and Stop              | a dock line: swell, activity, subject, output, secs  | the same                                   |
+| Instructions Card: composer                          | band with padding under the dock, grows upwards      | the same                                   |
+| Card: view switch GUI / TUI / LLM                    | status bar centre: TUI (menu: AH / native), LLM      | the same                                   |
+| Card: chips (model, cost, rate, context, halts, ...) | status bar right                                     | the same                                   |
+| Card: Go / Stop                                      | `⏎ Send` / `Stop` inside the composer                | the same                                   |
+| Status bar: contextual hints                         | status bar left, after the shortcuts                 | the same                                   |
+
+## 28. Readability check (round 4)
+
+`design-directions-4.test.ts` replays every round-4 cast (both versions;
+Graphite, Nocturne, Solar Light, Figma Clean, `ansi-dark`, `ansi-light`;
+Graphite reduced; the 256-colour, no-colour and ASCII rungs; the 120x40
+multiplexer in Graphite and Solar Light) and checks the settled frames
+(`start`, `composer grown`, `question`, `dock several`, `menu`, `pinned`,
+`open`, `sidebar`, `answer form`, `end`) with the rules of §21 (contrast, no
+ambiguous-width glyph but the bullet `◆`, every non-ASCII glyph in
+`vocabulary4.json`, no half-cell block outside the waterline, the
+composer's bottom row fixed while it grows, every cell painted in a GUI
+theme). It also checks the ladder's bytes: the ASCII casts write no
+non-ASCII character, the no-colour casts no colour SGR, the 256-colour casts
+no 24-bit colour, and no cast the blink attribute (SGR 5).
+
+## 29. Recommendation (round 4; replaces §22)
+
+Build round 4. It keeps round 3's structure and its alignment with the WebUI,
+and fixes what made round 3 busy: one moving glyph per running thing, all of
+them in the dock; colour, not size or flashing, for every other change; the
+feed read as Dock's calm log; nothing above the feed but what needs the
+reader (an open question, the message being answered). The status bar now
+carries what sat under the composer, so the column ends at the composer.

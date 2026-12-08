@@ -2,9 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Checks the hand-authored design casts (design/generate.py, design/generate3.py)
+ * Checks the hand-authored design casts (design/generate.py, generate3.py, generate4.py)
  * for readability, for the design-direction tests: a small terminal model that
- * replays only what `design/castkit.py` writes (CUP, SGR, DECSTBM, SU, SD, ED),
+ * replays only what `design/castkit.py` writes (CUP, SGR with 16, 256 and 24-bit
+ * colours, DECSTBM, SU, SD, ED),
  * the screen at a cast's settled marks, and WCAG 2 contrast floors per cell
  * (specs/Design-System/TUI-Activity-Design-Directions.md §6, §13, §19):
  *
@@ -44,6 +45,18 @@ export const hex = (value: string): Rgb => {
   const v = value.replace('#', '');
   return [0, 2, 4].map(i => parseInt(v.slice(i, i + 2), 16)) as Rgb;
 };
+
+/** An xterm 256-colour index: 0–15 stay palette indices; the 6x6x6 cube and the grey ramp as RGB. */
+export function xterm256(n: number): number | Rgb {
+  if (n < 16) return n;
+  if (n >= 232) {
+    const v = 8 + 10 * (n - 232);
+    return [v, v, v];
+  }
+  const levels = [0, 95, 135, 175, 215, 255];
+  const i = n - 16;
+  return [levels[Math.floor(i / 36)]!, levels[Math.floor(i / 6) % 6]!, levels[i % 6]!];
+}
 
 /** The cast's header and the screen at each mark whose label is in `labels`. */
 export function settledFrames(
@@ -131,7 +144,12 @@ export function settledFrames(
             else if (p >= 100 && p <= 107) attr.bg = p - 100 + 8;
             else if (p === 39) attr.fg = undefined;
             else if (p === 49) attr.bg = undefined;
-            else if ((p === 38 || p === 48) && list[i + 1] === 2) {
+            else if ((p === 38 || p === 48) && list[i + 1] === 5) {
+              const colour = xterm256(list[i + 2]!);
+              if (p === 38) attr.fg = colour;
+              else attr.bg = colour;
+              i += 2;
+            } else if ((p === 38 || p === 48) && list[i + 1] === 2) {
               const colour: Rgb = [list[i + 2]!, list[i + 3]!, list[i + 4]!];
               if (p === 38) attr.fg = colour;
               else attr.bg = colour;
