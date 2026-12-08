@@ -133,7 +133,7 @@
 
 ** IN2: ah-voice reaches remote STT, TTS and talker servers by URL
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IN0
    :complexity: large
    :END:
@@ -145,9 +145,6 @@
           disagreement warning, the configurable manifest fields),
           f76396c0a2 (the dialogue traits and =realtime-ws=), 3c73a8f6fe (the
           control URL), 3d3b895fc4 (streamed WAV answers); all on =agents=.
-    - [ ] =llm-api-proxy= reads =/v1/node= (optional; Inference-Node.md
-          § External inference stacks). Open: deferred on 2026-12-07 by
-          voice-mgr, since nothing needs it yet.
 
 *** Verification
     - Tests against the node of IN1 and against a server with no discovery
@@ -391,3 +388,21 @@
       "Safety:" verdicts; the hand-run LLM's =/health= and GPU memory are
       unchanged.
 
+** IN13: llm-api-proxy reads a node's /v1/node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN2
+   :complexity: small
+   :END:
+
+   Optional. Moved out of IN2 and deferred on 2026-12-07 (voice-mgr, with
+   the operator's IN2 option (a)): nothing needs it yet.
+
+*** Deliverables
+    - [ ] =llm-api-proxy= reads a node backend's =/v1/node= as
+          Inference-Node.md § External inference stacks describes, with the
+          discovery rules of IN-AREQ5.
+
+*** Verification
+    - A proxy test against a node with a manifest and against a backend
+      with no discovery endpoint.

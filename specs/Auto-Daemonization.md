@@ -2437,6 +2437,27 @@ What belongs here is the daemon-side lifecycle:
    outlives the daemon is re-adopted, and its executor re-enrolled, when the
    next daemon starts.
 
+   **A daemon drained for a hand-over says nothing**
+   ([Daemon-Hot-Upgrades.md § Current implementation: signal-based hand-over](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)).
+   It sends no `Goodbye`, and it does not close its enrollment connections
+   either: a server releases an executor on any closed enrollment connection,
+   `Goodbye` or not, and drops the routes of the sessions it runs. The
+   connections stay open until the process exits. The successor's enrollment
+   reuses the executor's identity and claims it meanwhile, so a successful
+   hand-over never drops the executor, or its sessions, from a server. If the
+   successor fails, the server times the old connection out, as it would a
+   crashed daemon's. The daemon knows the shutdown is a hand-over drain from
+   the hand-over record, which names it as the predecessor (`signalling` or a
+   committed phase) before the drain signal arrives.
+
+   _Amended 2026-12-08 (approved by the operator, 2026-12-08, relayed by
+   agent-upgrades; issue
+   `2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over`):
+   every shutdown sent `Goodbye`, a hand-over drain included, so each
+   hand-over took the executor off its servers until the successor enrolled,
+   and a hand-over whose successor failed left it off with nothing to bring
+   it back._
+
 The local executor role itself is unchanged in kind — the daemon multiplexes N
 connection loops in one process, exactly as the per-host enrollment daemon of
 [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)

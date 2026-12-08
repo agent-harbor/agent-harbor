@@ -3678,6 +3678,11 @@ pub enum InboxItemKind {
     /// [`InboxItem::call`]; it is answered through
     /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
     CallVerdict,
+    /// A rough note the user has not reviewed yet
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items): one item per note,
+    /// with no session. Its details are [`InboxItem::note`]; it has no answer
+    /// route, and the client opens the Notes page focused on the note.
+    UnreviewedNote,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3715,6 +3720,28 @@ pub struct InboxAreqApproval {
     pub key: String,
     pub title: String,
 }
+
+/// The rough note an [`InboxItemKind::UnreviewedNote`] item stands for
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxNote {
+    /// The note's id, the capturing client's UUID; the item's id is
+    /// `note:<id>`.
+    pub id: String,
+    /// When the note was captured.
+    pub captured_at: DateTime<Utc>,
+    /// Where it was captured (`phone-app`, `webui`, …).
+    pub surface: String,
+    /// The start of its redacted transcript, at most
+    /// [`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)
+    /// when transcription failed.
+    pub excerpt: Option<String>,
+}
+
+/// The most characters an [`InboxNote::excerpt`] holds.
+pub const INBOX_NOTE_EXCERPT_CHARS: usize = 120;
 
 /// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
 /// (`specs/REST-Service/API.md` § Inbox).
@@ -3954,8 +3981,16 @@ pub struct InboxItem {
     /// The item's id, stable while it waits.
     pub id: String,
     pub kind: InboxItemKind,
-    pub session: InboxSessionSummary,
-    /// The session's user-set level.
+    /// The session the item belongs to. Absent on an item no session raised:
+    /// an [`InboxItemKind::UnreviewedNote`], and a
+    /// [`InboxItemKind::CallVerdict`] of a call no session started; the
+    /// item's `explanation` names it then (`specs/REST-Service/API.md`
+    /// § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<InboxSessionSummary>,
+    /// The session's user-set level; an item without a session has its own
+    /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
+    /// was stored).
     pub priority: ah_domain_types::SessionPriority,
     /// The level the item is ordered at: its priority, raised one step while
     /// boosted, never to `urgent`.
@@ -4019,6 +4054,9 @@ pub struct InboxItem {
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
+    /// The note of an [`InboxItemKind::UnreviewedNote`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<InboxNote>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
