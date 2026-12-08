@@ -158,15 +158,25 @@ Tier 1 works everywhere Agent Harbor runs, without kernel components:
   releases a key**. It answers queries (search, fetch) with results that are
   masked and charged to the caller's read budget
   ([Sensitive-Data-Sources.md § Read budgets](Sensitive-Data-Sources.md#read-budgets)).
-- **Peer verification by signed binary**, on every connection:
+- **Peer verification by signed binary**, on every connection. The service
+  accepts only the specific executables it names as custody clients: a valid
+  Agent Harbor signature, or membership in a known Agent Harbor build, is
+  necessary but never sufficient. A Node.js-bearing runtime of the same signer
+  and build — `ah-node`
+  ([Agent-Harbor-Electron.md § The ah-node gate](Agent-Harbor-Electron.md#the-ah-node-gate)) —
+  is therefore never accepted as a peer:
   - macOS: the peer's audit token, then its code signature (team id and
-    designated requirement).
+    designated requirement). The designated requirement pins the identifier,
+    so `ah-node` — the app's team but a different identifier — does not match.
   - Windows: the named-pipe client process id
-    (`GetNamedPipeClientProcessId`), then that image's Authenticode signature
-    and, for packaged builds, its MSIX package identity.
+    (`GetNamedPipeClientProcessId`), then that image's Authenticode signature,
+    for packaged builds its MSIX package identity, and its signed
+    `OriginalFilename`, which must be one of the named custody-client
+    executables and never `ah-node.exe`.
   - Linux: `SO_PEERCRED` and a pidfd for the peer (so the pid cannot be
     recycled during the check), and its executable must be a root-owned file
-    under `/nix/store` that belongs to a known Agent Harbor build.
+    under `/nix/store` that belongs to a known Agent Harbor build and whose
+    name is one of the named custody-client executables, never `ah-node`.
 - **Step-up only on trusted input surfaces**, where another same-user process
   cannot type or click for the user:
   - macOS: Touch ID or the login password through `LocalAuthentication`.

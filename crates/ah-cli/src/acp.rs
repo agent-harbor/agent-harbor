@@ -585,6 +585,52 @@ mod tests {
         server.abort();
     }
 
+    /// The inline access point (`ah acp server --daemonize=never` with no
+    /// daemon) binds the token-only session listener the daemon binds, and its
+    /// executor is built to hand sessions its address: a session it launches
+    /// names no sandbox, so it runs under `local`, and a sandboxed session
+    /// holding a capability token reaches the daemon only through that
+    /// listener. The listener is the gated one: a request with no session or
+    /// SDK token is refused with `401`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_inline_access_point_serves_a_session_listener() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let config = ServerConfig {
+            database_path: dir.path().join("rest.sqlite").to_string_lossy().into_owned(),
+            recordings_dir: Some(dir.path().join("recordings")),
+            ..ServerConfig::default()
+        };
+        let access_point = start_inline_access_point(config).await.expect("inline access point");
+        assert_eq!(
+            access_point.state.config.session_listener_addr,
+            Some(access_point.session_listener),
+            "the executor's session capabilities are built from this address"
+        );
+        assert!(access_point.session_listener.ip().is_loopback());
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(format!(
+                "http://{}/api/v1/healthz",
+                access_point.session_listener
+            ))
+            .send()
+            .await
+            .expect("the session listener answers");
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("AhSessionToken, AhSdkToken"),
+            "the token-only gate answers, not the open REST application"
+        );
+    }
+
     /// Tests Unix domain socket forwarding sends and receives messages correctly.
     #[cfg(unix)]
     #[tokio::test]
@@ -958,6 +1004,7 @@ mod tests {
                 current_chars: Some(request.prompt.len()),
                 over_limit_by: None,
                 remaining_chars: None,
+                origin_queued: false,
             })
         }
 
@@ -1439,6 +1486,53 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     // And the same data-access policy (SDS6).
     config.data_access_policy = crate::data_access_cmd::configured_data_access_policy();
 
+    let access_point = start_inline_access_point(config).await?;
+    tracing::info!(
+        session_listener = %access_point.session_listener,
+        "inline ACP access point serving the token-only session listener"
+    );
+    let gateway = AcpGateway::bind(access_point.config.acp.clone(), access_point.state.clone())
+        .await
+        .context("binding inline ACP gateway")?;
+
+    // `access_point` (and with it the session listener) lives until the
+    // gateway returns.
+    let served = gateway.run().await.context("running inline ACP gateway over stdio");
+    drop(access_point);
+    served
+}
+
+/// The state an inline access point serves ACP from, and the session
+/// listener it serves beside it.
+pub(crate) struct InlineAccessPoint {
+    pub(crate) config: ServerConfig,
+    pub(crate) state: ah_rest_server::state::AppState,
+    /// The token-only session listener's address (`AH_DAEMON_SESSION_URL`).
+    pub(crate) session_listener: std::net::SocketAddr,
+    _serving: ah_rest_server::channel_inbound::AbortOnDrop,
+}
+
+/// Build an inline access point's state over `config`, with the token-only
+/// session listener the daemon binds (`crate::daemon::runtime`, SDS5).
+///
+/// A session its executor launches names no sandbox, so it runs under the
+/// launcher's default profile, `local` (`specs/CLI/sandbox.md` § Sandbox
+/// Profile Selection and Shared Flags), and a sandboxed session that holds a
+/// capability token reaches the daemon only through that listener: the Linux
+/// sandbox opens exactly its port (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`,
+/// "Egress is not the host's loopback"). Without it the executor hands the
+/// session no `AH_DAEMON_SESSION_URL`, and the session cannot reach its
+/// history, notifications or data sources.
+pub(crate) async fn start_inline_access_point(
+    mut config: ServerConfig,
+) -> Result<InlineAccessPoint> {
+    let session_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .context("binding the inline access point's session listener")?;
+    let session_addr =
+        session_listener.local_addr().context("reading the session listener address")?;
+    config.session_listener_addr = Some(session_addr);
+
     let deps = DefaultServerDependencies::new(config.clone())
         .await
         .context("building inline access-point state")?;
@@ -1448,11 +1542,14 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     let activator = crate::server::service_activator::platform_default();
     state.executor_activator = activator.clone();
     state.executor_presence.set_activator(activator).await;
-    let gateway = AcpGateway::bind(config.acp.clone(), state)
-        .await
-        .context("binding inline ACP gateway")?;
-
-    gateway.run().await.context("running inline ACP gateway over stdio")
+    let serving =
+        ah_rest_server::Server::spawn_session_listener(state.clone(), &config, session_listener);
+    Ok(InlineAccessPoint {
+        config,
+        state,
+        session_listener: session_addr,
+        _serving: ah_rest_server::channel_inbound::AbortOnDrop(serving),
+    })
 }
 
 pub(crate) fn rest_auth_from_env() -> AuthConfig {
@@ -1895,6 +1992,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

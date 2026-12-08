@@ -344,27 +344,39 @@ switches turn it off:
   reports the degraded profile. This is a developer override, used mainly by
   tests whose agent must reach its endpoint directly.
 
-`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required`
-**requires** capture. That differs from the default only for a launch that
-already points the agent at an endpoint of its own. Unset, empty and any other
-value leave the default in place.
+`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required` names
+the default explicitly: it wraps exactly the launches the default wraps.
+Unset, empty and any other value leave the default in place.
 
-**A launch with its own endpoint is not wrapped by default.** Such a launch
-uses `--llm-api` or `--llm-api-proxy-url`, or the agent's own base-URL variable
-is set in its environment: `ANTHROPIC_BASE_URL` (Claude); `OPENAI_BASE_URL`,
-`OPENAI_API_BASE` or `CODEX_API_BASE` (Codex); `OPENAI_BASE_URL` (OpenCode and
-Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini); `GROK_CLI_CHAT_PROXY_BASE_URL`,
-`GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL` (Grok); `CURSOR_API_ENDPOINT`
-(Cursor); `COPILOT_PROVIDER_BASE_URL` (Copilot); `AGY_API_BASE_URL`
-(AntiGravity); `OPENAI_HOST` (Goose); and `AMP_URL` (Amp). There are two reasons. Capture routes
-cover the providers' production hosts only, so the wrapper has nothing to
-observe at another endpoint. And the wrapper would move Claude off that
-endpoint, because it points `ANTHROPIC_BASE_URL` at the MITM. Such a launch
-keeps its endpoint and records the degraded profile. When that endpoint is
-an Agent Harbor LLM API proxy, the
-[explicit proxy path](#explicit-proxyconfiguration-override-path) observes
-it. Requiring capture wraps the launch anyway; hermetic tests that route a
-provider host to a local backend do this.
+**A launch with its own endpoint is captured, and its traffic goes to that
+endpoint.** Such a launch uses `--llm-api`, or the agent's own base-URL
+variable is set in its environment: `ANTHROPIC_BASE_URL` (Claude);
+`OPENAI_BASE_URL`, `OPENAI_API_BASE` or `CODEX_API_BASE` (Codex);
+`OPENAI_BASE_URL` (OpenCode and Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini);
+`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL`
+(Grok); `CURSOR_API_ENDPOINT` (Cursor); `COPILOT_PROVIDER_BASE_URL`
+(Copilot); `AGY_API_BASE_URL` (AntiGravity); `OPENAI_HOST` (Goose); and
+`AMP_URL` (Amp). The wrapper captures it like any other launch, with the
+endpoint the launch named as the upstream: the capture proxy records each
+exchange and forwards it to that endpoint, never to the provider's production
+host.
+
+- Where the wrapper redirects the agent through its base-URL variable (Claude's
+  `ANTHROPIC_BASE_URL`), it points the variable at the capture proxy and hands
+  the proxy the launch's value as the route's upstream.
+- Where it redirects at the network (an environment proxy, the local TLS
+  endpoint, trust injection or the interpose shim), the launch's route covers
+  the endpoint's host and port, with the endpoint as the upstream, besides the
+  provider's production hosts. A plain-HTTP endpoint, such as a local backend,
+  is proxied the same way.
+- The proxy classifies the requests to that endpoint by the agent's provider
+  protocol, so inference exchanges become `LlmApiCall` records as they do on a
+  production host.
+
+The launch records the captured profile. A launch given
+`--llm-api-proxy-url` is not wrapped: its endpoint is an Agent Harbor LLM API
+proxy, which captures the traffic itself on the
+[explicit proxy path](#explicit-proxyconfiguration-override-path).
 
 Two cases take precedence over the rules above:
 
@@ -918,6 +930,43 @@ the recorder attached, which is the evidence the
 headless passthrough recorder, whose start profile cannot claim a capture
 nobody has seen yet, records the captured profile when the capture attaches.
 
+### LLM spans from inside the sandbox
+
+The capture wrapper exports the session's LLM spans (and their wait child
+spans and its metrics) itself
+([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Delivery to the Proxy Processes"). Under the Linux local sandbox it runs
+inside the sandbox, where the configured OTLP collector is not reachable. The
+collector is not one of the session's necessary services and is never opened to
+the sandbox ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§7, "Necessary services"). Its spans leave through the daemon's session listener
+instead:
+
+- The launch gives the wrapper its session's `[telemetry.otel]` table and trace
+  context, as outside a sandbox, and `AH_TELEMETRY_RELAY`, the session listener's
+  telemetry ingest as the sandbox reaches it.
+- With a relay, the wrapper's exporter sends OTLP/HTTP (binary protobuf) to the
+  relay, authenticated with the session's capability token
+  (`authorization: AhSessionToken <AH_SESSION_TOKEN>`). It does not send to the
+  table's endpoint.
+  Nothing else about the spans changes: the parentage of § "W3C Trace Context
+  Propagation" (the request's `ah-traceparent`, the recorder's turn delivered
+  through the notification sink, the session context) and the session's secret
+  shield as the telemetry scanner.
+- The daemon exports what it receives to the session's own collector. It keeps
+  the spans' trace context, sets `ah.session_id` to the session the token names,
+  and re-applies the session's content policy and its own shield
+  ([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+  § "Exporter Lifecycle", "Telemetry from inside a sandbox").
+- A wrapper whose relay is unreachable loses those spans and counts them as its
+  exporter counts an unreachable collector's. The agent's traffic is never held
+  for telemetry.
+
+A wrapper outside a sandbox, or under another platform's sandbox, exports
+directly to the table's endpoint, as before.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 <a id="lrc-areq6"></a>
 
 #### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
@@ -1083,8 +1132,9 @@ native session files, which is a fusion source of its own
 runs around the agent. A launch asks for capture before anyone knows whether a
 wrapper can be built: the launcher hands the session a notification socket
 whenever monitoring is on, and the wrapper may then find no proxy, no redirect
-shim, or no production route for the agent (amp: `ampcode.com` speaks amp's
-own wire and has no production route). The recorder therefore checks the
+shim, or no production route for the agent (an agent that is not supported,
+[LLM-Traffic-Sources.md § The sources declaration](LLM-Traffic-Sources.md#the-sources-declaration)).
+The recorder therefore checks the
 evidence when the session ends. Only a capture proxy binds the notification
 socket, so a recorder that never connected to it and recorded no `LlmRequest`
 event knows that no wrapper ran. It then writes a second capability event with
@@ -1221,7 +1271,7 @@ Useful developer overrides:
 
 - `AH_REQUEST_CAPTURE=0` (or `false`, `no`, `off`) disables transparent
   request capture even when monitoring is otherwise enabled, and
-  `AH_REQUEST_CAPTURE=1` (or `required`) requires it. See
+  `AH_REQUEST_CAPTURE=1` (or `required`) names the default. See
   [When capture runs](#when-capture-runs-the-default-and-the-opt-outs).
 - `AH_REQUEST_CAPTURE_ROUTES` supplies semicolon-separated
   `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]` routes.
@@ -1710,18 +1760,17 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/v1/`.
   - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
     Google login):
-    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
-    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
-      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
-      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
-      `:connectInstance` and `:proxyCommand`.
-    - This host is a namespace less a denylist: agy adds methods between
-      releases, and no agy 1.4 binary was available to observe. It is the
-      weakest of the allowlists: a minting or account method Google adds
-      later is forwarded until it is added to the denylist. The exposure is
-      bounded because agy's Google login is not held (decision Q32) and its
-      token serves Code Assist only; an allowlist of methods should replace
-      the denylist once an agy 1.4 binary can be observed.
+    - Allowed: the `GET|POST /v1internal:<method>` methods the supported agy
+      release (1.4.5) is observed to call, listed with that version in
+      `llm_api_proxy::remote::path_policy`, and `GET /v1internal/**` (its
+      long-running operations and catalogs).
+    - Every other method is refused, among them the ones that mint, list or
+      revoke device credentials or write settings (`:getBundleWriteMint`,
+      `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
+      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      agy release starts calling is added from an observation of that
+      release and its real-binary test, never admitted by its namespace.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):
@@ -2664,13 +2713,19 @@ compaction delivers each record once, live.
     `refused`. On every answer other than `2xx` the proxy logs the status and
     the body's `code` (else its problem `type`), title and detail, at most 512
     bytes, and never a record.
-  - **A hub that does not take `seq` yet.** A `400` without a `code` member is
-    what a hub built before `seq` answers to a batch carrying it. The proxy
-    posts that batch once more with no `seq` on any item. If the hub takes it,
-    the proxy logs a warning once and sends no `seq` for the rest of its
-    process lifetime (its readers then see no numbers, as before `seq`); if it
-    is still refused, the batch is dropped and its items counted `refused`.
-    (Manager decision, 2026-12-02: no record is lost on a mixed rollout.)
+  - **A hub that does not take `seq` yet.** A `400` or `422` without a `code`
+    member is what a hub built before `seq` answers to a batch carrying it:
+    the production hub hff13 answers `422` with a plain-text body naming the
+    unknown field (its JSON extractor's refusal; observed on staging on
+    2026-12-05), and a body that is not a JSON object has no `code`. The
+    proxy posts that batch once more with no `seq` on any item. If the hub
+    takes it, the proxy logs a warning once and sends no `seq` for the rest of
+    its process lifetime (its readers then see no numbers, as before `seq`),
+    so each later batch is posted once; if it is still refused, the batch is
+    dropped and its items counted `refused`. A refusal that carries a `code`
+    is never answered this way: it is handled as a refused post (previous
+    item). (Manager decisions, 2026-12-02: no record is lost on a mixed
+    rollout; 2026-12-05: `422` too, after the staging pin check.)
   - **Rollout: the hub first.** A hub that takes `seq` (it accepts the field
     and answers an item error with its code and index) is deployed before the
     proxies that send it; both go in one pin. The previous rule keeps a proxy
@@ -2703,17 +2758,45 @@ compaction delivers each record once, live.
   each refusal took four pooled connections, and on 2026-12-02 the fleet hub
   answered about 1,270 slow ones an hour). The hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
-  announces the capture session, and for a session it never serves. A stream
-  it served ends when the hub restarts, or when a session with no row loses
-  its binding. The recorder's feed reconnects after every refusal, failure or
-  end for as long as the recorder wants records, and never gives up. A host
+  posts the session's first record, again 24 hours after its last one, and
+  for a session it never serves. A stream it served ends when the hub
+  restarts, or when a session with no row loses its binding. The recorder's
+  feed keeps the session's records coming for as long as the recorder runs,
+  but a session the hub does not serve is asked again only when the recorder
+  sees a new request of its own, or after a ceiling of about 40 minutes; a
+  hub that fails (a `5xx` or `429` answer, a timeout, a connection error) is
+  retried as before. Nothing is dropped by waiting: a late connection reads
+  from the feed's cursor, or from the session's start on the first, so only
+  the first request's records (and a request's after a 24-hour lull) arrive
+  at the request's end rather than live (OBS-M16's hub volume review,
+  2026-12-01: idle recorders' refused asks were 98% of this route). A host
   runs one feed per session, and every wait is drawn at random so that the
   feeds of a host do not reach the hub together (`ah_rest_client::herd::StreamPacer`,
   RA-M11 of the Single-Instance Work plan, after the 2026-11-27 hub restart
   storms):
-  - **First connection.** The first connection waits up to 3 seconds. A
-    session's records still show almost at once, and a fleet that relaunches
-    every wrapper together connects over seconds rather than in one instant.
+  - **First connection.** A recorder that sees the session's requests itself
+    (the agent's transcript is read: Claude Code) waits for the first one,
+    since the hub refuses the session until its first record, then connects
+    2-5 seconds later, letting the proxy's post land first; with no request
+    in 40 minutes (±20 %) it connects anyway. Any other recorder connects
+    within 3 seconds, so a fleet that relaunches every wrapper together
+    connects over seconds rather than in one instant.
+  - **While the hub refuses the session.** A recorder that sees the
+    session's requests waits for the next one (then 2-5 seconds), or for 40
+    minutes ±20 % at most, so an idle session asks at most twice an hour.
+    Any other recorder's wait is a backoff whose step starts at 1 second and
+    doubles to 40 minutes, drawn with full jitter, and at that ceiling is
+    drawn within ±20 % of it: after its first hour an idle session asks at
+    most twice an hour. A device relay that told the recorder of each request
+    would give the other agents the first rule; it does not yet.
+  - **When the agent exits.** A recorder that sees the session's requests
+    tells its feed when the agent exits and it starts reading the last
+    records: the feed asks the hub at once, skipping any wait for a request
+    and the 2-5 seconds after one, and after a refusal asks again every 2
+    seconds until the recorder stops reading. A session shorter than the
+    wait after its first request still has its records read from the hub
+    rather than only from the transcript, at the cost of one ask (a few for
+    a session the hub never serves) when each session ends.
   - **After a disconnect.** When a stream the hub had accepted ends (a hub
     restart, a dropped connection), the wait is drawn uniformly over 0-30
     seconds. A restart's reconnects then arrive spread over half a minute,
@@ -2725,10 +2808,8 @@ compaction delivers each record once, live.
     fails the connection (a `5xx` or `429` answer, a timeout or a connection
     error), the draw is at most 1 minute. It is never sooner than the hub's
     `Retry-After` (seconds or an HTTP date), which is honoured up to 10
-    minutes; a longer one is logged and read as 10 minutes. While the hub
-    refuses the session (another `4xx`), the step grows to 5 minutes. A
-    session refused for an hour costs the hub about 30 requests from each
-    recorder.
+    minutes; a longer one is logged and read as 10 minutes. A refusal (a
+    `4xx` other than `429`) waits as the previous item says.
   - **Reset on progress.** The step returns to 1 second only when a
     connection delivers a record the feed had not received before. A
     connection that opens and ends without a new record, such as the hub's
@@ -2736,7 +2817,9 @@ compaction delivers each record once, live.
     session's records on each connection, so a wait delays records and never
     loses them. A launch whose capture session opens after the recorder
     started (the REST executor's `ah agent start`) is connected within the
-    current wait, at most 5 minutes.
+    current wait: at its first request for a recorder that sees requests,
+    and otherwise within the backoff's step, which is still seconds in the
+    session's first minutes.
   - **Logging.** The first refusal or failure is logged at info, with the
     hub's answer (its HTTP status, or the connection error), whether the hub
     is failing or refusing, and the wait before the next attempt. A stream
@@ -2768,7 +2851,10 @@ compaction delivers each record once, live.
   arrives; otherwise it is passed on with `source: transcript`, so a session with a
   working proxy feed never carries transcript figures. Records still waiting when
   the session ends are passed on after the hub's last records (read until the feed
-  is quiet for 1.5 seconds, at most 10).
+  is quiet for 1.5 seconds, at most 10; for 5 seconds while a feed that waits on
+  the session's requests has delivered nothing yet, since such a feed may make
+  its first ask only when the agent exits, and asks again 2 seconds after a
+  refusal).
 - **A cut stream** (`ah_llm_cost::live_usage::stream_usage`): an Anthropic stream
   with a `message_start` and no `message_delta` usage keeps `message_start`'s counts
   and takes as output the larger of its output count and ⌈characters / 4⌉ of the
@@ -2812,7 +2898,9 @@ With the setting on:
   most 5 seconds, half of the proxy's 10-second post limit, and answers `503`
   with `Retry-After` when it cannot commit within it (the write lock not taken
   in time, the database failing); it answers `429` with `Retry-After` when its
-  writer is saturated and it does not try. Both are transient to the proxy,
+  writer is saturated and it does not try: at most four posts commit at once,
+  since SQLite takes one writer at a time and a fifth would wait past the
+  bound anyway. Both answers carry `Retry-After: 1`. Both are transient to the proxy,
   which keeps the items at the front of its backlog and posts them again. A
   busy hub never answers a final `4xx`, which would drop the batch. No commit
   the hub waits for outlasts the proxy's limit, so the proxy never re-posts a
@@ -2827,8 +2915,12 @@ With the setting on:
   already stores (LRC-AREQ1, "A binding outlasts a hub restart"); it is not
   written as a usage row.
 - **A retention bound.** A row is deleted `llm-proxy.usage-retention-days`
-  days after it was written (default 30), and with its session. The in-memory bounds of LRC-AREQ1 still bound the live channel;
-  they no longer drop what is stored.
+  days after it was written (default 30), by a sweep the hub runs at start
+  and hourly. A session deleted through the API
+  (`DELETE /api/v1/sessions/{id}`) takes its rows with it at once; the rows
+  of a session that ends any other way, or that the hub holds no row for,
+  go with the sweep. The in-memory bounds of LRC-AREQ1 still bound the live
+  channel; they no longer drop what is stored.
 - **Readers resume from the rows.** After a restart the hub serves a session's
   stored rows on `GET /api/v1/sessions/{id}/events`, ordered by capture
   session and `seq`, before the live records, so the device recorder and the
@@ -3206,9 +3298,15 @@ the `google-genai` SDK's local tokenizer maps the Gemini 2.0 and 2.5 models to
 the Gemma 3 tokenizer (`gemma_pytorch` revision `33b652c4`). That tokenizer is
 distributed under Google's Gemma Terms of Use, which define "Distribution" of
 Gemma and Model Derivatives and incorporate a prohibited-use policy, and the
-operator chose not to bundle it. So no Gemma or SentencePiece file is in the
-counting crates' data, and neither `ah-llm-cost` nor `llm-api-proxy` declares a
-SentencePiece reader in its manifest (`tokenizer_data_tests` checks both); every
+operator chose not to bundle it. The tokenizer data directory
+(`crates/ah-llm-cost/data/tokenizers/`) is a closed set: it holds its
+`THIRD-PARTY.md` note and only the files the note's sections name (`file`,
+`license-files`), each bundled tokenizer pinned by version or hash, so no
+unlisted file, Gemma's or another's, enters it under any name. Neither
+`ah-llm-cost` nor `llm-api-proxy` declares a SentencePiece reader
+(`sentencepiece`, `tokenizers`) or a Gemma dependency in its manifest.
+`tokenizer_data_tests` fails the build on an unlisted file, a Gemma or
+SentencePiece file name, or such a dependency; every
 Gemini model is counted by the scaled estimate, reconciled to the provider's
 total and marked `estimated`. The build contains a SentencePiece-capable reader
 through `ah-semantic-index`: `llm-api-proxy` reaches it via `ah-server` and
@@ -3279,8 +3377,11 @@ answer or log it.
 - Hub carrier: the hub holds a bounded queue of asks per capture session; the
   proxy's long poll (`GET /api/v1/llm-proxy/context-requests`, at most 30 s)
   takes them and answers on `POST /api/v1/llm-proxy/context-requests/{id}`.
-  Identical asks of one session are joined into one. An ask waits 60 s, and a
-  hub that has seen no poll from a proxy for 45 s answers `503` at once.
+  Identical asks of one session are joined into one. An ask waits 60 s. A
+  proxy is polling while one of its long polls waits, and for 45 s after its
+  last poll ended (on its own or because the proxy went away); a hub with no
+  proxy polling answers `503` at once. The 45 s is the hub's
+  `context_poller_fresh` setting, which tests shorten.
 - Limits: 4 outstanding asks per owner and 256 per organisation answer `429`;
   `refresh` is honoured once a minute per session, inside which the holder
   serves its cached answer.

@@ -116,6 +116,63 @@ pub struct InboundRoutes {
     pub interrupt: mpsc::UnboundedSender<()>,
 }
 
+/// Hand a [`TaskManagerMessage::GateDecision`] to the launcher over the
+/// recording's gate link (`ah_recorder::gate_link`), on a blocking thread (the
+/// link's write may wait). Anything it cannot read for certain refuses: an
+/// unknown verdict, an unknown scope on a persisting one, or a credential
+/// that is not UTF-8. A decision for a gate other than `sudo` or `egress` is
+/// dropped. Its credential is never logged.
+fn deliver_gate_decision(
+    session_id: &str,
+    payload: ah_core::task_manager_wire::GateDecisionPayload,
+) {
+    #[cfg(unix)]
+    {
+        use ah_recorder::gate_link::{GateDecision, GateScope, GateVerdict};
+        let Some(gate) = std::str::from_utf8(&payload.gate)
+            .ok()
+            .filter(|gate| matches!(*gate, "sudo" | "egress"))
+        else {
+            warn!(%session_id, gate = ?payload.gate, "dropping a decision for an unknown gate");
+            return;
+        };
+        let scope = match payload.scope {
+            0 => Some(GateScope::Session),
+            1 => Some(GateScope::User),
+            2 => Some(GateScope::Project),
+            3 => Some(GateScope::Organization),
+            _ => None,
+        };
+        let credential = if payload.has_credential {
+            std::str::from_utf8(&payload.credential).ok().map(str::to_string)
+        } else {
+            None
+        };
+        let verdict = match (payload.verdict, scope) {
+            _ if payload.has_credential && credential.is_none() => GateVerdict::Deny,
+            (0, _) => GateVerdict::Allow,
+            (2, Some(scope)) => GateVerdict::AllowPersist(scope),
+            (3, Some(scope)) => GateVerdict::DenyPersist(scope),
+            // Anything else refuses: a decision never allows by default.
+            _ => GateVerdict::Deny,
+        };
+        let decision = GateDecision {
+            gate: gate.to_string(),
+            request_id: payload.request_id,
+            credential: credential.filter(|_| verdict != GateVerdict::Deny),
+            verdict,
+        };
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = ah_recorder::gate_link::deliver(&session_id, &decision) {
+                warn!(%session_id, gate = %decision.gate, request_id = decision.request_id, %error, "a gate decision could not reach the launcher");
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    debug!(%session_id, ?payload, "no gate link on this platform; ignoring a gate decision");
+}
+
 /// What identifies the recorder to the task manager.
 pub struct LinkConfig {
     /// The task manager's socket.
@@ -168,8 +225,28 @@ impl RecorderControlLink {
         routes: InboundRoutes,
         spool: Option<RunnerReportSpool>,
     ) -> Self {
+        Self::spawn_supervised(config, routes, spool, Vec::new())
+    }
+
+    /// [`Self::spawn_reporting`] for the runner of a supervised launch,
+    /// which also reconnects to `daemon_sockets` (its daemon's own
+    /// task-manager sockets) when the socket it was handed is gone.
+    ///
+    /// The daemon hands the runner it launches its task executor's socket,
+    /// whose path names the daemon's process and goes with it. A daemon that
+    /// restarts after a crash serves another one, so a runner that only
+    /// retried the socket it was handed would never reach it; it reaches the
+    /// successor on the daemon's stable socket instead, where the successor
+    /// validates and adopts it (Agent Session Supervision §4 step 3, §9.2).
+    /// The handed socket is always tried first.
+    pub fn spawn_supervised(
+        config: LinkConfig,
+        routes: InboundRoutes,
+        spool: Option<RunnerReportSpool>,
+        daemon_sockets: Vec<PathBuf>,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(QUEUE_FRAMES);
-        let task = tokio::spawn(run(config, routes, receiver, spool));
+        let task = tokio::spawn(run(config, routes, receiver, spool, daemon_sockets));
         Self { commands, task }
     }
 
@@ -379,6 +456,9 @@ struct Link {
     latest_report: Option<RunnerReport>,
     /// The runner's report spool, when it has one.
     spool: Option<RunnerReportSpool>,
+    /// Where a runner of a supervised launch reconnects once the socket it
+    /// was handed is gone ([`RecorderControlLink::spawn_supervised`]).
+    daemon_sockets: Vec<PathBuf>,
 }
 
 enum Outcome {
@@ -393,6 +473,7 @@ async fn run(
     routes: InboundRoutes,
     commands: mpsc::Receiver<Command>,
     spool: Option<RunnerReportSpool>,
+    daemon_sockets: Vec<PathBuf>,
 ) {
     // A report an earlier runner of this session spooled and never delivered
     // goes first.
@@ -414,6 +495,7 @@ async fn run(
         refused_before: false,
         latest_report,
         spool,
+        daemon_sockets,
     };
     let mut backoff = RECONNECT_MIN;
     let mut connected_before = false;
@@ -549,8 +631,13 @@ impl Link {
     /// registration's verdict is the answer waited for: a `run/` socket that
     /// listens with nobody accepting completes the connect and never answers.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let candidates =
+        let mut candidates =
             ah_core::task_manager_wire::task_manager_socket_fallbacks(&self.config.socket);
+        for socket in &self.daemon_sockets {
+            if !candidates.contains(socket) {
+                candidates.push(socket.clone());
+            }
+        }
         let (last, earlier) = candidates.split_last().expect("at least the handed socket");
         for candidate in earlier {
             match tokio::time::timeout(
@@ -763,6 +850,11 @@ async fn read_inbound(
             }
             Ok(TaskManagerMessage::InterruptTurn(_)) => {
                 let _ = routes.interrupt.send(());
+            }
+            // A person's decision on a request the launcher's broker parked:
+            // it goes to the launcher over the gate link.
+            Ok(TaskManagerMessage::GateDecision(payload)) => {
+                deliver_gate_decision(&session_id, payload)
             }
             // `SendPrompt` belongs to an ACP launcher's prompt subscription;
             // nothing else is addressed to a recorder.
@@ -1010,6 +1102,83 @@ mod tests {
         assert!(
             inject_rx.try_recv().is_err(),
             "control: the interrupt is not terminal input"
+        );
+    }
+
+    /// A gate decision from the task manager reaches the launcher over the
+    /// recording's gate link (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport), credential included, and is not terminal input.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_link_hands_a_gate_decision_to_the_launcher() {
+        use ah_recorder::gate_link::{GateDecision, GateLinkWriter, GateVerdict, LauncherDepth};
+        let (commands, _commands_rx) = mpsc::unbounded_channel();
+        let (address, _) = ah_recorder::gate_link::serve(
+            "ses-gate",
+            commands,
+            Arc::new(std::sync::atomic::AtomicU32::new(std::process::id())),
+            LauncherDepth::PtyChild,
+        )
+        .expect("serve the gate link");
+        let launcher = tokio::task::spawn_blocking(move || GateLinkWriter::connect(&address))
+            .await
+            .expect("join")
+            .expect("admitted");
+        let (decided_tx, mut decided) = mpsc::unbounded_channel();
+        launcher
+            .on_decisions(move |decision| {
+                let _ = decided_tx.send(decision);
+            })
+            .expect("reader");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let _link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-gate".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        let payload = ah_core::task_manager_wire::GateDecisionPayload {
+            gate: b"sudo".to_vec(),
+            request_id: 7,
+            verdict: 0,
+            scope: 0,
+            has_credential: true,
+            credential: b"hunter2".to_vec(),
+        };
+        assert!(!format!("{payload:?}").contains("hunter2"), "{payload:?}");
+        // The recorder holds its end of the gate link before it admits the
+        // launcher, so one decision suffices.
+        TaskManagerMessage::GateDecision(payload.clone())
+            .write_to(&mut stream)
+            .await
+            .expect("send the decision");
+        let decision = tokio::time::timeout(Duration::from_secs(10), decided.recv())
+            .await
+            .expect("the decision in time")
+            .expect("the launcher's reader is open");
+        assert!(
+            decision
+                == GateDecision {
+                    gate: "sudo".to_string(),
+                    request_id: 7,
+                    verdict: GateVerdict::Allow,
+                    credential: Some("hunter2".to_string()),
+                },
+            "the decision as sent"
+        );
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "a decision is not terminal input"
         );
     }
 

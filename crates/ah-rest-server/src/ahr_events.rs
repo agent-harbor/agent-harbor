@@ -2560,7 +2560,10 @@ pub fn visit_block_summary_and_wait_events(
             first_ordinal.saturating_add(u64::try_from(agent_event_count).unwrap_or(u64::MAX));
         agent_event_count += 1;
         let summary = is_session_info_record(event_kind_tag, &payload);
-        if !summary && !is_wait_release_record(event_kind_tag, &payload) {
+        if !summary
+            && !is_wait_release_record(event_kind_tag, &payload)
+            && !is_turn_message_record(event_kind_tag, &payload)
+        {
             continue;
         }
         // A delivery's record carries the journal's reserved fields
@@ -2609,6 +2612,20 @@ fn is_wait_release_record(event_kind_tag: u8, payload: &[u8]) -> bool {
     }
     payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
         && payload_type(payload).as_deref() == Some(expected)
+}
+
+/// Whether an AHR record is a `thought` event: the agent's message, which
+/// an ended turn's wait carries as its last message (`crate::inbox::WaitFold`,
+/// `lastMessage`). Read by its tag and the payload's `type` alone, as
+/// [`is_wait_release_record`] reads its records; the fold leaves out the
+/// agent's thinking itself.
+fn is_turn_message_record(event_kind_tag: u8, payload: &[u8]) -> bool {
+    if event_kind_tag != EVENT_TAG_AGENT_MESSAGE {
+        return false;
+    }
+    payload.starts_with(br#"{"type":"thought","#)
+        || (payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
+            && payload_type(payload).as_deref() == Some("thought"))
 }
 
 /// The top-level `type` of a JSON object payload, every other field skipped
@@ -2731,6 +2748,33 @@ pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
         return Ok(0);
     }
 
+    // From the block headers, decompressing only the first and last blocks
+    // (S3): a few hundred milliseconds where the full count below took a
+    // minute for a recording of a few GB, which a recorder's registration
+    // waits for at every daemon start. Exact: when the headers' figure cannot
+    // be shown to be the count, the full count gives it, as before.
+    let header_count = std::fs::metadata(events_ahr_path).and_then(|metadata| {
+        AhrReader::new(events_ahr_path)?.agent_event_count_from_headers(metadata.len())
+    });
+    let reason = match header_count {
+        Ok(Ok(count)) => {
+            trace!(
+                path = %events_ahr_path.display(),
+                agent_event_count = count,
+                "Counted agent events from the AHR block headers"
+            );
+            return Ok(count);
+        }
+        Ok(Err(fallback)) => fallback.label(),
+        Err(_) => "unreadable",
+    };
+    note_agent_event_count_fallback(reason);
+    debug!(
+        path = %events_ahr_path.display(),
+        reason,
+        "counting a recording's agent events in full: its block headers are not its count"
+    );
+
     let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
         format!(
             "Failed to open events AHR file at {}",
@@ -2754,6 +2798,31 @@ pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
     );
 
     Ok(count)
+}
+
+/// How many times [`count_agent_events`] counted a recording in full, by the
+/// reason its block headers were not the count
+/// ([`ah_recorder::reader::HeaderCountFallback::label`], or `unreadable`).
+static AGENT_EVENT_COUNT_FALLBACKS: std::sync::Mutex<Vec<(&str, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_agent_event_count_fallback(reason: &'static str) {
+    let mut fallbacks = AGENT_EVENT_COUNT_FALLBACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match fallbacks.iter_mut().find(|(known, _)| *known == reason) {
+        Some((_, count)) => *count += 1,
+        None => fallbacks.push((reason, 1)),
+    }
+}
+
+/// [`count_agent_events`]'s full counts so far, by reason, in the order the
+/// reasons were first seen.
+pub fn agent_event_count_fallbacks() -> Vec<(&'static str, u64)> {
+    AGENT_EVENT_COUNT_FALLBACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Build the path to a session's events AHR file.
@@ -3927,6 +3996,25 @@ mod tests {
         assert!(!is_safe_session_id_component("with\0null"));
     }
 
+    /// The recording-summary maintainer folds the agent's messages, which an
+    /// ended turn carries (`lastMessage`), as well as the records that
+    /// release a wait.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_thought_record_reaches_the_wait_fold() {
+        let thought = serde_json::to_vec(&SessionEvent::thought("Done.".into(), None, 0)).unwrap();
+        assert!(is_turn_message_record(EVENT_TAG_AGENT_MESSAGE, &thought));
+        let error = serde_json::to_vec(&SessionEvent::error("boom".into(), 0)).unwrap();
+        assert!(
+            !is_turn_message_record(EVENT_TAG_AGENT_MESSAGE, &error),
+            "an error is not a message"
+        );
+        assert!(
+            !is_turn_message_record(EVENT_TAG_SESSION_INFO, &thought),
+            "only an agent message's tag"
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_event_kind_tags() {
@@ -3948,5 +4036,49 @@ mod tests {
 
         let input = SessionEvent::user_input("hello".into(), "text", None, None, 0);
         assert_eq!(session_event_kind_tag(&input), EVENT_TAG_USER_MESSAGE);
+    }
+
+    /// A recording the registry wrote, over several blocks (S3): counted from
+    /// its block headers, with no full count, and the figure the full count
+    /// gives.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registry_written_recording_is_counted_from_its_block_headers() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let text = "x".repeat(1_000);
+        for batch in 0..6 {
+            let events: Vec<SessionEvent> = (0..500)
+                .map(|index| {
+                    SessionEvent::user_input(
+                        format!("{text} {batch} {index}"),
+                        "text",
+                        None,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            registry.append_events("counted", &events).expect("append").expect("written");
+        }
+        registry.flush_session("counted");
+        let path = events_ahr_path(tmp.path(), "counted");
+        let length = std::fs::metadata(&path).expect("recording").len();
+        let blocks = AhrReader::new(&path).expect("open").block_spans(length).expect("spans").len();
+        assert!(blocks > 2, "a recording of several blocks: {blocks}");
+        let before = agent_event_count_fallbacks();
+        let counted = count_agent_events(&path).expect("count");
+        assert_eq!(
+            agent_event_count_fallbacks(),
+            before,
+            "a registry's recording was counted in full"
+        );
+        let full = AhrReader::new(&path)
+            .expect("open")
+            .visit_agent_event_records(|_, _, _, _| Ok(()))
+            .expect("full count");
+        assert_eq!(counted, full);
+        assert_eq!(counted, 3_000);
     }
 }

@@ -1,0 +1,97 @@
+#+TITLE: repro exec cannot find real cargo.exe, so an ambient rustup toolchain silently shadows the pinned one on eli-pc
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ sds3-windows (SDS3 Windows driver, eli-pc, sds3-win-keying)
+  :area: repro.nim dev-env tool provisioning (x86_64-windows); scripts/check-cargo-subcommand-toolchain.sh; .pre-commit-config.yaml's `clippy` hook
+  :END:
+
+* Observed
+
+  =repro exec -- cargo --version= (and any other =repro exec -- cargo ...=)
+  fails outright on eli-pc:
+
+  #+begin_example
+  ERROR: could not find real cargo.exe in PATH
+  #+end_example
+
+  (after the usual x86_64-windows tarball-realization warnings for =prek=,
+  =shfmt=, =tmux= and the agent CLIs, which are the companion issues
+  =2026-11-29-prek-has-no-x86-64-windows-tarball-realization-and-is-absent-from-path-on-eli-pc.org=
+  and
+  =2026-11-29-x86-64-windows-has-no-tarball-realization-for-shfmt-tmux-and-every-agent-cli-in-repros-dev-env.org=
+  — this is a different, further failure, not another instance of those).
+
+  =just= recipes that build and test Rust code (=test-rust-package-focused=
+  and friends) work fine on this host, so whatever they do to reach the
+  dev-shell's pinned Rust toolchain is not blocked by this. A plain
+  =repro exec -- cargo ...= is.
+
+  Working around this by running =cargo= directly from the ambient shell
+  (no =repro exec=) silently resolves to the DEFAULT rustup toolchain
+  (=stable-x86_64-pc-windows-msvc=, =rustc 1.98.1=/=clippy 0.1.98=) rather
+  than the project's pinned one (=1.94.0-x86_64-pc-windows-msvc=, already
+  installed locally alongside it: =rustup toolchain list= shows both). This
+  is exactly the failure mode
+  =scripts/check-cargo-subcommand-toolchain.sh= exists to catch (its own
+  header comment: "on a host with one, =cargo clippy= ran clippy 0.1.98
+  while the pinned toolchain is 1.94 -- and the gate reported lints
+  (=chunks_exact_to_as_chunks=) that the pinned toolchain does not have,
+  with nothing in the output saying which clippy had run"), reproduced
+  here verbatim while landing an unrelated =ah-local-db= change through
+  the pre-commit =clippy= hook: =ah-bot-manager=, =ah-platform-api= and
+  =ah-credentials= all failed with lints (=result_unit_err=,
+  =chunks_exact_to_as_chunks=, =manual_checked_ops=, =unnecessary_sort_by=)
+  that disappeared once the toolchain mismatch was fixed, confirming they
+  were never real findings against the pinned toolchain.
+
+  The check script itself did not catch this, because it compares
+  self-consistency (=cargo clippy --version= against =cargo-clippy clippy
+  --version=, and clippy's version against =rustc --version=), and on this
+  host both paths consistently resolved to the SAME wrong (ambient,
+  default-rustup) toolchain — there was nothing for the two sides of the
+  comparison to disagree about. Its header comment names the intended fix
+  ("=dev-bin/cargo= appends it to PATH so the dev environment's toolchain
+  wins"), which depends on commands running through the dev environment
+  (=repro exec= / the =just= wrapper) putting that ahead of rustup's
+  proxies on =PATH= — exactly the mechanism this issue's root cause
+  (=repro exec -- cargo ...= failing outright) defeats for anyone who
+  falls back to a plain shell instead.
+
+  Worked around for this driver's own commits with
+  =rustup override set 1.94.0= in this checkout (a directory-scoped
+  override, matching the =1.94.0-x86_64-pc-windows-msvc= toolchain already
+  installed locally), which makes every =cargo=/=rustc= invocation from
+  within the checkout resolve correctly regardless of =PATH= ordering. Not
+  a fix for the underlying =repro exec -- cargo= failure, and not
+  something every Windows session will think to do without first losing
+  time to a wall of lints that mention APIs (=as_chunks=, =checked_div=)
+  the pinned toolchain's clippy does not even know about.
+
+* Expected
+
+  Either =repro exec -- cargo ...= works on eli-pc the way it does on a
+  working host (so the dev-shell's own toolchain selection is what every
+  command — a hand-run one and a git hook's — gets, with no separate
+  workaround needed), or =scripts/check-cargo-subcommand-toolchain.sh= (or
+  a Windows-specific contributor-guide note) is strengthened to also catch
+  "the dev environment's own toolchain-selection mechanism itself cannot be
+  reached," not only "the two paths this script compares disagree with
+  each other."
+
+* Notes
+
+  - Not filed as a duplicate of the two 2026-11-29 tarball-realization
+    issues: those are specific tool packages (=prek=, =shfmt=, =tmux=, the
+    agent CLIs) falling back to "resolve from ambient PATH, if it's there
+    at all" with a clear warning; this is =cargo= itself, the one tool the
+    whole dev shell is built around, failing with no such fallback warning
+    at all, and silently producing a DIFFERENT, wrong tool instead of
+    reporting absence.
+  - Found while landing =eli-pc:sds3-win-keying@fsa-mgr= (Windows release
+    keying switch); see the commits fixing the =result_large_err=,
+    =for_kv_map= and =unused_mut= findings this surfaced once the
+    toolchain was corrected and the real (much shorter) list of findings
+    could be seen.

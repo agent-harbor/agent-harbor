@@ -307,6 +307,25 @@ impl SessionBrowserClient {
         }
     }
 
+    /// The client a launch reports its session's narrowed browser network
+    /// on (`POST /api/v1/browser-network`), or `None` when there is nothing
+    /// to narrow: outside a session, and in a session given its token but no
+    /// listener (a server that binds none). Such a session reaches no daemon
+    /// route and can drive no browser of the daemon: the sandbox passes the
+    /// token alone and opens no listener port
+    /// (`agent::start::sandbox_daemon_session_access`), so there is no
+    /// browser network to narrow
+    /// (`specs/Browser-Automation/Browser-Command.md`, the session's browser
+    /// network). With a listener this is [`Self::from_env`].
+    pub(crate) fn for_narrowing() -> Result<Option<Self>> {
+        let listener = std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV)
+            .is_ok_and(|url| !url.trim().is_empty());
+        if !listener {
+            return Ok(None);
+        }
+        Self::from_env()
+    }
+
     /// A client presenting `token` to the session listener at `base`.
     pub fn new(base: &str, token: Zeroizing<String>) -> Result<Self> {
         let http = reqwest::Client::builder()

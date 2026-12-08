@@ -653,9 +653,9 @@ impl WorkspaceTools for RecordingTools {
         &mut self,
         tool: WorkspaceTool,
         opening: ToolOpening,
-    ) -> Result<(), WorkspaceToolError> {
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, WorkspaceToolError> {
         self.calls.lock().unwrap().push((tool, opening));
-        Ok(())
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
     }
 }
 

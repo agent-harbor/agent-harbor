@@ -1885,6 +1885,7 @@ async fn record_vm_session_state(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             };
             let launch_params = task_launch_params_for_request(session_id, req);
             if let Err(err) = state

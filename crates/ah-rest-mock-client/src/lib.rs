@@ -1052,8 +1052,11 @@ impl ah_core::RestApiClient for MockRestClient {
                         // have a wire form: it IS a contract event, projected
                         // back 1:1 so a mock host publishes what a real one
                         // does.
-                        ah_core::SessionEvent::PreventedHalts { count, .. } => {
-                            ah_rest_api_contract::SessionEvent::prevented_halts(count, timestamp)
+                        ah_core::SessionEvent::PreventedHalts { leaves, .. } => {
+                            ah_rest_api_contract::SessionEvent::prevented_halts(
+                                leaves.iter().map(Into::into).collect(),
+                                timestamp,
+                            )
                         }
                     };
 

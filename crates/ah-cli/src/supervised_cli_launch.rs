@@ -23,7 +23,8 @@
 //!    it prints the session id and exits.
 //!
 //! Only the options a supervised launch can carry to the daemon are accepted;
-//! any other is refused, never silently dropped. On a platform where the
+//! any other is refused, never silently dropped. The sandbox the launch
+//! resolved is carried, or the launch is refused ([`sandbox`]). On a platform where the
 //! daemon cannot verify the agent's identity (macOS and Windows until M4m and
 //! M4w) there is no supervised launch: the request is refused here, and
 //! launches without it are unchanged.
@@ -31,6 +32,9 @@
 use anyhow::{Context as _, Result, bail};
 
 use crate::agent_launchers::AgentLaunch;
+
+#[path = "supervised_cli_launch_sandbox.rs"]
+mod sandbox;
 
 /// `supervision.launch`: launch direct-launcher sessions through the daemon's
 /// supervised launch (`specs/Configuration.md` § "`[supervision]` Section";
@@ -93,7 +97,7 @@ fn rest_working_copy(mode: ah_fs_snapshots::WorkingCopyMode) -> Result<&'static 
 ///
 /// Every option is compared with its default, except those the request
 /// carries (`--model`, `--cwd`, `--working-copy`, `--no-sandbox`,
-/// `--supervised`) and `acp`, which the launcher sets itself for an empty
+/// `--supervised`, `--completion-criteria`) and `acp`, which the launcher sets itself for an empty
 /// start. Comparing every other field, rather than listing the ones to
 /// refuse, keeps an option added later from being dropped silently: a dropped
 /// `--allowed-tools`, `--read-only-workspace` or `--secret-shield` would
@@ -112,9 +116,14 @@ fn uncarried_option(
     let mut asked = common.clone();
     asked.model.clone_from(&defaults.model);
     asked.supervised = defaults.supervised;
+    asked.completion_criteria.clone_from(&defaults.completion_criteria);
     asked.cwd.clone_from(&defaults.cwd);
     asked.working_copy = defaults.working_copy;
-    asked.no_sandbox = defaults.no_sandbox;
+    asked.sandbox_selection.no_sandbox = defaults.sandbox_selection.no_sandbox;
+    // Not an option: the spec `AgentLaunch::run` resolved from the selection
+    // and override flags before it got here. The flags themselves are
+    // compared with their defaults above and below.
+    asked.resolved_sandbox.clone_from(&defaults.resolved_sandbox);
     asked.acp = defaults.acp;
     // Field by field, through `Debug`: the flags have no `PartialEq`, and a
     // differing line names the field.
@@ -208,11 +217,16 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
         );
     }
     refuse_uncarried_resolved_settings(&launch)?;
-    // A launcher sandboxes its agent by default; the daemon's task does only
-    // when the task asks for a sandbox. The launcher's own default is kept:
-    // the agent is sandboxed unless `--no-sandbox` (or a native bypass flag,
-    // which `uncarried_option` has refused) turns it off.
-    let sandboxed = launch.common.launches_sandboxed(launch.agent, &launch.extra_args);
+    // The sandbox the launch resolved from its flags, environment and
+    // configuration (`AgentLaunch::run` resolves it first), carried to the
+    // daemon's task or refused here, before anything starts: a profile the
+    // configuration or `AH_SANDBOX_PROFILE` selects is never dropped.
+    let resolved = launch
+        .common
+        .resolved_sandbox
+        .as_ref()
+        .context("the launch's sandbox was not resolved before the supervised launch")?;
+    let task_sandbox = sandbox::task_sandbox(resolved, &crate::sandbox_selection::process_env)?;
     let prompt = match (&launch.prompt, &launch.prompt_file) {
         (Some(prompt), _) => prompt.clone(),
         (None, Some(file)) => std::fs::read_to_string(file)
@@ -231,7 +245,15 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
         Some(rest_working_copy(launch.common.working_copy)?),
     )
     .map_err(anyhow::Error::msg)?;
-    task.sandbox = sandboxed.then(ah_rest_api_contract::SandboxConfig::default);
+    task.sandbox = task_sandbox;
+    // The daemon's executor evaluates the criteria (TCC-AREQ1); read and
+    // validated here, so a malformed file starts nothing.
+    task.completion_criteria = launch
+        .common
+        .completion_criteria
+        .as_deref()
+        .map(crate::task::read_completion_criteria_file)
+        .transpose()?;
     let request = ah_core::supervised_launch_wire::SupervisedLaunchRequest { task };
     let control_command_id = ah_server::supervised_launch::new_control_command_id();
 
@@ -353,6 +375,39 @@ mod tests {
             "worktree",
         ]);
         assert_eq!(uncarried_option(&carried).unwrap(), None);
+        // As `AgentLaunch::run` leaves it: the flags' resolved spec is set
+        // before the supervised launch is asked for, and is not an option.
+        let mut resolved = carried.clone();
+        resolved.resolved_sandbox = Some(
+            crate::sandbox_selection::resolve_invocation(
+                crate::sandbox_selection::SandboxInvocation {
+                    selection: &resolved.sandbox_selection,
+                    overrides: &resolved.sandbox_overrides,
+                    extra: &[],
+                    extra_overrides: &[],
+                    default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+                },
+                &ah_config_types::sandbox_profiles::EffectiveConfig::default(),
+                &|_| None,
+            )
+            .expect("--no-sandbox resolves"),
+        );
+        assert_eq!(uncarried_option(&resolved).unwrap(), None);
+        // And the carried `--no-sandbox` reaches the daemon's task as
+        // `sandbox.profile = "disabled"`: no `sandbox` would now run the agent
+        // under `local` (Sandbox Profiles SBP-M3, decision B).
+        let carried_sandbox = sandbox::task_sandbox(
+            resolved.resolved_sandbox.as_ref().expect("resolved above"),
+            &|_| None,
+        )
+        .expect("disabled is carried");
+        assert_eq!(
+            carried_sandbox.and_then(|sandbox| sandbox.profile).as_deref(),
+            Some("disabled")
+        );
+        let profile = parse(&["--sandbox-profile", "devcontainer"]);
+        let option = uncarried_option(&profile).unwrap().expect("refused");
+        assert!(option.contains("sandbox_profile"), "{option}");
         let narrowed = parse(&["--read-only-workspace"]);
         let option = uncarried_option(&narrowed).unwrap().expect("refused");
         assert!(option.contains("read_only_workspace"), "{option}");

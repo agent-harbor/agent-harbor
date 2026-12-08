@@ -854,3 +854,102 @@ async fn warmth_updates_reach_their_sessions_topic_only() {
     );
     router.abort();
 }
+
+/// The `count` of a `prevented_halts` publication.
+fn halts_count(publication: Option<&SessionEvent>) -> Option<u64> {
+    match publication? {
+        SessionEvent::PreventedHalts(level) => Some(level.count),
+        other => panic!("expected a prevented_halts publication, got {other:?}"),
+    }
+}
+
+/// `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the topic owns the session's
+/// prevented-halts level. A topic holding the session from its first event
+/// knows it (zero) and folds each event it publishes, carrying the level on
+/// the events that change it; its subscription snapshots the level with the
+/// ring. A topic entered mid-session knows it only once seeded with the
+/// events before its next one (a seed that would not end where the topic
+/// does is refused), and a renumbered topic forgets it.
+#[test]
+fn the_topic_folds_the_prevented_halts_level_and_is_seeded_when_entered_mid_session() {
+    let stall = |ts| SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", ts);
+    let restart = SessionEvent::dispatcher_restarted("camp-1", 1, 14);
+
+    let from_start = topic(ActiveSessionConfig::default());
+    assert!(from_start.knows_prevented_halts(), "nothing before event 1");
+    assert_eq!(
+        halts_count(from_start.subscribe(None).prevented_halts.as_ref()),
+        Some(0)
+    );
+    assert_eq!(
+        halts_count(from_start.publish(stall(1), 1).prevented_halts_after()),
+        Some(1)
+    );
+    // A retried record of the same episode changes nothing.
+    assert_eq!(
+        from_start.publish(stall(2), 1).prevented_halts_after(),
+        None
+    );
+    assert_eq!(
+        from_start.publish(event(3), 1).prevented_halts_after(),
+        None
+    );
+    let mid = from_start.subscribe(Some(id(1)));
+    assert_eq!(seqs(&mid.backlog), vec![2, 3]);
+    assert_eq!(halts_count(mid.prevented_halts.as_ref()), Some(1));
+    assert_eq!(
+        halts_count(from_start.prevented_halts_at(Some(id(3))).as_ref()),
+        Some(1)
+    );
+    assert_eq!(
+        from_start.prevented_halts_at(Some(id(2))),
+        None,
+        "not for a follower behind the topic's latest event"
+    );
+
+    // Entered mid-session, unsequenced: nothing is known until seeded.
+    let entered = ActiveSession::new(
+        ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+        SEQ_UNKNOWN,
+        ActiveSessionConfig::default(),
+    );
+    assert!(!entered.knows_prevented_halts());
+    let history = [event(1), stall(2), stall(3), event(4)];
+    let seed = || TopicPreventedHalts::of_history("s1", &history);
+    assert!(entered.seed_prevented_halts(5, seed()));
+    assert!(
+        !entered.seed_prevented_halts(5, seed()),
+        "a topic that knows its level keeps it"
+    );
+    assert_eq!(
+        halts_count(entered.publish_as(5, restart.clone(), 1).prevented_halts_after()),
+        Some(2)
+    );
+    let late = entered.subscribe(Some(id(4)));
+    assert_eq!(seqs(&late.backlog), vec![5]);
+    assert_eq!(halts_count(late.prevented_halts.as_ref()), Some(2));
+
+    // A seed for another next event than the topic's is refused.
+    let sequenced = ActiveSession::new(
+        ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+        6,
+        ActiveSessionConfig::default(),
+    );
+    assert!(
+        !sequenced.knows_prevented_halts(),
+        "events 1..=5 are unknown to it"
+    );
+    assert_eq!(sequenced.subscribe(Some(id(5))).prevented_halts, None);
+    assert!(!sequenced.seed_prevented_halts(5, seed()));
+    assert!(sequenced.seed_prevented_halts(6, seed()));
+    assert_eq!(
+        halts_count(sequenced.subscribe(Some(id(5))).prevented_halts.as_ref()),
+        Some(1)
+    );
+
+    // Renumbered: the topic missed events, so it forgets its level.
+    sequenced.publish_as(6, event(6), 1);
+    sequenced.publish_as(10, event(10), 1);
+    assert!(!sequenced.knows_prevented_halts());
+    assert_eq!(sequenced.subscribe(Some(id(10))).prevented_halts, None);
+}

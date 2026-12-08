@@ -71,7 +71,11 @@
 //! directory, which keeps the private daemon's socket paths within the
 //! platform's limit). `ah` reaches only the snapshot
 //! daemon the test environment names, and the test ends by checking that no
-//! branch snapshot appeared outside the test dataset. It needs the test
+//! branch snapshot appeared outside the test dataset. The ZFS session's bound
+//! clone is adopted by the fixture's [`host_zfs_isolation::ZfsTestBranches`]
+//! as soon as the session row names it, and destroyed when the test ends,
+//! passed or failed: the private daemon whose ledger knew it goes away with
+//! the fixture, so nothing else would ever reclaim it. It needs the test
 //! dataset and that daemon, and fails, never skips, without them.
 //!
 //! The Btrfs case puts the repository in a fresh subvolume of the loop-device
@@ -1040,6 +1044,13 @@ struct Fixture {
     /// image removed on drop, after the launch and its daemon have ended.
     #[cfg(target_os = "macos")]
     fskit_mount: Option<PathBuf>,
+    /// The ZFS case's guard: removes the session's bound clone (adopted once
+    /// the session row names it) from the test dataset when the test ends,
+    /// and fails the test if it cannot. The launch's own end may already have
+    /// removed it; this is what stops a failing test, or a launch that kept
+    /// it, from leaving it on the shared dataset for good.
+    #[cfg(target_os = "linux")]
+    zfs: Option<host_zfs_isolation::ZfsTestBranches>,
     launch: Option<Child>,
     log: std::cell::RefCell<std::fs::File>,
     log_path: PathBuf,
@@ -1056,6 +1067,11 @@ impl Fixture {
         #[cfg(target_os = "linux")]
         let host_snapshots =
             (provider == Provider::Zfs).then(host_zfs_isolation::HostBranchSnapshots::capture);
+        // Before the launch allocates anything, so the guard can tell what
+        // this test created from what was already on the test dataset.
+        #[cfg(target_os = "linux")]
+        let zfs =
+            (provider == Provider::Zfs).then(|| host_zfs_isolation::ZfsTestBranches::capture(name));
 
         let root = tempfile::Builder::new()
             .prefix("session-run-snapshot-")
@@ -1111,6 +1127,10 @@ impl Fixture {
         std::fs::create_dir_all(&log_dir).expect("create the test log directory");
         let log_path = log_dir.join(format!("{name}-{}.log", std::process::id()));
         let log = std::fs::File::create(&log_path).expect("create the test log");
+        #[cfg(target_os = "linux")]
+        if let Some(zfs) = &zfs {
+            zfs.set_hint(format!("see {}", log_path.display()));
+        }
         #[allow(unused_mut)] // only the FSKit case (macOS) mounts after construction
         let mut fixture = Self {
             provider,
@@ -1132,6 +1152,8 @@ impl Fixture {
             host_snapshots,
             #[cfg(target_os = "macos")]
             fskit_mount: None,
+            #[cfg(target_os = "linux")]
+            zfs,
             launch: None,
             log: std::cell::RefCell::new(log),
             log_path,
@@ -1235,8 +1257,8 @@ impl Fixture {
 
     /// Start a recorded foreground `ah claude` launch with a `cow-overlay`
     /// workspace of the fixture's provider in the repository, wait until its
-    /// agent is running in it, and return the session id the launch handed
-    /// it.
+    /// agent is running in it, adopt a ZFS clone's dataset for teardown, and
+    /// return the session id the launch handed it.
     fn launch_and_wait_for_the_agent(&mut self) -> String {
         let script = self.stand_in();
         let argv = [
@@ -1294,7 +1316,7 @@ impl Fixture {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        std::fs::read_to_string(self.control.join("session-id"))
+        let session_id = std::fs::read_to_string(self.control.join("session-id"))
             .ok()
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
@@ -1303,7 +1325,19 @@ impl Fixture {
                     "the agent was handed its session id (see {})",
                     self.log_path.display()
                 )
-            })
+            });
+        // The launch records the bound clone before its agent starts, so it
+        // is known by now. No `ah branch` command owns this clone, so the
+        // guard destroys it by its dataset name when the test ends.
+        #[cfg(target_os = "linux")]
+        if let Some(zfs) = &self.zfs {
+            let dataset = self.recorded_clone_dataset(&session_id);
+            self.record(&format!(
+                "adopting the session's bound clone {dataset} for teardown"
+            ));
+            zfs.adopt_dataset(&dataset);
+        }
+        session_id
     }
 
     /// Where the agent said it runs.
@@ -1411,6 +1445,27 @@ impl Fixture {
             })
     }
 
+    /// The dataset the session's row records as its bound clone.
+    #[cfg(target_os = "linux")]
+    fn recorded_clone_dataset(&self, session_id: &str) -> String {
+        let row = self.session_row(session_id);
+        row.runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|config| {
+                config["workspace"]["boundClone"]["dataset"]
+                    .as_str()
+                    .filter(|dataset| !dataset.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "the session row records its bound clone's dataset (see {}): {row:?}",
+                    self.log_path.display()
+                )
+            })
+    }
+
     /// `ah <argv>` in `dir`, isolated from the developer's daemon,
     /// configuration, agent session and provider credentials, and reaching
     /// only the test snapshot daemon.
@@ -1499,9 +1554,10 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Release and stop the launch this test started, stop the daemon it
-    /// started, remove the repository, and check that no branch snapshot
-    /// appeared outside the test dataset; on failure, point at the log.
+    /// Release and stop the launch this test started, remove the session's
+    /// clone from the test dataset, stop the daemon it started, remove the
+    /// repository, and check that no branch snapshot appeared outside the
+    /// test dataset; on failure, point at the log.
     fn drop(&mut self) {
         if let Some(mut child) = self.launch.take() {
             let _ = std::fs::write(self.control.join("release"), b"");
@@ -1516,6 +1572,18 @@ impl Drop for Fixture {
             let _ = child.wait();
             self.record_launch_output();
         }
+        // Only once the launch has ended: its agent's mount namespace binds
+        // the clone, which cannot be destroyed while in use. The guard
+        // destroys through the isolated snapshot daemon, not the private
+        // `ah` daemon, so stopping that daemon afterwards is fine. A teardown
+        // failure is held until the daemon is stopped and the repository
+        // removed, so it does not leave them behind too.
+        let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(target_os = "linux")]
+            if let Some(zfs) = &self.zfs {
+                zfs.finish();
+            }
+        }));
         if let Some(pid) = ah_test_private_daemon::stop_private_daemon(&self.ah_home) {
             self.record(&format!("stopped daemon pid {pid}"));
         }
@@ -1534,16 +1602,19 @@ impl Drop for Fixture {
                 subvolume.display()
             ));
         }
-        let panicking = std::thread::panicking();
+        let panicking = std::thread::panicking() || teardown.is_err();
+        if panicking {
+            let size = std::fs::metadata(&self.log_path).map(|meta| meta.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.log_path.display());
+        }
+        if let Err(payload) = teardown {
+            std::panic::resume_unwind(payload);
+        }
         #[cfg(target_os = "linux")]
         if !panicking {
             if let Some(host_snapshots) = &self.host_snapshots {
                 host_snapshots.assert_none_new(&format!("see {}", self.log_path.display()));
             }
-        }
-        if panicking {
-            let size = std::fs::metadata(&self.log_path).map(|meta| meta.len()).unwrap_or(0);
-            eprintln!("test log: {} ({size} bytes)", self.log_path.display());
         }
     }
 }

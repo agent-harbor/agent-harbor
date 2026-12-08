@@ -146,6 +146,18 @@ impl Default for DevcontainerOciImageLauncher {
 
 #[async_trait]
 impl ProviderNativeImageLauncher for DevcontainerOciImageLauncher {
+    /// Never: every launch returns a remote REST access point (the Agent
+    /// Harbor server in the launched environment), which is delivered the
+    /// task's Extension selection (Department SaaS Connectors M7f S2).
+    fn may_run_in_delegated_vm(
+        &self,
+        _runtime_type: &RuntimeType,
+        _artifact_kind: StartingPointArtifactKind,
+        _provider: &str,
+    ) -> bool {
+        false
+    }
+
     async fn launch_image_starting_point(
         &self,
         request: ProviderNativeImageLaunchRequest,

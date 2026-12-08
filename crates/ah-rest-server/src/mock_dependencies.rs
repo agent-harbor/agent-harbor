@@ -371,9 +371,11 @@ impl MockServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
@@ -591,6 +593,9 @@ impl MockServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);
@@ -742,6 +747,11 @@ struct ScenarioSessionStoreInner {
     /// (`GET /api/v1/session-lifecycle/events`), so a front-end following a
     /// scenario-backed mock sees sessions appear, change and go (FES-M1).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// Who sees every event this store plays, as a server's session store
+    /// reports them ([`SessionStore::add_event_observer`]): the inbox tracker,
+    /// so the inbox feed (`GET /api/v1/inbox/events`) of a scenario-backed
+    /// mock moves as a server's does.
+    observers: std::sync::Mutex<Vec<Arc<dyn crate::models::SessionEventObserver>>>,
     speed_multiplier: f64,
     linger_after_timeline_secs: Option<f64>,
     /// Bridge to the surrounding `AppState`'s database, giving this store the
@@ -792,6 +802,15 @@ impl ah_local_db::session_git_state::Store for ScenarioSessionStore {
 
 #[async_trait]
 impl SessionStore for ScenarioSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn crate::models::SessionEventObserver>) -> bool {
+        if let Ok(mut observers) = self.inner.observers.lock() {
+            observers.push(observer);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn publish_recorder_terminal_status(
         &self,
         id: &str,
@@ -957,6 +976,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1235,6 +1255,7 @@ impl ScenarioSessionStore {
                 scenarios,
                 fleets,
                 lifecycle: Default::default(),
+                observers: Default::default(),
                 speed_multiplier,
                 linger_after_timeline_secs,
                 durable: DurableSessionStatusMirror::new(db, "scenario playback store"),
@@ -1369,6 +1390,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        completion_criteria: None,
                     },
                     events: vec![],
                     logs: vec![],
@@ -1441,7 +1463,22 @@ impl ScenarioSessionStore {
                     ),
                 )
             }
+            // The answer reaches the session as a person's answer does: as its
+            // input, which ends the question's wait (a question outlives its
+            // agent's run, so a status alone ends none: `inbox::status_ends_wait`),
+            // and the agent runs on. Issue
+            // 2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.
             FleetEvent::InboxItemAnswered { session } => {
+                self.push_event(
+                    session,
+                    SessionEvent::user_input(
+                        "(answered by the fleet scenario)".to_string(),
+                        "text",
+                        None,
+                        None,
+                        now_ms,
+                    ),
+                )?;
                 self.update_status(session, SessionStatus::Running, now_ms).await
             }
         }
@@ -1905,7 +1942,20 @@ impl ScenarioSessionStore {
                 }
             }
             // Broadcast the event (co-located broadcaster)
-            let _ = entry.broadcaster.send(event);
+            let _ = entry.broadcaster.send(event.clone());
+        } else {
+            return Ok(());
+        }
+        // Report it as a server's store does, once the session's entry is
+        // released.
+        let observers = self
+            .inner
+            .observers
+            .lock()
+            .map(|observers| observers.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            observer.observe(session_id, &event);
         }
         Ok(())
     }
@@ -2559,9 +2609,11 @@ impl RealAgentDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
@@ -2760,6 +2812,9 @@ impl RealAgentDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);

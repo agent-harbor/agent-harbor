@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-04
   :recorded: 2026-12-03
   :observed_in: agent-harbor selmetrics, the LSM8-D14 code slice (serve-remote's sink (c) moved to the limit-observation outbox)
   :area: crates/llm-api-proxy/src/account_limits.rs (IngestBufferSink::with_binding_store, the bindings handling in IngestBufferSink::flush and bindings_recorded), crates/llm-api-proxy/tests/remote_binding_upload.rs
@@ -43,3 +44,18 @@
   Point =remote_binding_upload.rs='s sender at the outbox (each test then
   waits for a flush), then remove =with_binding_store= and the binding
   branches from =IngestBufferSink=.
+
+* Resolution (2026-12-04, selection-and-accounts)
+
+  =tests/remote_binding_upload.rs= now drives =LimitObservationOutbox= (the
+  sender =serve-remote= starts, with =LimitOutboxConfig::binding_store=) on
+  tokio's paused clock, a round being a stretch of that clock: the
+  unacknowledged bindings sent once each, an older hub sent them again once
+  per flush, more than a batch over several batches, a restarted host
+  resending, a failed post resent (transport, =503=, =500=, =429=, =408=)
+  and a refused one settled. A sixth test covers what only the flush's
+  sent-set guarantees: more than a batch against an older hub still goes
+  once per flush. Six mutations of the outbox's binding handling each turn
+  one of them red. =IngestBufferSink::with_binding_store=, its =bindings=
+  field and the binding branches of its flush and =bindings_recorded= are
+  removed; =BindingOutbox= stays, used by the outbox.

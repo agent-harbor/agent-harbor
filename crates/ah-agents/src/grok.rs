@@ -512,7 +512,55 @@ impl GrokAgent {
             }
         };
         Self::write_proxy_model_config(&grok_home, config).await?;
+        if !host_home {
+            Self::merge_session_settings(&grok_home, config).await?;
+        }
         Ok(grok_home)
+    }
+
+    /// Merge Shared Agent Configuration's values for `config.toml` over the
+    /// launch's rewrite of it (`crate::agent_config::keyed_files`): only in
+    /// the session's own managed `GROK_HOME`, never the user's.
+    async fn merge_session_settings(
+        grok_home: &Path,
+        config: &AgentLaunchConfig,
+    ) -> AgentResult<()> {
+        use crate::agent_config::keyed_files::{KeyedFormat, merge_over, parse, render};
+        let (Some(settings), _) =
+            crate::agent_config::keyed_files::split_launcher_settings(&config.agent_config_args)
+        else {
+            return Ok(());
+        };
+        let config_path = grok_home.join("config.toml");
+        let content = match tokio::fs::read_to_string(&config_path).await {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(AgentError::ConfigCreationFailed(format!(
+                    "Failed to read Grok config {:?}: {e}",
+                    config_path
+                )));
+            }
+        };
+        let mut document = parse(&content, KeyedFormat::Toml).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to parse Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        merge_over(&mut document, settings);
+        let serialized = render(&document, KeyedFormat::Toml).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to serialize Grok config {:?}: {e}",
+                config_path
+            ))
+        })?;
+        tokio::fs::write(&config_path, serialized).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Grok config {:?}: {e}",
+                config_path
+            ))
+        })
     }
 
     fn uses_acp_stdio(config: &AgentLaunchConfig) -> bool {
@@ -667,6 +715,16 @@ impl AgentExecutor for GrokAgent {
 
             Self::apply_acp_proxy_flags(&mut cmd, &config);
 
+            // Shared Agent Configuration's launch arguments
+            // (`crate::agent_config`). An ACP launch's plan carries only the
+            // flags `grok agent` takes (`--reasoning-effort`; it has no
+            // `--deny`), so they belong here, before the transport.
+            cmd.args(
+                crate::agent_config::keyed_files::split_launcher_settings(
+                    &config.agent_config_args,
+                )
+                .1,
+            );
             // Operator options belong to `grok agent`, so they precede its
             // transport subcommand.
             crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
@@ -690,8 +748,13 @@ impl AgentExecutor for GrokAgent {
 
             cmd.arg("-p").arg(prompt);
             cmd.arg("--cwd").arg(&config.working_dir);
-            cmd.arg("--no-memory");
-            cmd.arg("--no-subagents");
+            // The launch mode never changes a setting's value
+            // (specs/Shared-Agent-Configuration/Session-Settings.md
+            // § Delivery of session settings): memory follows
+            // `agent-config.auto-memory` alone (delivered as `GROK_MEMORY`)
+            // and subagents follow `subagent-delegation` alone, so a headless
+            // launch passes neither `--no-memory` nor `--no-subagents` of its
+            // own; unset, Grok keeps its default.
             cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
             cmd.arg("--output-format")
                 .arg(Self::output_format_arg(config.output_config.output_format));
@@ -701,6 +764,16 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("-m").arg(model);
             }
 
+            // Shared Agent Configuration's launch arguments
+            // (`crate::agent_config`: `--reasoning-effort`, `--deny`), before
+            // the operator's own. `grok agent` (ACP, above) has no `--deny`,
+            // so they are passed to the TUI and headless launches only.
+            cmd.args(
+                crate::agent_config::keyed_files::split_launcher_settings(
+                    &config.agent_config_args,
+                )
+                .1,
+            );
             // The operator's arguments after `--`, verbatim.
             crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
@@ -718,6 +791,16 @@ impl AgentExecutor for GrokAgent {
                 cmd.arg("--no-alt-screen");
             }
 
+            // Shared Agent Configuration's launch arguments
+            // (`crate::agent_config`: `--reasoning-effort`, `--deny`), before
+            // the operator's own. `grok agent` (ACP, above) has no `--deny`,
+            // so they are passed to the TUI and headless launches only.
+            cmd.args(
+                crate::agent_config::keyed_files::split_launcher_settings(
+                    &config.agent_config_args,
+                )
+                .1,
+            );
             // The operator's arguments after `--`, verbatim.
             crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
@@ -976,6 +1059,9 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -1288,8 +1374,11 @@ exit 0
 
         assert!(args.windows(2).any(|w| w == ["-p", "Reply with exactly: adapter-ok"]));
         assert!(args.contains(&"--always-approve".to_string()));
-        assert!(args.contains(&"--no-memory".to_string()));
-        assert!(args.contains(&"--no-subagents".to_string()));
+        // The headless mode forces no memory or subagent setting: those
+        // follow `auto-memory` and `subagent-delegation` alone.
+        assert!(!args.contains(&"--no-memory".to_string()), "{args:?}");
+        assert!(!args.contains(&"--no-subagents".to_string()), "{args:?}");
+        assert!(!envs.contains_key("GROK_MEMORY"), "{envs:?}");
         assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
         assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
         assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
@@ -1307,6 +1396,30 @@ exit 0
         let config_content = tokio::fs::read_to_string(&grok_config).await.unwrap();
         assert!(config_content.contains("permission_mode = \"always-approve\""));
         assert!(config_content.contains("project_picker_disabled = true"));
+    }
+
+    /// SAC-M7: an ACP launch passes the agent-config arguments to
+    /// `grok agent`, before its transport subcommand.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_grok_acp_launch_passes_agent_config_args() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+        config.acp_stdio_command = Some(ah_domain_types::AcpLaunchCommand {
+            binary: PathBuf::from("grok"),
+            args: vec!["stdio".to_string()],
+        });
+        config.agent_config_args = vec!["--reasoning-effort".to_string(), "high".to_string()];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        assert_eq!(args.first().map(String::as_str), Some("agent"));
+        let effort = args.iter().position(|arg| arg == "--reasoning-effort").expect("passed");
+        assert_eq!(args[effort + 1], "high");
+        assert_eq!(args.last().map(String::as_str), Some("stdio"));
     }
 
     #[tokio::test]

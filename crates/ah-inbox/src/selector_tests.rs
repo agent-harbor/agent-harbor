@@ -707,3 +707,64 @@ fn test_selector_next_change_is_the_earliest_timed_transition() {
     assert_eq!(next_change(&ranked, &config, now()), None);
     let _ = Duration::ZERO;
 }
+
+/// The inbox page's three more kinds (`specs/Inbox-Prioritization.md`
+/// § Inbox Items): their wire spellings, and which of them let a cache age.
+/// A security approval stops the agent on its gate and an interactive
+/// command waits on a terminal, so their caches are at risk; an AREQ
+/// approval waits on a person while the Manager's session keeps running.
+#[test]
+fn the_inbox_page_kinds_are_spelled_and_age_as_the_table_says() {
+    use InboxItemKind::{AreqApproval, InteractiveCommand, SecurityApproval};
+    assert_eq!(SecurityApproval.as_str(), "security_approval");
+    assert_eq!(AreqApproval.as_str(), "areq_approval");
+    assert_eq!(InteractiveCommand.as_str(), "interactive_command");
+    assert!(SecurityApproval.agent_stopped());
+    assert!(InteractiveCommand.agent_stopped());
+    assert!(!AreqApproval.agent_stopped());
+    assert_eq!(InboxItemKind::ALL.len(), 11);
+    let spelled: std::collections::HashSet<&str> =
+        InboxItemKind::ALL.iter().map(|kind| kind.as_str()).collect();
+    assert_eq!(
+        spelled.len(),
+        InboxItemKind::ALL.len(),
+        "every kind has its own spelling"
+    );
+}
+
+/// A call's verdict to confirm (`specs/Inbox-Prioritization.md` § Inbox
+/// Items, `call_verdict`): spelled as the wire names it, and it does not
+/// await input, so it lets no cache age and is never boosted.
+#[test]
+fn a_call_verdict_is_spelled_as_the_wire_names_it_and_lets_no_cache_age() {
+    assert_eq!(InboxItemKind::CallVerdict.as_str(), "call_verdict");
+    assert!(!InboxItemKind::CallVerdict.agent_stopped());
+    assert!(InboxItemKind::ALL.contains(&InboxItemKind::CallVerdict));
+}
+
+/// A call verdict sorts with the async feedback requests, after the items
+/// whose agent is stopped at its level (rule 4), and gets no cache boost.
+#[test]
+fn a_call_verdict_ranks_after_a_stopped_agent_at_its_level_and_is_not_boosted() {
+    let config = SelectorConfig::default();
+    let ranked = rank(
+        vec![
+            // A warm cache with a large stake would boost a stopped agent's item.
+            item(
+                "verdict",
+                InboxItemKind::CallVerdict,
+                Normal,
+                HOUR,
+                Some(exact_warm(600, 3600, 50_000_000)),
+            ),
+            item("stopped", EndedTurn, Normal, MIN, None),
+        ],
+        &config,
+        now(),
+    );
+    assert_eq!(ids(&ranked), ["stopped", "verdict"]);
+    assert!(
+        !find(&ranked, "verdict").boosted(),
+        "a call verdict saves no cache"
+    );
+}

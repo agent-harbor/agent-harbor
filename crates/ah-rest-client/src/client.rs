@@ -2325,12 +2325,38 @@ impl RestClient {
         .await
     }
 
-    async fn approve_budget(
+    /// Approve a top-up of one window of a workspace's tripped spend circuit
+    /// breaker (`POST /api/v1/workspaces/{id}/breaker/approve`;
+    /// `specs/Spend-Circuit-Breakers.md` § "Workspace-Template Circuit
+    /// Breaker", item 11). The approver credential and the refusal's body are
+    /// handled as for [`Self::approve_session_budget`].
+    pub async fn approve_workspace_breaker(
+        &self,
+        workspace_id: &str,
+        request: &ah_rest_api_contract::ApproveWorkspaceBreakerRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveWorkspaceBreakerResponse> {
+        self.approve_budget(
+            &format!(
+                "/api/v1/workspaces/{}/breaker/approve",
+                path_component(workspace_id)
+            ),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    async fn approve_budget<Req, Resp>(
         &self,
         path: &str,
-        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        request: &Req,
         approver_token: Option<&str>,
-    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+    ) -> RestClientResult<Resp>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = approver_token {
             let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
@@ -2953,6 +2979,18 @@ impl RestClient {
         Err(error_for_status(status, text))
     }
 
+    /// `POST /api/v1/inbox/items/{itemId}/stop-manager`: stop the Manager's
+    /// activity on the item for the user (`specs/REST-Service/API.md` § Stop
+    /// the Manager's activity on an item). Any refusal is an error.
+    pub async fn stop_inbox_item_manager(
+        &self,
+        item_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::InboxManagerStopped> {
+        let url = self.inbox_item_url(item_id, "stop-manager")?;
+        let response = self.send_authenticated(self.http_client.post(url)).await?;
+        self.handle_response(response).await
+    }
+
     /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
     /// decision about one of the server's sessions to that server, the
     /// session's owner (`specs/REST-Service/API.md` § Deliver a Manager
@@ -2995,6 +3033,11 @@ impl RestClient {
 
     /// The claim route of inbox item `item_id`, the id one path segment.
     fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
+        self.inbox_item_url(item_id, "claim")
+    }
+
+    /// `/api/v1/inbox/items/{itemId}/{action}`, the item id escaped.
+    fn inbox_item_url(&self, item_id: &str, action: &str) -> RestClientResult<Url> {
         let mut url = self.base_url.join("/api/v1/inbox/items/")?;
         url.path_segments_mut()
             .map_err(|()| {
@@ -3002,7 +3045,7 @@ impl RestClient {
             })?
             .pop_if_empty()
             .push(item_id)
-            .push("claim");
+            .push(action);
         Ok(url)
     }
 
@@ -3827,6 +3870,7 @@ impl RestClient {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

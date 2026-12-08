@@ -139,6 +139,11 @@ pub struct ManagerTuiArgs {
     /// nothing.
     #[arg(long)]
     pub print_seed: bool,
+    /// Run the Manager, and every fork of it at events, without a sandbox.
+    /// The default is the workspace's `[manager_agent.seed] sandbox`, else
+    /// the local sandbox with the network allowed.
+    #[arg(long)]
+    pub no_sandbox: bool,
 }
 
 /// `ah manager journal`.
@@ -172,7 +177,10 @@ impl ManagerTuiArgs {
             role_prompt: &role_prompt,
             env: &env,
         };
-        let seed = assembly::assemble(&config, &ctx)?;
+        let mut seed = assembly::assemble(&config, &ctx)?;
+        if self.no_sandbox {
+            seed.sandbox = ah_domain_types::manager_feed_launch::ManagerSandbox::Disabled;
+        }
         if self.print_seed {
             // Variable names only: their values may be private.
             print_json_value(serde_json::json!({
@@ -182,6 +190,7 @@ impl ManagerTuiArgs {
                 "watches": seed.watches,
                 "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
                 "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+                "sandbox": seed.sandbox.as_str(),
             }))?;
             return Ok(());
         }

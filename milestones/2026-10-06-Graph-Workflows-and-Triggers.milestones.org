@@ -18,9 +18,10 @@
   planned, not existing coverage. Reuse the existing engine, SDK, session
   supervision, placement, and scheduler. Enabled-Practices runs promotion from a
   practice-owned schedule (EP5, EP9) and owns the persistent-agent lifecycle
-  (EP11); it deliberately has no generic level-triggered controller. If reactive
-  bindings need one, it belongs here, in Trigger Bindings, and must keep the
-  promotion and persistent-agent rules of Server-Initiated-Workflows.md.
+  (EP11); it deliberately has no generic level-triggered controller. Reactive
+  bindings get theirs here, as Trigger Bindings' level-triggered campaigns (GW8),
+  which keep the promotion and persistent-agent rules of
+  Server-Initiated-Workflows.md.
   Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract.
   GW1's session operations admit through the existing =create_sub_session=
   without it; WA5 adapts them to the contract. GW10 embeds WA7's execution
@@ -189,6 +190,7 @@
     - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
     - [ ] Advance a polled cursor only past the prefix of a page whose entries are each accepted or rejected with a persisted diagnostic; a retryable refusal holds the cursor at the refused entry; write the cursor by compare-and-swap (spec § "Source adapters", "Checkpoints of a polled page").
     - [ ] Evaluate filters and mappings in the Graph Workflows operator vocabulary; a filter that is =unknown= (missing path, type mismatch) does not accept the event, and the decision is persisted with the envelope (spec § "Event envelope and mapping").
+    - [ ] Keep one campaign record per organization, binding and scope for a level-triggered binding (state, launch intent, observed revision, lease epoch, authorised stop), reconcile it on events, server start and the repair interval under a fenced lease, and apply the start, resume, clear and stop transitions (spec § "Level-triggered campaigns").
 
 *** Verification
     - test_name: e2e_gw_trigger_intake_redelivery_and_authority
@@ -196,6 +198,9 @@
       status: pending
     - test_name: polled_page_cursor_stops_at_a_refusal_and_passes_a_rejection
       description: A page of 100 entries whose entry 62 is malformed and whose intake fills at 80 advances the cursor to entry 80, records entry 62's rejection, and delivers 80-100 on the next poll without losing or duplicating a run.
+      status: pending
+    - test_name: level_triggered_campaign_resumes_across_replicas_after_restart
+      description: Two server replicas over one database restart while a level-triggered campaign on =fleet.away_spare= is draining; the condition holds again. Exactly one campaign record exists for the binding and scope, the earlier campaign is resumed (no second task), and the replica without the lease writes nothing. Control: after an authorised stop the same observation starts nothing.
       status: pending
 
 ** GW9: Triggered graphs, bridges, and practice integration
@@ -373,3 +378,35 @@
     - test_name: test_gw_execution_token_cannot_reconcile_a_sibling
       description: A run with two =workflow= nodes; node A's token reconciles node B's =effect_ambiguous= operation as =performed= and cancels a run B started: both are refused =403=. Control: A's token reconciles an operation it created and cancels a run it started; with =crossRun= declared for B, A's reconcile of B's operation is admitted and its receipt names A's execution and evidence.
       status: pending
+
+** GW18: A run leaves a blocker that can never clear
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4
+   :complexity: medium
+   :END:
+
+   =specs/Graph-Workflows.md= § Lowering and durable execution (the GW4 bullet's unknown conditions) and § Workflow runs (=POST /{runId}/budget=). A =condition_unknown= whose operands are only the run's input and results already settled can never change, so the run settles =failed= with that blocker as its error, keeping its operations' receipts. A run frozen by =budget_exhausted= stays frozen until a ={manager, supervisor}= caller raises the exhausted budget within every ancestor's, or cancels it. Today the settle step of =crates/ah-rest-server/src/workflow_run.rs= sets =WorkflowRunStatus::Blocked= for a frozen run and for any undecided condition, no path moves a blocked run to =Failed=, and no route amends its budget, so =cancel= is the only exit; a run that has already performed an external effect and then tests an absent optional input field waits forever, and starting a new run can repeat the effect.
+
+*** Deliverables
+    - [ ] The settle step classifies each =condition_unknown= by its operands: when every operand is the run's input or a settled result, the run settles =failed= with that blocker as its error and its operations' receipts kept; while any operand can still change (a deadline, a correlation, an unsettled operation) it stays =blocked=.
+    - [ ] =POST /api/v1/tasks/{taskId}/workflow-runs/{runId}/budget= (=If-Match= the run's ETag; ={manager, supervisor}=) raises a frozen run's =maxDurationSeconds= or =maxCostTokens=, refused with =limit_exceeded= naming the ancestor when the raise exceeds an ancestor's remaining budget; the run and its frozen descendants resume. =GET /sdk= advertises the route, and both SDKs gain the call.
+    - [ ] Tests that expect =blocked= for an input-only unknown change to expect =failed=.
+
+*** Verification
+    - test_name: test_a_run_whose_router_tests_an_absent_input_field_fails
+      description: A definition whose operation node succeeds and whose router then tests an optional input field the run's input lacks. The run settles =failed= with the =condition_unknown= as its error, and the operation's receipt is still on the run. Control: the same definition with the field present settles =succeeded=; a definition whose condition waits on a correlation still to arrive stays =blocked=.
+      file: crates/ah-rest-server/src/workflow_run_tests.rs
+      status: pending
+      vacuity_guard: The operation node's receipt is asserted present before the run is read as settled.
+      negative_control: The correlation-wait definition remains =blocked=, not =failed=.
+      falsifying_mutation: Treating every =condition_unknown= as input-only fails the correlation control; treating none as input-only leaves the first run =blocked=.
+      allowed_mocks: None.
+    - test_name: test_a_frozen_runs_budget_can_be_raised
+      description: A run frozen by =budget_exhausted= (=maxCostTokens=) is raised by a =manager= through =POST /{runId}/budget= with its ETag and resumes to =succeeded=. A =worker= caller is refused =403=, a stale ETag =precondition_failed=, and a raise beyond a parent run's remaining budget =limit_exceeded= naming the parent.
+      file: crates/ah-rest-server/src/workflow_run_tests.rs
+      status: pending
+      vacuity_guard: The run is read as frozen with a =budget_exhausted= blocker naming tokens before the raise.
+      negative_control: The refused raises leave the run frozen and its budget unchanged.
+      falsifying_mutation: Skipping the ancestor check admits the raise beyond the parent's budget.
+      allowed_mocks: None.

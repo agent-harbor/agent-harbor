@@ -1626,6 +1626,10 @@ its host junction back — each proven to fail before this change.
 
 - Inbound remains off unless explicitly configured.
 
+- **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session, as on Linux ([Local-Sandboxing-on-Linux.md](Local-Sandboxing-on-Linux.md) §7, "Necessary services"): whatever network a session is denied, the sandbox itself keeps these reachable, with no per-launch opt-in, each as exactly that service. The upstream LLM is the agent's own LLM endpoint and, for a captured launch, the capture wrapper's route upstreams and custom backends. The REST server is reachable only as the daemon's token-only session listener, which admits nothing but the session's capability token or an SDK token, so every call is authenticated as the session; the main REST port is never opened, and no loopback exemption beyond these ports is granted. Where these are loopback services, the per-session WFP rules permit exactly their ports for the session AppContainer SID. Not delivered yet: no Windows launch arranges these permits, so a session whose network the sandbox denies does not reach them.
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+
 ### 7.2 Localhost isolation strategies
 
 Because Windows has no network namespace for ordinary desktop processes, localhost semantics need an explicit per-session strategy.

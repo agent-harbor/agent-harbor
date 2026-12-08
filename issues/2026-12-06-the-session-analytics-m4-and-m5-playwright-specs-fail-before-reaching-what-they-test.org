@@ -1,0 +1,73 @@
+#+TITLE: The Session-Analytics M4 and M5 Playwright specs fail before reaching what they test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= @ =65d6245645= (unchanged) and the same commit plus M7 D5; Linux workstation, =just webui-test= on one spec at a time
+  :area: =webui/e2e-tests/tests/session-analytics-m4-health-chips.spec.ts= (=e2e_webui_task_details_health_chips=), =webui/e2e-tests/tests/session-analytics-m5-navigation.spec.ts= (=e2e_webui_analytics_navigation=)
+  :owner: [[file:../milestones/Session-Analytics.milestones.org][Session-Analytics.milestones.org]] M4 (Task Details health chips) and M5 (Analytics navigation)
+  :related: [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]] SVSB-AREQ19, § Halts popup; [[file:../specs/Design-System/WebUI/instruction-card.md][instruction-card.md]] CARD-15
+  :severity: medium (two e2e specs are red on the base commit, so they cover nothing; the behaviour they name is covered by component and story tests, see below)
+  :END:
+
+* Observed
+
+  Both specs fail identically on =65d6245645= with its working tree
+  unchanged and on the same commit with M7 D5 applied, three attempts each
+  (first run and two retries):
+
+** =e2e_webui_task_details_health_chips= (M4)
+
+   The Task Details page opens with its activity view in the TUI tab
+   (=tab "TUI" [selected]= in the page snapshot), so the instruction card's
+   health chips are in the DOM but hidden, and the first assertion fails
+   before any chip is clicked:
+
+   #+begin_example
+   Error: expect(locator).toBeVisible() failed
+   Locator:  getByTestId('task-health-chips')
+   Expected: visible
+   Received: hidden
+   Timeout:  5000ms
+     9 × locator resolved to <div data-testid="task-health-chips" ...>…</div>
+       - unexpected value "hidden"
+   #+end_example
+
+** =e2e_webui_analytics_navigation= (M5)
+
+   The spec lands on =/= and waits for =[data-testid="nav-analytics"]=, then
+   clicks it. No source under =webui/app/src= or =webui/shared/src= renders
+   that test id (=grep -rn nav-analytics= finds only the spec), so the wait
+   runs out:
+
+   #+begin_example
+   Test timeout of 30000ms exceeded.
+   #+end_example
+
+   The page snapshot at the timeout shows the dashboard still at
+   =Checking access...=.
+
+* Expected
+
+  M4: the spec reaches the halts and changes chips, checks their labels and
+  targets and follows them (since M7 D5 the halts chip opens the halts
+  popup, whose =Open analytics= row opens the Session Analytics session
+  view). It should open the page in a view where the instruction card's
+  chips are shown, or select that view first.
+
+  M5: the spec reaches the Analytics screen from the top bar's Analytics
+  entry; it should use the entry the top bar renders today, or the top bar
+  should render the entry with the test id the spec names, whichever the
+  top-bar spec settles.
+
+* Coverage meanwhile
+
+  M7 D5 edited both specs (the halts chip now opens the halts popup; the
+  analytics rollups use =leaf== buckets) but could not run them past these
+  failures. The popup flow they would check is covered by
+  =webui/app/src/components/task-details/__tests__/halts-popup-cross-surface.test.tsx=
+  (=webui_halts_chip_opens_popup=: the task page's =HaltsPopup= story, the
+  chip opening the TUI's rows anchored to it, =Esc=, =Open analytics=
+  navigating to the session's analytics) and by the analytics view tests
+  (=analytics-view-vm.test.ts=, =session-analytics-m5-scenario.test.tsx=).

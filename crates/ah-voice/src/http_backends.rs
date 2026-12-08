@@ -26,7 +26,15 @@
 //! `agent-harbor.inference-node.manifest.v1`) when the server has one; a
 //! server without it (Speaches, LocalAI, a cloud endpoint) is used with its
 //! configuration alone.
+//!
+//! Discovery runs once per backend, on its first request (or when
+//! `discover` is called). Configuration wins wherever both are set, and each
+//! disagreement — protocol, model, a language or voice list, any limit — is
+//! logged once as a warning naming both values. A missing `model` is filled
+//! from the manifest's `alias` only: the alias is the name the engine
+//! answers to, while a catalog id need not be.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -38,7 +46,7 @@ use crate::backend::{
     AsrBackend, AsrCapabilities, AsrOptions, AudioFormat, AudioInput, AudioOutput,
     BackendAvailability, TtsBackend, TtsCapabilities, TtsOptions,
 };
-use crate::config::VoiceBackendDefinition;
+use crate::config::{LimitValue, VoiceBackendDefinition};
 use crate::transcript::{Transcript, TranscriptSegment};
 use crate::{Result, VoiceError};
 
@@ -49,14 +57,16 @@ const MANIFEST_SCHEMA: &str = "agent-harbor.inference-node.manifest.v1";
 
 /// Where a backend's key comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum KeySource {
+pub(crate) enum KeySource {
     None,
     Env(String),
     File(PathBuf),
 }
 
 impl KeySource {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         match (&def.api_key_env, &def.api_key_file) {
             (Some(_), Some(_)) => Err("set api_key_env or api_key_file, not both".into()),
             (Some(var), None) => Ok(Self::Env(var.clone())),
@@ -68,7 +78,7 @@ impl KeySource {
     /// Reads the key at request time, so a rotated key file takes effect
     /// without a restart. A named source that is missing or empty is an
     /// error, never "no key".
-    fn read(&self) -> Result<Option<String>> {
+    pub(crate) fn read(&self) -> Result<Option<String>> {
         let key = match self {
             Self::None => return Ok(None),
             Self::Env(var) => {
@@ -87,14 +97,20 @@ impl KeySource {
 
 /// What both backends share: the server, its key and a client.
 #[derive(Debug)]
-struct Server {
-    base: String,
-    key: KeySource,
+pub(crate) struct Server {
+    pub(crate) base: String,
+    pub(crate) key: KeySource,
+    /// Where requests go when the configured URL is a node's control URL:
+    /// the same scheme and host on the port the manifest gives the
+    /// capability (IN-AREQ5). Unset, requests go to `base`.
+    engine_base: RwLock<Option<String>>,
     client: reqwest::Client,
 }
 
 impl Server {
-    fn from_definition(def: &VoiceBackendDefinition) -> std::result::Result<Self, String> {
+    pub(crate) fn from_definition(
+        def: &VoiceBackendDefinition,
+    ) -> std::result::Result<Self, String> {
         let url = def
             .url
             .as_deref()
@@ -112,10 +128,38 @@ impl Server {
             base: url.trim_end_matches('/').to_string(),
             key: KeySource::from_definition(def)?,
             client,
+            engine_base: RwLock::new(None),
         })
     }
 
-    fn request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+    /// The base URL requests go to.
+    pub(crate) fn endpoint(&self) -> String {
+        self.engine_base
+            .read()
+            .expect("not poisoned")
+            .clone()
+            .unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Points requests at `port` on the configured scheme and host, when the
+    /// manifest found at the configured URL gives the capability a port
+    /// other than the configured one (the configured URL is then the node's
+    /// control URL).
+    pub(crate) fn follow_manifest_port(&self, cap: &serde_json::Value) {
+        let Some(port) = cap["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            return;
+        };
+        if let Some(engine) = with_port(&self.base, port) {
+            if engine != self.base {
+                *self.engine_base.write().expect("not poisoned") = Some(engine);
+            }
+        }
+    }
+
+    pub(crate) fn request(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
         Ok(match self.key.read()? {
             Some(key) => builder.bearer_auth(key),
             None => builder,
@@ -123,7 +167,7 @@ impl Server {
     }
 
     /// The manifest's entry for `capability`, if the server publishes one.
-    async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
+    pub(crate) async fn manifest_capability(&self, capability: &str) -> Option<serde_json::Value> {
         let req = self.request(self.client.get(format!("{}/v1/node", self.base))).ok()?;
         let manifest: serde_json::Value =
             req.send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
@@ -138,6 +182,13 @@ impl Server {
     }
 }
 
+/// `base` with its port replaced by `port`.
+pub(crate) fn with_port(base: &str, port: u16) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
 fn http_error(what: &str, e: impl std::fmt::Display) -> VoiceError {
     VoiceError::Transcription(format!("{what}: {e}"))
 }
@@ -147,6 +198,125 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default()
+}
+
+/// What configuration set that a manifest can also report (IN-AREQ5).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Configured {
+    pub(crate) model: Option<String>,
+    pub(crate) protocol: Option<String>,
+    pub(crate) limits: BTreeMap<String, LimitValue>,
+}
+
+impl Configured {
+    pub(crate) fn from_definition(def: &VoiceBackendDefinition) -> Self {
+        Self {
+            model: def.model.clone(),
+            protocol: def.protocol.clone(),
+            limits: def.limits.clone(),
+        }
+    }
+}
+
+/// One field on which configuration and a manifest disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Disagreement {
+    field: String,
+    configured: String,
+    discovered: String,
+}
+
+impl Disagreement {
+    fn new(
+        field: impl Into<String>,
+        configured: impl Into<String>,
+        discovered: impl Into<String>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            configured: configured.into(),
+            discovered: discovered.into(),
+        }
+    }
+
+    /// Logs it. Discovery runs once per backend, so each disagreement is
+    /// reported once (IN-AREQ5).
+    pub(crate) fn warn(&self, backend: &str) {
+        tracing::warn!(
+            backend = %backend,
+            field = %self.field,
+            configured = %self.configured,
+            discovered = %self.discovered,
+            "configuration and the server's inference-node manifest disagree; using configuration (IN-AREQ5)"
+        );
+    }
+}
+
+/// Compares a manifest capability with configuration. Returns the model to
+/// fill in when configuration has none (the manifest's alias), and every
+/// disagreement.
+pub(crate) fn reconcile(
+    cap: &serde_json::Value,
+    configured: &Configured,
+    speaks: &str,
+) -> (Option<String>, Vec<Disagreement>) {
+    let mut found = Vec::new();
+    if let Some(protocol) = cap["protocol"].as_str() {
+        let expected = configured.protocol.as_deref().unwrap_or(speaks);
+        if protocol != expected {
+            found.push(Disagreement::new("protocol", expected, protocol));
+        }
+    }
+    let alias = cap["model"]["alias"].as_str().filter(|a| !a.is_empty());
+    let id = cap["model"]["id"].as_str();
+    let filled = match &configured.model {
+        Some(model) => {
+            if let Some(named) = alias.or(id) {
+                if Some(model.as_str()) != alias && Some(model.as_str()) != id {
+                    found.push(Disagreement::new("model", model.as_str(), named));
+                }
+            }
+            None
+        }
+        None => alias.map(str::to_string),
+    };
+    if let Some(limits) = cap["limits"].as_object() {
+        for (key, value) in &configured.limits {
+            if let Some(theirs) = limits.get(key) {
+                let mine = value.to_json();
+                if &mine != theirs {
+                    found.push(Disagreement::new(
+                        format!("limits.{key}"),
+                        mine.to_string(),
+                        theirs.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    (filled, found)
+}
+
+/// A configured list (languages or voices) against the manifest's; warns
+/// when both are set and differ, and returns the discovered list when
+/// configuration left it empty.
+fn reconcile_list(
+    field: &str,
+    configured: &[String],
+    discovered: Vec<String>,
+    found: &mut Vec<Disagreement>,
+) -> Vec<String> {
+    if configured.is_empty() {
+        return discovered;
+    }
+    if !discovered.is_empty() && configured != discovered.as_slice() {
+        found.push(Disagreement::new(
+            field,
+            configured.join(","),
+            discovered.join(","),
+        ));
+    }
+    Vec::new()
 }
 
 /// Speech-to-text over an OpenAI-compatible transcription endpoint.
@@ -159,6 +329,9 @@ pub struct OpenAiAudioAsrBackend {
     prompt: Option<String>,
     configured_languages: Vec<String>,
     discovered_languages: RwLock<Vec<String>>,
+    configured: Configured,
+    discovered_model: RwLock<Option<String>>,
+    discovery: tokio::sync::OnceCell<bool>,
 }
 
 impl OpenAiAudioAsrBackend {
@@ -174,21 +347,47 @@ impl OpenAiAudioAsrBackend {
             prompt: def.prompt.clone(),
             configured_languages: def.languages.clone(),
             discovered_languages: RwLock::new(Vec::new()),
+            configured: Configured::from_definition(def),
+            discovered_model: RwLock::new(None),
+            discovery: tokio::sync::OnceCell::new(),
         })
     }
 
     /// Fills what configuration left unset from the server's inference-node
-    /// manifest, when it has one. Configuration always wins. Returns whether
-    /// a manifest was found.
+    /// manifest, when it has one, and warns once about each disagreement.
+    /// Configuration always wins. Runs once; later calls return the first
+    /// result. Returns whether a manifest was found.
     pub async fn discover(&self) -> bool {
-        let Some(cap) = self.server.manifest_capability("stt").await else {
-            return false;
-        };
-        let languages = strings(&cap["limits"]["languages"]);
-        if !languages.is_empty() && self.configured_languages.is_empty() {
-            *self.discovered_languages.write().expect("not poisoned") = languages;
-        }
-        true
+        *self
+            .discovery
+            .get_or_init(|| async {
+                let Some(cap) = self.server.manifest_capability("stt").await else {
+                    return false;
+                };
+                self.server.follow_manifest_port(&cap);
+                let (model, mut found) =
+                    reconcile(&cap, &self.configured, "openai-audio-transcriptions");
+                *self.discovered_model.write().expect("not poisoned") = model;
+                let languages = reconcile_list(
+                    "languages",
+                    &self.configured_languages,
+                    strings(&cap["limits"]["languages"]),
+                    &mut found,
+                );
+                *self.discovered_languages.write().expect("not poisoned") = languages;
+                for d in &found {
+                    d.warn(&self.id);
+                }
+                true
+            })
+            .await
+    }
+
+    /// The model sent with each request: configured, else the manifest's alias.
+    fn model(&self) -> Option<String> {
+        self.model
+            .clone()
+            .or_else(|| self.discovered_model.read().expect("not poisoned").clone())
     }
 }
 
@@ -250,6 +449,7 @@ impl AsrBackend for OpenAiAudioAsrBackend {
     }
 
     async fn transcribe(&self, input: AudioInput, options: AsrOptions) -> Result<Transcript> {
+        self.discover().await;
         let (mime, name) = match input.format {
             AudioFormat::Wav => ("audio/wav", "audio.wav"),
             other => {
@@ -266,8 +466,8 @@ impl AsrBackend for OpenAiAudioAsrBackend {
         let mut form = reqwest::multipart::Form::new()
             .part("file", file)
             .text("response_format", "verbose_json");
-        if let Some(model) = &self.model {
-            form = form.text("model", model.clone());
+        if let Some(model) = self.model() {
+            form = form.text("model", model);
         }
         if let Some(language) = options.language.or_else(|| self.language.clone()) {
             form = form.text("language", language);
@@ -275,7 +475,7 @@ impl AsrBackend for OpenAiAudioAsrBackend {
         if let Some(prompt) = options.prompt.or_else(|| self.prompt.clone()) {
             form = form.text("prompt", prompt);
         }
-        let url = format!("{}/v1/audio/transcriptions", self.server.base);
+        let url = format!("{}/v1/audio/transcriptions", self.server.endpoint());
         let started = std::time::Instant::now();
         let response = self
             .server
@@ -322,6 +522,9 @@ pub struct OpenAiAudioTtsBackend {
     voice: Option<String>,
     configured_voices: Vec<String>,
     discovered_voices: RwLock<Vec<String>>,
+    configured: Configured,
+    discovered_model: RwLock<Option<String>>,
+    discovery: tokio::sync::OnceCell<bool>,
 }
 
 impl OpenAiAudioTtsBackend {
@@ -336,20 +539,45 @@ impl OpenAiAudioTtsBackend {
             voice: def.voice.clone(),
             configured_voices: def.voice_names.clone(),
             discovered_voices: RwLock::new(Vec::new()),
+            configured: Configured::from_definition(def),
+            discovered_model: RwLock::new(None),
+            discovery: tokio::sync::OnceCell::new(),
         })
     }
 
-    /// Fills the voice list from the server's manifest when configuration
-    /// leaves it unset. Returns whether a manifest was found.
+    /// Fills the voice list and model from the server's manifest when
+    /// configuration leaves them unset, and warns once about each
+    /// disagreement. Runs once. Returns whether a manifest was found.
     pub async fn discover(&self) -> bool {
-        let Some(cap) = self.server.manifest_capability("tts").await else {
-            return false;
-        };
-        let voices = strings(&cap["limits"]["voices"]);
-        if !voices.is_empty() && self.configured_voices.is_empty() {
-            *self.discovered_voices.write().expect("not poisoned") = voices;
-        }
-        true
+        *self
+            .discovery
+            .get_or_init(|| async {
+                let Some(cap) = self.server.manifest_capability("tts").await else {
+                    return false;
+                };
+                self.server.follow_manifest_port(&cap);
+                let (model, mut found) = reconcile(&cap, &self.configured, "openai-audio-speech");
+                *self.discovered_model.write().expect("not poisoned") = model;
+                let voices = reconcile_list(
+                    "voices",
+                    &self.configured_voices,
+                    strings(&cap["limits"]["voices"]),
+                    &mut found,
+                );
+                *self.discovered_voices.write().expect("not poisoned") = voices;
+                for d in &found {
+                    d.warn(&self.id);
+                }
+                true
+            })
+            .await
+    }
+
+    /// The model sent with each request: configured, else the manifest's alias.
+    fn model(&self) -> Option<String> {
+        self.model
+            .clone()
+            .or_else(|| self.discovered_model.read().expect("not poisoned").clone())
     }
 }
 
@@ -387,6 +615,7 @@ impl TtsBackend for OpenAiAudioTtsBackend {
     }
 
     async fn synthesize(&self, text: &str, options: TtsOptions) -> Result<AudioOutput> {
+        self.discover().await;
         let voice = options.voice.or_else(|| self.voice.clone()).ok_or_else(|| {
             VoiceError::Config(format!("{}: no voice configured or requested", self.id))
         })?;
@@ -395,10 +624,10 @@ impl TtsBackend for OpenAiAudioTtsBackend {
             "voice": voice,
             "response_format": "wav",
         });
-        if let Some(model) = &self.model {
-            body["model"] = serde_json::Value::String(model.clone());
+        if let Some(model) = self.model() {
+            body["model"] = serde_json::Value::String(model);
         }
-        let url = format!("{}/v1/audio/speech", self.server.base);
+        let url = format!("{}/v1/audio/speech", self.server.endpoint());
         let response = self
             .server
             .request(self.server.client.post(&url).json(&body))?
@@ -428,5 +657,99 @@ impl TtsBackend for OpenAiAudioTtsBackend {
             duration_ms,
             backend_id: self.id.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured(
+        model: Option<&str>,
+        protocol: Option<&str>,
+        limits: &[(&str, LimitValue)],
+    ) -> Configured {
+        Configured {
+            model: model.map(str::to_string),
+            protocol: protocol.map(str::to_string),
+            limits: limits.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        }
+    }
+
+    fn cap() -> serde_json::Value {
+        serde_json::json!({
+            "capability": "tts",
+            "protocol": "openai-audio-speech",
+            "model": {"id": "kokoro-82m-v1.0", "alias": "kokoro"},
+            "limits": {"slots": 4, "voices": ["af_heart"]}
+        })
+    }
+
+    /// IN-AREQ5: unset configuration is filled from the manifest (the model
+    /// from its alias); matching configuration raises no disagreement.
+    #[test]
+    fn agreement_raises_nothing_and_an_unset_model_takes_the_alias() {
+        let (filled, found) =
+            reconcile(&cap(), &configured(None, None, &[]), "openai-audio-speech");
+        assert_eq!(filled.as_deref(), Some("kokoro"));
+        assert!(found.is_empty(), "{found:?}");
+        let both = configured(
+            Some("kokoro-82m-v1.0"),
+            Some("openai-audio-speech"),
+            &[("slots", LimitValue::Int(4))],
+        );
+        let (filled, found) = reconcile(&cap(), &both, "openai-audio-speech");
+        assert_eq!(filled, None, "configuration's model is kept");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// IN-AREQ5: each disagreement names the field and both values, and
+    /// configuration's value is the one kept.
+    #[test]
+    fn each_disagreement_names_the_field_and_both_values() {
+        let mine = configured(
+            Some("piper"),
+            Some("openai-audio-http"),
+            &[("slots", LimitValue::Int(2))],
+        );
+        let (filled, found) = reconcile(&cap(), &mine, "openai-audio-speech");
+        assert_eq!(filled, None);
+        assert_eq!(
+            found,
+            vec![
+                Disagreement::new("protocol", "openai-audio-http", "openai-audio-speech"),
+                Disagreement::new("model", "piper", "kokoro"),
+                Disagreement::new("limits.slots", "2", "4"),
+            ]
+        );
+        let mut more = found.clone();
+        let kept = reconcile_list(
+            "voices",
+            &["bf_emma".to_string()],
+            vec!["af_heart".to_string()],
+            &mut more,
+        );
+        assert!(kept.is_empty(), "configuration's list is kept");
+        assert_eq!(
+            more.last(),
+            Some(&Disagreement::new("voices", "bf_emma", "af_heart"))
+        );
+    }
+
+    /// A manifest whose protocol is not the one this backend speaks is a
+    /// disagreement even when configuration names no protocol.
+    #[test]
+    fn a_foreign_protocol_is_reported_without_configuration() {
+        let mut other = cap();
+        other["protocol"] = "realtime-ws".into();
+        let (_, found) = reconcile(&other, &configured(None, None, &[]), "openai-audio-speech");
+        assert_eq!(
+            found,
+            vec![Disagreement::new(
+                "protocol",
+                "openai-audio-speech",
+                "realtime-ws"
+            )]
+        );
     }
 }

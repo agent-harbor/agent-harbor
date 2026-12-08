@@ -348,6 +348,13 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             let borrowed = descriptor_of(&descriptor);
             result_reply(runs.try_register_launch(&borrowed).await)
         }
+        SessionOp::TryRegisterLaunchInCatalogWorkspace { descriptor } => {
+            let borrowed = descriptor_of(&descriptor);
+            result_reply(runs.try_register_launch_in_catalog_workspace(&borrowed).await)
+        }
+        SessionOp::RecordCatalogWorkspace { workspace_path } => {
+            result_reply(runs.record_catalog_workspace(&workspace_path).await)
+        }
         SessionOp::RegisterReviewers {
             reviewers,
             workspace,
@@ -410,6 +417,10 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
         }
         SessionOp::RecordWorkspace(record) => {
             runs.record_workspace(&record).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RecordSandboxSpec { spec, digest } => {
+            runs.record_sandbox_spec_text(&spec, &digest).await;
             SessionWriteReply::Done
         }
         SessionOp::RecordSeed { seed, affinity } => {

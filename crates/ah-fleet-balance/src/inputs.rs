@@ -36,6 +36,13 @@ pub struct BalanceInputs {
     /// Running, ready and waiting work per requirement class. A class listed
     /// twice is summed.
     pub work: Vec<ClassWork>,
+    /// Whether the server has a source of ready work (it hosts a checkout of
+    /// a workspace, so the daemon's index of its milestones and issues is
+    /// there). When `false` the `ready` counts in `work` are not read: the
+    /// backlog supply is unknown (`null`, `unknown.backlog` 1, state
+    /// `unknown`), never zero ready work (Balance-Model.md, Backlog supply
+    /// `B`, decided 2026-11-27).
+    pub ready_work_known: bool,
     /// The operator signals and their verdict.
     pub operator: OperatorInput,
 }

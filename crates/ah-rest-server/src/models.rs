@@ -333,6 +333,13 @@ pub struct InternalSession {
     /// reach. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// What completes the session (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md` TCC-AREQ1): stored with the session
+    /// so every turn, every relaunch and a restarted server evaluate the same
+    /// criteria. `None` when the creator declared none. Not part of the public
+    /// `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -577,6 +584,9 @@ struct PersistedSessionRuntimeParts {
     extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// The session's completion criteria
+    /// ([`InternalSession::completion_criteria`]).
+    completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -644,6 +654,11 @@ const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 /// session's, and a direct launch's, which the CLI writes on the row it
 /// registers (`specs/Manager-Agent.md` FM-AREQ8).
 pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+
+/// The key the persisted record stores the session's completion criteria
+/// under ([`InternalSession::completion_criteria`],
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1).
+pub const PERSISTED_COMPLETION_CRITERIA_KEY: &str = "completion_criteria";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -791,6 +806,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(criteria) = internal.completion_criteria.as_ref() {
+            map.insert(
+                PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
+                serde_json::to_value(criteria).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
                 PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
@@ -846,7 +867,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extensions_request = persisted_extensions_request(value.get("extensions_request"));
     // Settings that do not read back are logged and read as none, which the
-    // evaluation scheduler takes as the narrowest boundary (only `continue`).
+    // evaluation scheduler takes as no consent: the session gets no automated
+    // Manager action, not even `continue` (B34).
     let manager_request = value
         .get(PERSISTED_MANAGER_REQUEST_KEY)
         .filter(|manager| !manager.is_null())
@@ -854,6 +876,20 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
             serde_json::from_value::<ah_rest_api_contract::ManagerRequest>(manager.clone())
                 .map_err(|error| {
                     tracing::warn!(%error, "stored Manager settings do not read back; ignored");
+                })
+                .ok()
+        });
+    // Criteria that do not read back (a record written by a newer server) are
+    // logged and read as none: the session then settles as SS-15 settles a
+    // session without criteria, which never publishes `completed` for a
+    // supervised one.
+    let completion_criteria = value
+        .get(PERSISTED_COMPLETION_CRITERIA_KEY)
+        .filter(|criteria| !criteria.is_null())
+        .and_then(|criteria| {
+            serde_json::from_value::<ah_rest_api_contract::CompletionCriteria>(criteria.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored completion criteria do not read back; ignored");
                 })
                 .ok()
         });
@@ -906,6 +942,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         allowed_tools,
         extensions_request,
         manager_request,
+        completion_criteria,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
@@ -1515,6 +1552,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(())
     }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
+    /// Whether this server deleted `session_id` and keeps a durable record
+    /// of it (`session_deletions`, a single-user server only): leftover
+    /// material of the session (events, a snapshot record, a re-registration)
+    /// never brings it back. `false` for a store that keeps no such record.
+    fn recorded_deleted(&self, _session_id: &str) -> bool {
+        false
+    }
 
     /// The configured LLM credential kept at rest for `session_id`
     /// ([`crate::session_credentials`]): `Ok(None)` when this store keeps
@@ -2204,6 +2248,7 @@ impl SessionStore for InMemorySessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -2896,6 +2941,13 @@ pub struct DatabaseSessionStore {
     /// [`Self::sessions`] write lock, so a delete and a late update cannot
     /// interleave. Cleared when a session with the same id is inserted again.
     deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    /// The sessions this server deleted and recorded durably
+    /// (`session_deletions`): loaded when a single-user server starts and
+    /// grown by each deletion, so a deleted session stays deleted across
+    /// restarts (no late event is stored for it, and no lookup finds it by
+    /// leftover material). `None` on a server that keeps no such record (a
+    /// multi-tenant one: no hosted login holds authority on the table).
+    recorded_deletions: Option<Arc<std::sync::RwLock<HashSet<String>>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
@@ -2961,6 +3013,11 @@ pub struct DatabaseSessionStore {
     /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
     /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// The account handoff this process last wrote into each session's
+    /// recording ([`Self::record_account_handoff`]), so an unchanged handoff
+    /// is not written again. Shared with the stores built over the same
+    /// runtime state; an entry goes when its session ends.
+    account_handoffs: ah_rest_api_contract::AccountHandoffWrites,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -3252,6 +3309,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3264,6 +3322,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3318,6 +3377,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3330,6 +3390,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: ah_rest_api_contract::AccountHandoffWrites::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3361,6 +3422,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
             deleted_sessions: Arc::clone(&self.deleted_sessions),
+            recorded_deletions: self.recorded_deletions.clone(),
             session_task_ids: Arc::clone(&self.session_task_ids),
             session_team_ids: Arc::clone(&self.session_team_ids),
             remotely_placed_session_ids: Arc::clone(&self.remotely_placed_session_ids),
@@ -3373,6 +3435,7 @@ impl DatabaseSessionStore {
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
+            account_handoffs: self.account_handoffs.clone(),
             #[cfg(feature = "test-support")]
             insert_probe: self.insert_probe.clone(),
         }
@@ -3548,6 +3611,26 @@ impl DatabaseSessionStore {
         self.wait_state_hook.as_ref()?;
         self.sql_wait_state_hook()
             .or_else(|| Some(crate::wait_state::UntrustedStreamHook::shared()))
+    }
+
+    /// Keep a durable record of deleted sessions (`session_deletions`),
+    /// starting from `recorded` (what the table holds,
+    /// [`ah_local_db::recorded_session_deletions`]): a single-user server
+    /// only, as for the wait state ([`Self::with_wait_state`]). The record
+    /// is never pruned: about 100 bytes a deletion, read whole at start.
+    pub fn with_recorded_deletions(mut self, recorded: HashSet<String>) -> Self {
+        self.recorded_deletions = Some(Arc::new(std::sync::RwLock::new(recorded)));
+        self
+    }
+
+    /// Whether this server deleted `session_id` and recorded it durably.
+    pub fn recorded_deleted(&self, session_id: &str) -> bool {
+        self.recorded_deletions.as_ref().is_some_and(|recorded| {
+            recorded
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(session_id)
+        })
     }
 
     /// Whether this store keeps each session's persisted wait state
@@ -3996,6 +4079,7 @@ impl DatabaseSessionStore {
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
+            completion_criteria: persisted.completion_criteria,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -4052,6 +4136,9 @@ impl DatabaseSessionStore {
         // enforces (`specs/Manager-Agent.md` FM-AREQ8).
         if persisted.manager_request.is_some() {
             cached.manager_request = persisted.manager_request;
+        }
+        if persisted.completion_criteria.is_some() {
+            cached.completion_criteria = persisted.completion_criteria;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -4481,6 +4568,66 @@ impl DatabaseSessionStore {
         event
     }
 
+    /// Write the session's account handoff into its recording when it differs
+    /// from the one this process last wrote there (FM2 Spec Changes record
+    /// 20; `specs/Persistent-Agents.md` § Seeding a session, "A seeded
+    /// parent's history exposure"): its account and provider, effective
+    /// allowed providers and accounts, and exposure record, read from the
+    /// session's row, where every writer of the affinity records it. Returns
+    /// whether a handoff was written.
+    ///
+    /// A session whose row holds no account (no associated account,
+    /// unrestricted, no exposure) gets the empty handoff: a recording without
+    /// one can be neither seeded from nor migrated (FM2 Spec Changes record
+    /// 22), so every session's recording carries one from its first refresh.
+    /// A session with no row has nothing to read and gets none. A failure to
+    /// read the row or to append is logged and writes nothing; the next
+    /// refresh tries again.
+    pub async fn record_account_handoff(&self, session_id: &str) -> bool {
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let Ok(tenant) = self.tenant_context_for_session_record(session_id, cached.as_ref()).await
+        else {
+            return false;
+        };
+        let affinity = match DbSessionStore::for_database(&self.db, &tenant)
+            .account_affinity(session_id)
+            .await
+        {
+            Ok(Some(affinity)) => affinity,
+            Ok(None) => return false,
+            Err(error) => {
+                warn!(
+                    session_id,
+                    "could not read the session's account affinity for its handoff: {error}"
+                );
+                return false;
+            }
+        };
+        // The one rule both writers apply (`ah_rest_api_contract::account_handoff`).
+        let Some((event, handoff)) = self.account_handoffs.changed(
+            session_id,
+            &affinity,
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        ) else {
+            return false;
+        };
+        if let Err(error) = self.push_event(session_id, event).await {
+            warn!(
+                session_id,
+                "could not record the session's account handoff: {error:#}"
+            );
+            return false;
+        }
+        self.account_handoffs.written(session_id, handoff);
+        true
+    }
+
+    /// Drop the session's entry in [`Self::account_handoffs`] (its session
+    /// ended).
+    fn forget_account_handoff(&self, session_id: &str) {
+        self.account_handoffs.forget(session_id);
+    }
+
     /// Publish `event`, the `seq`-th event of `session_id` in this store's
     /// order (its per-session `session_events.seq`; the position a history
     /// read serves it at), to the session's topic (HHP-M4). The caller holds
@@ -4515,7 +4662,46 @@ impl DatabaseSessionStore {
             return;
         };
         let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        self.seed_topic_prevented_halts(&topic, session_id, seq).await;
         topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// Seed `topic`'s prevented-halts level (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1) from the session's events this store holds before `seq`,
+    /// when the topic does not know it: a topic entered mid-session (after an
+    /// eviction or a restart, or by the roster or a follower) learns the
+    /// level of the whole session here, before its next event, so no
+    /// follower reads history for it
+    /// ([`crate::active_session::ActiveSession::seed_prevented_halts`]).
+    ///
+    /// Called under the session's append lock, before the event at `seq` is
+    /// published, so the store's events cache holds exactly the session's
+    /// events before it (its length numbers the appended event). A
+    /// producer-numbered (direct) session's uploads are not in that cache,
+    /// so its topic is never seeded from it.
+    async fn seed_topic_prevented_halts(
+        &self,
+        topic: &crate::active_session::ActiveSession,
+        session_id: &str,
+        seq: usize,
+    ) {
+        if seq <= 1
+            || topic.numbering() == Some(crate::active_session::Numbering::Producer)
+            || topic.knows_prevented_halts()
+        {
+            return;
+        }
+        let halts = {
+            // Folded under the cache's read lock rather than copying the
+            // events out: once per topic entry, and readers are not blocked.
+            let events = self.events.read().await;
+            let Some(before) = events.get(session_id).and_then(|events| events.get(..seq - 1))
+            else {
+                return;
+            };
+            crate::active_session::TopicPreventedHalts::of_history(session_id, before)
+        };
+        topic.seed_prevented_halts(seq as u64, halts);
     }
 
     /// The topic of `session_id`, entered from its cached row if it has none
@@ -4656,6 +4842,19 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+        // A deleted session takes no more events: an agent still flushing
+        // after `DELETE` would otherwise store a new history under the id,
+        // and a server with no recordings directory would find the session
+        // again by it.
+        if self.deleted_sessions.read().await.contains(session_id)
+            || self.recorded_deleted(session_id)
+        {
+            tracing::debug!(
+                session_id = %session_id,
+                "DatabaseSessionStore: dropping an event for a deleted session"
+            );
+            return Ok(false);
+        }
         self.seed_event_cache_for_append(session_id).await?;
 
         // Under the append lock, so two writers of the same terminal status
@@ -4708,6 +4907,7 @@ impl DatabaseSessionStore {
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            self.seed_topic_prevented_halts(topic, session_id, seq).await;
             topic.publish_as(seq as u64, event.clone(), size_hint);
         }
 
@@ -5432,6 +5632,7 @@ impl DatabaseSessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         cost: None,
@@ -5699,6 +5900,10 @@ impl DatabaseSessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn recorded_deleted(&self, session_id: &str) -> bool {
+        DatabaseSessionStore::recorded_deleted(self, session_id)
+    }
+
     async fn cached_session_facts(&self, session_id: &str) -> Option<CachedSessionFacts> {
         Some(CachedSessionFacts {
             held: self.sessions.read().await.contains_key(session_id),
@@ -6490,6 +6695,11 @@ impl SessionStore for DatabaseSessionStore {
                 None
             })
         };
+        // An event appended after this point is dropped (see
+        // `append_and_broadcast_event`); one in flight finishes first, under
+        // the same lock, so it is deleted with the rest.
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
@@ -6507,11 +6717,35 @@ impl SessionStore for DatabaseSessionStore {
             child_id != session_id && !parent_ids.is_empty()
         });
 
-        let tenant = self
-            .tenant_context_for_session_record(session_id, removed_session.as_ref())
-            .await?;
-        let session_store = self.db_session_store(&tenant);
-        session_store.delete(session_id).await?;
+        let deleted = async {
+            let tenant = self
+                .tenant_context_for_session_record(session_id, removed_session.as_ref())
+                .await?;
+            // Deletes its row and its stored events in one transaction, and
+            // on a server that keeps it, records the deletion durably.
+            if self.recorded_deletions.is_some() {
+                self.db_session_store(&tenant).delete_and_record(session_id).await?;
+            } else {
+                self.db_session_store(&tenant).delete(session_id).await?;
+            }
+            anyhow::Ok(tenant)
+        }
+        .await;
+        let tenant = match deleted {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                // The session is still there: it takes events again, or its
+                // stream would silently stop while it lives on.
+                self.deleted_sessions.write().await.remove(session_id);
+                return Err(error);
+            }
+        };
+        if let Some(recorded) = &self.recorded_deletions {
+            recorded
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.to_string());
+        }
         if self.wait_state_hook.is_some() {
             if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
                 warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
@@ -6939,7 +7173,24 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         let event = self.with_session_account(session_id, event).await;
+        // FM2 Spec Changes record 20: the recording carries the session's
+        // account handoff, written at start and whenever it changes
+        // (`ah_rest_api_contract::AccountHandoffRefresh`).
+        let refresh = ah_rest_api_contract::AccountHandoffRefresh::of(&event);
+        if refresh == ah_rest_api_contract::AccountHandoffRefresh::Before {
+            self.record_account_handoff(session_id).await;
+        }
         self.push_event(session_id, event.clone()).await?;
+        match refresh {
+            ah_rest_api_contract::AccountHandoffRefresh::After => {
+                self.record_account_handoff(session_id).await;
+            }
+            ah_rest_api_contract::AccountHandoffRefresh::Forget => {
+                self.forget_account_handoff(session_id)
+            }
+            ah_rest_api_contract::AccountHandoffRefresh::Before
+            | ah_rest_api_contract::AccountHandoffRefresh::None => {}
+        }
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
         // from reading more events. This is critical because snapshot creation can be slow
@@ -8291,6 +8542,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10210,6 +10462,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let launch_params = TaskLaunchParamsRecord {
             id: 0,

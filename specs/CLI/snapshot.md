@@ -255,7 +255,11 @@ provisioning records its obligations:
 - **`delete`** takes a branch id or a live `--name` and discharges the branch's
   cleanup obligation through the **same** reclaim `ah branch rm` runs (the
   durable ZFS closure, then every other local provider, children before
-  parents). It deletes that branch only. Its child branches stay, keep their
+  parents). It deletes that branch only. It reclaims nothing while a session
+  whose workspace is the branch or one of its descendants is not terminal, on
+  every provider: it fails naming each such session and `ah session stop`,
+  whether or not the substrate would itself refuse (ZFS `dataset is busy`, the
+  interpose daemon's `EBUSY`). Its child branches stay, keep their
   recorded parent, and `list` shows each as the root of its own subtree,
   marked `parent <id> (deleted)` (`"parent_deleted": true` in `--json`).
   Whatever a child still needs of the deleted branch is kept for the child:
