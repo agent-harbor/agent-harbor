@@ -17436,7 +17436,6 @@
         "required": [
           "id",
           "kind",
-          "session",
           "priority",
           "effectivePriority",
           "position",
@@ -17577,6 +17576,17 @@
             ],
             "description": "The `ah.manager.role` label of a Manager's own session."
           },
+          "note": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxNote",
+                "description": "The note of an [`InboxItemKind::UnreviewedNote`] item."
+              }
+            ]
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -17585,7 +17595,7 @@
           },
           "priority": {
             "$ref": "#/components/schemas/SessionPriority",
-            "description": "The session's user-set level."
+            "description": "The session's user-set level; an item without a session has its own\n(an unreviewed note's is `[voice.notes] inbox_priority` when the note\nwas stored)."
           },
           "question": {
             "type": [
@@ -17620,7 +17630,15 @@
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
           },
           "session": {
-            "$ref": "#/components/schemas/InboxSessionSummary"
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxSessionSummary",
+                "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
+              }
+            ]
           }
         }
       },
@@ -17638,7 +17656,8 @@
           "security_approval",
           "areq_approval",
           "interactive_command",
-          "call_verdict"
+          "call_verdict",
+          "unreviewed_note"
         ]
       },
       "InboxManagerComposing": {
@@ -17710,6 +17729,37 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "InboxNote": {
+        "type": "object",
+        "description": "The rough note an [`InboxItemKind::UnreviewedNote`] item stands for\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "id",
+          "capturedAt",
+          "surface"
+        ],
+        "properties": {
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the note was captured."
+          },
+          "excerpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The start of its redacted transcript, at most\n[`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)\nwhen transcription failed."
+          },
+          "id": {
+            "type": "string",
+            "description": "The note's id, the capturing client's UUID; the item's id is\n`note:<id>`."
+          },
+          "surface": {
+            "type": "string",
+            "description": "Where it was captured (`phone-app`, `webui`, …)."
           }
         }
       },
