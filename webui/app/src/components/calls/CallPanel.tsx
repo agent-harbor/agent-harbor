@@ -225,6 +225,9 @@ function VerdictCard(props: { vm: CallVM; verdict: CallVerdict; many: boolean })
               data-testid="call-verdict-confidence"
             >
               {confidence().charAt(0).toUpperCase() + confidence().slice(1)} confidence
+              {props.verdict.confidenceTurns?.length
+                ? ` · turns ${props.verdict.confidenceTurns.join(', ')}`
+                : ''}
             </span>
           )}
         </Show>
