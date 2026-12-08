@@ -19,6 +19,7 @@ manager =sac-mgr= = =m4:claude:a852a4f9=):
 | arch              | SAC-M7 SAC-M11 SAC-M8        | session settings, then the real-agent end-to-end matrix (arch has the most agents installed)                                                                                                  |
 | m4                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed                                                                                      |
 | eli-pc            | SAC-M13                      | Windows leg; the manager starts this driver by hand in eli-pc's psmux session when SAC-M8 and SAC-M12 are completed                                                                           |
+| nixos-ci-bare-001 | SAC-M14                      | world data in ah-lib, model tiers from it; fresh driver (operator, 2026-12-08)                                                                                                                |
 
 Cross-host ordering: before starting a milestone, pull this file and check
 that every milestone in its =:depends_on:= is =completed=. If not, take the
@@ -1324,4 +1325,89 @@ behaves differently per operating system is verified on that system.
   status: pending
 - test_name: sac_m13_windows_hook_shim_runs
   description: on Windows, a pre-tool-use hook configured once runs through the shim in each installed agent that has hooks, and its deny blocks the tool
+  status: pending
+
+** SAC-M14: World data in ah-lib, and model tiers from it
+:PROPERTIES:
+:status: planned
+:depends_on: SAC-M4 SAC-M10
+:END:
+
+Operator decisions:
+- 2026-12-07 (relayed by voice-mgr): "We need to figure out a way to keep this
+  list up-to-date. It's also version-specific I think. For agy, the current
+  fast model is called hydrogen."
+- 2026-12-08: "I've recently asked for a new type of resource to be added
+  which updates independently of agent harbor. This are data file that
+  describe the reality of the world outside of agent harbor. Our browser
+  automation scripts can also fall under this resource. ... I think it should
+  be part of ah-lib (or ah-lib is this resource - there is little downside to
+  updating prompts and scripts as long as we have a stable contract between
+  agent harbor and ah-lib)"
+- 2026-12-08: "Capability facts stemming directly from the software code stay
+  in our static model. But what are the latest models of the upstream LLM
+  providers and their prices changes over time, so it belongs to this new
+  resource."
+Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org
+(VUC strategy 4 and fm-mgr's FM26 router run on the fast tier).
+
+*** Deliverables
+- [ ] Spec, operator's requirement: add to specs/ah-lib/ah-lib-overview.md an
+  "Authoritative Requirements" section (namespace AHLIB) with AHLIB-AREQ1,
+  quoting the 2026-12-08 words above: ah-lib carries *world data*, data files
+  describing the world outside Agent Harbor (upstream LLM providers' current
+  models and their prices, browser-automation scripts), updated independently
+  of Agent Harbor releases behind a stable, versioned contract between Agent
+  Harbor and ah-lib (a schema version per data kind; Agent Harbor refuses a
+  schema version it does not know and reports it, never guesses). Observed:
+  a provider's new model or price reaches a running Agent Harbor by updating
+  ah-lib alone. Add the world-data directory and its contract to the ah-lib
+  overview and the file inventory.
+- [ ] Spec, the split (operator, 2026-12-08): facts that stem from an agent's
+  own code stay in the Agent Capability Model's static records (keys a
+  version accepts, native forms, the models its built-in catalog offers);
+  which model fills each tier, the providers' current models and prices are
+  world data. Session-Settings.md § Model and reasoning effort and
+  Agent-Capability-Model.md § Configuration Facet say so and point to it.
+- [ ] Code: a world-data loader in Agent Harbor (schema-versioned, read
+  through the ah-lib overlay chain the trusted layers select, refusing unknown
+  schema versions with a report line), and a provider model catalog in ah-lib
+  world data: per provider, its current models with tier (=fast=, =balanced=,
+  =strongest=), prices and the date and source of each fact.
+- [ ] Code: the tier resolver (SAC-M4) resolves a tier for an agent version as
+  the world data's tier model for the agent's provider, limited to the models
+  that agent version can select (its static ACM record, read from the
+  harness's own catalog where it ships one: Codex =models.json=, agy's
+  catalog). Seed: Codex (=gpt-6-luna= fast, =gpt-6.1-sol= balanced,
+  =gpt-6-astra= strongest, verified against the installed Codex), agy (fast
+  = =hydrogen=, per the operator, grounded in agy's catalog), and the other
+  launchers' providers. OpenCode follows its configured provider. The
+  operator's =model-tiers= configuration still overrides; the shipped
+  =model-tiers.toml= values move into world data.
+- [ ] Upkeep: the ACM upkeep check (ACM-AREQ1) reports an agent version whose
+  built-in catalog offers no model for a tier the world data names; a
+  world-data freshness check reports a provider catalog older than its stated
+  refresh interval.
+
+*** Verification
+- test_name: sac_m14_world_data_schema_version_refused
+  description: a world-data file with an unknown schema version is refused, reported, and leaves the previous data in effect
+  status: pending
+- test_name: sac_m14_world_data_update_without_release
+  description: replacing the provider catalog in an ah-lib overlay changes the resolved fast model with no Agent Harbor rebuild
+  status: pending
+- test_name: sac_m14_codex_tiers
+  description: fast/balanced/strongest resolve to gpt-6-luna/gpt-6.1-sol/gpt-6-astra for the installed Codex, limited to its models.json
+  status: pending
+- test_name: sac_m14_agy_fast_tier_is_hydrogen
+  description: agy's fast tier resolves to hydrogen, and the model is in agy's own catalog
+  status: pending
+- test_name: sac_m14_opencode_tier_follows_provider
+  description: OpenCode with an Anthropic provider resolves fast through that provider's world data; an unknown provider is partial with the reason
+  status: pending
+- test_name: sac_m14_upkeep_flags_missing_tier_model
+  description: a synthetic agent version whose catalog lacks the world data's tier model is reported by the upkeep check
+  status: pending
+- test_name: sac_m14_operator_override_wins
+  description: the operator's model-tiers configuration beats the world data and the launch report names the override
   status: pending
