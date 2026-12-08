@@ -3042,6 +3042,17 @@ impl RunSessions {
                 ),
             });
         }
+        // Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+        // instance lock, the write is not made here: opening the file is what
+        // the setting refuses (`crate::daemon::direct_db_open`).
+        if self.db.get().is_none() {
+            if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+                "writing this run's session rows",
+                crate::daemon::direct_db_open::DirectDbOpen::Primary,
+            ) {
+                return Some(SessionWriteReply::Failed { message: refusal });
+            }
+        }
         match self.db.get_or_try_init(|| open_direct_pool(&self.database_path)).await {
             Ok(_) => None,
             Err(message) => Some(SessionWriteReply::Failed {
@@ -5138,5 +5149,29 @@ mod routing_tests {
         assert!(runs.db.get().is_some());
         runs.register_run("direct", dir.path(), AgentSoftware::Acp, &[]).await;
         assert_eq!(runs.run_status().await.as_deref(), Some("running"));
+    }
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock but does not perform the session writes (here it has no
+    /// control socket), neither [`RunSessions::open`] nor a routed handle's
+    /// write falls back to opening the daemon's database: the run goes on
+    /// without its row, as the refusal says.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_no_write_falls_back_to_opening_a_running_daemons_database() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        assert!(
+            RunSessions::open("run-refused").await.is_none(),
+            "no handle when only the direct path is left"
+        );
+        daemon.assert_untouched("RunSessions::open");
+
+        let route = SessionWriteRoute::for_database(daemon.database());
+        let runs = RunSessions::with_parts(None, daemon.database(), "run-routed", Some(route));
+        let workspace = tempfile::tempdir().expect("workspace");
+        runs.register_run("refused", workspace.path(), AgentSoftware::Acp, &[]).await;
+        daemon.assert_untouched("RunSessions::register_run on a routed handle");
+        assert!(runs.db.get().is_none(), "no fallback pool was opened");
     }
 }
