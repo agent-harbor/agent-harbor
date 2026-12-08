@@ -18,7 +18,7 @@ last_updated: 2026-10-22
 > round H1 Spec Changes await approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
-> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval). Milestones M0–M8 in
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval). Milestones M0–M10 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -490,7 +490,17 @@ role, team_id, org_id)`:
      The task's own ceiling, the `budget` of
      [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
      is one of the applicable scopes, with the task's spend in that
-     ceiling's unit.
+     ceiling's unit. It is a cap on the task's `campaign` row in its
+     `per_campaign` window, the row that every settled turn of the task's
+     sessions updates, so a refusal by it names `campaign` and
+     `per_campaign`. It trips once that spend reaches `total`: its hard
+     threshold is 100%, a token ceiling is the smallest whole number of
+     tokens at or above `total`, and a USD ceiling is `total` in
+     microdollars, rounded as an authored USD cap is (§ "Layered Precedence
+     and Monotonic Tightening", "Normalisation"). It warns at the
+     organization's `soft_warn_percent`. When the policy also caps the
+     task's `per_campaign` window, both caps apply, and a refused turn's
+     breaker signal carries the thresholds of the cap that refused it.
    - The check and the insert of the admitted turn's pending entry are one
      transaction, under the organization's admission lock of Boundary 2, so a
      turn admitted on one process or server is counted by every check that
