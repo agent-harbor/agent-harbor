@@ -5,6 +5,11 @@
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
 > Parent spec: [WebUI-PRD.md § Operator Design Decisions](WebUI-PRD.md#operator-design-decisions-2026-11-05).
+> Terminal counterpart: the TUI's manager window mirrors this page, and where
+> the TUI specs are silent the TUI follows it
+> ([TUI-PRD.md → TWK-AREQ4, TWK-AREQ5](TUI-PRD.md#twk-areq5), with the element
+> map there); the pinned window is its session column without the sessions
+> sidebar. Nothing in the TUI specs changes this page.
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered

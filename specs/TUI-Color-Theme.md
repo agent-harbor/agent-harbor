@@ -98,7 +98,8 @@ terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
 - The agent's own terminal, shown in the native view, keeps the agent's
   colours: the theme governs what Agent Harbor paints.
 - On a palette whose colour 0 (dark) or 7 (light) equals its background,
-  cards fall back to the separating row and the header label of AAT-AREQ1.
+  bands fall back to blank rows and `›`, as the no-surface forms of
+  AAT-AREQ15 say.
 - _Observed by:_ a TestBackend test that no cell of any view carries an RGB
   colour under `terminal`; and the TUI stories, whose terminal palette
   picker repaints the `terminal` captures (WTA-AREQ15).
@@ -151,7 +152,9 @@ Operator, 2026-12-08: "your indicator system need to have fallbacks for no
 colors, no unicode, etc". The TUI picks a colour depth and a glyph set at
 start, each detected and each overridable, and draws every indicator in the
 form its rung defines
-([TUI-Activity-Design-Directions.md §26](Design-System/TUI-Activity-Design-Directions.md#26-the-fallback-ladder)):
+([Agent-Activity-TUI-PRD.md → AAT-AREQ15](Agent-Activity-TUI-PRD.md#aat-areq15); the
+design rationale is
+[TUI-Activity-Design-Directions.md §26](Design-System/TUI-Activity-Design-Directions.md#26-the-fallback-ladder)):
 
 | Rung        | Colour                                                         | Glyphs  |
 | :---------- | :------------------------------------------------------------- | :------ |
@@ -170,7 +173,8 @@ form its rung defines
   `unicode` when the locale's character set (`LC_ALL`, then `LC_CTYPE`, then
   `LANG`) is UTF-8 and `TERM` is not `linux` (the Linux console's fonts lack
   braille), `ascii` otherwise. In `ascii` each glyph is drawn as its ASCII
-  form from the vocabulary table, block elements (rounded corners, half
+  form from the vocabulary table
+  ([Agent-Activity-TUI-PRD.md → AAT-AREQ13](Agent-Activity-TUI-PRD.md#aat-areq13)), block elements (rounded corners, half
   cells) become full cells (square corners) and nothing non-ASCII is
   written.
 - **At `none`** the TUI writes no colour SGR (30–49, 90–107, `38;…`,
@@ -179,7 +183,7 @@ form its rung defines
   marked (the selected item of a menu, the pinned message, the shown view's
   button, a question's label).
 - **Motion** composes with every rung: `ui.motion = reduced` draws each
-  state's static glyph (TUI-Activity-Design-Directions.md §24).
+  state's static glyph (AAT-AREQ14).
 - _Observed by_ (planned): TestBackend tests that under `color_depth =
 "none"` no cell carries a colour and under `glyphs = "ascii"` no cell
   holds a non-ASCII character; the design stories' ladder picker (casts for

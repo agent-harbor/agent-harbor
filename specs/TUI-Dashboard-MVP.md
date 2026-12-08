@@ -9,7 +9,9 @@ last_updated: 2026-10-21
 ## Summary
 
 This document defines the minimum UX and default behaviors required for the
-`ah tui dashboard` screen to be productive:
+dashboard screen, the card grid that the manager window opens with
+`keys:open-dashboard` ([TUI-PRD.md → Window Kinds](TUI-PRD.md#window-kinds-pinned-and-manager)),
+to be productive:
 
 - A larger dashboard grid that supports up to 4 rows x 2 columns where terminal height allows
 - A clear “needs follow-up prompt” completion cue for tasks that end waiting on reprompt/login
@@ -169,12 +171,13 @@ The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-di
   dimmed), then the active branches, each with every live session under it,
   expandable down to sub-sessions and sub-agents as R12 shows them; a row shows
   its state, its title and its sub-session count.
-- The tree is the left pane of the TUI's home
-  ([TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout)). Maximizing it
-  (`keys:toggle-sidebar-fullscreen`) reflows its rows into cards; this
+- The tree is the sessions sidebar of the manager window
+  ([TUI-PRD.md → TWK-AREQ4](TUI-PRD.md#twk-areq4),
+  [Home](TUI-PRD.md#home-the-conversation-layout)). Maximizing it
+  (a double click on its button, or `keys:toggle-sidebar-fullscreen`, TWK-AREQ7) reflows its rows into cards; this
   dashboard, the card grid of R1 with the managers row of R11, is a screen of
   its own opened by `keys:open-dashboard` (WHOME-AREQ1, WHOME-AREQ3).
-- Enter on a conversation opens it in the centre pane; `keys:settle-conversation`
+- Enter on a conversation opens it in the manager window's centre; `keys:settle-conversation`
   settles or reopens it ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md)).
 
 ## Verification

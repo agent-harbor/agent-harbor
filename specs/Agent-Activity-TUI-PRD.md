@@ -1,3 +1,5 @@
+<!-- cspell:words does't Noto Cascadia Menlo Iosevka -->
+
 # Agent Activity TUI PRD — Product Requirements and UI Specification
 
 ## Summary
@@ -12,6 +14,12 @@ The TUI leverages the same **Ratatui** ecosystem as the main dashboard:
 - **crossterm**: Cross-platform terminal manipulation and event handling
 
 See [`TUI-PRD.md`](TUI-PRD.md) for the main dashboard design, [`ah-agent-record.md`](ah-agent-record.md) for the SessionViewer UI, and [`TUI-Color-Theme.md`](TUI-Color-Theme.md) for the shared color theme and semantic definitions. The choice of UI (SessionViewer vs Agent Activity TUI vs json-normalized) does **not** change how recording works: `ah agent record` always captures stdout/stderr plus shim streams; UIs simply notify the recorder about snapshots and forward shim data.
+
+Both kinds of TUI window show this view as their centre: the **pinned
+window** of one session (`ah <agent>`) and the **manager window** of all
+sessions (`ah tui`); [TUI-PRD.md → Window Kinds](TUI-PRD.md#window-kinds-pinned-and-manager)
+owns the windows, and this document owns the session column they share
+([The Session Column](#the-session-column)).
 
 > **Presentation (2026-11-19).** The Agent Activity view hides, coalesces and
 > merges events, and offers a verbosity knob, by the rules it shares with the
@@ -46,8 +54,8 @@ They bind this view as follows:
 - **AFID-AREQ2 (power-user posture).** Full tool arguments for every tool, full
   output behind the card's expand control and the Output Inspection Modal, exact
   durations and token counts. Compact first, complete one gesture away.
-- **AFID-AREQ3 (no silent drops).** Cards that do not fit the viewport show an
-  "N more above/below" marker; the Instructions Card must not displace the
+- **AFID-AREQ3 (no silent drops).** Items that do not fit the viewport show an
+  "N more above/below" marker; the composer must not displace the
   timeline until nothing is left to show. Truncated lines wrap or carry an
   expand marker.
 - **AFID-AREQ4 (order and attribution).** Native order; user prompts stay in the
@@ -63,107 +71,58 @@ They bind this view as follows:
   unknown context or cost is shown as unknown; a finished command is not
   `RUNNING`.
 
-## Timeline Activity Layout
+## The Session Column
 
-The Agent Activity interface is a structured **Timeline View**: one column of
-cards, oldest at the top, with the Instructions Card and the status row
-docked at the bottom. Cards are separated by **background colour, not by
-lines** (AAT-AREQ1 below): each card is a band of `color:surface` rows on the
-`color:base` screen, with one `color:base` row between two cards, and its
-details are collapsed until the user opens them (AAT-AREQ2).
+The Agent Activity view is the **session column**: the centre of both kinds of
+TUI window ([TUI-PRD.md → Window Kinds](TUI-PRD.md#window-kinds-pinned-and-manager),
+TWK-AREQ1). It is the pinned window's whole width under its title bar and the
+manager window's centre between its sidebars, drawn by the same code at both
+widths. Top to bottom (120x40, a pinned window, while the agent works and a
+question waits):
 
+```text
+ ◉ Fix the failing permissions test  ∙  demo-project  ∙  claude       1m 12s   ◨   <- title bar (TWK-AREQ3)
+  Question  claude  Where should the changelog entry go?                    ▸      <- question row (AAT-AREQ9)
+  Fix the failing permissions test and add a changelog entry      you 14:20       <- the pin (AAT-AREQ10)
+
+  I'll start with the failing test and the sandbox's mode table.          14:21    <- prose, time right
+  ◆ Read src/interpose.rs                                             40 lines ▸   <- calls (AAT-AREQ7)
+  ✕ Ran cargo test -p interpose | ~1.2 KB grep FAIL            exit 1  0:42 ▾   <- an open row
+                                                                                   <- one empty row
+      test interpose::mode ... FAILED                                              <- its well (AAT-AREQ2)
+    ! thread 'mode' panicked at src/interpose.rs:44
+                                                                                   <- one empty row
+  ◆ Asked you Where should the changelog entry go?                     open ▸
+
+                                                                                   <- dock padding row
+  ⡐ Running cargo test --workspace   test sandbox::paths ... ok              12s   <- the dock (AAT-AREQ11)
+  ◆ Watching cargo test output                                               12s
+                                                                                   <- dock padding row
+  › Describe the next step                                             ⏎ Send     <- the composer (AAT-AREQ12)
+ ? All shortcuts  ◉ 1  Alt+] Next in inbox      TUI  LLM       sonnet  $0.42  31% ctx  <- status bar (SVSB)
 ```
- Agent Activity · Claude session · Compact                         ? help   <- surface
-                                                                              <- base
-  YOU WROTE  Fix the failing permissions test                         14:20   <- surface
-                                                                              <- base
-  READ  src/interpose.rs 40–50 · src/main.rs 10–20                 14:22 ▸   <- surface
-                                                                              <- base
-  RAN  $ cargo test -p interpose | ~1.2 KB grep FAIL         0:42 · 14:23 ▾   <- surface_selected
-      test interpose::mode ... FAILED                                         <- (open: the body)
-     ┃ thread 'mode' panicked at src/interpose.rs:44                          <- output on code_bg
-      … +38 lines                                                             <- (the clamp, AFP-AREQ5)
-                                                                              <- base
-  THOUGHT  The test asserts a mode the sandbox does not grant…    14:24 ▸   <- surface
-                                                                              <- base
-  Describe your task…                                                         <- surface (Instructions Card)
 
-   AGENTS claude ▾                                          ⏎ GO   OPTIONS    <- chips: surface_raised / primary
- ? All shortcuts  F4 Switch to Claude TUI    0 halts prevented · 0 MB          <- status row
-```
+(The arrows and their notes are not drawn. The well, the dock and the composer
+are bands of their own surfaces; the composer and the dock read as one unit.)
 
-(The `┃` above marks the stderr gutter of the terminal output, a coloured
-cell, not a card border.)
-
-### Card Design `[status:proposed]`
+### Requirements `[status:proposed]`
 
 Operator, 2026-12-05: "rework the current design and aim for something that
 uses less borders, more background colors as logic separators of
 cards/content. We should follow the principle of having collapsed, but
-expandable event details like in the WebUI version."
+expandable event details like in the WebUI version." On the round-4 design,
+2026-12-09: "OK, the current TUI design is a good enough starting point, so
+let's make it official." The design's rationale and its mockups are
+[TUI-Activity-Design-Directions.md §23–§29](Design-System/TUI-Activity-Design-Directions.md#23-round-4-what-changed)
+and the Storybook `TUI/Design Directions 4` stories; the requirements are the
+ones below.
 
 <a id="aat-areq1-cards-are-bands-of-background-colour-not-boxes"></a>
 
-#### AAT-AREQ1: Cards are bands of background colour, not boxes
+#### AAT-AREQ1: Retired
 
-- A card is a run of full-width rows painted `color:surface`, inset by the
-  layout margin; one row of `color:base` separates it from the next card. No
-  card has a box-drawing border, a floating title box or a segmented control
-  box.
-- The user's cards and the agent's are told apart by background alone: a
-  user's card (YOU WROTE, a teammate's message) is a band of
-  `color:surface_raised`, every agent card (the Hero Card among them) a band
-  of `color:surface`. The flow is one continuous column, as the WebUI feed. The user at the
-  keyboard is `YOU`, whatever name the recording gives them (a recorded
-  native session's `native-session`).
-- The **header row** reads: the kind label (bold, in its role colour: RAN by
-  exit status, EDITED/READ/DELETED/THOUGHT as below, YOU WROTE in
-  `color:primary`), one space, the summary (the command, the files, the first
-  line of the thought), and right-aligned the duration (for timed events),
-  the time `HH:MM` (dimmed; only where the event's time is known, a prompt
-  and a command today — a card whose row carries no time shows none, never
-  a made-up one, AFID-AREQ7), and the disclosure mark: `▸` closed, `▾` open,
-  none when the card has nothing more to show. A running command's stop
-  mark `■` (`color:dim-error`, clickable) leads the right end. The header
-  row is a click target that opens and closes the card.
-- The **selected card** is the whole band painted `color:surface_selected`;
-  nothing else marks it (no border, no left bar, no inverse label). Copy is
-  `y` on the selected card and the mouse's right-click menu, not an icon.
-- **Inside an open card**, the body rows keep the card's background. Terminal
-  output, code blocks and diffs sit on an inset band of `color:code_bg`
-  (2 columns in from the card's text); a code block's language and copy hint
-  are on its first row in `color:code_header_bg`.
-- **Text wraps at the card's width.** A body line longer than the card's
-  inner width continues on the next row, broken after a space where one
-  fits, indented as far as its own indentation, list marker or line-number
-  gutter; a message's first line fills the header after the label and goes
-  on in the body. A message's Markdown paragraph is one line (a single line
-  break inside it is a space, as the WebUI renders it); blank lines,
-  headings, list items, quotes, tables and code keep their lines. Only the
-  header's summary of a non-message card (a command, a path) is cut with `…`.
-- A file read in `cat -n` form (Claude Code's `Read`, `1→text` or
-  `1<tab>text`) keeps its line numbers in a muted gutter, right-aligned and two
-  columns from the text (`1  [project]`); tabs become spaces.
-- A tool's card shows what the native client shows of its input before its
-  output: a written file's lines, numbered (`Write`); an edit's removed and
-  added text (`Edit`); a sub-agent's whole task (Claude Code's `Task`,
-  Codex's `spawn_agent`).
-- The **Instructions Card** is a `color:surface` band too; its buttons are
-  chips: one space of padding each side on a background (`color:primary` with
-  `color:base` text for GO, `color:surface_raised` for the others), not boxes.
-- The **frame** of the view is the screen itself: the title row and the
-  status row are `color:surface` bands, with no outer border.
-- Borders stay where an overlay must separate from what is under it: modals
-  and popups (the Output Inspection Modal, the help modal, the share popup)
-  keep a thin `color:border` line.
-- When the theme's `surface` equals its `base` (a theme that cannot tell them
-  apart, e.g. the terminal theme on a palette whose colour 0 is its
-  background), the separating row is kept and the header row's kind label
-  carries the card's start.
-- _Observed by:_ TestBackend goldens of every card kind, closed and open,
-  selected and not, in which no cell of a card is a box-drawing character
-  (a golden check over the cells); and the TUI stories of
-  [WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts).
+Replaced by AAT-AREQ7 (the feed's rows) and AAT-AREQ8 (surfaces). The ID is
+not reused.
 
 <a id="aat-areq2-details-are-collapsed-and-open-in-place"></a>
 
@@ -174,42 +133,58 @@ The view follows the WebUI feed's presentation rules
 four styles (AFP-AREQ4) and the same two-step disclosure (AFP-AREQ1: **rest**,
 then **open**).
 
-- At rest a card shows its header row and at most the style's clamp of
-  body lines, ending in `… +N lines` (AFP-AREQ5); a coalesced group shows
-  its one summary row.
-- `Enter` or `Space` on the selected card opens it in place (its full output,
-  text, diff, a group's members, a pipeline's stages); `Escape` or `Enter`
-  again closes it (`Escape` on a closed card leaves the view, as before).
-  `Tab` moves between the timeline and the Instructions Card; the cards have
-  no controls of their own to tab through.
-- Which cards fit and where each header sits is decided with every card at
-  rest; an open card's extra rows push the cards after it down (they may
-  leave the screen), so nothing above it moves. Opening moves no text that was already on screen
-  (AFP-AREQ8): the header row and the rest lines keep their rows.
-- A click on a card's header row toggles it.
+- At rest an item is its row (AAT-AREQ7) and at most the style's clamp of
+  body lines, ending in `... +N lines` (AFP-AREQ5); a coalesced group shows its
+  one summary row. A row with more to show ends in a chevron at the right
+  edge, in the meta ink: `▸` closed, `▾` open; a row with nothing more to show
+  has none.
+- `Enter` or `Space` on the selected row, or a click on it, opens it in place
+  (its full output, text, diff, a group's members, a pipeline's stages);
+  `Escape` or `Enter` again closes it (`Escape` on a closed row leaves the
+  view). `Tab` moves between the feed and the composer; the rows
+  have no controls of their own to tab through, except an open pipeline's
+  stages and counters (AAT-AREQ16).
+- **The well.** An opened row keeps its row; under it come one empty row, the
+  well, and one empty row before the next item. The well is a band of the
+  inset surface (`color:code_bg`), indented by the column's margin plus two
+  cells on both sides, with one padding row above and one below its lines.
+  It appears at once (no unrolling); its surface starts at the hover tint and
+  eases to the inset surface over 400 ms (at once with `ui.motion = reduced`).
+- Which items fit and where each row sits is decided with every item at
+  rest; an open item's extra rows push the items after it down (they may
+  leave the screen), so nothing above it moves. Opening moves no text that
+  was already on screen (AFP-AREQ8): the row and the rest lines keep their
+  rows.
+- Inside a well: terminal output and code keep a line-number gutter (muted,
+  right-aligned, two columns from the text); stderr lines are marked by a
+  `!` in the gutter as well as by colour; a code block's language and copy
+  hint are on its first row in `color:code_header_bg`. A file read in
+  `cat -n` form (Claude Code's `Read`, `1→text` or `1<tab>text`) keeps its
+  numbers in that gutter; tabs become spaces. A tool's well shows what the
+  native client shows of its input before its output: a written file's lines
+  (`Write`), an edit's removed and added text (`Edit`), a sub-agent's whole
+  task (Claude Code's `Task`, Codex's `spawn_agent`).
+- **Text wraps at the well's or the column's width.** A line longer than the
+  room continues on the next row, broken after a space where one fits,
+  indented as far as its own indentation, list marker or gutter. A message's
+  Markdown paragraph is one line (a single line break inside it is a space,
+  as the WebUI renders it); blank lines, headings, list items, quotes, tables
+  and code keep their lines. Only a call row's subject (a path, a long
+  argument) is cut with `...`; a command wraps (AAT-AREQ16).
 - The style knob (the four styles) sets the defaults everywhere at once;
-  opening a card is local and outlives a style change.
-- _Observed by:_ TestBackend tests of rest and open for each card kind, the
-  AFP-AREQ8 no-move check on the open, and the TUI stories' `open-one` and
-  `full` steps (WTA-AREQ15).
+  opening an item is local and outlives a style change.
+- _Observed by:_ TestBackend tests of rest and open for each row kind; the
+  AFP-AREQ8 no-move check on the open; a cell check of the well's geometry
+  (the empty rows, the padding rows, equal left and right insets); and the
+  Storybook parity stories (WTA-AREQ15).
 
 <a id="aat-areq3-two-card-styles-the-same-information"></a>
 
-#### AAT-AREQ3: Two card styles, the same information
+#### AAT-AREQ3: Retired
 
-Operator, 2026-12-05: "If it's easy, we can offer multiple styles perhaps."
-
-- `[tui] activity-card-style = "bands" | "outlined"` (and
-  `ah agent replay --viewer --card-style`) picks how cards are drawn; `bands` (AAT-AREQ1) is
-  the default.
-- `outlined` draws each card's same rows inside a rounded box on
-  `color:base`, two rows taller; the box is `color:border_focused` when the
-  card is selected, `color:warning` for an unanswered question,
-  `color:accent` for the Hero Card, `color:border` otherwise.
-- The style decides only this chrome: both styles lay out, clamp, open and
-  close the same cards with the same header and body rows.
-- _Observed by:_ the TUI stories' card style picker (WTA-AREQ15), whose
-  captures are made in both styles.
+The column has one style (AAT-AREQ7, AAT-AREQ8). `[tui] activity-card-style`
+and `ah agent replay --card-style` are not read; `ah config` reports the key
+as obsolete. The ID is not reused.
 
 <a id="aat-areq4-the-activity-view-shows-what-the-native-client-shows"></a>
 
@@ -320,21 +295,21 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
 
 - The timeline draws the session's content, not Agent Harbor's bookkeeping:
   a session awaiting input (and the kind of wait), a session resumed and the
-  activity heartbeat are no card (no native client draws them; the status
-  row says whether the session waits).
+  activity heartbeat are no row (no native client draws them; the dock and
+  the status row say whether the session waits).
 - What the agent's harness sends as the user's turn is shown as the native
   client shows it. Claude Code's own turns are hidden: a background task's
   `<task-notification>`, the
   `[Your previous response had no visible output…]` nudge, a local
   command's `<local-command-caveat>` and
   `<local-command-stdout>`, a `<system-reminder>`. A slash command
-  (`<command-name>/exit</command-name>…`) is the user's card as typed:
-  `YOU WROTE /exit`.
+  (`<command-name>/exit</command-name>…`) is the user's message as typed:
+  `/exit`.
 - A background task's notification is shown under its task, as Claude Code
   shows `Agent "…" finished`: the line ends the task's card body.
 - A sub-agent's task, which a recording also carries as the sub-agent's
   first user turn, is shown on the tool that gave it (its body), not as the
-  user's card.
+  user's message.
 - The recorder's own acknowledgement of a tool it snapshots
   (`protocol tool result accepted for snapshot`) is no output; a Codex
   `spawn_agent`'s reply
@@ -344,194 +319,588 @@ as THOUGHT cards, and harness-internal inputs shown as the user's cards.
   the wrapping), and the parity proof of AAT-AREQ4, which reports the hidden
   turns as `hidden_by_both`.
 
-### Visual Structure
+<a id="aat-areq6"></a>
 
-1. **Layout**: The content is centered with margins (e.g., 2-4 spaces) from the container edges.
-   - **Purpose**: Reduces visual clutter and focuses attention on the content.
+#### AAT-AREQ6: The column's regions, and nothing under the composer
 
-2. **Hero Card (Active State)**: The active state is highlighted as a "Hero Card".
-   - **Purpose**: Displays the **current, ongoing activity** of the agent (e.g. "Running tests...", "Thinking..."). It acts as a "Now Playing" indicator, ensuring the user always knows what the agent is doing right now, regardless of where they are in the history.
-   - **Position**: Always docked immediately above the Instructions Card, outside the scrollable timeline area. Not rendered inline in the timeline.
-   - **Forking Behavior**: When the Instructions Card is moved up into the timeline to fork the session, the Hero Card remains docked at the very bottom of the view.
-   - **Style**: A band of `color:surface` like every agent card (AAT-AREQ1), with no border, no left bar and no "ACTIVE" badge — the card's position outside the scroll area and its spinner are sufficient to indicate it's the current action.
-   - **Time Indicator**: Elapsed duration (e.g. `00:45`) at the right end of its header row (AAT-AREQ1). Upon completion, freezes to show the static **end time**.
+- The column is, top to bottom: the question rows (AAT-AREQ9), the pin
+  (AAT-AREQ10), the feed (AAT-AREQ7), the dock (AAT-AREQ11) and the composer
+  (AAT-AREQ12). The window's status bar
+  ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)) is the row
+  under it; the column ends at the composer.
+- The WebUI Instructions Card's bottom row has no TUI counterpart: its view
+  switch is the status bar's centre (SVSB-AREQ19), its indicator chips are the
+  status bar's right group, the focus's hints its left group (SVSB-AREQ14),
+  and its Go and Stop are the composer's button (AAT-AREQ12).
+- No timeline is drawn above the feed: neither window has an activity strip
+  or tide strip (the WebUI's TDP-AREQ7 strip has no TUI counterpart).
+- The feed is bottom-anchored. It ends one blank row above the dock, and gives
+  up the rows the question rows, the pin, the dock and the composer take;
+  opened question forms grow over it (AAT-AREQ9).
+- Every element of the WebUI's task details page that the session column
+  shows has its counterpart here, per the map in
+  [TUI-PRD.md → TWK-AREQ5](TUI-PRD.md#twk-areq5).
+- _Observed by:_ TestBackend goldens of the column at 120x40 and 160x48 in the
+  states `start`, `composer grown`, `question`, `dock several`, `pinned`,
+  `open` and `end`, asserting each region's rows; and the Storybook parity
+  stories (WTA-AREQ15).
 
-3. **Activity Cards**: Events are shown as cards, bands of background colour
-   (AAT-AREQ1), not boxes.
-   - **Background**: The entire screen uses a controlled background color (`color:base`), applied to **entire rows**, filling margins and empty spaces; each card is a band of `color:surface`.
-   - **Header**: The card's first row shows the Event Type (RAN, EDITED, THOUGHT, READ, DELETED, TASK COMPLETED) as a bold label in its role colour, followed by the summary (AAT-AREQ1).
-     - **Categories**: Uses specialized category labels.
-     - **Tool Execution**:
-       - **Title**: "RAN" label, colored by final exit code (`color:success` for 0, `color:failure` for non-zero).
-       - **Subject**: a shell tool's command line after the `$` prompt; any other tool's subject as it is: the pattern it searched for, the file or path it touched, the URL or query, a sub-agent task's description or the first line of its message, the agent an `interrupt_agent` stops (as the native clients show `Search(pattern: "pub fn")`, `Read(src/utils.rs)`; AAT-AREQ4); nothing when its event carries none, as the label names the tool already (never `RAN spawn_agent $ spawn_agent`). A shell tool without a command shows its name after the `$` prompt.
-       - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines. The command is displayed exactly once.
-         - **Command Name Coloring**: Each command name in the command line is colored by its exit status:
-           - **Success**: `color:success` (green) if the command's exit code is 0.
-           - **Failure**: `color:failure` (red) if the command's exit code is non-zero.
-           - **Skipped**: `color:muted` (gray) if the command was not executed (pipe broken by prior failure).
-           - **Running**: `color:accent` with pulse animation if the command is currently executing.
-         - **Pipeline Byte Indicators**: For pipelines (`cmd1 | 1.2 KB cmd2`), the pipe symbol `|` is drawn normally and is immediately followed by the byte count as a dim inlay hint (as IDEs inject inlay hints into code: smaller or dimmer than the command, at most a subtle background, no border, no doubled pipes), then the next command follows with normal spacing. This inline placement works correctly with multi-line pipelines. The operator (2026-11-23): "It was drawing the pipe symbol normally followed by a relatively dim text for the byte count (in human-friendly notation that rounds it to a reasonable unit and approximation when necessary). After the counter, the next command follows naturally. It looks a bit like the inlay hints that some IDE inject in code."
-           - **Content**: Shows the output size in human-friendly units rounded to about two significant digits, marked `~` when rounded (e.g., `213 B`, `~1.2 KB`, `~14 KB`, `~3.4 MB`); the exact count is in the tooltip.
-           - **Tooltip**: On mouse hover, displays detailed counts for **bytes**, **tokens**, and **lines**.
-           - **Interaction**: Clicking the indicator opens the **Output Inspection Modal** (see [Output Inspection Modal](#output-inspection-modal)).
-         - **Stop Button**: A stop button `■` is displayed for running commands.
-           - **Style**: `color:dim-error` (idle/completed) or `color:error` (active/hover).
-           - **Interaction**: Clicking the button terminates the designated command.
-     - **File Edits**:
-       - **Title**: "EDITED"
-       - **Color**: `color:success` to indicate successful modification.
-       - **Content**: Filename (optionally prefixed with a **Nerd Font icon**) and a git-style summary `+A -D`.
-     - **File Reads**:
-       - **Title**: "READ"
-       - **Color**: `color:success` to indicate information retrieval.
-       - **Content**: Filename (optionally prefixed with a **Nerd Font icon**) and line ranges.
-     - **Deleted**:
-       - **Title**: "DELETED"
-       - **Color**: `color:success` to indicate successful deletion.
-       - **Content**: Filenames (optionally prefixed with a **Nerd Font icon**) and a git-style summary `-D`.
-     - **Thought**:
-       - **Title**: "THOUGHT"
-       - **Color**: `color:success`.
-       - **Content**: Markdown content, including bullet lists and code blocks.
-     - **User Instructions**:
-       - **Title**: "YOU WROTE" for text prompts, "YOU SAID" for audio messages.
-       - **Collaborative Mode**: In collaborative sessions, "YOU" is replaced by the developer's name (e.g., "JOHN WROTE", "ALICE PARKER SAID"). The display format (full name, first name, handle) is controlled by configuration.
-       - **Collaborative Mode**: In collaborative sessions, "YOU" is replaced by the developer's name (e.g., "JOHN WROTE", "ALICE PARKER SAID"). The display format (full name, first name, handle) is controlled by configuration.
-       - **Color**: `color:primary` for the current user. Third-party messages (teammates) use a distinct color (e.g., `color:teammate`) to distinguish them from the user's own actions.
-       - **Optimistic State**:
-         - When the user submits instructions, a card is immediately created in an **Unconfirmed** state.
-         - **Indicator**: A small spinner indicator appears in the lower-right corner of the card.
-         - **Confirmation**: Once the server acknowledges the input (via a `TaskEvent`), the card transitions to the **Confirmed** state, and the indicator is removed.
-   - **Header controls**: The right end of the header row holds the duration, the time (`HH:MM`, dimmed) and the disclosure mark (`▸`/`▾`) as plain text on the card's background (AAT-AREQ1). The mark and the header row are clickable (open/close); copy is `y` on the selected card.
-   - **Body**: Content is nested within the card.
-     - **Commands**: For tools, the full command is displayed on the first line, prefixed with `$`.
-       - **Syntax Highlighting**:
-         - **Command**: `color:primary`.
-         - **Operators** (`|`, `&`, etc.): `color:command-operator`.
-         - **Flags** (`-help`): `color:command-flag`.
-         - **Arguments**: `color:text`.
-       - **Background**: The command line does not use a distinct background color, keeping it clean.
-     - **Output**: Command output follows, using the same background color as the card/app to maintain the seamless look.
-       - **Colors**: Standard output lines use consistent text color (`color:terminal:stdout` or `color:dim-text`) across all card types. Errors use `color:terminal:stderr`.
-     - **Code Blocks** (in markdown cards):
-       - **Header**: Header displaying the Language name (left) and a **Copy Button** `❐` (right).
-         - **Background**: `color:code-header-bg`.
-       - **Background**: Uses distinct, slightly lighter background color (`color:code-bg`) to separate code from text.
-       - **Padding**: 1 line of vertical padding (top/bottom) and 1 column of horizontal padding (left/right) around the code content.
-       - **Highlighting**: Code content is syntax highlighted.
+<a id="aat-areq7"></a>
 
-### Instructions Card (Task Entry)
+#### AAT-AREQ7: The feed is a calm log: prose, and one row per call
 
-The Instructions Card allows the user to provide feedback, new instructions, or branch the task. It follows the shared **Task Entry TUI** specification.
+- **Agent prose** has no mark: its Markdown, with the time `HH:MM` at the
+  right of its first row (and the model's name before the time on the first
+  message of a run by that model), in the meta ink.
+- **The user's message** is a band in the user's tint (AAT-AREQ8) holding what
+  was typed or said, with the author and time at the right of its first row:
+  `you` for the user at the keyboard, whatever name a recording gives them;
+  a teammate's name in a collaborative session (in the format the
+  configuration sets), its band in the teammate tint. Until the server
+  acknowledges a sent message (optimistic UI), its time reads `sending`.
+- **A call** is one row: `◆ Verb subject  meta ▸` (the meta at the right edge). The bullet `◆` is in the
+  kind's colour (AAT-AREQ13), `✕` in the failure colour when the call failed.
+  The verb, in the past tense and bold in the text colour, names the kind in
+  words (`Read`, `Searched`, `Fetched`, `Wrote`, `Edited`, `Deleted`, `Ran`,
+  `Dispatched`, `Thought`, `Watched`, `Asked you`), so no rung of the fallback
+  ladder needs colour to tell kinds apart. The subject is in secondary text: a
+  path underlined as a link ([Clickable-Identifiers.md](Clickable-Identifiers.md)),
+  a pattern, a URL or query, a sub-agent task's description, the first line of
+  a thought; a command as AAT-AREQ16 draws it. The right column holds the
+  meta (a size, a line count, `+A −D`, a duration, `exit N`) and the chevron
+  (AAT-AREQ2).
+- **A failure** says so in words: `exit N` in the failure colour, bold, in the
+  right column, and the first stderr line on the row under the call after
+  `!`, in secondary text.
+- **Calls follow one another** as consecutive rows, with no surface, frame or
+  guide line around a run of them. One blank row separates every other pair
+  of items (prose, a message, a run of calls, a question row, the turn's end).
+- **The turn's end** is one row: `✓ Done ∙ 1m 12s ∙ N tools ∙ +A −D`.
+- **The right column is dimmer.** Times, counts, `+A −D`, chevrons and states
+  on the right are in the meta ink: 80 % of the secondary text's contrast with
+  the surface, never under 4.6:1. `exit N` keeps the failure colour.
+- **Selection.** The selected row is on the hover tint across the column with
+  `›` in its first cell; nothing else marks it (no border, no left bar, no
+  inverse label). `y` copies the selected item; the right-click menu offers
+  the same.
+- **Landing.** A call that finishes leaves the dock and lands in the feed as
+  its row, whose background starts at the hover tint and fades to the page
+  over 400 ms (none with `ui.motion = reduced`). Nothing changes size.
+- _Observed by:_ TestBackend goldens of every row kind, at rest and selected,
+  whose cells are checked: the bullet's glyph and colour, the verb bold, the
+  right column in the meta ink; a contrast test of the meta ink in every GUI
+  theme; and the parity proof of AAT-AREQ4, which still finds every fact.
+
+<a id="aat-areq8"></a>
+
+#### AAT-AREQ8: Surfaces are plain, symmetric bands
+
+- Every surface in the column, the sidebars and the TUI menu (a question row,
+  the pin, a user's message, a well, the dock, the composer, a sidebar's
+  selected row) is a plain band: it spans the column less one cell on each
+  side, keeps two cells of padding inside on each side, and has square ends.
+  Nothing in them is a box-drawing border, a rounded corner, a half-cell cap
+  or a left bar.
+- The title bar, the manager's top bar and the status bar are full-width
+  bands of the chrome surface, with no outer border.
+- Borders stay only where an overlay must separate from what is under it:
+  modals and popups (the Output Inspection Modal, the help modal, the share
+  popup, the status row's popups) keep a thin `color:border` line. The TUI
+  menu has none (SVSB-AREQ19).
+- Where a rung of the fallback ladder has no surfaces (AAT-AREQ15), the blank
+  rows and `›` separate what the surfaces did.
+- _Observed by:_ a cell check over the goldens and the casts: every band's
+  left and right margins are equal and so are its paddings; no box-drawing or
+  block-element character is drawn outside a modal and the waterline.
+
+<a id="aat-areq9"></a>
+
+#### AAT-AREQ9: Questions are rows at the top of the column
+
+The terminal counterpart of the WebUI's question strip
+([WebUI-Task-Details-Page.md → TDP-AREQ22](WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
+
+- Each open question of the shown session is one row on the waiting tint at
+  the very top of the column, in the inbox's order: the label `Question`
+  (`Notice` for an information request) in the waiting ink (reverse video
+  without colour), who asks, the question's title in the heading weight, and
+  `▸` (`▾` when open). A question the agent blocked its own turn on (a
+  synchronous `agentQuestion`, [Agent-Question-Automation.md](Agent-Question-Automation.md))
+  is a row like the others; its label reads `Question ∙ agent stopped`.
+- At most three rows. With more, the first row reads `Questions 1–3 of N`
+  with `‹` and `›` that page by three.
+- A click, or `Enter` on the selected row, opens it in place: its row stays
+  and its form grows down over the pin and the feed, which do not move, and
+  stops above the dock. The form carries everything the native question
+  screen shows (AFID-AREQ1): the question, every option numbered with its
+  description and preview, the recommended option, single or multiple
+  choice, the free-text field, "or write another answer in the composer",
+  and a `⏎ Send` button. `1`–`9` pick, `Esc` or the row again closes it.
+- Sent, the row goes, and the answer lands in the feed as the user's message.
+  The feed keeps an `◆ Asked you <question>` row (the bullet in the waiting
+  colour) where the question was asked, its right column `open` or
+  `answered`.
+- While a question is open and nothing runs, the dock reads
+  `◉ Waiting for you ∙ N questions, at the top` (AAT-AREQ11).
+- _Observed by:_ TestBackend tests that a question row is at row 0 of the
+  column, that opening it moves no feed cell, that `1` picks the first option
+  and that sending removes the row and adds the user's message and the
+  `answered` state; the `question` and `answer form` parity stories.
+
+<a id="aat-areq10"></a>
+
+#### AAT-AREQ10: The message being answered is pinned under the questions
+
+The terminal counterpart of the WebUI's sticky user message
+([activity-feed-gui.md FST-B-30](Design-System/WebUI/activity-feed-gui.md)).
+
+- While the first row of the latest user message is above the top of the
+  feed, that message is one row under the question rows: its text on one
+  line in the user's tint (reverse video where the theme has no tint), cut
+  with `...`, with its author and time at the right. A click on it scrolls the
+  feed to the message.
+- While the message itself is visible at the top, no copy is shown.
+- The pin takes the feed's first row; the feed is bottom-anchored, so nothing
+  visible moves when it appears or goes.
+- _Observed by:_ a TestBackend test that scrolls a long turn: the pin appears
+  once the message's first row leaves the top, shows nothing while it is
+  visible, and a click on it scrolls the message into view.
+
+<a id="aat-areq11"></a>
+
+#### AAT-AREQ11: The dock shows what runs now
+
+- **Place.** A raised band directly on top of the composer, with no gap: the
+  two read as one unit. The feed ends one blank row above it.
+- **Height.** While anything runs (a call, the thought, a background command,
+  a monitor, the agent writing) or the session waits for the user, the dock
+  is its lines plus one padding row of the band above and one below. At rest
+  (`◦ Ready` before the first prompt, `✓ Turn complete ∙ your turn` after a
+  turn) it is its one line, unpadded. Its height changes only when the number
+  of running things does, or between rest and running.
+- **Lines.** One line per running thing, in start order: the swell
+  (AAT-AREQ14), the activity in the present tense (`Running`, `Reading`,
+  `Writing`, `Editing`, `Thinking`; a monitor `Watching` with a static `◆`
+  instead of the swell), the subject in secondary text, its latest output
+  line, and its seconds at the right. A running command's line ends with
+  `Stop`, which stops that command (the WebUI's stop button; `keys:stop`
+  stops the turn). At most four lines; past that the fourth reads `+N more`.
+- **When nothing runs** the dock is one line of the session's state: `◦ Ready`,
+  `⠤ Writing ∙ N tokens`, `◉ Waiting for you ∙ N questions, at the top`,
+  `✓ Turn complete ∙ your turn`. The turn's totals are the feed's `Done` row
+  and are not repeated.
+- **Hidden monitors.** Monitors that run in every session are not listed:
+  `[tui]` `dock.hidden_monitors`, a list of command prefixes, by default
+  `ah agent monitor` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)).
+- **Forking.** When the composer moves up into the feed to pick a fork point
+  (below), the dock stays at the bottom of the column.
+- _Observed by:_ TestBackend tests that drive a scenario with a background
+  command and a monitor: the dock goes from one line to two and back, with
+  the padding rows exactly while something runs, no gap above the composer,
+  and the `ah agent monitor` line absent; a test that a fifth running thing
+  shows `+2 more` on the fourth line.
+
+<a id="aat-areq12"></a>
+
+#### AAT-AREQ12: The composer wraps, grows upwards and holds the send button
+
+- The composer is a band under the dock with one padding row above and one
+  below its lines, `›` its prompt. Its lines wrap and it grows upwards with
+  its bottom edge fixed, to the cap of
+  [Design-System.md → Composers wrap and grow upwards](Design-System/Design-System.md#ds-composer-grow)
+  (half the terminal's rows), then scrolls inside itself.
+- Its send button is inside it, at the right of its last line: `⏎ Send`
+  (`Send` in ASCII), and `Stop` while the agent works and the composer is
+  empty. `Enter` sends; `Shift+Enter` adds a line, which the status bar's
+  hint says while the user types; no "Enter send" hint is shown anywhere.
+- Its cursor does not blink.
+- It is the Task Entry component in its session form
+  ([Task-Entry-TUI-PRD.md](Task-Entry-TUI-PRD.md)) for editing, history and
+  completion; `keys:show-launch-options` opens the launch options.
+- _Observed by:_ the Design-System TestBackend test (a line three times the
+  width wraps, the bottom row stays, sending shrinks it back); a cell test
+  that `⏎ Send` sits on the composer's last line and turns to `Stop` after a
+  send; a test that no frame in a scenario's capture carries SGR 5 or a
+  blinking cursor style.
+
+<a id="aat-areq13"></a>
+
+#### AAT-AREQ13: The glyph vocabulary
+
+This table is authoritative: Agent Harbor draws no other non-ASCII glyph in
+its windows' chrome, column and sidebars (the agent's own text and its
+native TUI are drawn as they are). The Storybook `GlyphTable` story is
+generated from it (`design/vocabulary4.json`, which a test compares with this
+table).
+
+| Glyph       | Name            | Meaning                                                             | ASCII form                    | Missing from (checked)                         |
+| :---------- | :-------------- | :------------------------------------------------------------------ | :---------------------------- | :--------------------------------------------- |
+| `⡐⠌⠊⠑⠡⢂⢄⡠`  | the swell       | something runs now: two dots ride a wave across one braille cell    | `_ . - ' ' - . _` (per frame) | Liberation Mono                                |
+| `⠤`         | level water     | something runs, motion reduced; working, outside the dock           | `-`                           | Liberation Mono                                |
+| `◉`         | waiting         | the session waits for the user                                      | `@`                           | Liberation Mono                                |
+| `◦`         | idle            | nothing runs and nothing waits                                      | `o`                           |                                                |
+| `✓`         | done            | a turn or step finished                                             | `v`                           | Liberation Mono, Noto Sans Mono                |
+| `✕`         | failed          | a call failed (non-zero exit, error)                                | `x`                           | Cascadia Mono, Liberation Mono, Noto Sans Mono |
+| `◆`         | bullet          | a call, thought, monitor or question, in its kind's colour          | `*`                           | Liberation Mono                                |
+| `›`         | prompt, pointer | the composer's prompt; the selected row; a crumb separator          | `>`                           |                                                |
+| `▸` / `▾`   | chevrons        | a row that opens: closed / open (the right column)                  | `>` / `v`                     | Liberation Mono                                |
+| `‹` / `›`   | pager           | the previous / next page of question rows                           | `<` / `>`                     |                                                |
+| `∙`         | separator       | between items of one line                                           | `.`                           |                                                |
+| `▪` / `▫` | priority pips   | priority as lit pips of three                                       | `*` / `.`                     |                                                |
+| `▐`         | half cell       | half a cell of the deliverables' waterline                          | a full cell                   |                                                |
+| `−`         | minus           | lines removed                                                       | `-`                           |                                                |
+| `⏎`         | enter           | the Enter key on the send button                                    | omitted                       | Liberation Mono, Noto Sans Mono                |
+| `◧` / `◨`   | panel toggles   | the left (sessions) and right (details) sidebar buttons (TWK-AREQ7) | `[` / `]`                     | to be checked                                  |
+
+- **Width.** Every glyph is East-Asian-width Neutral, except the bullet `◆`
+  (Ambiguous). Under a CJK locale (`LC_CTYPE` naming `zh`, `ja` or `ko`), or
+  with `[tui]` `ambiguous_wide = true`, the bullet takes its ASCII form so
+  the grid holds.
+- **Fonts.** Each glyph is in JetBrains Mono, DejaVu Sans Mono (and Menlo,
+  derived from it), Cascadia Mono and Iosevka, unless the last column says
+  otherwise; a terminal that draws block elements and braille itself needs no
+  font. In ASCII a mark whose form is a letter (`o`, `v`, `x`) is bold in the
+  text colour.
+- **Kind colours.** The bullet's colour per kind, from the theme's status
+  tokens: read, search and monitor `--status-active`; write and edit
+  `--status-success`; delete `--status-warning`; run and a question
+  `--status-waiting`; sub-agent and thought `--status-queued`; failed
+  `--status-error`; done `--status-success`.
+- A file's change in a sidebar is its letter, `A`, `M` or `D`, with `+A −D`.
+- _Observed by:_ a test that every non-ASCII character in every golden and
+  cast is in this table and none but `◆` is East-Asian Ambiguous; a test that
+  `vocabulary4.json` and this table agree; a font-coverage check over the
+  named fonts.
+
+<a id="aat-areq14"></a>
+
+#### AAT-AREQ14: Indicators move by colour, and only the dock moves its glyphs
+
+- **Nothing blinks or flashes.** No frame carries the blink attribute
+  (SGR 5); the cursor is steady.
+- **One moving glyph per running thing, only in the dock.** The title, the
+  sidebars and the feed's marks are static. Every other change is a colour
+  easing in place, never a change of size or symbol: a landing row, an
+  opened well, the expiring TUI menu. Wells, menus and sidebars open at once.
+- **Timing.** The base intervals below are scaled by `ui.motionSpeed` (×1.5,
+  ×1, ×0.6) on a 20 ms grid. `ui.motion = reduced` keeps data and clocks and
+  drops the movement: each indicator takes its Reduced form.
+
+| Indicator       | What it tells                    | How it is drawn                                                                                           | Motion                                   | Reduced        |
+| :-------------- | :------------------------------- | :-------------------------------------------------------------------------------------------------------- | :--------------------------------------- | :------------- |
+| **Swell**       | this runs now                    | one braille cell in the working colour, first on its dock line                                            | 8 frames × 110 ms                        | `⠤`            |
+| **State marks** | a session's or turn's state      | `◦` idle, `⠤` working (static outside the dock), `◉` waiting, `✓` done, `✕` failed; the shape alone tells | none                                     | same           |
+| **Waiting**     | the session waits for the user   | the status bar's `◉ N` (the inbox)                                                                        | its colour eases toward the bar's, 2.4 s | steady         |
+| **Landing**     | this just finished               | the landed row's background starts at the hover tint                                                      | fades to the page over 400 ms            | none           |
+| **Dock**        | what runs now, and for how long  | AAT-AREQ11                                                                                                | the swell; the seconds tick              | seconds tick   |
+| **Questions**   | the agent asked the user         | rows at the top of the column (AAT-AREQ9)                                                                 | none                                     | same           |
+| **Pin**         | the message the feed answers     | one row in the user's tint under the questions (AAT-AREQ10)                                               | none                                     | same           |
+| **TUI menu**    | where the TUI button switches to | SVSB-AREQ19                                                                                               | fades out in its last 400 ms             | closes at once |
+| **Bullets**     | what a call does                 | `◆` in the kind's colour (`✕` failed); the verb names the kind                                            | none                                     | same           |
+| **Chevrons**    | a row opens / is open            | `▸` / `▾` at the right edge, in the meta ink                                                              | none                                     | same           |
+| **Waterline**   | bounded progress (deliverables)  | a bar of background cells with a half-cell step (`▐` in the track's colour over the fill)                 | grows with the value                     | same           |
+
+- **The swell's frames** are two dots, the right one two steps behind the
+  left, on the heights 3 2 1 0 0 1 2 3 of a braille cell (`⡐ ⠌ ⠊ ⠑ ⠡ ⢂ ⢄ ⡠`):
+  a wave passing, not a rotation. Its ASCII form follows the left dot's
+  height.
+- _Observed by:_ a TestBackend test over a scenario's frames: the only cells
+  whose glyph changes between frames with no new event are the dock's swell
+  cells; no frame carries SGR 5; with `ui.motion = reduced` no glyph changes
+  without an event.
+
+<a id="aat-areq15"></a>
+
+#### AAT-AREQ15: Every indicator at every rung of the fallback ladder
+
+[TUI-Color-Theme.md → TCT-AREQ4](TUI-Color-Theme.md#tct-areq4-every-indicator-has-a-form-at-each-rung-of-the-fallback-ladder)
+defines the rungs and how one is picked; each indicator is drawn at each rung
+as follows:
+
+| Indicator    | True colour (theme)                                          | 256 colours          | 16 colours (palette)                                                                                          | No colour                                                                 | ASCII                     |
+| :----------- | :----------------------------------------------------------- | :------------------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------ | :------------------------ |
+| Swell        | braille in the working colour                                | nearest cube colour  | ANSI 6 (dark) / 4 (light)                                                                                     | braille, bold                                                             | `_.-''-._`                |
+| State marks  | `◦ ⠤ ◉ ✓ ✕` in the state colours                             | nearest cube colours | ANSI 6 / 3 / 2 / 1 (dark)                                                                                     | the shapes, `◉ ✓ ✕` bold                                                  | `o - @ v x`               |
+| Waiting ease | colour toward the bar                                        | steady               | steady                                                                                                        | steady, bold                                                              | as its colour rung        |
+| Bullets      | `◆` in the kind colours                                      | nearest cube colours | ANSI accents                                                                                                  | `◆` bold; the verb names the kind                                         | `*`                       |
+| Chevrons     | `▸ ▾` in the meta ink                                        | nearest cube colour  | ANSI 7 dim (dark); default                                                                                    | `▸ ▾`                                                                     | `> v`                     |
+| Right column | the meta ink                                                 | nearest cube colour  | ANSI 7 dim on the page                                                                                        | default                                                                   | as its colour rung        |
+| Failure      | `✕` red, `exit 1` red bold                                   | the same, nearest    | ANSI 1                                                                                                        | `✕` and `exit 1` bold, the `!` line                                       | `x`                       |
+| Surfaces     | square bands: raised, input, tints                           | nearest cube colours | ANSI 0 bands (dark); none                                                                                     | none: blank rows and `›` separate                                         | the same bands            |
+| Selection    | hover tint and `›`                                           | the same, nearest    | `›` (bold)                                                                                                    | `›` (bold)                                                                | `>`                       |
+| User's turn  | the user's tint                                              | the same, nearest    | ANSI 0 (dark); `›` (light)                                                                                    | `›` in column 2                                                           | `>`                       |
+| Pin          | one row in the user's tint                                   | the same, nearest    | ANSI 0 (dark); reverse                                                                                        | reverse video                                                             | as its colour rung        |
+| Question row | waiting tint, label in the waiting ink                       | the same, nearest    | ANSI 0, label ANSI 7 bold                                                                                     | label in reverse video                                                    | as its colour rung        |
+| TUI button   | hover surface, bold                                          | the same, nearest    | reverse video                                                                                                 | reverse video                                                             | as its colour rung        |
+| TUI menu     | the button's surface, the current item on a link tint        | the same, nearest    | ANSI 0; current reversed                                                                                      | current item reversed                                                     | as its colour rung        |
+| Panel toggle | on: link colour bold on the hover surface; off: the meta ink | the same, nearest    | on: reverse video                                                                                             | on: reverse video                                                         | `[` `]`                   |
+| Links        | underline, the link colour                                   | the same             | underline                                                                                                     | underline                                                                 | underline                 |
+| Diff         | `+` and green rows                                           | the same, nearest    | `+` in ANSI 2                                                                                                 | `+` / `−` signs                                                           | `+` / `-`                 |
+| Pipeline     | stage names in status colours; counts on a subtle band       | the same, nearest    | names ANSI 2 / 1, strings ANSI 5, counts on ANSI 0 with ANSI 7 (no band on a light palette, the count italic) | the words on the right, a stage not run italic, names bold, counts italic | the same, `...` for a cut |
+
+- The 256-colour rung picks each cell's nearest cube colours, moving the
+  foreground to the next nearest that keeps its contrast floor on the reduced
+  background. The no-colour rung writes no colour SGR at all. With
+  `ui.motion = reduced` every rung draws the static forms (`⠤` or `-`, no
+  ease, no fades).
+- _Observed by:_ TestBackend tests per rung over one scenario: the ASCII
+  captures hold no non-ASCII character, the no-colour captures no colour SGR,
+  the 256-colour captures no 24-bit colour, and no capture SGR 5; the
+  Storybook `FallbackLadder` stories show the real output per rung beside the
+  mockups.
+
+<a id="aat-areq16"></a>
+
+#### AAT-AREQ16: Commands and shell pipelines as the WebUI draws them
+
+The operator, 2026-12-09: "Something that does't look quite finished is how
+shell pipelines are rendered. These need to have the sophistication of the
+WebUI". A command row reaches parity with the WebUI's
+[activity-feed-gui.md FST-B-20..FST-B-23](Design-System/WebUI/activity-feed-gui.md#35-pipelines-as-production-shows-them-operator-point-5)
+(as amended by FST-B-29, FST-B-32 and FST-B-33) and
+[activity-feed.md FEED-23..FEED-25](Design-System/WebUI/activity-feed.md), with
+the terminal adaptations stated here. The terminal form is drawn in
+[TUI-Activity-Design-Directions.md §30](Design-System/TUI-Activity-Design-Directions.md#30-shell-commands-pipelines-and-the-sidebar-toggles).
+
+- **Unified Command Display.** A command is shown exactly once, as its row's
+  subject after `Ran`: `$` in the meta ink, then the command line, syntax
+  highlighted (flags in the secondary text, quoted strings in the string
+  ink, operators `|`, `&&`, `||`, `;` and redirections bold in the text
+  colour; [Theme Colors](#theme-colors)). The line itself conveys every
+  status: no separate pipeline badges, stage list or exit-code line at rest.
+  Each stage's command name is bold in its status colour: succeeded the
+  success ink, failed the failure ink, not executed italic in the secondary
+  text, running the working colour easing (steady with motion reduced;
+  AAT-AREQ14). The overall state is also said in words in the right column,
+  so colour is never the only cue (FEED-1): `exit N` when the exit is
+  non-zero (a chain stops at its failed command, whose successors are not
+  run), `stage N failed` when a middle stage of a pipe failed and the last
+  succeeded (the bullet then in the warning colour, as the WebUI's recovered
+  pipeline), `running`, else the output's size; `exit N` and `stage N failed`
+  in the failure ink, bold.
+- **Pipeline Byte Indicators.** After each `|`, drawn normally, the bytes that
+  flowed through that pipe follow as an inlay hint: one space, the count in
+  the meta ink on a subtle band one cell wider on each side (the page mixed a
+  few percent toward the text; no border, no doubled pipes), one space, then
+  the next command. The count is the WebUI's one format (FST-B-32, FST-B-33:
+  exact below 1 KB, about two significant digits above, `~` when rounded:
+  `213 B`, `~1.2 KB`, `~14 KB`, `~3.4 MB`). Pointed at or selected, the status
+  bar's left hint gives the exact bytes, lines and estimated tokens (the
+  WebUI's tooltip).
+- **Wrapping.** A command longer than the room wraps before an operator, its
+  continuation lines starting with the operator at the first command's
+  column; a single stage longer than a line wraps between its words (a
+  quoted string between its words) four cells in. The right column stays on
+  the first row, and the column never scrolls sideways.
+- **Stages and counters are click targets.** Each stage's command name and
+  each byte counter is a click target, underlined under the pointer; the open
+  one is underlined on the hover surface (reverse video without colour). With
+  the keyboard, the selected row holds a cursor over its targets: `Left` /
+  `Right` (or `Tab` / `Shift+Tab`) move it and `Enter` does what a click
+  does.
+- **One panel per command.** A stage or a counter opens its panel in the
+  row's well (AAT-AREQ2), under a header row and an empty row; the same
+  target again, or `Esc`, closes it, and opening another replaces it.
+- **A stage's panel** (FST-B-21): `stage N` and its command; at the right its
+  state (`exit N`, `not executed`, `running`), its duration and its bytes in
+  and out; then its own output (stdout and stderr, stderr marked `!` in the
+  failure colour) with line numbers as wide as the largest number. A stage
+  that did not run says which command stopped the chain
+  (`not run: test exited 1`).
+- **A pipe's panel** (FST-B-22): `pipe N` and `writer | reader`; at the right
+  the exact bytes and `text` or `binary`. The bytes show as numbered text
+  when they decode as UTF-8 with no control characters other than tab,
+  newline, carriage return and SGR colour sequences; otherwise as a hex dump
+  with an 8-digit hex offset, 16 bytes per line in two groups of 8, two
+  spaces and an ASCII column with `.` for a byte outside printable ASCII.
+  When the panel's inner width is under 78 cells the dump shows 8 bytes per
+  line, so nothing scrolls sideways. The panel shows at most eight lines at a
+  time and scrolls inside itself over the first 4 KiB, ending
+  `... N more bytes`, which opens the
+  [Output Inspection Modal](#output-inspection-modal) on the whole.
+- **Running.** A running command is a dock line (AAT-AREQ11): the swell,
+  `Running` and its command line on one row, cut at the dock's width, every
+  stage name easing in the working colour and every counter growing as the
+  bytes flow, and `Stop`, which stops it. It lands in the feed with its final
+  state.
+- **Fixture.** The TUI's pipeline scenario carries real per-stage results for
+  a text pipe of several hundred bytes, a binary pipe (`gzip -c … | base64`
+  or `xxd`-style data), a failed middle stage, a stage that was not executed
+  (a chain after a failure), a running stage, and a long pipeline that wraps
+  (FST-B-23's cases plus the wrap).
+- _Observed by:_ TestBackend tests over that scenario: each stage name's
+  foreground is its status colour and the words are in the right column;
+  the counters follow each `|` in the meta ink; the long pipeline breaks only
+  before operators; `Enter` on a failed middle stage shows its exit code,
+  duration, bytes and numbered output; `Enter` on the binary counter shows
+  offsets and the ASCII column, 16 bytes per line at 160 columns and 8 at 80;
+  and the
+  Storybook parity story shows the real rows beside the WebUI's
+  `pipeline`, `stage` and `binary` captures.
+
+### Rows by Kind
+
+Design detail of AAT-AREQ7 and AAT-AREQ16 per event kind.
+
+1. **Layout**: the column keeps one cell of margin on each side and two of
+   padding inside each band (AAT-AREQ8); every row is painted, filling the
+   margins and empty spaces with the page (`color:base`).
+
+2. **What runs now is the dock.** What the agent does now is the dock
+   (AAT-AREQ11), outside the scrollable feed, directly on the composer; it is
+   not rendered in the feed. A running command's elapsed seconds are its dock
+   line's; when it finishes, its feed row's right column shows its duration.
+
+3. **Rows**, the verb in bold, the subject in secondary text:
+   - **Tool execution** (`Ran`): the subject is the command per AAT-AREQ16
+     (**Unified Command Display**, **Pipeline Byte Indicators**) for a shell
+     tool; any other tool's subject as it is: the pattern it searched for, the
+     file or path it touched, the URL or query, a sub-agent task's description
+     or the first line of its message, the agent an `interrupt_agent` stops
+     (as the native clients show `Search(pattern: "pub fn")`,
+     `Read(src/utils.rs)`; AAT-AREQ4); nothing when its event carries none, as
+     the verb names the tool already (never `Ran spawn_agent $ spawn_agent`).
+     A shell tool without a command shows its name after the `$` prompt.
+     Clicking a counter, or `... N more bytes` in its well, opens the
+     [Output Inspection Modal](#output-inspection-modal).
+   - **File edits** (`Edited`, `Wrote`): the path (a link), and `+A −D` in the
+     right column.
+   - **File reads** (`Read`): the path (a link) and its line ranges.
+   - **Deleted** (`Deleted`): the paths, and `−D`.
+   - **Search** (`Searched`, `Fetched`): the pattern, URL or query, and the
+     match count.
+   - **Thought** (`Thought`): its first line; opened, its Markdown, including
+     bullet lists and code blocks.
+   - **Sub-agent** (`Dispatched`): its task's description; opened, its inner
+     rows under it (AFID-AREQ4).
+   - **Monitor** (`Watched`): the watched command; its lines while it runs are
+     the dock's.
+   - **User instructions**: the user's band (AAT-AREQ7); a spoken message reads
+     `said` after the author in its right column. Collaborative sessions name
+     the teammate (full name, first name or handle, as configured), on the
+     teammate tint.
+4. **Wells** (AAT-AREQ2):
+   - **Commands**: the full command on the first line after `$`, highlighted
+     (command `color:primary`, operators `color:command-operator`, flags
+     `color:command-flag`, arguments `color:text`), then the output in
+     `color:terminal:stdout`, stderr in `color:terminal:stderr` with its `!`.
+   - **Code blocks** (in Markdown): the language on the first row in
+     `color:code_header_bg` with the `y copy` hint at its right; the code
+     syntax highlighted, one padding row above and below.
+
+### Composer (Task Entry)
+
+The composer (AAT-AREQ12) is where the user gives feedback or new
+instructions, or branches the task. It follows the shared **Task Entry TUI**
+specification.
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](Task-Entry-TUI-PRD.md) for detailed behavior, layout, and interaction rules.
 
-- **Context**: In the Agent Activity TUI, this card is inserted into the timeline.
-- **Submission Behavior**:
-  - When the user submits a prompt (via Enter or the GO button), the following sequence occurs:
-    1. A **User Instructions** card is immediately created in the timeline in an **Unconfirmed** state (optimistic UI).
-    2. The task entry text area is **cleared** to prepare for the next input.
-    3. The action bar buttons (GO, OPTIONS) are replaced with a **STOP** button to allow canceling the agent's execution.
-  - The STOP button remains visible while the agent is processing. Once the agent completes its turn or is stopped, the action bar returns to showing GO and OPTIONS buttons.
-- **Forking**: Moving the card up/down (`keys:move-to-previous-snapshot`/`keys:move-to-next-snapshot`) changes the fork point for the new instructions.
-  - **Forking Tooltip**:
-    - **Trigger**: Displayed immediately when the mouse hovers over the whitespace between two activity cards.
-    - **Content**: "Click here to fork".
-    - **Style**:
-      - **Text**: `color:tooltip`
-      - **Background**: `color:tooltip-bg`
-      - **Position**: Appears on top of other content, positioned relative to the card's right-side buttons as shown in the `Terminal Activity Layout` example above.
-    - **Behavior**:
-      - **Expiration**: The tooltip automatically hides after **5 seconds** of mouse inactivity.
-      - **Interaction**: Clicking the tooltip moves the **Instructions Card** to the insertion point between the two cards, enabling the user to fork the session from that specific point (equivalent to keyboard positioning).
+- **Submission.** When the user sends a prompt (`Enter` or the `⏎ Send`
+  button):
+  1. The user's message is added to the feed at once, its time reading
+     `sending` until the server acknowledges it (AAT-AREQ7).
+  2. The composer is cleared and returns to one line.
+  3. Its button reads `Stop` while the agent works and the composer is empty;
+     a click on it (or `keys:stop`) stops the agent's turn. When the turn
+     ends or is stopped, it reads `⏎ Send` again.
+- **Forking.** Moving the composer up or down
+  (`keys:move-to-previous-snapshot` / `keys:move-to-next-snapshot`) changes
+  the fork point of the new instructions: the composer is drawn between two
+  feed items, and the dock stays at the bottom of the column (AAT-AREQ11).
+  - **Forking hint.** When the pointer rests over the blank row between two
+    items, the status bar's left hint reads `Click here to fork` (in
+    `color:tooltip` on `color:tooltip-bg`) and hides after 5 seconds without
+    pointer movement. A click on that row moves the composer to that
+    insertion point, as the keys do.
 
 ### Footer
 
 The footer is the session viewer's status bar, the same row in this view and
 in the native view:
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) specifies its
-segments, labels, colors, drop order, the overlays that replace it (the
-incremental-search footer, the fork tooltip) and the popups its segments open.
+segments, labels, colors, drop order, the centre section with the `TUI` and
+`LLM` buttons and the TUI menu (SVSB-AREQ19), the overlays that replace it
+(the incremental-search footer, the fork hint) and the popups its segments
+open.
 
-### Context Sidebar
+### The Right Sidebar: Context, Changes and Opened Items
 
-`keys:toggle-context-sidebar` (`F2`) toggles a sidebar on the right listing the
-files loaded into the agent's context, grouped by why they were loaded
-(`agents_md`, `referenced_guide`, `requested`), and,
-(2026-11-04), the context breakdown of
-[LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4), fetched
-when the sidebar opens (never pushed): the same content as the status bar's
-`N% ctx` popup, with its files and their line ranges replacing that grouping
-once the answer arrives.
+The window's right sidebar (its button, keys, widths and narrow-width rules:
+[TUI-PRD.md → TWK-AREQ6 and TWK-AREQ7](TUI-PRD.md#twk-areq6)) shows the
+session's details and what the user opens from the column:
 
-### Changes Pane
-
-Decided (operator, 2026-11-18; aligned with the WebUI 2026-11-19). In a Manager conversation and in a branch
-session, `keys:toggle-changes-pane` shows the changes sidebar on the
-right, as the WebUI's
-([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)
-own its content): the Requirements, Specs, Implementation Details, Tests and
-Code tabs (`Tab` / `Shift+Tab`; renamed and reordered and the "Needs you" strip
-removed on 2026-11-18/19, RS-AREQ9 and RS-AREQ12), in the scope of the session.
-On the Requirements tab, `keys:approve-areq`, `keys:reword-areq` (an inline edit
-in the Task Entry text area), `keys:reject-areq` and `keys:comment-areq` act on the selected
-proposed AREQ, and `keys:cycle-changes-grouping` cycles the grouping (per
-milestone, per commit) in a branch session; the keys are assigned in
-[TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md) (the **Conversations and
-AREQs** group). The pane and the Context Sidebar share the right column; opening
-one closes the other.
+- **Context.** `keys:toggle-context-sidebar` (`F2`) shows the sidebar on its
+  Context tab: the files loaded into the agent's context, grouped by why they
+  were loaded (`agents_md`, `referenced_guide`, `requested`), and the context
+  breakdown of
+  [LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4),
+  fetched when the tab opens (never pushed): the same content as the status
+  bar's `N% ctx` popup, with its files and their line ranges replacing that
+  grouping once the answer arrives.
+- **Changes.** The Requirements, Specs, Implementation Details, Tests and Code
+  tabs of the WebUI's changes sidebar
+  ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)
+  own their content), in the scope of the session: `Tab` / `Shift+Tab` move
+  between them. On the Requirements tab, `keys:approve-areq`,
+  `keys:edit-areq` (an inline edit in the composer), `keys:reject-areq` and
+  `keys:comment-areq` act on the selected proposed AREQ, and
+  `keys:cycle-changes-grouping` cycles the grouping (per milestone, per
+  commit) in a branch session; the keys are assigned in
+  [TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md) (the **Conversations
+  and AREQs** group).
+- **Opened items.** A path, a diff or another clickable identifier opened from
+  the column (a click, or `Enter` on a selected link) opens in the right
+  sidebar ([Clickable-Identifiers.md](Clickable-Identifiers.md), CLK-AREQ8):
+  a file this session changed opens at its diff, with old and new line
+  gutters. Opening an item shows the sidebar if it was hidden (the WebUI's
+  WUI-SH-11). `Esc` in the sidebar returns the focus to the column.
 
 ### Real-Time Behavior
 
-- Cards slide in from the bottom.
-- The view automatically tracks the newest event when the user hasn't scrolled up.
-- Scrolling to the bottom of the activity stream automatically activates the auto-follow behavior.
-- "Hero Status" (current action) can stick to the bottom of the view if the user scrolls up to review history.
+- A finished call lands in the feed with the landing ease (AAT-AREQ7); nothing
+  slides or grows.
+- The feed follows new content only while it is at the bottom (the WebUI's
+  TDP-AREQ25); scrolled up, it stays where the user put it and the status
+  bar's hint reads `End latest`. Scrolling back to the bottom follows again.
+- The dock always shows what runs now, wherever the feed is scrolled.
 
-### Inline Blocking-Question Card
+### Blocking Questions
 
-> **Fidelity (AFID-AREQ1, AFID-AREQ4):** the card must carry everything the native
-> question screen shows: question text, every option with its description and
-> preview, the recommended option, single/multi-select, and the free-text
-> field. Permission prompts get the same treatment (action, command or path,
-> choices, and the recorded decision). See
+> **Fidelity (AFID-AREQ1, AFID-AREQ4):** the question's form must carry
+> everything the native question screen shows: question text, every option
+> with its description and preview, the recommended option, single/multi-select,
+> and the free-text field. Permission prompts get the same treatment (action,
+> command or path, choices, and the recorded decision). See
 > [Activity-View-Fidelity.md](Activity-View-Fidelity.md#native-states).
 
-A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
-its own mechanism and **blocked its own turn** until answered — see
-[Agent-Question-Automation.md](Agent-Question-Automation.md)) is rendered as an **inline,
-answerable card in the activity timeline** when the question's category is **not** in the task's
-`--auto-answer` set. There is precedent for interactive answering in the sudo-approval flow, but
-that is a modal prompt; this card is **inline in the timeline**, in place, keyed off the
-proposed `SessionEvent::AgentQuestion` event:
-
-- Header label **"AGENT QUESTION"** in the **blocked** accent (`color:warning`), on a band of
-  `color:surface_attention` rather than `color:surface` (AAT-AREQ1: no border, no left bar) —
-  the agent is **stopped** waiting for this answer, not merely reporting progress.
-- The card body renders the prompt and, per the question kind, a selectable option list
-  (single/multi-choice with the cursor/selection model used elsewhere in the TUI), a free-text
-  input line, or a y/n confirmation.
-- The user answers **in place** (arrow/enter for choices, typed text + enter for free-form, y/n
-  for confirmation); on submit the answer is delivered through `Session::deliver` and the agent
-  **unblocks and continues**. The submitted answer then renders as a normal "YOU RESPONDED"
-  entry in the timeline.
-- A dedicated input minor mode governs focus while the card is active (analogous to
-  `MODAL_NAVIGATION_MODE` but scoped to the inline card); see §4 Input Minor Modes.
+A synchronous, blocking `agentQuestion` (the third-party agent asked the user
+a question through its own mechanism and **blocked its own turn** until
+answered — see [Agent-Question-Automation.md](Agent-Question-Automation.md)),
+whose category is **not** in the task's `--auto-answer` set, is a question
+row at the top of the column (AAT-AREQ9), labelled `Question ∙ agent
+stopped`, keyed off the proposed `SessionEvent::AgentQuestion` event. Its
+form offers, per the question kind, a selectable option list (single or
+multiple choice), a free-text input or a yes/no confirmation. On send the
+answer is delivered through `Session::deliver`, the agent unblocks and
+continues, and the answer lands in the feed as the user's message. A
+dedicated input minor mode governs focus while a form is open (analogous to
+`MODAL_NAVIGATION_MODE`; see §4 Input Minor Modes).
 
 **Inbox-on-stop.** If the session **stops / goes dormant** on an unanswered blocking question,
 it is routed to the **Input-Required inbox** exactly like a session whose agent **ended its
 turn** awaiting user action — reusing the `SessionAwaitingInput` → blocked-bucket / `WebUiInbox`
 routing in [Notification-Routing.md](Notification-Routing.md). It sorts into the **blocked
-(agent stopped)** bucket ahead of async feedback requests. Answering it (inline once reopened,
+(agent stopped)** bucket ahead of async feedback requests. Answering it (in its form once reopened,
 or from the inbox surface) delivers through the same `Session::deliver` path, resuming the
 session if dormant.
 
 ### Dimmed / Discarded Events
 
-When a session is forked (by moving the Instructions Card up), events below the fork point are rendered in a "Dimmed" state:
+When a session is forked (by moving the composer up), the items below the fork point are rendered in a "Dimmed" state:
 
-- **Text/Icons**: `color:dim-text`, kind labels included.
-- **Background**: The card keeps its `color:surface` band (AAT-AREQ1), but content lacks vibrant coloring.
+- **Text and marks**: `color:dim-text`, the verbs and bullets included.
+- **Surfaces**: the user's bands and the wells keep their surfaces (AAT-AREQ8); only their content loses its colour.
 - **Purpose**: Visualizes that these events are part of a discarded timeline branch.
 
 ### Theme Colors
@@ -679,7 +1048,7 @@ equivalent of the WebUI task-details page, and offers the same means to decide
 - **Inbox controls.** Two widgets at the start of the status row's left group
   (the global shortcuts, placed per
   [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments),
-  SVSB-AREQ14): the bell with its count, `🔔 N`, the count of inbox items
+  SVSB-AREQ14): the inbox mark with its count, `◉ N` (no blinking: its colour eases, AAT-AREQ14), the count of inbox items
   waiting for the operator, then `Alt+] Next in inbox`. They walk the server's
   inbox order with the user's
   default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
@@ -701,7 +1070,7 @@ equivalent of the WebUI task-details page, and offers the same means to decide
   it is parsed from the plan, never generated
   ([WebUI-PRD.md → No LLM-generated screens](WebUI-PRD.md#no-llm-generated-screens)).
 - **The item on arrival.** When Next brings a waiting session to this window, its
-  question card is shown above the Instructions Card, with the manager's draft when
+  question's form is shown open at the top of the column (AAT-AREQ9; TDP-AREQ26), with the manager's draft when
   there is one, and the session's executive summary leads when the operator is
   unfamiliar with it, exactly as on the task-details page
   ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
@@ -718,6 +1087,12 @@ Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
    workspace and no SSH. `Alt+[` returns to the previous one.
 3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
    the target per the launch split mode.
+
+**The window's kind decides step 2**
+([TUI-PRD.md → TWK-AREQ8](TUI-PRD.md#twk-areq8)): a manager window follows the
+target in its centre and selects it in its sessions sidebar, as the WebUI's Next
+is a route change on the same page (TDP-AREQ14); a pinned window never changes
+its session, so for it step 2 is always step 3's new window or pane.
 
 ☐ Amended (operator, 2026-11-19): "Under an external multiplexer, moving to the
 next input focuses the external multiplexer instead of switching the current
@@ -757,12 +1132,13 @@ The Agent Activity TUI follows the standard keyboard operations defined in [`TUI
 ### Global Help
 
 Press `?` to open the keyboard-shortcut help modal, which lists the
-session-viewer controls that were previously shown as inline footer chips —
-`F1 Dashboard`, `F2 Context`, `Alt+↑↓ Select`, `Ctrl+↑↓ Fork` — plus the
-runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), `F6`
-(view switcher), and `Ctrl+Shift+T` (sandbox execution follower). Key labels are
+session-viewer controls — `F1 Dashboard`, `F2 Context`, `Alt+↑↓ Select`,
+`Ctrl+↑↓ Fork`, the sidebar buttons' keys `F8` and `F9` (TWK-AREQ7) — plus
+the runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), the
+leader then `l` (the LLM view, SVSB-AREQ19), `F6` (view switcher), and
+`Ctrl+Shift+T` (sandbox execution follower). Key labels are
 sourced from the live keymap so user overrides are reflected. `?` opens the
-modal from the timeline/control focus (while the Instructions input is focused,
+modal from the feed's focus (while the composer is focused,
 `?` is a literal character); any key dismisses it. The same `?` help modal is
 available in both the native SessionViewer view and the Agent Activity view,
 except in the **live recorder's native view**, where a bare `?` is the agent's
@@ -783,14 +1159,14 @@ Since the "Up" and "Down" keys are reserved for cycling through the prompt histo
   - **keys:scroll-line-up / keys:scroll-line-down**: Scroll the timeline view line by line.
   - **keys:scroll-to-top / keys:scroll-to-bottom**: Jump to the first/last activity event.
 
-- **Card Selection**:
-  - **keys:navigate-up / keys:navigate-down**: Move selection focus between Activity Cards.
-    - **Off-screen Behavior**: If the currently selected card is outside the visible viewport, pressing `keys:navigate-down` selects the **topmost visible card**, and pressing `keys:navigate-up` selects the **bottommost visible card**. This ensures the selection "enters" the screen from the appropriate edge.
-  - **keys:activate-current-item** (Enter) or Space: Open or close the selected card in place (AAT-AREQ2); Escape closes it.
+- **Row Selection**:
+  - **keys:navigate-up / keys:navigate-down**: Move selection focus between the feed's items (AAT-AREQ7).
+    - **Off-screen Behavior**: If the currently selected item is outside the visible viewport, pressing `keys:navigate-down` selects the **topmost visible item**, and pressing `keys:navigate-up` selects the **bottommost visible item**. This ensures the selection "enters" the screen from the appropriate edge.
+  - **keys:activate-current-item** (Enter) or Space: Open or close the selected item in place (AAT-AREQ2); Escape closes it. In an open command's well, `Left` / `Right` move between its stages and byte counters and Enter opens one (AAT-AREQ16).
 
-- **Forking (Instructions Card)**:
-  - **keys:move-to-previous-snapshot / keys:move-to-next-snapshot**: Move the **Instructions Input Card** up or down in the timeline to select a fork point.
-    - **Off-screen Behavior**: If the Instructions Card is currently docked or positioned outside the visible viewport, pressing `keys:move-to-next-snapshot` moves it to the **topmost visible insertion point**, and pressing `keys:move-to-previous-snapshot` moves it to the **bottommost visible insertion point**.
+- **Forking (Composer)**:
+  - **keys:move-to-previous-snapshot / keys:move-to-next-snapshot**: Move the **composer** up or down in the feed to select a fork point.
+    - **Off-screen Behavior**: If the composer is currently docked or positioned outside the visible viewport, pressing `keys:move-to-next-snapshot` moves it to the **topmost visible insertion point**, and pressing `keys:move-to-previous-snapshot` moves it to the **bottommost visible insertion point**.
 
 ### Search and Filtering
 
@@ -809,27 +1185,29 @@ These modes map precise `KeyboardOperation`s to the interaction model. The follo
 
 ### 4.1 `ACTIVITY_STREAM_MODE`
 
-Active when the activity timeline is focused (default state).
+Active when the feed is focused (default state).
 
 - **Navigation**:
-  - `keys:move-to-previous-line`, `keys:move-to-next-line`: Select previous/next activity card.
+  - `keys:move-to-previous-line`, `keys:move-to-next-line`: Select previous/next item.
   - `keys:scroll-up-one-screen`, `keys:scroll-down-one-screen`: Scroll the timeline view page by page.
   - `keys:move-to-beginning-of-document`, `keys:move-to-end-of-document`: Jump to the first/last activity event.
-  - `keys:move-to-previous-snapshot`, `keys:move-to-next-snapshot`: Move the Instructions Card up/down to select a fork point.
+  - `keys:move-to-previous-snapshot`, `keys:move-to-next-snapshot`: Move the composer up/down to select a fork point.
 - **Disclosure** (AAT-AREQ2):
-  - `keys:activate-current-item` (Enter), Space: Open or close the selected card in place.
-  - Escape: Close the selected card.
+  - `keys:activate-current-item` (Enter), Space: Open or close the selected item in place.
+  - Escape: Close the selected item.
+  - `Left` / `Right`, `Tab` / `Shift+Tab`: in an open command's well, move between its stages and byte counters (AAT-AREQ16).
 - **Search**:
   - `keys:incremental-search-forward`: Open the forward direction incremental search overlay.
   - `keys:incremental-search-backward`: Open the backward direction incremental search overlay.
 - **System**:
-  - `keys:copy`: Copy the content of the selected card.
+  - `keys:copy`: Copy the content of the selected item.
   - `keys:stop`: Pause/Stop the agent execution.
+  - `keys:show-llm-view`: Show the LLM traffic view in place of the column (SVSB-AREQ19); `T` or the `TUI` button returns.
   - `keys:share-session`: Open the [Share Popup](#share-popup) for this session.
 
 ### 4.2 `DRAFT_TEXT_EDITING_MODE`
 
-Shared with Task Entry. Active when the Instructions Card text area is focused.
+Shared with Task Entry. Active when the composer is focused.
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](Task-Entry-TUI-PRD.md#41-draft_text_editing_mode) for the complete list of text editing operations.
 
@@ -837,20 +1215,20 @@ Shared with Task Entry. Active when the Instructions Card text area is focused.
 
 ### 4.3 `DRAFT_TEXTAREA_TO_BUTTONS_MODE`
 
-Shared with Task Entry. Handles the transition from Text Area to Action Bar.
+Shared with Task Entry. Handles the transition from the text area to the composer's send button (AAT-AREQ12).
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](Task-Entry-TUI-PRD.md#42-draft_textarea_to_buttons_mode).
 
 ### 4.4 `DRAFT_BUTTON_NAVIGATION_MODE`
 
-Shared with Task Entry. Active when an Action Bar button is focused.
+Shared with Task Entry. Active when the composer's send button is focused.
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](Task-Entry-TUI-PRD.md#43-draft_button_navigation_mode).
 
 ### 4.5 `CONTROL_BOX_MODE` (removed)
 
-Cards have no control box since AAT-AREQ1 (2026-12-05); their disclosure and
-copy are keys of `ACTIVITY_STREAM_MODE`. The section number is kept so the
+Rows have no control box (AAT-AREQ7); their disclosure and copy are keys of
+`ACTIVITY_STREAM_MODE`. The section number is kept so the
 modes below keep theirs.
 
 ### 4.6 `SEARCH_MODE`
@@ -884,6 +1262,15 @@ same conventions as `MODAL_NAVIGATION_MODE`.
 - `keys:dismiss-overlay`: Close the modal without deleting.
 - A confirmation prompt guards the destructive delete action; `keys:activate-current-item` confirms, `keys:dismiss-overlay` cancels.
 
+### 4.10 `QUESTION_FORM_MODE`
+
+Active while a question's form is open (AAT-AREQ9).
+
+- `1`–`9`: pick that option (toggle it in a multiple choice).
+- `keys:navigate-up` / `keys:navigate-down`: move between the options and the free-text field.
+- `keys:activate-current-item` on `⏎ Send`, or `Enter` in the free-text field: send the answer.
+- `keys:dismiss-overlay`: close the form back into its row.
+
 ## Footer Shortcuts (`?` help modal)
 
 The status bar shows only its shortcut widgets: the global shortcuts at the
@@ -896,8 +1283,12 @@ context-sensitive shortcuts with key labels sourced from the live keymap:
 - **Navigation**: `keys:navigate-up`/`keys:navigate-down` Select Card •
   `keys:move-to-previous-snapshot`/`keys:move-to-next-snapshot` Fork •
   `F1` Dashboard • `F2` Context sidebar
-- **View switching**: `F4` switch native ⇄ Agent Activity UI • `F6` view
-  switcher • `Ctrl+Shift+T` sandbox execution follower
+- **View switching**: `F4` switch native ⇄ Agent Activity UI • leader `l`
+  the LLM view (`keys:show-llm-view`) • `F6` view switcher • `Ctrl+Shift+T`
+  sandbox execution follower
+- **Sidebars**: `keys:toggle-sessions-sidebar` (`F8`, manager window only) and
+  `keys:toggle-changes-pane` (`F9`) show or hide the left and right sidebars,
+  with `Shift` maximizing them (TWK-AREQ7)
 - **Workspace tools**: `keys:open-workspace-terminal` terminal •
   `keys:open-workspace-changes` changes viewer • `keys:open-workspace-editor`
   editor in the task's workspace (leader `t`, `g`, `e`); the command palette's
@@ -938,9 +1329,9 @@ The Agent Activity TUI is a full alternative to the standard SessionViewer UI (d
 **Runtime switching (not a start-up choice).** The Agent Activity TUI and the
 native-terminal SessionViewer are two views of the **same running session**, and
 the user flips between them at run time — via a keyboard shortcut
-(`keys:toggle-agent-activity-ui`) or by clicking the switch affordance in the
-status bar, which names its destination
-([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)) —
+(`keys:toggle-agent-activity-ui`, `F4`) or through the status bar's `TUI`
+button and the menu it opens
+([Session-Viewer-Status-Bar.md → SVSB-AREQ19](Session-Viewer-Status-Bar.md#svsb-areq19)) —
 without restarting the session. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured

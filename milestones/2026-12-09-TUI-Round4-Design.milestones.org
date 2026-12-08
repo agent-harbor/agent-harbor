@@ -1,0 +1,576 @@
+#+TITLE: TUI Round 4 Design Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: TUIR-M0 (the shared round-4 scenario and the vocabulary sync) first; then TUIR-M1 (theme and fallback ladder) and TUIR-M2 (vocabulary and motion engine), which every rendering milestone builds on
+:last_updated: 2026-12-09
+:current_milestone: TUIR-M0
+:executive_summary: Planned: build the adopted round-4 TUI (pinned and manager windows, Dock feed, dock, composer, ladder) and prove it against the mockups in Storybook
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: The TUI draws the adopted round-4 design: two kinds of window (pinned to one session; manager of all sessions, mirroring the WebUI's task details page), one session column (questions, pin, Dock-style feed, wells, dock, composer), the account's theme in true colour with a form for every indicator down to no colour and ASCII, motion only in the dock, WebUI-grade pipelines, WebUI-style sidebar buttons, and Storybook stories that show the real Ratatui output beside the mockups
+:related_specs: [[file:../specs/TUI-PRD.md][TUI-PRD.md]] (Window Kinds, TWK-AREQ1..9), [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] (The Session Column, AAT-AREQ2, AAT-AREQ6..16), [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]] (SVSB-AREQ19), [[file:../specs/TUI-Color-Theme.md][TUI-Color-Theme.md]] (TCT-AREQ3, TCT-AREQ4), [[file:../specs/TUI-Keyboard-Shortcuts.md][TUI-Keyboard-Shortcuts.md]], [[file:../specs/CLI/tui.md][CLI/tui.md]], [[file:../specs/CLI/direct-launchers.md][CLI/direct-launchers.md]], [[file:../specs/Design-System/Design-System.md][Design-System.md]] (Composers wrap and grow upwards), [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] (WTA-AREQ15), [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Design-System/TUI-Activity-Design-Directions.md][TUI-Activity-Design-Directions.md]] (design rationale, §23–§30)
+:END:
+
+The operator adopted round 4 on 2026-12-09 ("OK, the current TUI design is a
+good enough starting point, so let's make it official"), with two kinds of
+window, a pinned one without the sessions sidebar (=ah <agent>=) and a
+manager one that resembles the task details page (=ah tui=); then asked for
+WebUI-grade pipelines and WebUI-style sidebar buttons, and for the WebUI's
+task details page to decide wherever the TUI specs are silent. The specs say
+what to build; this file only orders the work and says how it is verified.
+
+Testing levels: Ratatui =TestBackend= goldens whose cells are checked by
+rule (colour, glyph, geometry), not only compared with the last accepted
+output (AFID-AREQ5); scenario-driven runs of the real =ah= in a PTY through
+the LLM proxy's scenario replay (Scenario-Format.md); and the Storybook
+parity stories that put the real output beside the hand-authored mockups.
+Every rendering milestone uses the one scenario TUIR-M0 writes, the same
+timeline the mockups (=design/session4.py=) draw. No real model is called:
+the scenario is the agent's side.
+
+Open questions for the operator (not blocking; the specs take the
+conservative answer):
+- Pinned and manager windows never turn into each other (TWK-AREQ8): the
+  manager opens or focuses a session's pinned window, and a pinned window
+  focuses the manager with the leader then =F1=. Should a pinned window be
+  able to gain the sessions sidebar in place?
+- =ah <agent>= still opens on the agent's own TUI (=--agent-ui-style native=
+  default); should the pinned window open on the Agent Harbor column instead?
+- =[tui] activity-card-style= (the =outlined= cards) is retired (AAT-AREQ3).
+
+* Milestones
+
+** TUIR-M0: The round-4 scenario and the vocabulary in one place
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: small
+:END:
+
+*** Deliverables
+- [ ] A Scenario-Format file =tests/scenarios/tui/round4.yaml= with the
+  mockups' timeline (=design/session4.py=): a long prompt; thinking; read,
+  search, write, edit; a failing check (=exit 1=); a delete; an async
+  question; a background =cargo test= with a monitor (the dock goes from one
+  line to two and back); the answer; the =CHANGELOG.md= write; the turn's
+  end; plus the pipeline cases of AAT-AREQ16 (a text pipe of several hundred
+  bytes, a binary pipe, a failed middle stage, a stage not executed, a
+  running pipeline, a long pipeline that wraps), each with real per-stage
+  results (exit, duration, bytes in and out, the pipe bytes).
+- [ ] A key script beside it with the mockups' interactions and named
+  settled steps (=start=, =composer grown=, =question=, =dock several=,
+  =menu=, =pinned=, =open=, =stage=, =hex dump=, =sidebar=,
+  =sidebar toggled=, =answer form=, =end=).
+- [ ] =design/vocabulary4.json= carries every row of AAT-AREQ13's table
+  (including the pager =‹ ›= and the panel toggles =◧ ◨=), and a test fails
+  when the spec's table and the JSON differ.
+
+*** Verification
+- test_name: tui4_m0_round4_scenario_replays_through_llm_proxy
+  file: tests/e2e-tests/acp-client-runs-scenario/tests/tui4_scenario.rs
+  description: the scenario replays through the LLM proxy into a recorded session whose events include every kind and pipeline case listed
+  status: pending
+  vacuity_guard: asserts the recording holds at least one event of each listed kind and six pipeline tool results with per-stage data
+  falsifying_mutation: dropping the binary pipe's stage results from the scenario fails the per-case check naming it
+- test_name: the vocabulary table in the spec and vocabulary4.json agree
+  file: webui/app/src/stories/tui/__tests__/design-directions-4.test.ts
+  description: parses AAT-AREQ13's table from specs/Agent-Activity-TUI-PRD.md and compares glyphs, names and ASCII forms with the JSON
+  status: pending
+  falsifying_mutation: removing the ◨ row from the JSON fails the test naming the glyph
+
+*** Modules to Study & Entry Points
+- =specs/Scenario-Format.md= (=userInputs=, tool results, the LLM proxy's =x-scenario-name= selection)
+- =tests/e2e-tests/acp-client-runs-scenario/tests/tui_capture.rs= (the WTA-AREQ15 capture driver)
+- =webui/app/src/stories/tui/design/session4.py= (the mockups' timeline), =harbor4.py= (=sym=, the vocabulary)
+
+** TUIR-M1: The account's theme in true colour and the fallback ladder
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M0
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] =account= theme (TCT-AREQ3): every GUI theme resolves to a TUI theme by
+  the token-to-role mapping, including the round-4 roles (meta ink, the
+  hover, user, teammate, waiting and inset tints, the kind colours of
+  AAT-AREQ13); the value read from the account with the cached fallback; the
+  OSC 11 probe for =system=; every drawn cell carries the theme's background.
+- [ ] Colour depth and glyph set detection and overrides (TCT-AREQ4:
+  =NO_COLOR=, =TERM=dumb=, =COLORTERM=, terminfo =Tc=/=RGB=/=colors=, the
+  locale, =[tui] color_depth=, =glyphs=, =ambiguous_wide=), applied once per
+  frame in the theme's =finish_frame= pass.
+- [ ] The 256 rung (nearest cube colour, foreground moved to keep its
+  contrast floor), the 16 rung (the =terminal= mapping), the =none= rung (no
+  colour SGR; reverse, bold and underline per AAT-AREQ15) and the =ascii= set.
+
+*** Verification
+- test_name: tui4_m1_every_gui_theme_maps_every_role
+  file: crates/ah-tui/tests/tui4_theme_ladder.rs
+  description: each GUI theme resolves to a TUI theme whose roles equal its tokens, the round-4 roles included
+  status: pending
+  vacuity_guard: asserts the GUI theme list is non-empty and equals the WebUI's theme registry
+- test_name: tui4_m1_no_color_writes_no_colour_sgr
+  file: crates/ah-tui/tests/tui4_theme_ladder.rs
+  description: the scenario's frames under color_depth = "none" carry no SGR 30–49, 90–107, 38 or 48, and the selected row is reversed or bold
+  status: pending
+  negative_control: the same frames under truecolor carry 24-bit colour
+  falsifying_mutation: letting one role keep its RGB at none fails the test naming the cell
+- test_name: tui4_m1_ascii_writes_no_non_ascii
+  file: crates/ah-tui/tests/tui4_theme_ladder.rs
+  description: under glyphs = "ascii" no frame of the scenario holds a non-ASCII character outside the agent's own text
+  status: pending
+- test_name: tui4_m1_256_keeps_contrast_floors
+  file: crates/ah-tui/tests/tui4_theme_ladder.rs
+  description: every cell's foreground on the 256 rung keeps 4.5:1 (body) and 3:1 (secondary) on its reduced background, and no 24-bit colour is written
+  status: pending
+- test_name: tui4_m1_detection_order
+  file: crates/ah-tui/src/theme.rs
+  description: the colour depth and glyph set are picked in TCT-AREQ4's order from the environment, terminfo and configuration
+  status: pending
+  negative_control: NO_COLOR set to the empty string does not select none
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/theme.rs=: =Theme::resolve=, =Theme::from_tui_config=, =Theme::finish_frame=, =Theme::terminal=
+- =crates/ah-tui/src/tui_config.rs=: =TuiConfig=
+- =webui/app/src/stories/tui/design/harbor.py= (=gui_theme=, =ansi_theme=) and =harbor4.py= (=meta_ink=, =degrade=): the mockups' mapping and ladder, to match
+
+** TUIR-M2: The glyph vocabulary and the motion engine
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M1
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] One glyph table in the TUI (AAT-AREQ13) from which every Agent
+  Harbor glyph is drawn, with its ASCII form and the CJK rule for =◆=.
+- [ ] A motion engine (AAT-AREQ14): the swell's eight frames at 110 ms, the
+  colour eases (waiting 2.4 s, landing 400 ms, well 400 ms, menu fade
+  400 ms), intervals scaled by =ui.motionSpeed= on a 20 ms grid; with
+  =ui.motion = reduced= the static forms; redraws only while something
+  moves (the frame pacer idles otherwise).
+- [ ] No blink anywhere: the cursor style is steady, no SGR 5.
+
+*** Verification
+- test_name: tui4_m2_only_the_swell_moves_without_events
+  file: crates/ah-tui/tests/tui4_motion.rs
+  description: over the scenario's frames, the only cells whose glyph changes between frames with no new event are the dock's swell cells
+  status: pending
+  vacuity_guard: asserts at least one swell cell changed glyph during a running call
+  falsifying_mutation: animating the title bar's state mark fails the test naming the cell
+- test_name: tui4_m2_reduced_motion_changes_no_glyph
+  file: crates/ah-tui/tests/tui4_motion.rs
+  description: with ui.motion = reduced no glyph changes without an event and the swell is ⠤
+  status: pending
+- test_name: tui4_m2_no_blink
+  file: crates/ah-tui/tests/tui4_motion.rs
+  description: no frame of any scenario capture carries SGR 5 or a blinking cursor style (DECSCUSR 0, 1, 3, 5)
+  status: pending
+- test_name: tui4_m2_every_glyph_is_in_the_vocabulary
+  file: crates/ah-tui/tests/tui4_motion.rs
+  description: every non-ASCII character Agent Harbor draws is in the table and none but ◆ is East-Asian Ambiguous; under a CJK locale ◆ is *
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/frame_pacer.rs= (the redraw pacing), =crates/ah-tui/src/clock.rs=
+- =crates/ah-tui/src/theme.rs=: the spinner definitions (=Spinner=, =current_frame=), which the swell replaces in the session column
+- =webui/app/src/stories/tui/design/harbor4.py=: =swell=, =ease=, =fade=, =state_mark=
+
+** TUIR-M3: The feed in Dock's manner, with Tide's wells
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M2
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] Rows per AAT-AREQ7: prose with its time; the user's band (=sending=
+  until acknowledged); one =◆ Verb subject= row per call with the meta and
+  chevron in the meta ink; failures in words (=exit N=, the =!= line); the
+  =Done= row; consecutive calls without a surface; the blank-row rhythm.
+- [ ] Selection (the hover tint and =›=), =y= copy, landing ease.
+- [ ] Wells per AAT-AREQ2 (the empty rows, the inset band with padding rows,
+  the gutter, =!= stderr marks, wrap rules); opening moves no visible text.
+- [ ] Plain symmetric bands everywhere in the column (AAT-AREQ8); the band
+  and outlined card renderers and =activity-card-style= are removed
+  (AAT-AREQ1, AAT-AREQ3 retired); the parity proof (AAT-AREQ4) still passes.
+
+*** Verification
+- test_name: tui4_m3_call_rows_follow_the_vocabulary
+  file: crates/ah-tui/tests/tui4_feed.rs
+  description: each call row's first cells are ◆ (or ✕) in the kind's colour and a bold verb; its right column is in the meta ink; exit N is in the failure colour, bold
+  status: pending
+  vacuity_guard: asserts the scenario yields at least one row of each kind of AAT-AREQ13's colour list
+- test_name: tui4_m3_open_moves_no_text
+  file: crates/ah-tui/tests/tui4_feed.rs
+  description: opening a row leaves every cell above it unchanged and draws an empty row, a padded inset band with equal left and right insets, and an empty row
+  status: pending
+  falsifying_mutation: dropping the empty row under the header fails the geometry check
+- test_name: tui4_m3_bands_are_symmetric_and_borderless
+  file: crates/ah-tui/tests/tui4_feed.rs
+  description: every band in the column has equal margins and paddings, and no box-drawing or block character appears outside modals and the waterline
+  status: pending
+- test_name: cargo test -p acp-client-runs-scenario --test tui_capture parity
+  description: the information-parity proof (AAT-AREQ4) on the session-format parity recordings still passes with the new rows
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/view/agent_session_view.rs=: the card band renderer (=render_band=, =layout=, =height=) and =highlight_command_syntax=
+- =crates/ah-tui/src/view_model/agent_session_model.rs=: =AgentSessionViewModel=, =tool_input_preview=, =tool_output_body=
+- =crates/ah-tui/src/view_model/activity_presentation.rs= (AFP styles and clamps)
+- =webui/app/src/stories/tui/design/feed4.py=: =column= (the mockup's feed)
+- Retire: the =outlined= style in =crates/ah-tui/src/theme.rs= and =tui_config.rs=; =AAT-AREQ3= references in =crates/ah-tui/src/replay.rs=
+
+** TUIR-M4: Commands and pipelines as the WebUI draws them
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M3
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] The command line of AAT-AREQ16: status-coloured stage names, the
+  state in words in the right column, inlay byte counters after each =|= in
+  the WebUI's one format (=pipe-bytes.ts= rules), wrapping before operators.
+- [ ] Stage and counter targets (mouse and the keyboard cursor), one panel
+  per command in the well: the stage panel (exit, duration, bytes in and
+  out, numbered output, =!= stderr, =not run: …=) and the pipe panel (text,
+  or the hex dump at 16 or 8 bytes per line by the 78-cell rule, eight
+  visible lines over the first 4 KiB, =... N more bytes= opening the Output
+  Inspection Modal); the exact-bytes hint in the status bar.
+- [ ] A running pipeline as a dock line with growing counters and =Stop=.
+
+*** Verification
+- test_name: tui4_m4_pipeline_line_at_rest
+  file: crates/ah-tui/tests/tui4_pipelines.rs
+  description: for each fixture case the stage names carry their status colours, the right column says exit N, stage N failed, running or the size, and a counter follows each |
+  status: pending
+  vacuity_guard: asserts all six fixture cases of TUIR-M0 were rendered
+  falsifying_mutation: colouring a not-executed stage as succeeded fails the case naming the stage
+- test_name: tui4_m4_long_pipeline_wraps_before_operators
+  file: crates/ah-tui/tests/tui4_pipelines.rs
+  description: at 80 and 120 columns the long pipeline breaks only before an operator, continuation lines start at the first command's column, and no row overflows
+  status: pending
+- test_name: tui4_m4_stage_panel_of_failed_middle_stage
+  file: crates/ah-tui/tests/tui4_pipelines.rs
+  description: Enter on the failed middle stage shows its exit code, duration, bytes in and out and its numbered output with ! on stderr lines
+  status: pending
+- test_name: tui4_m4_binary_counter_opens_hex_dump
+  file: crates/ah-tui/tests/tui4_pipelines.rs
+  description: Enter on the binary pipe's counter shows 8-digit offsets and the ASCII column, 16 bytes per line at 160 columns and 8 at 80; the text pipe shows numbered text
+  status: pending
+  negative_control: a pipe holding only text with SGR colour sequences is shown as text, not hex
+- test_name: tui4_m4_byte_format_matches_webui
+  file: crates/ah-tui/tests/tui4_pipelines.rs
+  description: the Rust byte formatter agrees with webui/shared/src/lib/pipe-bytes.ts on a shared table of values (0, 213, 1023, 1024, 1229, 14336, 3565158)
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/view/agent_session_view.rs=: =highlight_command_syntax=
+- =webui/shared/src/lib/pipe-bytes.ts= (=formatBytes=), the WebUI's RanCard =PipelineCommandDisplay=
+- =webui/app/src/stories/tui/design/pipe4.py= (the mockup's command line and hex dump)
+- =specs/Design-System/WebUI/activity-feed-gui.md= §3.5 and §3.10 (FST-B-20..23, FST-B-32, FST-B-33)
+
+** TUIR-M5: The dock and the composer
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M3
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The dock (AAT-AREQ11): on the composer with no gap; padding rows only
+  while running or waiting; one line per running thing in start order; the
+  state line; =+N more=; =Stop= on a command's line; =[tui]
+  dock.hidden_monitors= with =ah agent monitor= hidden by default; stays at
+  the bottom while forking.
+- [ ] The composer (AAT-AREQ12): padded band, wrap and grow upwards to half
+  the rows then scroll inside, =⏎ Send= / =Stop= inside it, steady cursor,
+  =Shift+Enter= hint in the status bar; the Instructions Card's bottom row
+  (chips, view switch, GO, OPTIONS) and the Hero Card are removed.
+
+*** Verification
+- test_name: tui4_m5_dock_grows_with_running_things
+  file: crates/ah-tui/tests/tui4_dock_composer.rs
+  description: with a background command and a monitor the dock goes from one line to two and back, with one padding row above and below exactly while something runs, and no gap above the composer
+  status: pending
+  vacuity_guard: asserts both running lines were observed in one frame
+- test_name: tui4_m5_hidden_monitor_is_not_listed
+  file: crates/ah-tui/tests/tui4_dock_composer.rs
+  description: an ah agent monitor process is not a dock line; a user-configured prefix hides another
+  status: pending
+  negative_control: a monitor not matching any prefix is listed with a static ◆
+- test_name: tui4_m5_composer_grows_upwards
+  file: crates/ah-tui/tests/tui4_dock_composer.rs
+  description: typing a line three times the width wraps it, the composer's bottom row stays, its top grows, the cap is half the rows, and sending shrinks it to one line
+  status: pending
+  falsifying_mutation: anchoring the composer at its top fails the bottom-row assertion
+- test_name: tui4_m5_send_button_inside_composer
+  file: crates/ah-tui/tests/tui4_dock_composer.rs
+  description: ⏎ Send sits on the composer's last line and reads Stop after a send while the composer is empty; no Enter send hint is drawn
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/view_model/agent_session_model.rs=: =ControlFocus=, =FocusArea= (the Instructions Card's focus model)
+- =specs/Task-Entry-TUI-PRD.md= and the task entry text area it describes
+- =webui/app/src/stories/tui/design/feed4.py=: the dock and composer parts of =column=
+
+** TUIR-M6: Questions at the top and the pinned message
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M5
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] Question rows (AAT-AREQ9) for async feedback requests and blocking
+  agent questions (=Question ∙ agent stopped=), paging past three, the form
+  growing over the feed (options, previews, free text, =⏎ Send=,
+  =QUESTION_FORM_MODE=), the answer landing in the feed, the =◆ Asked you=
+  row's =open= / =answered= state, Next's arrival with the form open.
+- [ ] The pin (AAT-AREQ10): shown only while the latest user message's first
+  row is above the top; a click scrolls to it; nothing visible moves.
+
+*** Verification
+- test_name: tui4_m6_question_form_moves_no_feed_cell
+  file: crates/ah-tui/tests/tui4_questions_pin.rs
+  description: a question row is at the column's top; opening it moves no feed cell; 1 picks the first option; sending removes the row and adds the user's message and the answered state
+  status: pending
+  vacuity_guard: asserts the feed had visible rows under the form before it opened
+- test_name: tui4_m6_blocking_question_is_a_top_row
+  file: crates/ah-tui/tests/tui4_questions_pin.rs
+  description: a synchronous AgentQuestion renders as a top row labelled agent stopped, and its answer is delivered through Session::deliver
+  status: pending
+- test_name: tui4_m6_pin_follows_the_message
+  file: crates/ah-tui/tests/tui4_questions_pin.rs
+  description: scrolling a long turn shows the pin once the message's first row leaves the top, hides it while visible, and a click scrolls to the message
+  status: pending
+  falsifying_mutation: showing the pin while the message is visible fails the test
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/inline_prompt.rs=, =crates/ah-tui/src/native_tui_question_pipe.rs= (today's question paths)
+- =specs/WebUI-Task-Details-Page.md= TDP-AREQ22 and TDP-AREQ26 (the WebUI's strip and Next's arrival)
+
+** TUIR-M7: The status bar's centre, the TUI menu and the LLM view
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M2
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The =views= widget (SVSB-AREQ19) anchored at the row's middle, the
+  side groups dropping widgets before they come within three columns of it;
+  the =switch= widget removed from the default templates.
+- [ ] The TUI menu: on the button's surface, Agent Harbor and the agent's
+  TUI, expiring after 3 s unless pointed at, the 400 ms fade (at once when
+  reduced), any outside click or other key closing it without acting.
+- [ ] The LLM button and =keys:show-llm-view= (leader =l=) showing the LLM
+  traffic view in the centre at the TUI's moment (LTV-AREQ7); =T= and
+  =TUI= return; the sidebars untouched (TWK-AREQ9).
+- [ ] The inbox glyph =◉ N= with its colour ease replaces the bell glyph.
+
+*** Verification
+- test_name: tui4_m7_views_widget_stays_centred
+  file: crates/ah-tui/tests/tui4_status_centre.rs
+  description: the TUI and LLM buttons are centred on the row at 80, 120 and 160 columns while hints appear and figures grow, and the side groups keep three columns from them
+  status: pending
+- test_name: tui4_m7_tui_menu_expires_and_swallows_outside_click
+  file: crates/ah-tui/tests/tui4_status_centre.rs
+  description: the menu closes 3 s after opening unless pointed at; an outside click closes it and is not passed on; Enter on the native item switches the view
+  status: pending
+  allowed_mocks: an injected clock instead of sleeping three seconds
+  falsifying_mutation: passing the outside click through fails the test (the feed row under it gets selected)
+- test_name: tui4_m7_llm_view_keeps_the_sidebars
+  file: crates/ah-tui/tests/tui4_status_centre.rs
+  description: switching the centre to the LLM view and back leaves every sidebar cell identical and selects the exchange at or before the TUI's moment
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/view/status_bar.rs=: =StatusTemplate=, =StatusBarLayout=, =render_status_row=, =WidgetKind=
+- =crates/ah-tui/src/switchable.rs=: =ActiveUi=, =switch_label_to_native=
+- =crates/ah-tui/src/llm_traffic/= (=app.rs=, =render.rs=): the traffic view =ah session traffic= opens
+
+** TUIR-M8: The pinned window
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M5 TUIR-M6 TUIR-M7
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The pinned window (TWK-AREQ1, TWK-AREQ3): title bar (state mark,
+  title, workspace, agent, clock, =◨=), the column, the right sidebar at
+  46 % with Context, the Changes tabs and opened items, the status bar.
+- [ ] Every start of TWK-AREQ2's pinned rows opens it: =ah <agent>=,
+  =ah agent start= interactive, a task's window, =ah session attach=; the
+  first view per =--agent-ui-style=.
+- [ ] Next in a pinned window never changes its session (TWK-AREQ8);
+  =keys:focus-dashboard= focuses the manager window in the AH tmux layout.
+- [ ] Below 80 columns the right sidebar opens as a full-screen overlay
+  under the title bar (TWK-AREQ6).
+
+*** Verification
+- test_name: tui4_m8_pinned_window_has_no_sessions_sidebar
+  file: crates/ah-tui/tests/tui4_pinned_window.rs
+  description: at 120x40 and 160x48 the pinned window draws the title bar with ◨ at its end and no sessions sidebar or left button; F8 says the window has no sessions sidebar
+  status: pending
+- test_name: tui4_m8_clicked_path_opens_sidebar
+  file: crates/ah-tui/tests/tui4_pinned_window.rs
+  description: a click on a path shows the hidden right sidebar at 46 % with the file's diff, without changing the saved choice
+  status: pending
+- test_name: tui4_m8_next_opens_new_pane_not_switch
+  file: crates/ah-tui/tests/tui4_pinned_window.rs
+  description: Next in a pinned window with no multiplexer opens the target per the launch split mode and leaves the window's session unchanged
+  status: pending
+  falsifying_mutation: following the target in place (the former step 2) fails the session-unchanged assertion
+- test_name: tui4_m8_direct_launcher_opens_pinned_window
+  file: crates/ah-command-trace-e2e-tests/tests/tui4_window_kinds.rs
+  description: ah claude with the mock agent in a PTY draws the pinned window's layout in its first Agent Harbor frame
+  status: pending
+  allowed_mocks: the mock agent binary in place of a real third-party agent
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/viewer.rs=, =crates/ah-tui/src/view/session_viewer.rs= (the live recorder's viewer)
+- =crates/ah-tui/src/record.rs=, =crates/ah-tui/src/replay.rs= (the direct launchers' and replay's viewer start)
+- =crates/ah-tui/src/click_to_open.rs=: =resolve_open=, =OpenAction= (CLK-AREQ8's split)
+- =crates/ah-tui/src/external_focus.rs= (Next's focus command)
+
+** TUIR-M9: The manager window
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M8
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] =ah tui= / =ah tui dashboard= / bare =ah= draw the manager window
+  (TWK-AREQ2, TWK-AREQ4): the top bar (=◧=, crumbs and the hamburger menu,
+  state mark and deliverables waterline, pips, agent, =Ctrl+K search=,
+  =◨=), the empty row, the sessions sidebar (tiles, =+ New=, filter, the
+  tree of R13 with static marks, History), the centre column of the
+  selected session (the new conversation on start), the right sidebar (the
+  Changes tabs with count pills, files, context files, the diff below).
+- [ ] The card-grid dashboard stays a screen of its own behind
+  =keys:open-dashboard=.
+- [ ] The centre's three views (TWK-AREQ9): the column, the agent's TUI from
+  the recorded terminal stream, the LLM view.
+- [ ] Next selects the target in the sidebar and shows it (TWK-AREQ8); "Open
+  in its own window" focuses or opens the session's pinned window.
+- [ ] Widths (TWK-AREQ6): both sidebars from 150 columns; one at a time
+  below, the sessions sidebar starting hidden; overlays below 80.
+
+*** Verification
+- test_name: tui4_m9_manager_window_layout
+  file: crates/ah-tui/tests/tui4_manager_window.rs
+  description: at 160x48 the manager window draws the top bar, the empty row, both sidebars at 30 and 44 columns and the centre column, row by row per TWK-AREQ4
+  status: pending
+- test_name: tui4_m9_widths_follow_the_table
+  file: crates/ah-tui/tests/tui4_manager_window.rs
+  description: resizing through 160, 120 and 70 columns shows both sidebars, then one at a time (opening one hides the other), then overlays; widening back restores the saved choice
+  status: pending
+  negative_control: the saved choice in the state directory is unchanged after the narrow phase
+- test_name: tui4_m9_next_switches_the_centre
+  file: crates/ah-tui/tests/tui4_manager_window.rs
+  description: Next selects the target's sidebar row and shows its column in the centre; the sidebars' tabs and scroll are unchanged
+  status: pending
+- test_name: tui4_m9_native_view_from_recorded_stream
+  file: crates/ah-tui/tests/tui4_manager_window.rs
+  description: the TUI menu's native item shows a remote session's terminal rendered from its recorded stream with no local process
+  status: pending
+  allowed_mocks: an in-process recorded-stream source standing in for the daemon's events API
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/dashboard_loop.rs=: =run_dashboard= (today's =ah tui dashboard= loop)
+- =crates/ah-tui/src/activity_tree.rs= (the tree of R12/R13), =crates/ah-tui/src/view/dashboard_view.rs=
+- =crates/ah-tui/src/view_model/dashboard_inbox.rs= (Next in the dashboard)
+- =webui/app/src/stories/tui/design/mux.py=: =left_sidebar=, =right_sidebar=, =top_bar=; =mux4.py=: =render=
+
+** TUIR-M10: Sidebar buttons that behave as the WebUI's toggles
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M9
+:complexity: medium
+:END:
+
+*** Deliverables
+- [ ] The buttons of TWK-AREQ7 in both windows (=◧= and =◨= in the manager,
+  =◨= in the pinned window), off / on / maximized forms at every rung.
+- [ ] The state machine: click, double click (acting once), maximize and
+  restore, toggling one restoring the other; the keys =F8=, =Shift+F8=,
+  =F9=, =Shift+F9= (leader-prefixed in the live recorder's native view).
+- [ ] The saved choice per sidebar and window kind in the user's state
+  directory; first-run defaults; an opened item showing the right sidebar.
+
+*** Verification
+- test_name: tui4_m10_toggle_state_machine
+  file: crates/ah-tui/src/view_model/sidebar_toggles.rs
+  description: every state × click and double click, and the other button while one is maximized, reach the states WHOME-AREQ3 names
+  status: pending
+  vacuity_guard: asserts every transition of the table was exercised
+  falsifying_mutation: letting a double click's first click also toggle fails the double-click rows
+- test_name: tui4_m10_buttons_by_mouse_and_keys
+  file: crates/ah-tui/tests/tui4_sidebar_buttons.rs
+  description: a click and F8/F9 do the same; a double click and Shift+F8/Shift+F9 maximize; the maximized sessions sidebar reflows into cards
+  status: pending
+- test_name: tui4_m10_choice_survives_restart
+  file: crates/ah-tui/tests/tui4_sidebar_buttons.rs
+  description: hiding the right sidebar, restarting the window and starting narrow keep the saved choice; a pinned window's choice does not change the manager's
+  status: pending
+
+*** Modules to Study & Entry Points
+- =crates/ah-tui/src/view/hit_test.rs= (mouse targets), =crates/ah-tui/src/live_mouse.rs= (mouse in the live recorder)
+- =specs/WebUI-PRD.md= WHOME-AREQ3 and =specs/Design-System/WebUI/top-bar.md= TOP-5, TOP-66, TOP-69 (the WebUI's toggles)
+
+** TUIR-M11: Storybook parity: the real TUI beside the mockups
+:PROPERTIES:
+:status: planned
+:depends_on: TUIR-M4 TUIR-M9 TUIR-M10
+:complexity: large
+:END:
+
+*** Deliverables
+- [ ] The real =ah= runs TUIR-M0's scenario through the LLM proxy (the mock
+  agent driven by the scenario, recorded to =.ahr=), in a PTY at 120x40 and
+  160x48, as the pinned window and as the manager window, for each GUI theme
+  of the mockups and each rung of the ladder, with the key script; the
+  output is recorded as asciicasts and as WTA-AREQ15 step captures
+  (=scripts/capture-tui-stories.sh=).
+- [ ] Storybook =TUI/Design Directions 4/Parity= stories show each real cast
+  beside the mockup's cast of the same version, theme, rung and size, with
+  the settled steps aligned, and TWK-AREQ5's element map as their checklist.
+- [ ] A diff test per settled step: the screen text of the real capture and
+  of the mockup agree cell by cell outside declared regions (times, ids,
+  sizes), and their rendered PNGs (=scripts/cast-frames.mjs=) agree within a
+  per-pixel tolerance; the differences are listed in the story.
+- [ ] The design directions' readability checks (§28) run on the real casts
+  too (contrast, vocabulary, no blink, the ladder's bytes).
+
+*** Verification
+- test_name: real TUI matches the round-4 mockup at every settled step
+  file: webui/app/src/stories/tui/__tests__/design-parity-4.test.ts
+  description: for each version, theme, rung and size, the real capture's screen text equals the mockup's outside the declared regions at every settled step
+  status: pending
+  vacuity_guard: asserts every settled step of the key script was captured in both casts and the declared regions cover under 10 % of the cells
+  falsifying_mutation: swapping the chevrons ▸ and ▾ in the real TUI fails the open step's diff
+- test_name: real TUI renders within the pixel tolerance of the mockup
+  file: webui/app/src/stories/tui/__tests__/design-parity-4.test.ts
+  description: the PNG frames of the real and mockup casts at each settled step differ in at most the tolerated share of pixels
+  status: pending
+- test_name: real round-4 casts pass the readability checks
+  file: webui/app/src/stories/tui/__tests__/design-parity-4.test.ts
+  description: the real casts meet the contrast floors, draw only vocabulary glyphs, carry no SGR 5, and the ASCII, no-colour and 256 casts carry no non-ASCII, no colour and no 24-bit colour respectively
+  status: pending
+- test_name: cargo test -p acp-client-runs-scenario --test tui4_scenario
+  description: the scenario-to-cast recording runs headless in CI and reproduces byte-identical casts for the same build
+  status: pending
+
+*** Modules to Study & Entry Points
+- =scripts/capture-tui-stories.sh= and =tests/e2e-tests/acp-client-runs-scenario/tests/tui_capture.rs= (WTA-AREQ15's capture)
+- =webui/app/src/stories/tui/DesignDirections4.stories.tsx=, =CastPlayer.tsx=, =cast-contrast.ts=
+- =webui/app/src/stories/tui/__tests__/design-directions-4.test.ts= (the mockups' checks to run on the real casts)
+- =specs/WebUI-Testing-Architecture.md= WTA-AREQ15 (captures, casts, the player, =cast-frames.mjs=)

@@ -2,8 +2,9 @@
 
 # Agent Activity TUI — design directions
 
-Status: proposal, round 4 (2026-12-08). Nothing here is implemented; the
-mockups are hand-authored, not captures. Round 1 (§1–§7, 2026-12-07) proposed
+Status: round 4 adopted (2026-12-09; §29). This document is the design
+rationale; the requirements are in the owning specs (§29 lists them). Nothing
+here is implemented; the mockups are hand-authored, not captures. Round 1 (§1–§7, 2026-12-07) proposed
 Gutter, Feed and Slabs; round 2 (§8–§14) proposes Tide, Ribbon and Dock as
 animated casts after a study of twelve agents' own TUIs
 ([TUI-Native-Agent-Study.md](TUI-Native-Agent-Study.md)), and its
@@ -971,3 +972,126 @@ them in the dock; colour, not size or flashing, for every other change; the
 feed read as Dock's calm log; nothing above the feed but what needs the
 reader (an open question, the message being answered). The status bar now
 carries what sat under the composer, so the column ends at the composer.
+
+**Adopted** (operator, 2026-12-09: "OK, the current TUI design is a good
+enough starting point, so let's make it official"). Version (a) is the
+**pinned window** and version (b) the **manager window**. The requirements
+are in the owning specs:
+
+- the windows, how each is started, their layouts, the WebUI parity rule,
+  narrow widths and the sidebar buttons:
+  [TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager)
+  (TWK-AREQ1..TWK-AREQ9);
+- the session column (questions, pin, feed, wells, surfaces, dock, composer),
+  the vocabulary (§24's table), the indicators and motion, the ladder's
+  per-indicator forms (§26's table) and pipelines (§30):
+  [Agent-Activity-TUI-PRD.md → The Session Column](../Agent-Activity-TUI-PRD.md#the-session-column)
+  (AAT-AREQ2, AAT-AREQ6..AAT-AREQ16);
+- the status bar's centre and the TUI menu:
+  [Session-Viewer-Status-Bar.md → SVSB-AREQ19](../Session-Viewer-Status-Bar.md#svsb-areq19);
+- the theme and the ladder's rungs:
+  [TUI-Color-Theme.md](../TUI-Color-Theme.md) TCT-AREQ3, TCT-AREQ4;
+- the keys: [TUI-Keyboard-Shortcuts.md](../TUI-Keyboard-Shortcuts.md).
+
+Where this document and those specs differ, the specs hold.
+
+## 30. Shell commands, pipelines and the sidebar toggles
+
+The operator on round 4.2: "Something that does't look quite finished is how
+shell pipelines are rendered. These need to have the sophistication of the
+WebUI", and: "When it doubt how something should work, follow the design of
+the task details page in WebUI. It would be nice to have buttons for managing
+the sidebars with the same behavior as in the webui". The behaviour is the
+WebUI's ([activity-feed-gui.md](WebUI/activity-feed-gui.md) FST-B-20..22,
+FST-B-32, FST-B-33; [activity-feed.md](WebUI/activity-feed.md) FEED-23..25;
+[Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md) "Unified Command
+Display") and, for the sidebars, per TUI-PRD; this section records how the
+TUI draws them. Written by `design/pipe4.py` (the command line, the byte
+format, the hex dump) and `feed4.py`.
+
+**The command line at rest.** Every shell command, single or chained, is one
+row `◆ Ran $ …`, drawn once:
+
+- `$` in the meta ink; the command syntax-highlighted: each stage's command
+  name bold in its status colour (succeeded the success ink, failed the
+  failure ink, not run italic secondary text, running the working colour
+  easing over 1.6 s, steady with motion reduced), flags in the secondary
+  text, quoted strings in the string ink, operators (`|`, `&&`, `||`, `;`)
+  and redirections (`2>&1`, `>`) bold in the text colour;
+- after each `|` (drawn normally) the bytes that flowed through it as an
+  inlay hint: one space, then the count on a subtle band one cell wider on
+  each side (`1.2 KB`, the page mixed 5.5 % toward the text, 4.5 % on light
+  themes, the meta ink on it), one space, the next command. The count is the
+  WebUI's one format (`pipe-bytes.ts` `formatBytes`: exact below 1 KB, about
+  two significant digits above, `~` when rounded, KB = 1024 bytes);
+- the overall state in words in the right column: `exit N` when the
+  command's exit is non-zero (a chain stops at its failed command, whose
+  successors are not run), `stage N failed` when a middle stage of a pipe
+  failed and the last succeeded (its bullet then in the warning colour, as
+  the WebUI's recovered pipeline), `running`, else the output's size (`7
+lines`, `439 B`); `exit N` and `stage N failed` in the failure ink, bold;
+- a long line wraps before an operator, its continuation lines starting at
+  the first command's column (two cells after `$`) with the operator; a
+  single stage longer than a line wraps between its words (a quoted string
+  between its words) four cells in; the column never scrolls sideways.
+
+**Running.** A command that runs is a dock line: the swell, `Running`, and
+its line on one row (cut with `...` at the dock's width), every stage name
+easing in the working colour and every counter growing as the bytes flow;
+it lands in the feed with its final state.
+
+**Clickable items.** A stage's name and a pipe's counter are clickable (a
+click, or Enter on the selected row); under the pointer they are underlined;
+the open one is underlined on the hover surface (reverse video without
+colour). One panel per command at a time; clicking it again, or Esc, closes
+it. The panel opens as a card does (§25, Tide's well): one empty row, then
+the band with a padding row, a header row, an empty row, the lines, a
+padding row, then one empty row:
+
+- **A stage:** `stage N` and its command; right: its state (`exit 127` in
+  the failure ink, `exit 0`, `not executed`, `running`) and `∙ 4 ms ∙ in
+312 B ∙ out 0 B`; then its output with line numbers as wide as the largest
+  number, stderr lines marked `!` in the failure colour before the number; a
+  stage that did not run says which command stopped the chain (`not run:
+test exited 1`).
+- **A pipe:** `pipe N` and `writer | reader`; right: the exact bytes and
+  `text` or `binary`. Text (UTF-8 with no control character but tab,
+  newline, carriage return and SGR colour) shows numbered lines; anything
+  else is a hex dump: an 8-hex-digit offset, 16 bytes per line in two groups
+  of 8 (8 per line when the panel's inner width is under 78 cells), two
+  spaces and the ASCII column (`.` for a byte outside printable ASCII). The
+  panel shows at most eight lines of the first 4 KiB and ends `... N more
+bytes`; it scrolls inside itself.
+
+**At each rung** (§26): 256 colours take the nearest cube colours; 16 colours
+draw succeeded names in ANSI 2, failed ones bold in the text colour (red is
+no text colour on Solarized dark or xterm), running ones in ANSI 6 (the text
+colour on a light palette), strings in ANSI 6,
+the inlay band ANSI 0 with ANSI 7 (no band on a light palette, the count in
+italic); no colour leaves the statuses to the words on the right, the
+italic of a stage not run and the bold of names, and the counts in italic
+without a band; ASCII draws everything above in ASCII already (the `$`,
+operators, `~`, the hex dump), and `...` for the cut and the remainder.
+
+**Sidebar toggles** (behaviour per TUI-PRD; the WebUI's top-bar toggles,
+LSB-56, TDP-11): `◧` for the left sidebar at the top bar's left end and
+`◨` for the right one at its right end, mirror images, three cells each.
+On (its sidebar shows): bold in the link colour on the hover surface; off:
+the meta ink on the bar; no colour: reverse video when on; ASCII: `[` and
+`]`. A hidden sidebar leaves no rail or strip: the centre takes its columns.
+The multiplexer has both toggles; the nested version only the right one (its
+Context Sidebar), in its title bar after the clock. At 120 columns only one
+sidebar fits beside the centre: the left one starts hidden (the fold), and
+opening either hides the other. A clicked path shows the right sidebar.
+
+The cast's added steps: the agent runs a text pipe (412 B through `grep`), a
+long pipeline that wraps, a binary pipe (`git archive … | gzip -9 | base64 |
+wc -c`), a pipe whose middle stage fails (`stage 2 failed`) and a chain whose
+second command does not run, and runs its tests as a pipeline whose counters
+grow in the dock; the operator opens the failed stage (`exit 127`, its
+stderr), then the counter after `gzip` (a hex dump); after the turn the
+operator hides and shows the left sidebar and then the right one (at 120
+columns: opens the left, which hides the right, then the right again); in
+the nested version the right toggle shows and hides the Context Sidebar.
+`design-directions-4.test.ts` checks the frames `open` (a stage panel), `hex
+dump` and `sidebar toggled` with the others.

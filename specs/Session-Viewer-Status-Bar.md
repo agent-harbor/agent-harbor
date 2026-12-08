@@ -411,7 +411,7 @@ indicators end at the right gutter, and nothing is centred.
     default; the operator may revise.
   - Example, with an inbox source and workspace tools (both not yet live,
     above):
-    `Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell • e Editor  F4 Switch to Claude TUI     opus-4 • $3.12 • $4.20/h • 45% ctx`
+    `Ctrl+6 then key  n New conversation • ? All shortcuts • ◉ 3 • Alt+] Next in inbox • t Shell • e Editor  F4 Switch to Claude TUI     opus-4 • $3.12 • $4.20/h • 45% ctx`
   - Clicking a label runs its command, whether or not it needs the leader:
     a click never needs the leader. Clicking the caption enters leader mode,
     as before (operator: "all commands are still executable by clicking in
@@ -588,7 +588,7 @@ bar. Clicking TUI switches to the TUI and open an auto-expiring menu that can
 switch between agent harbor and the natuve TUI. Any click outside of the menu
 automatically dismisses it. These two buttons can be new central section of
 the default status bar perhaps." Designed in
-[TUI-Activity-Design-Directions.md §25](Design-System/TUI-Activity-Design-Directions.md#25-the-status-bar-and-the-tui-menu).
+[TUI-Activity-Design-Directions.md §25](Design-System/TUI-Activity-Design-Directions.md#25-the-session-column-the-status-bar-and-the-tui-menu).
 It amends SVSB-AREQ14's "no centre column".
 
 - **The `views` widget.** Two buttons, `TUI` and `LLM`, the WebUI
@@ -635,7 +635,7 @@ It amends SVSB-AREQ14's "no centre column".
 | Segment             | Full label                                                  | Compact label                        | Shown when                                                                                                                                                                                        | Click / key                                                                                                                                                                | Meaning                                                                                                                               |
 | ------------------- | ----------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | Relay notice        | `⚠ <notice>`                                               | clipped at its end                   | the relay is degraded, or a moment jump lands past the scrollback                                                                                                                                 | none                                                                                                                                                                       | [ah-agent-record.md § Relay guarantees](ah-agent-record.md)                                                                           |
-| Inbox               | `🔔 N`                                                      | same                                 | an inbox source is attached (LRK-AREQ7); no production viewer attaches one yet, so today it is never shown ([SVSB-AREQ14](#svsb-areq14))                                                          | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
+| Inbox               | `◉ N`                                                       | same                                 | an inbox source is attached (LRK-AREQ7); no production viewer attaches one yet, so today it is never shown ([SVSB-AREQ14](#svsb-areq14))                                                          | opens the inbox list in the [shared popup](#the-shared-status-row-popup), as the WebUI bell does (default); Prev is `keys:inbox-prev` (`Alt+[`), no leader, with no button | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
 | Next in inbox       | `Alt+] Next in inbox`                                       | same                                 | an inbox source is attached (LRK-AREQ7); not yet in production, as Inbox                                                                                                                          | goes to the next waiting item; `keys:inbox-next`, no leader                                                                                                                | [Agent-Activity-TUI-PRD.md § Inbox](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)                                  |
 | New conversation    | `<key> New conversation`                                    | same                                 | the session runs inside Agent Harbor's own tmux server and records filesystem snapshots ([SVSB-AREQ18](#svsb-areq18)); elsewhere the widget, its follower and its palette row are withheld        | `keys:new-conversation` (default `n`; after the leader in the live recorder); does what its key does                                                                       | [SVSB-AREQ14](#svsb-areq14)                                                                                                           |
 | All shortcuts       | `<key> All shortcuts`                                       | same                                 | always                                                                                                                                                                                            | opens the list of every shortcut; `keys:show-help`                                                                                                                         | [Agent-Activity-TUI-PRD.md § Footer Shortcuts](Agent-Activity-TUI-PRD.md#footer-shortcuts--help-modal)                                |
@@ -796,7 +796,7 @@ and the `terminal` and `editor` tools configured (neither is live yet:
 [SVSB-AREQ14](#svsb-areq14), [SVSB-AREQ13](#svsb-areq13)), 200 columns:
 
 ```text
-  Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox • t Shell  e Editor                                        opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts prevented
+  Ctrl+6 then key  n New conversation • ? All shortcuts • ◉ 3 • Alt+] Next in inbox • t Shell  e Editor                                        opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts prevented
 ```
 
 The same row at 120 columns: the caption, the halts label and the tools
@@ -804,14 +804,14 @@ widget take their compact forms, then the tools widget (priority 10) and New
 conversation (20) drop ([When the row is too narrow](#when-the-row-is-too-narrow)):
 
 ```text
-  Ctrl+6 …  ? All shortcuts • 🔔 3 • Alt+] Next in inbox                  opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
+  Ctrl+6 …  ? All shortcuts • ◉ 3 • Alt+] Next in inbox                  opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
 ```
 
 At 80 columns All shortcuts (40) drops too, and with it the caption, the last
 leader command gone:
 
 ```text
-  🔔 3 • Alt+] Next in inbox      opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
+  ◉ 3 • Alt+] Next in inbox      opus-4 • $3.12 • $4.20/h • 34% ctx • 0 halts
 ```
 
 Native post-record viewer with snapshots, 160 columns:
@@ -825,7 +825,7 @@ Agent Activity view of the live recorder, with an inbox source (not yet live,
 form:
 
 ```text
- Ctrl+6 …  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox  F4 Switch to Claude TUI    opus-4 • $3.12 • $4.20/h • 45% ctx • 3 halts prevented
+ Ctrl+6 …  n New conversation • ? All shortcuts • ◉ 3 • Alt+] Next in inbox  F4 Switch to Claude TUI    opus-4 • $3.12 • $4.20/h • 45% ctx • 3 halts prevented
 ```
 
 ### Gutters

@@ -706,11 +706,9 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   (`FIXTURE_SCRATCH`) holds the agents' workspaces, whose paths the agents
   print on their screens, so the TUI stories' recordings are made in a
   scratch that names no user (`/run/user/<uid>/…`, not a home directory).
-- **Card style and parity.** `--card-style bands|outlined` captures in either
-  card style of
-  [Agent-Activity-TUI-PRD.md → AAT-AREQ3](Agent-Activity-TUI-PRD.md#aat-areq3-two-card-styles-the-same-information)
-  (default `bands`; the capture records it as `cardStyle`), so the stories
-  offer a card style picker beside the theme pickers.
+- **Parity.** The session column has one style
+  ([Agent-Activity-TUI-PRD.md → AAT-AREQ7, AAT-AREQ8](Agent-Activity-TUI-PRD.md#aat-areq7)),
+  so captures carry no card style.
   `--parity <report.json>` runs the information-parity proof of AAT-AREQ4 on the
   recording and writes its per-fact report (`facts`: kind, text, `native`,
   `ours`, `omitted`; and the counts), which the stories show beside the
@@ -747,7 +745,7 @@ the different third-party agents."
     recording in real time (`ah agent replay --viewer --ui activity|native`
     in a PTY, WTA-AREQ15's capture without `--frozen`), with the key
     script's keys sent at their times, written as an asciicast v2.
-    The TUI theme, card style and terminal palette pickers of WTA-AREQ15 apply
+    The TUI theme and terminal palette pickers of WTA-AREQ15 apply
     to the Agent Harbor casts; the palette also to the native ones.
 - **Player.** Plays the cast at its recorded pace: play/pause, a scrubber,
   speed (0.5×–8×), idle gaps capped at 2 s, a mark on the scrubber for each
@@ -766,7 +764,7 @@ the different third-party agents."
   Harbor TUI), and its report is shown beside the story: coverage per
   direction and the lines and facts not shown, each listed with its reason.
 - **Readability.** A test computes the contrast of every drawn cell of every
-  Agent Harbor cast (each TUI theme × card style, the `terminal` themes
+  Agent Harbor cast (each TUI theme, the `terminal` themes
   under each terminal palette) and fails below WCAG 4.5:1 for body text and
   3:1 for secondary text.
 - _Observed:_ a story per recordable scenario; seeking to a time draws the

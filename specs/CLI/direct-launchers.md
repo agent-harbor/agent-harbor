@@ -513,11 +513,17 @@ Amp by `host_home_launch_composition_matrix`
 ### The session viewer
 
 A recorded launch with a terminal, and without `--non-interactive` or
-`--no-viewer`, shows the agent's own TUI inside the session viewer, with
-Agent Harbor's status bar at the bottom
-([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
-the leader key that reaches Agent Harbor's commands at its right end
-(`Ctrl+6 then key`). With
+`--no-viewer`, opens a **pinned window** of its session
+([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager),
+TWK-AREQ1..TWK-AREQ3): a title bar, the session's view, the right sidebar
+on demand and Agent Harbor's status bar at the bottom
+([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), with no
+sessions sidebar. Its view starts as the agent's own TUI (the session viewer;
+`--agent-ui-style ah` starts it on the Agent Harbor session column of
+[Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md#the-session-column)),
+and the status bar's `TUI` and `LLM` buttons switch it at run time
+(SVSB-AREQ19). The status bar names the leader key that reaches Agent
+Harbor's commands at its right end (`Ctrl+6 then key`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 

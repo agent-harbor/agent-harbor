@@ -4,6 +4,8 @@
 
 The TUI provides a terminal-first dashboard for launching and monitoring agent tasks, integrated with terminal multiplexers (tmux, zellij, screen). It auto-attaches to the active multiplexer session and assumes all active tasks are already visible as multiplexer windows.
 
+It has two kinds of window ([Window Kinds](#window-kinds-pinned-and-manager)): the **manager window** (`ah tui`), the terminal's counterpart of the WebUI's task details page with the sessions sidebar on the left and the details sidebar on the right, and the **pinned window** (`ah <agent>`, a task's window), one session without the sessions sidebar. Both show the session column of [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md#the-session-column).
+
 The TUI is built with **Ratatui**, a Rust library for building terminal user interfaces, along with specialized ecosystem crates:
 
 - **ratatui**: Core TUI framework for rendering and layout
@@ -32,17 +34,304 @@ The TUI properly manages terminal state to ensure clean restoration:
 ### Auto-Attach, Multi-Dashboard Concurrency, and Window Model
 
 - On start, `ah tui` connects to the local resident daemon over local IPC/UDS (triggering auto-daemonization if the daemon is not already running).
-- **Multiple Concurrent Dashboards**: Users can launch multiple independent TUI dashboard windows (`ah tui`) across terminal windows, tabs, or tmux sessions. Every instance connects to the local daemon, receiving live events without redundant upstream polling or state divergence.
-- The TUI auto-attaches to the configured multiplexer session (creating one if needed) and launches the TUI dashboard in a single window initially. Existing task windows are left intact.
-- The TUI dashboard (`ah tui dashboard`) is the main interface for task management and runs inside a multiplexer window.
-- Launching a new task from the dashboard opens **one pane per session, running only the
-  Agent Harbor session TUI** ([Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md)): the
+- The TUI has two kinds of window ([Window Kinds](#window-kinds-pinned-and-manager)): a **manager window** of all sessions, which `ah tui` starts, and a **pinned window** of one session, which `ah <agent>` and a task launch start.
+- **Multiple Concurrent Dashboards**: Users can launch multiple independent manager windows (`ah tui`) across terminal windows, tabs, or tmux sessions. Every instance connects to the local daemon, receiving live events without redundant upstream polling or state divergence.
+- The TUI auto-attaches to the configured multiplexer session (creating one if needed) and launches the manager window in a single multiplexer window initially. Existing task windows are left intact.
+- The manager window (`ah tui dashboard`, the process `ah tui` runs inside the multiplexer) is the main interface for task management.
+- Launching a new task from the manager window opens **one pane per session, running a pinned
+  window** (TWK-AREQ2; [Agent-Activity-TUI-PRD.md](Agent-Activity-TUI-PRD.md)): the
   agent's native TUI and the Agent Activity view, switchable at run time. Where that pane
-  goes — a new window, or a split beside the dashboard — follows the launch split mode
+  goes — a new window, or a split beside the manager window — follows the launch split mode
   (`t`/`s`/`h`/`v`, below). No second pane is opened for a shell or an editor.
 - A terminal, a VCS changes viewer and an editor in the task's workspace are one keystroke
   away from the session TUI instead ([Task Window and Workspace Tools](#task-window-and-workspace-tools)).
-- The multiplexer provides the windowing environment; the TUI dashboard coordinates task creation and monitoring across windows.
+- The multiplexer provides the windowing environment; the manager window coordinates task creation and monitoring across windows.
+
+### Window Kinds: Pinned and Manager
+
+☐ Proposed. The operator, 2026-12-09: "OK, the current TUI design is a good
+enough starting point, so let's make it official. Please note that there will
+be two types of TUI windows (pinned to a particular session or acting a
+manager of all sessions). The pinned ones will lack the left sidebar.
+`ah <agent>` starts a pinned TUI. `ah tui` should start the new design that
+resembles the task details page"; and: "When it doubt how something should
+work, follow the design of the task details page in WebUI. It would be nice to
+have buttons for managing the sidebars with the same behavior as in the
+webui". The design's rationale and mockups are
+[TUI-Activity-Design-Directions.md §23–§29](Design-System/TUI-Activity-Design-Directions.md#23-round-4-what-changed)
+(version (a) "nested" is the pinned window, version (b) "multiplexer" the
+manager window) and the Storybook `TUI/Design Directions 4` stories. Both
+windows draw the same session column
+([Agent-Activity-TUI-PRD.md → The Session Column](Agent-Activity-TUI-PRD.md#the-session-column),
+AAT-AREQ6..AAT-AREQ16), the same status bar
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)) and the same
+theme and fallback ladder ([TUI-Color-Theme.md](TUI-Color-Theme.md)
+TCT-AREQ3, TCT-AREQ4).
+
+<a id="twk-areq1"></a>
+
+#### TWK-AREQ1: Two kinds of window
+
+- A **pinned window** shows one session for its whole life: a title bar, the
+  session column, the right sidebar, the status bar. It has no left (sessions)
+  sidebar and no left sidebar button.
+- A **manager window** shows every session the user can see, as the WebUI's
+  task details page does: a top bar, the left sessions sidebar, the session
+  column of the selected session in the centre, the right sidebar, the status
+  bar.
+- _Why:_ the operator's decision above. _Observed by:_ TestBackend goldens of
+  both windows at 120x40 and 160x48 in which the pinned window draws no
+  sessions sidebar and no left button, and the manager window draws both
+  sidebars.
+
+<a id="twk-areq2"></a>
+
+#### TWK-AREQ2: How each kind is started
+
+| Started by                                                                                                            | Window  |
+| :-------------------------------------------------------------------------------------------------------------------- | :------ |
+| `ah <agent> …` with a terminal ([CLI/direct-launchers.md](CLI/direct-launchers.md#the-session-viewer))                | pinned  |
+| `ah agent start` in interactive mode with a terminal ([CLI/server.md → ah agent start](CLI/server.md#ah-agent-start)) | pinned  |
+| a task launched from a manager window or the dashboard (the task's window, [TWT-AREQ1](#twt-areq1))                   | pinned  |
+| `ah session attach <SESSION>` ([CLI/session.md](CLI/session.md#ah-session-attach))                                    | pinned  |
+| `ah tui`, `ah tui dashboard`, and bare `ah` when `ui = "tui"` ([CLI/tui.md](CLI/tui.md))                              | manager |
+
+- A pinned window opens on the view its launch chose (`--agent-ui-style`:
+  `native` the agent's TUI, `ah` the session column;
+  [Agent-Activity-TUI-PRD.md → SessionViewer Relationship](Agent-Activity-TUI-PRD.md#sessionviewer-relationship)).
+  A manager window opens on the session column (the home state below:
+  a new conversation).
+- _Observed by:_ a test per row that captures the started process's first
+  frame (TestBackend or a recorded PTY) and finds the layout of its kind.
+
+<a id="twk-areq3"></a>
+
+#### TWK-AREQ3: The pinned window
+
+- **Title bar** (row 0, the chrome surface): the session's static state mark
+  (AAT-AREQ13), its title, `∙` the workspace, `∙` the agent; at the right the
+  working clock, then the right sidebar button `◨` (TWK-AREQ7) at the row's
+  end.
+- **The session column** takes the rest of the width above the status bar.
+- **The right sidebar** (hidden at first): when shown it takes 46 % of the
+  width on the right, the column keeping the rest; its tabs are Context, the
+  Changes tabs, then each opened item
+  ([Agent-Activity-TUI-PRD.md → The Right Sidebar](Agent-Activity-TUI-PRD.md#the-right-sidebar-context-changes-and-opened-items)).
+- **Status bar** (the last row): SVSB's template, with `n New conversation`
+  only under Agent Harbor's own multiplexer (SVSB-AREQ18).
+- _Observed by:_ a TestBackend golden of the `sidebar` state: a click on a
+  path in the column shows the sidebar at 46 % with the path's diff, and the
+  column's cells left of it are unchanged in content.
+
+<a id="twk-areq4"></a>
+
+#### TWK-AREQ4: The manager window is the task details page
+
+- **Top bar** (row 0, the chrome surface): the left sidebar button `◧` at the
+  row's start; `agent harbor › workspace › title` (the hamburger menu of
+  destinations on `agent harbor`, TDP-AREQ8); the task's static state mark
+  with the deliverables as a waterline and `N of M`; the priority pips; the
+  agent; `Ctrl+K search`; the right sidebar button `◨` at the row's end.
+  Row 1 is empty (no activity strip, AAT-AREQ6).
+- **Left sidebar (sessions)**: the fleet tiles (sessions, tok/s) and `+ New`;
+  the filter box; Conversations, then Active branches, each row with its
+  static state mark, its title and its sub-session count, the selected one on
+  the hover surface; History with its count. Its rows and order are the
+  WebUI's tree ([WebUI-PRD.md → WHOME-AREQ2](WebUI-PRD.md#whome-areq2-the-left-sidebar-is-a-tree-conversations-then-active-branches);
+  [TUI-Dashboard-MVP.md → R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)).
+  Selecting a row (a click, or `Enter`) shows that session in the centre.
+- **Centre**: the selected session's column (AAT-AREQ6); on start, the new
+  conversation of [Home: the Conversation Layout](#home-the-conversation-layout).
+- **Right sidebar (details)**: the Requirements, Specs, Implementation
+  Details, Tests and Code tabs with count pills (RS-AREQ9); the filter; the
+  task's state mark; `N files changed +A −D`; each file with `A`, `M` or `D`
+  and its counts; the context files; a clicked path opens its diff below the
+  list, its file row selected
+  ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md),
+  [Design-System/WebUI/right-sidebar.md](Design-System/WebUI/right-sidebar.md)).
+- **Status bar**: SVSB's template; its contextual hints follow the focus
+  (send and newline in the composer; open and back in a sidebar; a link's
+  hint).
+- _Observed by:_ TestBackend goldens of the manager window at 160x48 and
+  120x40 in the states of the parity scenario (TWK-AREQ5's map row by row),
+  and the Storybook parity stories beside the `mux4` mockups.
+
+<a id="twk-areq5"></a>
+
+#### TWK-AREQ5: Where the specs are silent, the WebUI's task details page decides
+
+- Where the TUI specs leave a behaviour open, both windows behave as the
+  WebUI's task details page does, as its owning specs state:
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1..26),
+  [WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page) (WHOME-AREQ1..9),
+  [WebUI-Design-Brief.md → One layout on every page](Design-System/WebUI-Design-Brief.md#one-layout-on-every-page-wui-sh-10-wui-sh-11)
+  (WUI-SH-10..12), and the element briefs
+  [top-bar.md](Design-System/WebUI/top-bar.md) (TOP),
+  [left-sidebar.md](Design-System/WebUI/left-sidebar.md) (LSB),
+  [right-sidebar.md](Design-System/WebUI/right-sidebar.md) (RSB),
+  [task-details.md](Design-System/WebUI/task-details.md),
+  [instruction-card.md](Design-System/WebUI/instruction-card.md),
+  [status-bar.md](Design-System/WebUI/status-bar.md) and
+  [activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md).
+- **Terminal adaptations**, which hold wherever a WebUI rule is followed:
+  - a click is also a keyboard gesture: select the target and press `Enter`
+    (a double click: `Shift` with the target's key);
+  - a tooltip is the status bar's left hint while the target is pointed at
+    or selected;
+  - widths in pixels are widths in columns (TWK-AREQ6);
+  - a setting saved in the browser is saved in the user's state directory
+    (per machine), under the same name;
+  - motion follows AAT-AREQ14: a width or a size never animates; what the
+    WebUI animates in size happens at once, and what it fades eases in
+    colour;
+  - a modal dialog is an overlay with a thin border (AAT-AREQ8); `⌘` is
+    `Ctrl`;
+  - a pinned window has no left sidebar: a WebUI rule about it, or about the
+    two sidebars together, applies to the right one alone.
+- **The element map.** Every element of the task details page has its
+  counterpart:
+
+| WebUI element                                            | Pinned window                                         | Manager window                                      |
+| :------------------------------------------------------- | :---------------------------------------------------- | :-------------------------------------------------- |
+| Top bar: sidebar toggles                                 | right button `◨` at the title bar's end               | `◧` at the top bar's start, `◨` at its end          |
+| Top bar: crumbs, title                                   | title bar: title, workspace, agent                    | `agent harbor › workspace › title`                  |
+| Top bar: pie (state and progress)                        | the title bar's static state mark                     | static state mark, deliverables waterline `N of M`  |
+| Top bar: priority                                        | (not shown)                                           | `▪▪▫` pips                                       |
+| Top bar: active agents                                   | the agent                                             | the agent's name                                    |
+| Top bar: search (`⌘K`)                                   | (the outer multiplexer's)                             | `Ctrl+K search`                                     |
+| Activity strip                                           | (none)                                                | (none; the row is space)                            |
+| Left sidebar: tiles, `+ New`, filter                     | (none)                                                | tiles, `+ New`, filter                              |
+| Left sidebar: rows with pie rings                        | (none)                                                | rows with static state marks                        |
+| Question strip (TDP-AREQ22)                              | rows at the top of the column, opening into the form  | the same                                            |
+| Sticky user message (FST-B-30)                           | the pin, under the questions                          | the same                                            |
+| Feed: prose, human messages                              | prose with its time right; the user's band            | the same                                            |
+| Feed: work strip, tool rows                              | consecutive `◆ Verb subject` rows, meta and `▸` right | the same                                            |
+| Feed: pipelines (FST-B-20..23)                           | AAT-AREQ16                                            | the same                                            |
+| Feed: expand one level in place                          | the well: an empty row, the band, an empty row        | the same                                            |
+| Feed: running row with elapsed and Stop                  | a dock line: swell, activity, subject, output, secs   | the same                                            |
+| Instructions Card: composer (grows upwards)              | the composer under the dock                           | the same                                            |
+| Card: view switch GUI / TUI / LLM                        | status bar centre: `TUI` (menu: AH / native), `LLM`   | the same                                            |
+| Card: chips (model, cost, rate, context, halts, changes) | status bar right                                      | the same                                            |
+| Card: Go / Stop                                          | `⏎ Send` / `Stop` inside the composer                 | the same                                            |
+| Right sidebar: tabs with count pills                     | the Changes tabs, beside Context and opened items     | Reqs Specs Impl Tests Code, count pills             |
+| Right sidebar: changed files, diff, context files        | the sidebar's tabs                                    | the file list, the diff below it, the context files |
+| Clickable identifiers (TLINK, CLK)                       | underlined; `Enter` or a click opens in the sidebar   | the same                                            |
+| Status bar: inbox, next, new, shortcuts, hints           | `◉ N`, `Alt+]`, `n`, `?`, the focus's hint            | the same                                            |
+
+- _Observed by:_ the Storybook parity stories (TWK-AREQ5's map is their
+  checklist: each row a named capture of the real TUI beside the WebUI
+  story), and review of every new TUI requirement against this rule.
+
+<a id="twk-areq6"></a>
+
+#### TWK-AREQ6: Narrow terminals
+
+The WebUI's widths (WUI-SH-12: both sidebars beside the centre from 808 px,
+one at a time below it, full-screen overlays below 584 px) in columns:
+
+| Columns | Manager window                                                                                                                                               | Pinned window                           |
+| :------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------- |
+| ≥ 150   | both sidebars beside the centre: the sessions sidebar 30 columns, the right sidebar 44                                                                       | the right sidebar takes 46 % when shown |
+| 80–149  | one sidebar at a time beside the centre (the right one 38 columns): the window starts with the sessions sidebar hidden, and showing either hides the other   | the same as at ≥ 150                    |
+| < 80    | a button opens its sidebar as a full-screen overlay under the top bar, named after it (`Sessions`, `Details`) with `Close Esc` at its right; `Esc` closes it | the same, under the title bar           |
+
+- The width never changes the user's saved choice (TWK-AREQ7): widening the
+  terminal shows again the sidebars the user had shown.
+- As the room narrows, the status bar gives up widgets by priority
+  (SVSB-AREQ15) and the column keeps its order; the smallest supported
+  terminal is 80x24.
+- _Observed by:_ TestBackend tests that resize one scenario through 160, 120
+  and 70 columns and assert each row of the table (at 120: opening the
+  sessions sidebar hides the right one, and the right one again hides the
+  sessions sidebar), and that widening back restores the saved choice.
+
+<a id="twk-areq7"></a>
+
+#### TWK-AREQ7: Sidebar buttons that behave as the WebUI's toggles
+
+The WebUI's toggles ([WebUI-PRD.md → WHOME-AREQ3](WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
+[top-bar.md TOP-5, TOP-66, TOP-69](Design-System/WebUI/top-bar.md#22-sidebar-toggles),
+LSB-32, LSB-34, RSB-46, RSB-47, WUI-SH-11), with the terminal adaptations of
+TWK-AREQ5:
+
+- **Placement.** The manager window draws the left button `◧` at the start of
+  its top bar and the right button `◨` at its end; the pinned window draws
+  only `◨`, at its title bar's end. Each is three cells (the glyph with one
+  cell of padding each side; `[` and `]` in ASCII, AAT-AREQ13) and keeps its
+  place at every width.
+- **States.** A sidebar is _hidden_, _shown_ (its last width) or _maximized_
+  (the window's width beside the other sidebar's button). Its button is off
+  while its sidebar is hidden (the meta ink on the bar), on while it is
+  shown (bold in the link colour on the hover surface), and on and reversed
+  (the hover surface in the link colour) while it is maximized; AAT-AREQ15
+  gives the other rungs. A hidden sidebar leaves no rail, strip or border:
+  the centre takes its columns (LSB-34, RSB-47).
+- **Gestures.** From hidden, a click shows it. From shown, a click hides it
+  and a double click maximizes it. From maximized, a click restores it and a
+  double click hides it. A double click acts once: its first click does not
+  also toggle. Showing or maximizing one sidebar restores the other to shown
+  if it was maximized. Changes happen at once (AAT-AREQ14).
+- **Keys.** `keys:toggle-sessions-sidebar` (`F8`) and
+  `keys:toggle-changes-pane` (`F9`) are the left and right buttons' click;
+  `keys:toggle-sidebar-fullscreen` (`Shift+F8`) and
+  `keys:toggle-right-sidebar-fullscreen` (`Shift+F9`) their double click
+  ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md)). In the live
+  recorder's native view they follow the leader, as its other keys do.
+  `F8` in a pinned window says "This window has no sessions sidebar" in the
+  status bar and does nothing else.
+- **Maximized content.** The maximized sessions sidebar reflows its rows into
+  cards (WHOME-AREQ3); the maximized right sidebar gives its diff and lists
+  the width (RSB-46).
+- **Opening an item shows the right sidebar.** A path or another clickable
+  identifier opened from the column shows the right sidebar if it was hidden
+  (WUI-SH-11), without changing the saved choice.
+- **The choice is remembered** per sidebar (`ui.sidebar.left`,
+  `ui.sidebar.right`) in the user's state directory, separately for each
+  window kind; only a button or its key changes it. First run: the manager
+  window shows both sidebars (WUI-SH-10), the pinned window hides its right
+  one.
+- _Observed by:_ a unit test of the toggle state machine (every state, click
+  and double click, the other sidebar's button while one is maximized); a
+  TestBackend test that a click on a path shows a hidden right sidebar; a test
+  that the choice survives a restart and a narrow start.
+
+<a id="twk-areq8"></a>
+
+#### TWK-AREQ8: A window keeps its kind; only the manager changes its session
+
+- A pinned window keeps its session and its kind until it closes. Inbox Next
+  in a pinned window focuses the target's own pane or opens one per the
+  launch split mode; it never switches the pinned window's session
+  ([Agent-Activity-TUI-PRD.md → What Next does to the screen](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line)).
+- A manager window shows the session selected in its sessions sidebar; Next
+  selects the target there and shows it in the centre, as the WebUI's Next is
+  a route change on the same page (TDP-AREQ1, TDP-AREQ14).
+- **Between the kinds.** Neither window turns into the other. From a manager
+  window, "Open in its own window" (the session row's menu and the command
+  palette; no default key) focuses the session's pinned window when one is
+  open (its pane marker, `@ah_attach_session` on tmux) or opens one per the
+  launch split mode. From a pinned window, `keys:focus-dashboard` (the leader,
+  then `F1`) focuses the manager window inside Agent Harbor's tmux layout, as
+  it focuses the dashboard today, and opens none elsewhere.
+- _Observed by:_ a test that Next in a pinned window under no multiplexer opens
+  a new pane and leaves the window's session unchanged; a test that Next in a
+  manager window changes the selected sidebar row and the centre.
+
+<a id="twk-areq9"></a>
+
+#### TWK-AREQ9: Both windows show the session's TUI, its LLM traffic or the column
+
+- The status bar's centre (SVSB-AREQ19) switches the centre of both windows
+  between the session column (Agent Harbor), the agent's own TUI (the native
+  view) and the LLM traffic view, as the WebUI's GUI / TUI / LLM switch does
+  (TDP-AREQ11, TDP-AREQ24). Switching leaves the sidebars alone (TDP-AREQ16).
+- In a manager window the agent's own TUI is rendered from the session's
+  recorded terminal stream, as the WebUI's TUI view is, so it needs no local
+  process; keys typed into it reach the agent as they do from the WebUI's TUI
+  view. A session without a native view
+  (a structured-only ACP session) has no native entry in the TUI menu.
+- _Observed by:_ a TestBackend test that switches a manager window's centre
+  through the three views and compares the sidebars' cells before and after.
 
 ### Task Window and Workspace Tools
 
@@ -180,25 +469,24 @@ TUI to the latest changes to the WebUI."). The TUI mirrors the WebUI's home
 `WHOME-AREQ1`..`WHOME-AREQ6`), which owns the layout's requirements; this
 section says only where the TUI differs.
 
-- **Opens on a new conversation.** `ah tui` opens on the conversation layout:
-  the tree pane on the left (the tree of live work of
+- **Opens on a new conversation.** `ah tui` opens the manager window
+  (TWK-AREQ4) on the conversation layout: the sessions sidebar on the left
+  (the tree of live work of
   [TUI-Dashboard-MVP.md → R12](TUI-Dashboard-MVP.md#r12-tree-view-of-live-work--proposed-2026-10-23),
   with Manager conversations at the top as
   [R13](TUI-Dashboard-MVP.md#r13-conversations-and-active-branches-head-the-tree-decided-2026-11-18-and-2026-11-19)
-  orders it), the Manager conversation in the Agent Activity view in the
-  centre, and the changes pane on the right.
-- **Maximizing is not the dashboard.** Maximizing the tree pane
-  (`keys:toggle-sidebar-fullscreen`) reflows its rows into a card grid, as the
+  orders it), the Manager conversation's session column in the centre, and
+  the right sidebar on its Changes tabs.
+- **Maximizing is not the dashboard.** Maximizing the sessions sidebar
+  (a double click on its button, or `keys:toggle-sidebar-fullscreen`;
+  TWK-AREQ7) reflows its rows into a card grid, as the
   WebUI's maximized sidebar does (WHOME-AREQ3). The existing TUI dashboard, the
   card grid of [Simplified Task-Centric Layout](#simplified-task-centric-layout)
   with its managers row and filters, stays a screen of its own, opened by
   `keys:open-dashboard` as the WebUI's hamburger menu opens `/dashboard`
   (WHOME-AREQ1).
-- **Narrow terminals.** Below 120 columns the tree and changes panes are
-  overlays over the conversation instead of columns: the tree through
-  `keys:toggle-sidebar-fullscreen`, the changes pane through `keys:toggle-changes-pane`;
-  below 80 columns only one pane shows at a time.
-- **Input.** The input is the Task Entry component in its conversation layout
+- **Narrow terminals.** As TWK-AREQ6 states for the manager window.
+- **Input.** The composer (AAT-AREQ12) is the Task Entry component in its conversation layout
   ([Task-Entry-TUI-PRD.md → 2.6](Task-Entry-TUI-PRD.md#26-conversation-layout-new-conversation)):
   no repository, branch or agent chips; `≡ OPTIONS` (or
   `keys:show-launch-options`) opens the [Advanced Task Launch Options
@@ -206,19 +494,20 @@ section says only where the TUI differs.
   the router runs as in the WebUI.
 - **Actions are keys.** Edit, Approve, Reject and Comment on a proposed AREQ,
   as on the WebUI's cards (RS-AREQ11), and settle a conversation, are keys in
-  the changes pane and the tree
+  the right sidebar and the sessions sidebar
   ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
   and AREQs** group, which owns the key assignments). Editing is inline: the
-  AREQ's text opens in the Task Entry text area, and the configured editor on
+  AREQ's text opens in the composer, and the configured editor on
   `Ctrl+X Ctrl+E`. There is no separate reword step (operator decision,
   2026-11-21, Q6: "AREQ editing in the TUI is inline, like the WebUI
   (RS-AREQ11): no Reword dialog/key"; see
   [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)).
-- **Same names.** The changes pane's tabs are Requirements, Specs,
+- **Same names.** The right sidebar's Changes tabs are Requirements, Specs,
   Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
   Questions in the conversation, not in the pane (RS-AREQ12).
-- **No terminal emulator inside a pane.** A session's live TUI opens in its own
-  multiplexer window, as today; the centre pane shows the Activity view only.
+- **The centre's views.** The centre shows the session column, the agent's own
+  TUI or the LLM traffic view, as the status bar's `TUI` and `LLM` buttons
+  choose (TWK-AREQ9).
 
 #### Operator decisions of 2026-11-21 (session viewer status row)
 
@@ -773,7 +1062,7 @@ After new "thought" event (scrolls up, oldest row disappears):
 
 - Auto-detect terminal capabilities (check `$TERM_PROGRAM`, test glyph width)
 - Default to Unicode symbols, fall back to ASCII if Unicode support is limited
-- Users can override with `tui-font-style` config option
+- Users can override the dashboard's symbols with `tui-font-style`; `[tui]` `glyphs = "ascii"` (TCT-AREQ4) forces its `ascii` value. The pinned and manager windows draw the glyph vocabulary (AAT-AREQ13) and do not read `tui-font-style`
 - Always pair symbols with descriptive text for accessibility and grep-ability
 
 #### Footer Shortcuts (Lazygit-style)
@@ -1299,9 +1588,11 @@ A similar pattern applies to repository and branch lists:
 
 #### Charm-Inspired Aesthetics
 
+The pinned and manager windows (their bars, sidebars and session column) follow the round-4 design: plain symmetric bands and no boxes (AAT-AREQ8), the glyph vocabulary (AAT-AREQ13), motion by colour (AAT-AREQ14) and the fallback ladder (AAT-AREQ15). The rules below apply to the dashboard screen's card grid and to modal dialogs.
+
 The TUI follows Charm (Bubble Tea/Lip Gloss) design principles with multiple theme options:
 
-- **Default Theme**: Catppuccin Mocha - Dark theme with cohesive colors
+- **Default Theme**: the account's GUI theme in true colour ([TUI-Color-Theme.md → TCT-AREQ3](TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)); Catppuccin Mocha is a named theme the user can pick, a dark theme with cohesive colors
   - Background: `color:bg`
   - Surface/Card backgrounds: `color:surface`
   - Text: `color:text`
@@ -1313,17 +1604,17 @@ The TUI follows Charm (Bubble Tea/Lip Gloss) design principles with multiple the
   - Other popular dark themes (Nord, Dracula, Solarized Dark, etc.)
   - High contrast accessibility theme
 - **Brand Identity**: See [Brand-Style-Guide.md](Brand-Style-Guide.md) for logo, gradient colors, and usage rules
-- **Rounded borders**: `BorderType::Rounded` on all cards and components
+- **Rounded borders**: `BorderType::Rounded` on the dashboard's cards and on modal dialogs (never in the windows' bars, sidebars or session column, AAT-AREQ8)
 - **Proper padding**: Generous spacing with `Padding::new()` for breathing room
 - **Powerline-style titles**: ` Title ` glyphs for card headers
-- **Truecolor support**: 24-bit RGB colors for rich visual experience
+- **Truecolor support**: 24-bit RGB colors, reduced along the fallback ladder (TCT-AREQ4)
 
 #### Component Styling
 
 - **Cards**: Rounded borders, themed backgrounds, proper padding
 - **Buttons**: Background color changes on focus, bold text
 - **Modals**: Shadow effects, centered positioning, fuzzy search interface
-- **Status indicators**: Color-coded icons (✓ completed, ● active, 📝 draft)
+- **Status indicators**: the state marks of the glyph vocabulary (AAT-AREQ13): `✓` completed, `⠤` working, `◉` waiting, `◦` idle, `✕` failed; a draft is the word `Draft`
 
 #### Selection Dialog Styles
 
@@ -1610,7 +1901,7 @@ This setting is exposed in the TUI Settings dialog under the Agent tab and can b
 
 The TUI provides native terminal text selection with auto-scroll support when running inside tmux:
 
-- **F2 Mouse Capture Toggle**: Press `F2` to toggle dashboard mouse capture on/off. When off, the terminal emulator handles mouse events natively, enabling drag-to-select, native scroll, and clipboard operations.
+- **F2 Mouse Capture Toggle**: On the dashboard screen (the card grid), press `F2` to toggle mouse capture on/off (in the pinned and manager windows `F2` is `keys:toggle-context-sidebar`; there the toggle is a command palette entry). When off, the terminal emulator handles mouse events natively, enabling drag-to-select, native scroll, and clipboard operations.
 - **Native Auto-Scroll in Agent Panes**: When a task agent window is open in tmux, the terminal operates without ratatui alternate screen mode. Raw PTY output is mirrored directly to stdout, enabling native terminal scroll behavior:
   - Click and drag to select text in agent panes
   - When the mouse reaches the top or bottom edge of the viewport, the terminal auto-scrolls naturally

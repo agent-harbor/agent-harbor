@@ -10,7 +10,9 @@ the 44 `Pages/TaskDetails` stories (and the 6 `Pages/TaskDetails/Questions`
 stories as pages): how the three columns, the top bar, the feed, the card and
 the status bar share space, alignment, rhythm, type and colour, and the
 page's loading and failure states. It owns the review groups **`shell`** and
-**`themes`**. The surfaces themselves are judged by their own briefs:
+**`themes`**. The TUI's manager window mirrors this page
+([TUI-PRD.md → TWK-AREQ4, TWK-AREQ5](../../TUI-PRD.md#twk-areq5)); this brief
+does not judge it. The surfaces themselves are judged by their own briefs:
 
 | Region                                  | Brief                                        |
 | --------------------------------------- | -------------------------------------------- |
