@@ -1826,6 +1826,7 @@ async fn record_vm_session_state(
                     .filter_map(|message| vm_session_log_event(message, timestamp)),
             );
             let session = InternalSession {
+                created_from_request: true,
                 extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
@@ -2527,6 +2528,9 @@ fn runtime_config_for_request(req: &VmSessionLaunchRequest) -> RuntimeConfig {
 
 fn workspace_info_for_request(req: &VmSessionLaunchRequest) -> WorkspaceInfo {
     WorkspaceInfo {
+        branch_id: None,
+        continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+        transport: None,
         snapshot_provider: if matches!(
             req.vm_orchestrator.as_str(),
             "devcontainer" | "docker" | "podman"

@@ -191,13 +191,19 @@ pub fn native_tool(agent: AgentSoftware, tool: &str) -> ToolMapping {
             "todo" => Native(&["todowrite"]),
             _ => NOT_RECORDED,
         },
-        // Measured on 1.0.77 (2026-12-05).
+        // Measured on 1.0.77 (2026-12-05). The web tools are read from
+        // 1.0.77's embedded documentation (2026-12-07, SAC-M11: its tool
+        // table "`web_search` / `web_fetch` | Search the web and fetch
+        // URLs", and its example `--disallowed-tools
+        // "web_search,web_fetch,write,search_replace"`).
         AgentSoftware::Grok => match tool {
             "read" => Native(&["read_file"]),
             "search" => Native(&["grep", "list_dir"]),
             "edit" => Native(&["search_replace"]),
             "write" => Native(&["write"]),
             "shell" => Native(&["run_terminal_command"]),
+            "web-fetch" => Native(&["web_fetch"]),
+            "web-search" => Native(&["web_search"]),
             "subagent" => Native(&["spawn_subagent"]),
             "todo" => Native(&["todo_write"]),
             _ => NOT_RECORDED,
@@ -802,12 +808,12 @@ mod tests {
         let narrowed = restrict(
             AgentSoftware::Grok,
             ToolRestriction::AllowList,
-            &request(Some(&["read", "web-fetch"]), &[], false),
+            &request(Some(&["read", "skill"]), &[], false),
         )
         .expect("an allow list only narrows");
         assert_eq!(narrowed.allow.unwrap(), ["read_file"]);
         assert_eq!(narrowed.losses.len(), 1, "{:?}", narrowed.losses);
-        assert!(narrowed.losses[0].starts_with("web-fetch"));
+        assert!(narrowed.losses[0].starts_with("skill"));
 
         let refused = restrict(
             AgentSoftware::Qwen,

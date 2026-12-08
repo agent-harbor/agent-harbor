@@ -819,7 +819,7 @@
 ** A.12: OS lock and idle from ah-background
    :PROPERTIES:
    :status: in_progress
-   :next_steps: the tracker rule (2026-12-01), the ah-os-attention crate with its logind back-end, and the hub's acceptance of last_input_at null (2026-12-06) are on agents; the ah-background owner (BPP) adopts the crate for the reporting deliverable. The ScreenSaver, macOS and Windows back-ends follow the spec's sources (approved 2026-12-07); their real-session test needs an unlocked desktop session on each OS.
+   :next_steps: the tracker rule (2026-12-01), the ah-os-attention crate with its logind back-end, and the hub's acceptance of last_input_at null (2026-12-06) are on agents; the ah-background owner (BPP) adopts the crate for the reporting deliverable. The ScreenSaver, macOS and Windows back-ends are on agents (2026-12-07); the real-session test passed in a macOS desktop session, and its Windows run waits for someone logged on at a Windows console.
    :depends_on: A.10a
    :external_prereqs: the ah-background owner's agreement (Slint Tray and Launcher plan; Auto-Daemonization.md § Tier 1), sought by voice-mgr
    :complexity: medium
@@ -845,9 +845,29 @@
       file: crates/ah-os-attention/tests/logind.rs
       description: Against a private dbus-daemon session bus with a test login1 service (CI cannot lock a real logind session), LockedHint and IdleSinceHint changes produce reports within 1 s, and a Wayland session's idle is reported as unknown.
       status: passing
+    - test_name: an_active_screensaver_reports_locked_and_an_inactive_one_unknown
+      file: crates/ah-os-attention/tests/screensaver.rs
+      description: Against a private session bus with a test org.freedesktop.ScreenSaver service, an active screensaver reports locked=true, an inactive one locked=null (never false), and ActiveChanged produces a report.
+      status: passing
+    - test_name: a_wayland_session_never_reads_the_screensavers_idle_time
+      file: crates/ah-os-attention/tests/screensaver.rs
+      description: On a Wayland session the ScreenSaver back-end reports idle as unknown even though the service offers an idle time.
+      status: passing
+    - test_name: screensaver_fills_what_logind_leaves_unknown
+      file: crates/ah-os-attention/tests/screensaver.rs
+      description: A logind session without LockedHint takes its lock from an active screensaver, and keeps logind's own idle and session id.
+      status: passing
+    - test_name: a_change_is_the_lock_the_idle_times_knownness_or_a_return
+      file: crates/ah-os-attention/src/lib.rs
+      description: The change rule of the spec's ah-background bullet; idle time growing is not a change, input after 20 s or more without any is.
+      status: passing
+    - test_name: polling_sends_only_changes
+      file: crates/ah-os-attention/src/lib.rs
+      description: The 1 s poll used on macOS and Windows sends the first state and then only changes.
+      status: passing
     - test_name: macos_and_windows_backends_read_real_os_state
       file: crates/ah-os-attention/tests/platform.rs
-      description: On macOS and Windows executors, idle seconds advance without input and an unlocked session reads locked=false.
+      description: Run in an unlocked desktop session (no substitutes), the session id is read, locked=false, and idle seconds advance without input. Passed on macOS 2026-12-07; the Windows run waits for a console logon.
       status: pending
 
 ** A.13: Camera presence
