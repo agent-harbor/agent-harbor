@@ -55,6 +55,70 @@ pub const NO_OUTPUT_REASON: &str = "The agent asked for a person";
 /// command to a person itself (the fallback routing of AAH-AREQ5, ICH1 D3).
 pub const FALLBACK_REASON: &str = "The agent did not hand it over";
 
+/// How long the watchdog keeps a command with a person whose tree it found
+/// gone open for its exit to be reported, when the owner reports exits
+/// ([`BackgroundProcessManager::with_exit_reports`](crate::BackgroundProcessManager::with_exit_reports)).
+///
+/// The keeper that reaps a relayed command does so a moment after the
+/// command's last process leaves the tree, and sends its wait status after
+/// that; closing the item on the first tick that finds the tree gone would
+/// report the end with no status.
+pub const EXIT_REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How a taken-over command's root process ended: the two outcomes of a
+/// wait status, which are told apart (an exit code is not a signal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandExit {
+    /// It exited with this code.
+    Code(i32),
+    /// This signal killed it.
+    Signal(i32),
+}
+
+impl CommandExit {
+    /// Read a raw `waitpid` status: an exit code, or the signal that killed
+    /// the process. `None` for a status that is neither (stopped, continued).
+    #[must_use]
+    pub fn from_wait_status(status: i32) -> Option<Self> {
+        if libc::WIFEXITED(status) {
+            Some(Self::Code(libc::WEXITSTATUS(status)))
+        } else if libc::WIFSIGNALED(status) {
+            Some(Self::Signal(libc::WTERMSIG(status)))
+        } else {
+            None
+        }
+    }
+
+    /// The exit code, when it exited with one.
+    #[must_use]
+    pub fn code(self) -> Option<i32> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::Signal(_) => None,
+        }
+    }
+
+    /// The signal that killed it, when one did.
+    #[must_use]
+    pub fn signal(self) -> Option<i32> {
+        match self {
+            Self::Signal(signal) => Some(signal),
+            Self::Code(_) => None,
+        }
+    }
+
+    /// The signal's name (`SIGTERM`), when one killed it and this platform
+    /// names that number.
+    #[must_use]
+    pub fn signal_name(self) -> Option<&'static str> {
+        let signal = self.signal()?;
+        nix::sys::signal::Signal::try_from(signal)
+            .ok()
+            .map(nix::sys::signal::Signal::as_str)
+    }
+}
+
 /// What a **secret prompt** contains, lower case; the prompt line is matched
 /// ignoring case (`specs/Agent-Anti-Halting.md` § "Handing a command to a
 /// person", "Routing without the agent").
@@ -161,10 +225,14 @@ pub enum HandoverTransition {
     Ended {
         /// The item that closed.
         item: HandoverItem,
-        /// The exit code, when the manager knows it (an owner recorded it
-        /// with [`BackgroundProcessManager::update_status`](crate::BackgroundProcessManager::update_status));
-        /// `None` when the tree was found gone, or was terminated.
-        exit_code: Option<i32>,
+        /// How the command's root ended, when the manager knows it: its owner
+        /// recorded it ([`BackgroundProcessManager::record_exit`](crate::BackgroundProcessManager::record_exit),
+        /// or an exit code through
+        /// [`BackgroundProcessManager::update_status`](crate::BackgroundProcessManager::update_status)).
+        /// `None` when the tree was found gone with nothing recorded (past
+        /// [`EXIT_REPORT_GRACE`] for an owner that reports exits), or was
+        /// terminated.
+        exit: Option<CommandExit>,
         /// Whether Agent Harbor terminated the tree (`kill`, removal,
         /// session end) rather than it exiting by itself.
         terminated: bool,

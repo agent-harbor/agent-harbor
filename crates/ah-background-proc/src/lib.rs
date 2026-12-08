@@ -189,7 +189,8 @@ pub use control::{
 };
 #[cfg(unix)]
 pub use handover::{
-    HandoverError, HandoverItem, HandoverObserver, HandoverRefusal, HandoverTransition,
+    CommandExit, EXIT_REPORT_GRACE, HandoverError, HandoverItem, HandoverObserver, HandoverRefusal,
+    HandoverTransition,
 };
 #[cfg(unix)]
 pub use lease::{

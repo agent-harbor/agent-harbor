@@ -61,9 +61,9 @@ use ah_notification_routing::{
     LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV,
     SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation,
-    VerifiedWithdrawal, register_anti_halting_producer, register_issue_confirmed_producer,
-    register_m3_producers, register_proxy_silence_producer, register_safety_prompt_producer,
-    register_workflow_milestone_producer, resolve_slow_threshold,
+    VerifiedWithdrawal, register_anti_halting_producer, register_command_returned_producer,
+    register_issue_confirmed_producer, register_m3_producers, register_proxy_silence_producer,
+    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -318,6 +318,12 @@ pub fn publisher_allowlist() -> AdmissionAllowlist {
     // way: without this line every silence incident fails closed at
     // admission and the halt stays invisible.
     register_proxy_silence_producer(&mut allowlist);
+    // AAH-AREQ5 (ICH1 D5): the recorder in this binary owns the session's
+    // background manager, whose hand-over observer is the detector of a
+    // command coming back from a person — class 3, `command.returned`.
+    // Without this line every return fails closed at admission and the agent
+    // waits on a person who is already done.
+    register_command_returned_producer(&mut allowlist);
     allowlist
 }
 
