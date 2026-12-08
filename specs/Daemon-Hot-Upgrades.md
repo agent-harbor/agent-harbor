@@ -1820,6 +1820,24 @@ only arranges for it to run:
   (`daemon_runs_installed_version`), so a system must export the same
   `AH_*` activation variables to login shells as the Home Manager module's
   `home.sessionVariables` do, or every switch replaces a healthy daemon.
+  The same switch also starts the per-user startup service when it is wanted
+  and inactive (a daemon running outside the unit leaves it inactive). That
+  start never competes with the hand-over: a startup service that finds a
+  hand-over in progress exits at once (Auto-Daemonization.md § _Toggling
+  afterwards_). Recovery is the activation script's, and comes after the
+  hand-over has ended. When `ah server activate-installed-version` fails and
+  no daemon serves, the script starts the startup service once
+  (`systemctl --user start agent-harbor-daemon.service`), which starts a
+  daemon if run at startup is on, and waits for a daemon to publish its PID
+  file. If none does, the script fails and says that the hand-over and its
+  recovery both failed and no daemon serves, so `nixos-activation.service`
+  fails and the switch reports it. A failed hand-over that the startup
+  service recovered is logged as a warning, and the script succeeds. With run
+  at startup off, the script says that no daemon serves until the next `ah`
+  command, and succeeds: that is the configured behaviour.
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A)): the switch started the
+  unit while the hand-over ran, and nothing reported a hand-over that left no
+  daemon._
 - **nix-darwin.** `darwinModules.ah-user-daemon`
   (`services.agent-harbor.user-daemon`) does as root only what needs root: the
   activation-store and log directories and the daemon's indirect Nix GC root,

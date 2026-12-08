@@ -2597,6 +2597,28 @@ and `--at-startup` reads the setting before anything else:
   (_Automatic fleet enrollment_) when a platform session exists, or the
   configuration declares the enrollment, and `daemon.accept-remote-tasks`
   allows it.
+- **A hand-over in progress**: when the hand-over record of the PID file
+  names a successor that is alive, in a phase before `serving`
+  ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current
+  implementation: signal-based hand-over_), the service exits with status 0
+  at once, as it does beside a daemon that is already serving. It takes no
+  instance lock and does not wait for one. Nor does the startup service ever
+  wait on the instance lock: when a daemon holds it (serving, starting, or
+  draining for a hand-over), the service exits with status 0 at once, and a
+  lock it took while a hand-over began is let go the same way. The hand-over
+  decides which daemon serves. A startup service queued behind the lock would
+  take it from a predecessor draining for the hand-over, ahead of the
+  successor, or the moment a failing successor let go of it, and become a
+  second candidate daemon in the middle of the hand-over. Recovering from a
+  failed hand-over is the activation's job (Daemon-Hot-Upgrades.md § _Nix_,
+  NixOS).
+
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A), the infra CD race on
+  gpu-server-002, 2026-12-07; issue
+  `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`):
+  a NixOS switch started this service while its activation handed the
+  running daemon over. The service waited on the instance lock and took it
+  when the successor died, so two daemons were candidates for one hand-over._
 
 `ah login` does not change the setting: signing in is a separate gesture from
 choosing to run at startup. Neither does a declared enrollment: a headless

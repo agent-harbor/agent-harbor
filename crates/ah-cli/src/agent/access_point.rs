@@ -3130,6 +3130,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             // The access-point ACP UDS (`--acp-uds`) is bound separately
             // by `AccessPointArgs::run`; the daemon's ACP-bridge socket
@@ -3263,6 +3264,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             acp_sock_path,
             task_manager_sock_path,
