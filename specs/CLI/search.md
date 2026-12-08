@@ -88,8 +88,9 @@ query that holds `"` or `?` for the shell.
   value (sent as `agent`). A URL (`scheme://…`) is literal text and needs no
   quotes. Every other operator parses but is refused with the code
   `not_served` naming it: scopes, the other filters, `-agent:`, several agents,
-  time keys, `sort:`, `"phrases"` and `prefix*`. They are never dropped, sent as words
-  or applied to the hits on this side. A pending `?` term is
+  time keys, `sort:`, `"phrases"`, `prefix*` and exclusions (`-draft`, the
+  operator `-`; the hub would read it as the word it excludes). They are
+  never dropped, sent as words or applied to the hits on this side. A pending `?` term is
   `incomplete_key`; a query with no term is `missing_query`.
 - `ah search --help-query` prints the grammar, the keys (generated from the
   key catalogue), examples, and what the hub serves. The agents' guide is

@@ -242,11 +242,13 @@ pub struct BackgroundEntry {
     pub auto_terminate_in_secs: u64,
     /// Its status, as the manager tracks it.
     pub status: String,
-    /// The open inbox item's id while it is with a person (`ask-user`); its
-    /// deadline is then suspended and `auto_terminate_in_secs` is the full
-    /// timeout it gets back when handed back. Absent while it is the agent's.
+    /// When it was handed to a person (`ask-user`), in milliseconds since the
+    /// Unix epoch ([`HandoverItem::handed_over_at_ms`]), while it is with
+    /// them; its deadline is then suspended and `auto_terminate_in_secs` is
+    /// the full timeout it gets back when handed back. Absent while it is the
+    /// agent's. No inbox item id: the inbox assigns that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub with_person: Option<String>,
+    pub with_person_since_ms: Option<u64>,
 }
 
 /// What an operation produced.
@@ -288,15 +290,19 @@ pub enum ControlAnswer {
     HandedToPerson {
         /// The id resolved from the request's.
         id: String,
-        /// The inbox item: its id and everything it shows.
+        /// The hand-over (session, command and millisecond) and everything
+        /// the inbox item shows.
         item: HandoverItem,
     },
     /// A process was handed back to the agent (`hand-back`).
     HandedBack {
         /// The id resolved from the request's.
         id: String,
-        /// The item that closed.
-        item_id: String,
+        /// The session the command belongs to.
+        session_id: String,
+        /// When the hand-over that ended was made
+        /// ([`HandoverItem::handed_over_at_ms`]).
+        handed_over_at_ms: u64,
         /// The restarted deadline: seconds until it is auto-terminated
         /// without interaction.
         auto_terminate_in_secs: u64,
@@ -971,7 +977,8 @@ mod tests {
                 },
                 ControlOp::HandBack { id } => ControlAnswer::HandedBack {
                     id,
-                    item_id: "ses@cmd@1".to_string(),
+                    session_id: "ses".to_string(),
+                    handed_over_at_ms: 1,
                     auto_terminate_in_secs: 300,
                 },
             }

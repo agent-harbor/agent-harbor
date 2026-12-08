@@ -1,0 +1,34 @@
+=== <ROOT>/home/.qwen/extensions/agent-harbor-hooks-5e55a1d2/hooks/hooks.json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> guard",
+            "timeout": 60,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> bye",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
+=== <ROOT>/home/.qwen/extensions/agent-harbor-hooks-5e55a1d2/qwen-extension.json
+{
+  "description": "Agent Harbor: this session's [agent-config] hooks (generated; removed when the session ends)",
+  "name": "agent-harbor-hooks-5e55a1d2",
+  "version": "1.0.0"
+}

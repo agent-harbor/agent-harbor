@@ -876,6 +876,9 @@ mod tests {
                 resources: None,
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "mock".into(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/workspace".into(),
@@ -1989,6 +1992,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

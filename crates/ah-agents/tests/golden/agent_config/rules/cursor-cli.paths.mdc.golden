@@ -1,0 +1,5 @@
+---
+globs: '**/*.rs'
+alwaysApply: false
+---
+RULE-PATHS: Rust files use anyhow for errors.

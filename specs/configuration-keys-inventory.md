@@ -990,6 +990,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `daemon`                                            | `host`            | not admitted                                    | —           | —          |
 | `daemon.idle-timeout-secs`                          | `host`            | admitted: `ah server start --idle-timeout` flag | —           | —          |
 | `enrollment`                                        | `host`            | not admitted                                    | —           | —          |
+| `fleet-balance`                                     | `host`            | admitted: AH*FLEET_BALANCE*\* environment       | —           | —          |
 | `inbox`                                             | `host`            | not admitted                                    | —           | —          |
 | `network.quic-handshake-timeout`                    | `host`            | not admitted                                    | —           | —          |
 | `repository-fetcher`                                | `host`            | not admitted                                    | —           | —          |

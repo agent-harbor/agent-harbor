@@ -593,7 +593,9 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
         }
     }
     for name in section.env.keys() {
-        if let Err(problem) = validate_env_name(name) {
+        if let Err(problem) = validate_env_name(name)
+            .and_then(|()| super::launcher_env::validate_not_launcher_owned(name))
+        {
             faults.push(format!("env.{name}"), problem);
         }
     }
@@ -608,7 +610,235 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
             );
         }
     }
+    promoted_key_faults(&mut faults, section);
     faults.into_inner()
+}
+
+/// The checks of the keys SAC-M11 promoted from the agent-specific survey
+/// (`Session-Settings.md` § Session behaviour, § Tools and shell, the
+/// promoted `ui.*` keys and the per-agent model keys; `Agent-Sandbox.md`;
+/// `LSP.md`).
+fn promoted_key_faults(faults: &mut Faults, section: &AgentConfigSection) {
+    if let Some(threshold) = section.compaction.threshold {
+        if !(threshold > 0.0 && threshold <= 1.0) {
+            faults.push(
+                "compaction.threshold".into(),
+                "the threshold is a share of the context window: above 0 and at most 1".into(),
+            );
+        }
+    }
+    for (key, value) in [
+        ("max-turns", section.max_turns.map(u64::from)),
+        (
+            "session-retention-days",
+            section.session_retention_days.map(u64::from),
+        ),
+        (
+            "shell-timeout-secs",
+            section.shell_timeout_secs.map(u64::from),
+        ),
+        ("context-window", section.context_window),
+    ] {
+        if value == Some(0) {
+            faults.push(key.into(), "the value is at least 1".into());
+        }
+    }
+    if let Some(timeout) = &section.headless_timeout {
+        if let Err(problem) = parse_duration_secs(timeout) {
+            faults.push("headless-timeout".into(), problem);
+        }
+    }
+    if let Some(style) = &section.output_style {
+        faults.nonempty("output-style", style);
+    }
+    for (name, entry) in &section.output_styles {
+        let key = format!("output-styles.{name}");
+        if let Err(problem) = validate_item_name(name) {
+            faults.push(key.clone(), problem);
+        }
+        if entry.is_toggle() {
+            continue;
+        }
+        faults.description(&key, &entry.description);
+        faults.exactly_one(
+            &key,
+            ("prompt", &entry.prompt),
+            ("prompt-file", &entry.prompt_file),
+        );
+        faults.agents(&key, &entry.agents);
+    }
+    for (index, tool) in section.disabled_tools.iter().flatten().enumerate() {
+        if let Err(problem) = parse_neutral_tool(tool) {
+            faults.push(format!("disabled-tools.{index}"), problem);
+        }
+    }
+    if let Some(shell) = &section.shell {
+        faults.nonempty("shell", shell);
+    }
+    for (index, glob) in section.tool_environment.exclude.iter().flatten().enumerate() {
+        let valid = !glob.is_empty()
+            && glob.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '?'));
+        if !valid {
+            faults.push(
+                format!("tool-environment.exclude.{index}"),
+                "a variable-name glob holds only ASCII letters, digits, `_`, `*` and `?`".into(),
+            );
+        }
+    }
+    for (index, path) in section.additional_directories.iter().flatten().enumerate() {
+        if let Err(problem) = validate_host_path(path) {
+            faults.push(format!("additional-directories.{index}"), problem);
+        }
+    }
+    let sandbox = &section.agent_sandbox;
+    for (index, path) in sandbox.writable_paths.iter().flatten().enumerate() {
+        if let Err(problem) = validate_host_path(path) {
+            faults.push(format!("agent-sandbox.writable-paths.{index}"), problem);
+        }
+    }
+    for (index, glob) in sandbox.denied_paths.iter().flatten().enumerate() {
+        faults.nonempty(&format!("agent-sandbox.denied-paths.{index}"), glob);
+    }
+    for (list, domains) in [
+        ("allowed-domains", &sandbox.allowed_domains),
+        ("denied-domains", &sandbox.denied_domains),
+    ] {
+        for (index, host) in domains.iter().flatten().enumerate() {
+            if let Err(problem) = validate_host_glob(host) {
+                faults.push(format!("agent-sandbox.{list}.{index}"), problem);
+            }
+        }
+    }
+    for (name, server) in &section.lsp.servers {
+        lsp_server_faults(faults, name, server);
+    }
+    for (agent, settings) in &section.agents {
+        if let Some(models) = &settings.fallback_models {
+            let key = format!("agents.{agent}.fallback-models");
+            if models.len() > MAX_FALLBACK_MODELS {
+                faults.push(
+                    key.clone(),
+                    format!("at most {MAX_FALLBACK_MODELS} fallback models are tried"),
+                );
+            }
+            for (index, model) in models.iter().enumerate() {
+                faults.nonempty(&format!("{key}.{index}"), model);
+            }
+        }
+        if let Some(model) = &settings.secondary_model {
+            faults.nonempty(&format!("agents.{agent}.secondary-model"), model);
+        }
+    }
+    if let Some(editor) = &section.ui.editor {
+        if editor.first().is_none_or(|program| program.trim().is_empty()) {
+            faults.push(
+                "ui.editor".into(),
+                "the editor command needs a program as its first element".into(),
+            );
+        }
+    }
+}
+
+/// The most fallback models a per-agent `fallback-models` lists
+/// (`Session-Settings.md` § Model and reasoning effort).
+pub const MAX_FALLBACK_MODELS: usize = 3;
+
+/// A duration of a non-interactive run (`headless-timeout`): a whole,
+/// positive number followed by `s`, `m` or `h` (`"90s"`, `"30m"`, `"2h"`), in
+/// seconds. The agents' own duration syntaxes (Go's `time.ParseDuration` for
+/// Antigravity, MiniMax Code's `30s`/`2m`) all accept this subset.
+pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
+    let problem = || {
+        "a duration is a whole number followed by `s`, `m` or `h` (`\"30m\"`), above zero"
+            .to_string()
+    };
+    let unit = text.chars().last().ok_or_else(problem)?;
+    let factor = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        _ => return Err(problem()),
+    };
+    let digits = &text[..text.len() - 1];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(problem());
+    }
+    let amount: u64 = digits.parse().map_err(|_| problem())?;
+    amount.checked_mul(factor).filter(|secs| *secs > 0).ok_or_else(problem)
+}
+
+/// A path on the host outside the workspace: absolute, or `~/`-relative.
+fn validate_host_path(path: &str) -> Result<(), String> {
+    let absolute = path.starts_with('/')
+        || path.starts_with("~/")
+        || (path.as_bytes().get(1) == Some(&b':')
+            && path.as_bytes().get(2).is_some_and(|c| *c == b'\\' || *c == b'/'));
+    if !absolute {
+        return Err("the path is absolute or starts with `~/`".to_string());
+    }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Err("the path holds a `..` component".to_string());
+    }
+    Ok(())
+}
+
+/// A host glob of a sandbox domain list: letters, digits, `-`, `.` and `*`.
+fn validate_host_glob(host: &str) -> Result<(), String> {
+    if !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+    {
+        Ok(())
+    } else {
+        Err("a host glob holds only letters, digits, `-`, `.` and `*`".to_string())
+    }
+}
+
+fn lsp_server_faults(faults: &mut Faults, name: &str, entry: &super::schema::LspServerEntry) {
+    let key = format!("lsp.servers.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    match &entry.command {
+        None => faults.push(key.clone(), "a definition needs a `command`".into()),
+        Some(argv) if argv.first().is_none_or(|program| program.trim().is_empty()) => faults.push(
+            format!("{key}.command"),
+            "the command needs a program as its first element".into(),
+        ),
+        Some(_) => {}
+    }
+    match &entry.languages {
+        None => faults.push(key.clone(), "a definition needs `languages`".into()),
+        Some(languages) if languages.is_empty() => {
+            faults.push(format!("{key}.languages"), "`languages` is empty".into())
+        }
+        Some(languages) => {
+            for (extension, language) in languages {
+                let valid = extension.len() > 1
+                    && extension.starts_with('.')
+                    && extension[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid {
+                    faults.push(
+                        format!("{key}.languages"),
+                        format!("`{extension}` is not a file extension such as `.rs`"),
+                    );
+                }
+                faults.nonempty(&format!("{key}.languages.{extension}"), language);
+            }
+        }
+    }
+    for variable in entry.env.iter().flat_map(|env| env.keys()) {
+        if let Err(problem) = validate_env_name(variable)
+            .and_then(|()| super::launcher_env::validate_not_launcher_owned(variable))
+        {
+            faults.push(format!("{key}.env.{variable}"), problem);
+        }
+    }
+    faults.agents(&key, &entry.agents);
 }
 
 /// Faults keyed under `agent-config.`.

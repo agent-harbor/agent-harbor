@@ -1,0 +1,23 @@
+== interactive
+program <bin>/muse
+arg --trust-workspace
+arg --approval-judge
+arg off
+arg --disable-sandbox
+arg --approval-mode
+arg never
+arg --base-url
+arg http://127.0.0.1:9/v1
+== prompt
+program <bin>/muse
+arg exec
+arg --trust-workspace
+arg --approval-judge
+arg off
+arg --disable-sandbox
+arg --approval-mode
+arg never
+arg --disable-reminders
+arg --base-url
+arg http://127.0.0.1:9/v1
+arg say ok

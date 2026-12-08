@@ -89,8 +89,12 @@ fn zellij_output(command: Command, operation: &str) -> Result<Output, MuxError> 
 /// Helper to derive a Zellij session name from an opaque pane identifier.
 ///
 /// Agent Harbor encodes pane identifiers as:
+/// - `<session>.terminal_<n>` ([`zellij_pane_id`]), the form this adapter
+///   reports, or
 /// - `<session>.0`, `<session>.1`, ... for role-based panes, or
-/// - `zellij-pane-<session>` as a generic placeholder.
+/// - `zellij-pane-<session>`, a session-only id this adapter's `split_pane`
+///   once returned for a pane it could not name (it now reports an error
+///   instead); still accepted from callers that build it.
 ///
 /// This function normalizes those forms back down to the underlying
 /// Zellij session name for CLI targeting.
@@ -226,13 +230,202 @@ fn poll_until<T>(timeout: Duration, mut attempt: impl FnMut() -> Option<T>) -> O
     }
 }
 
-/// The live terminal panes of a listing named exactly `name`.
-fn live_terminal_panes_named(panes: &[ZellijPaneInfo], name: &str) -> Vec<String> {
+/// What the pane listing taken after an action that opens a pane (`zellij
+/// run`, `new-tab`) says about the pane it opened, compared with the listing
+/// taken before it ([`ZellijMultiplexer::wait_for_new_pane`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZellijNewPane {
+    /// The one live terminal pane the listing gained (`terminal_<n>`).
+    Found(String),
+    /// The listing gained no live terminal pane within
+    /// [`ZELLIJ_PANE_SETTLE_TIMEOUT`]: the action opened none.
+    NoneListed,
+    /// The listing gained several (another pane opened meanwhile), so the
+    /// action's own pane cannot be told apart.
+    Several(Vec<String>),
+    /// The session cannot be listed to find out: no session was named, the
+    /// session has no client (only then does zellij lay out and list `run`
+    /// panes), or the zellij is older than 0.44 (no `list-panes`).
+    NotListable,
+}
+
+/// The pane id [`Multiplexer::split_pane`] reports for the pane `zellij run`
+/// opened in `session`, from what `run` printed (`printed`, trimmed) and,
+/// when that is not a pane id, from the listings
+/// (`find_new_pane`, asked only then).
+///
+/// The id must name the pane (`<session>.terminal_<n>`, [`zellij_pane_id`]):
+/// callers focus and mark it. A pane that cannot be named is an error, not
+/// an id that names no pane: with such an id a caller reported success
+/// although nothing had opened (a split routine whose `run` opened no pane
+/// on a loaded machine answered "opened, not marked" and the user saw
+/// nothing). Public so that models of this adapter
+/// (`ah-tui-multiplexer`'s split model) answer with the adapter's own
+/// decision.
+pub fn pane_opened_by_run(
+    session: Option<&str>,
+    printed: &str,
+    find_new_pane: impl FnOnce() -> ZellijNewPane,
+) -> Result<PaneId, MuxError> {
+    if is_zellij_terminal_id(printed) {
+        return Ok(zellij_pane_id(session, printed));
+    }
+    let named = session.map_or_else(
+        || "the current session".to_string(),
+        |session| format!("session {session}"),
+    );
+    match find_new_pane() {
+        ZellijNewPane::Found(terminal) => Ok(zellij_pane_id(session, &terminal)),
+        ZellijNewPane::NoneListed => Err(MuxError::CommandFailed(format!(
+            "zellij run opened no pane in {named}: it printed no pane id, and the session's \
+             pane listing gained no pane within {ZELLIJ_PANE_SETTLE_TIMEOUT:?}"
+        ))),
+        ZellijNewPane::Several(panes) => Err(MuxError::CommandFailed(format!(
+            "zellij run printed no pane id, and {named} gained several panes meanwhile \
+             ({}); the one it opened cannot be told apart",
+            panes.join(", ")
+        ))),
+        ZellijNewPane::NotListable => Err(MuxError::CommandFailed(format!(
+            "zellij run printed no pane id, and {named} cannot be listed to find the pane it \
+             opened (no session named, no client attached, or a zellij older than 0.44)"
+        ))),
+    }
+}
+
+/// Mark terminal pane `terminal` (`terminal_<n>`) of a session with a
+/// client with `key = value`, keeping the markers its name already carries,
+/// and confirm it: the body of [`ZellijMultiplexer::tag_pane`], over its two
+/// CLI calls (`list` is `list-panes`, `rename` is `rename-pane` with the
+/// pane's new name) so the attempt logic can be tested without a server.
+///
+/// Each attempt reads the pane's current name from a fresh listing, merges
+/// the marker into it ([`merge_pane_marker_name`]), renames the pane and
+/// lists again to confirm the merged name; it repeats until confirmed or
+/// `timeout` passes. An attempt whose listing fails, or does not list the
+/// pane yet (a pane `zellij run` just opened), renames nothing: a name
+/// merged into a name that was not read would erase the markers the pane
+/// carries (the split routine's `ah_side_split`), and the confirming listing
+/// would then confirm the erased state. On failure, the name last tried (or
+/// the marker alone, when no attempt got that far) and the last failure.
+fn tag_listed_pane(
+    terminal: &str,
+    key: &str,
+    value: &str,
+    timeout: Duration,
+    mut list: impl FnMut() -> Result<Vec<ZellijPaneInfo>, MuxError>,
+    mut rename: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), (String, String)> {
+    let mut name = pane_marker_name(key, value).map_err(|err| (String::new(), err.to_string()))?;
+    let mut last_failure = String::from("no attempt finished");
+    let confirmed = poll_until(timeout, || {
+        let panes = match list() {
+            Ok(panes) => panes,
+            Err(err) => {
+                last_failure = format!("list-panes failed before the rename: {err}");
+                return None;
+            }
+        };
+        let Some(current) = find_terminal_pane(&panes, terminal) else {
+            last_failure = "the pane is not listed".to_string();
+            return None;
+        };
+        match merge_pane_marker_name(Some(current.title.as_str()), key, value) {
+            Ok(merged) => name = merged,
+            Err(err) => {
+                last_failure = err.to_string();
+                return None;
+            }
+        }
+        if let Err(failure) = rename(&name) {
+            last_failure = failure;
+            return None;
+        }
+        match list() {
+            Ok(panes) => match find_terminal_pane(&panes, terminal) {
+                Some(listed) if listed.title == name => Some(()),
+                Some(listed) => {
+                    last_failure = format!(
+                        "the pane is listed with the name {:?} after the rename",
+                        listed.title
+                    );
+                    None
+                }
+                None => {
+                    last_failure = "the pane is not listed".to_string();
+                    None
+                }
+            },
+            Err(err) => {
+                last_failure = format!("list-panes failed: {err}");
+                None
+            }
+        }
+    });
+    confirmed.ok_or((name, last_failure))
+}
+
+/// The live terminal panes of a listing whose name carries the marker
+/// `key = value` ([`pane_marker_name_carries`]: alone, or beside the pane's
+/// other markers).
+fn live_terminal_panes_marked(panes: &[ZellijPaneInfo], key: &str, value: &str) -> Vec<String> {
     panes
         .iter()
-        .filter(|pane| !pane.is_plugin && !pane.exited && pane.title == name)
+        .filter(|pane| {
+            !pane.is_plugin && !pane.exited && pane_marker_name_carries(&pane.title, key, value)
+        })
         .map(|pane| format!("terminal_{}", pane.id))
         .collect()
+}
+
+/// The pane id [`Multiplexer::current_pane`] reports for the environment
+/// zellij gives a process in one of its panes: `ZELLIJ_PANE_ID` (the bare
+/// number of a terminal pane) and `ZELLIJ_SESSION_NAME`. A number becomes
+/// the id every other operation of this adapter takes and reports
+/// ([`zellij_pane_id`]: `<session>.terminal_<n>`), so the pane can be
+/// focused, split beside and compared with a marker lookup's answer; any
+/// other value is passed on as it is.
+fn current_pane_id(pane_env: Option<String>, session_env: Option<String>) -> Option<PaneId> {
+    let pane = pane_env?;
+    if pane.is_empty() || !pane.chars().all(|c| c.is_ascii_digit()) {
+        return Some(pane);
+    }
+    let session = session_env.filter(|session| !session.is_empty());
+    Some(zellij_pane_id(
+        session.as_deref(),
+        &format!("terminal_{pane}"),
+    ))
+}
+
+/// The first zellij release that can split a pane its caller chooses, as
+/// `major.minor`: 0.44 added `zellij action list-panes`, which finds the
+/// pane a split opened so that it can be marked, and focused or split
+/// later (specs/Terminal-Multiplexers/Zellij.md § Detection and Version
+/// Compatibility; operator decision 2026-12-03).
+pub const ZELLIJ_SPLIT_MIN_VERSION: (u64, u64) = (0, 44);
+
+/// Whether a zellij reporting `version` (what [`Multiplexer::version`]
+/// returns for it: `zellij --version` without the leading `zellij `, such
+/// as `0.44.1`) can split a chosen pane
+/// ([`Multiplexer::can_split_a_chosen_pane`]): `true` from
+/// [`ZELLIJ_SPLIT_MIN_VERSION`] on. A version that is missing (detection
+/// failed) or that does not start with `<major>.<minor>` is taken as one that
+/// cannot, so the caller lays its view out without zellij rather than
+/// splitting a pane it cannot find again.
+pub fn zellij_version_can_split_a_chosen_pane(version: Option<&str>) -> bool {
+    let Some(version) = version else {
+        return false;
+    };
+    let version = version.trim();
+    let version = version.strip_prefix("zellij ").unwrap_or(version).trim_start_matches('v');
+    let mut parts = version.split('.');
+    let number = |part: Option<&str>| -> Option<u64> {
+        let digits: String = part?.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    match (number(parts.next()), number(parts.next())) {
+        (Some(major), Some(minor)) => (major, minor) >= ZELLIJ_SPLIT_MIN_VERSION,
+        _ => false,
+    }
 }
 
 /// Resolve an isolated Zellij socket directory for test environments.
@@ -603,15 +796,16 @@ impl ZellijMultiplexer {
     /// a slower spawn is answered without the pane's (or tab's) id, so the
     /// action exits 0 and prints nothing although it does open the pane, and
     /// the pane is not listed yet. On a loaded machine that is the common
-    /// case. `None` when no new pane is listed in time, or when more than one
-    /// is (another pane opened meanwhile: which one is ours is unknown, and
-    /// marking the wrong one would be worse than marking none).
+    /// case. [`ZellijNewPane::NoneListed`] when no new pane is listed in
+    /// time, [`ZellijNewPane::Several`] when more than one is (another pane
+    /// opened meanwhile: which one is ours is unknown, and naming the wrong
+    /// one would be worse than naming none).
     fn wait_for_new_pane(
         &self,
         session: &str,
         before: &BTreeSet<u64>,
         action: &str,
-    ) -> Option<String> {
+    ) -> ZellijNewPane {
         // `Ok(pane)`: the one new pane; `Err(panes)`: several (stop waiting,
         // more panes will not make it clearer).
         let found = poll_until(ZELLIJ_PANE_SETTLE_TIMEOUT, || {
@@ -624,7 +818,7 @@ impl ZellijMultiplexer {
             }
         });
         match found {
-            Some(Ok(terminal)) => Some(terminal),
+            Some(Ok(terminal)) => ZellijNewPane::Found(terminal),
             Some(Err(new_panes)) => {
                 warn!(
                     component = "ah-mux",
@@ -634,14 +828,14 @@ impl ZellijMultiplexer {
                     "several new zellij panes appeared; the one this action opened is not \
                      identified"
                 );
-                None
+                ZellijNewPane::Several(new_panes)
             }
             None => {
                 warn!(
                     component = "ah-mux",
                     session, action, "zellij listed no new pane in time"
                 );
-                None
+                ZellijNewPane::NoneListed
             }
         }
     }
@@ -811,7 +1005,9 @@ impl Multiplexer for ZellijMultiplexer {
             // is only logged: the tab is open regardless, and marking then
             // goes through `tag_pane`, which reports its own failure.
             if let Some(before) = panes_before.as_ref() {
-                if let Some(terminal) = self.wait_for_new_pane(session_name, before, "new-tab") {
+                if let ZellijNewPane::Found(terminal) =
+                    self.wait_for_new_pane(session_name, before, "new-tab")
+                {
                     // zellij focuses a new tab: wait for the listing to say so
                     // too, so the new pane is the one `list_panes` puts first.
                     let focused = poll_until(ZELLIJ_PANE_SETTLE_TIMEOUT, || {
@@ -958,23 +1154,21 @@ impl Multiplexer for ZellijMultiplexer {
         // with its session so the pane can be focused and marked later.
         // It prints nothing when its server answered before the pane was
         // spawned (a loaded machine), and older releases never print it:
-        // then the pane is the one the session's listing gained, or, when
-        // that cannot be told, a placeholder that names the session only
-        // (which `tag_pane` reports as NotAvailable).
+        // then the pane is the one the session's listing gained. A pane that
+        // cannot be named that way is an error (`pane_opened_by_run`), never
+        // an id that names no pane.
         let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if is_zellij_terminal_id(&printed) {
             if let Some(session) = target_session {
                 self.wait_for_pane_listed(session, &printed);
             }
-            return Ok(zellij_pane_id(target_session, &printed));
         }
-        if let (Some(session), Some(before)) = (target_session, panes_before.as_ref()) {
-            if let Some(terminal) = self.wait_for_new_pane(session, before, "run") {
-                return Ok(zellij_pane_id(Some(session), &terminal));
+        pane_opened_by_run(target_session, &printed, || {
+            match (target_session, panes_before.as_ref()) {
+                (Some(session), Some(before)) => self.wait_for_new_pane(session, before, "run"),
+                _ => ZellijNewPane::NotListable,
             }
-        }
-        let window_str = window.map(|w| w.as_str()).unwrap_or("default");
-        Ok(format!("zellij-pane-{}", window_str))
+        })
     }
 
     #[instrument(
@@ -1195,7 +1389,10 @@ impl Multiplexer for ZellijMultiplexer {
     /// The marker is the pane's **name** ([`pane_marker_name`],
     /// `rename-pane --pane-id`): zellij keeps a given name however the
     /// program in the pane sets its terminal title, and reports it as the
-    /// pane's `title` in `list-panes`. The tab's name is not touched.
+    /// pane's `title` in `list-panes`. The tab's name is not touched. A pane
+    /// carries every marker it was given in that one name
+    /// ([`merge_pane_marker_name`]): the markers its name already holds are
+    /// kept, so marking a pane with a second key does not erase the first.
     ///
     /// The marker is confirmed, not assumed: in a session with a client
     /// (the only kind that lists its panes) the rename is repeated until a
@@ -1204,7 +1401,9 @@ impl Multiplexer for ZellijMultiplexer {
     /// not exist yet on the server ("Pane with id … not found"), and a
     /// rename can be answered before it is applied. A marker that never
     /// shows up is a [`MuxError::CommandFailed`] naming the last failure,
-    /// never a silent success.
+    /// never a silent success. An attempt that cannot read the pane's
+    /// current name (the listing fails, or does not list the pane yet)
+    /// renames nothing ([`tag_listed_pane`]).
     fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
         let name = pane_marker_name(key, value)?;
         let Some((session, terminal)) = split_zellij_pane_id(pane) else {
@@ -1214,11 +1413,13 @@ impl Multiplexer for ZellijMultiplexer {
             .map(ToOwned::to_owned)
             .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
             .ok_or(MuxError::NotAvailable("zellij"))?;
-        let rename = ["rename-pane", "--pane-id", terminal, name.as_str()];
 
-        // Without a client the session lists no `run` pane, so the rename's
-        // own status is all there is to go by: one attempt.
+        // Without a client the session lists no `run` pane, so neither the
+        // markers the pane already carries nor the result can be read: one
+        // rename to this marker alone, and its own status is all there is to
+        // go by.
         if self.active_tab(&session).is_none() {
+            let rename = ["rename-pane", "--pane-id", terminal, name.as_str()];
             let (operation, output) = self.session_action_output(&session, &rename)?;
             if output.status.success() {
                 return Ok(());
@@ -1229,44 +1430,25 @@ impl Multiplexer for ZellijMultiplexer {
             )));
         }
 
-        let mut last_failure = String::from("no attempt finished");
-        let confirmed = poll_until(ZELLIJ_PANE_SETTLE_TIMEOUT, || {
-            match self.session_action_output(&session, &rename) {
-                Ok((_, output)) if output.status.success() => {}
-                Ok((operation, output)) => {
-                    last_failure = format!(
+        tag_listed_pane(
+            terminal,
+            key,
+            value,
+            ZELLIJ_PANE_SETTLE_TIMEOUT,
+            || self.session_panes(&session),
+            |name| {
+                let rename = ["rename-pane", "--pane-id", terminal, name];
+                match self.session_action_output(&session, &rename) {
+                    Ok((_, output)) if output.status.success() => Ok(()),
+                    Ok((operation, output)) => Err(format!(
                         "{operation} failed: {}",
                         String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                    return None;
+                    )),
+                    Err(err) => Err(err.to_string()),
                 }
-                Err(err) => {
-                    last_failure = err.to_string();
-                    return None;
-                }
-            }
-            match self.session_panes(&session) {
-                Ok(panes) => match find_terminal_pane(&panes, terminal) {
-                    Some(listed) if listed.title == name => Some(()),
-                    Some(listed) => {
-                        last_failure = format!(
-                            "the pane is listed with the name {:?} after the rename",
-                            listed.title
-                        );
-                        None
-                    }
-                    None => {
-                        last_failure = "the pane is not listed".to_string();
-                        None
-                    }
-                },
-                Err(err) => {
-                    last_failure = format!("list-panes failed: {err}");
-                    None
-                }
-            }
-        });
-        confirmed.ok_or_else(|| {
+            },
+        )
+        .map_err(|(name, last_failure)| {
             MuxError::CommandFailed(format!(
                 "zellij could not name pane {terminal} of session {session} {name:?} within \
                  {ZELLIJ_PANE_SETTLE_TIMEOUT:?}: {last_failure}"
@@ -1278,11 +1460,12 @@ impl Multiplexer for ZellijMultiplexer {
     /// zellij has no listing across sessions, and a placement goes to the
     /// session the user is in.
     fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
-        let name = pane_marker_name(key, value)?;
+        // Validates the key and value as `tag_pane` does.
+        pane_marker_name(key, value)?;
         let session =
             std::env::var("ZELLIJ_SESSION_NAME").map_err(|_| MuxError::NotAvailable("zellij"))?;
         let panes = self.session_panes(&session)?;
-        Ok(live_terminal_panes_named(&panes, &name)
+        Ok(live_terminal_panes_marked(&panes, key, value)
             .into_iter()
             .map(|terminal| TaggedPane {
                 window: session.clone(),
@@ -1297,9 +1480,43 @@ impl Multiplexer for ZellijMultiplexer {
     )]
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
         // When running inside Zellij, each process receives `ZELLIJ_PANE_ID`
-        // identifying the pane it was launched from. Outside Zellij, this
-        // environment variable is absent and we report `None`.
-        Ok(std::env::var("ZELLIJ_PANE_ID").ok())
+        // identifying the pane it was launched from, and
+        // `ZELLIJ_SESSION_NAME`. Outside Zellij, they are absent and we
+        // report `None`.
+        Ok(current_pane_id(
+            std::env::var("ZELLIJ_PANE_ID").ok(),
+            std::env::var("ZELLIJ_SESSION_NAME").ok(),
+        ))
+    }
+
+    /// `zellij run` ignores the target pane: it opens its pane beside the
+    /// focused pane, which `focus-pane-id` is meant to move. Known limit:
+    /// zellij 0.44.1 does not honour it: a pane `zellij run` opened from the CLI
+    /// keeps a focus of its own, which `zellij action focus-pane-id` does
+    /// not move, so `run` splits the newest pane whatever was focused.
+    /// See [`Multiplexer::split_pane_splits_the_focused_pane`] and
+    /// `issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org`.
+    fn split_pane_splits_the_focused_pane(&self) -> bool {
+        true
+    }
+
+    /// Only from zellij 0.44 on ([`ZELLIJ_SPLIT_MIN_VERSION`]): an older
+    /// zellij has no `list-panes`, so the pane a split opened cannot be found,
+    /// marked or focused, and [`Multiplexer::split_pane`] fails there. Below
+    /// 0.44, or when `zellij --version` cannot be read, zellij counts as a
+    /// multiplexer that cannot split a chosen pane, as GNU screen does, and
+    /// the viewer's split routine lays its view out inside the viewer.
+    fn can_split_a_chosen_pane(&self) -> bool {
+        let version = self.version();
+        let can = zellij_version_can_split_a_chosen_pane(version.as_deref());
+        if !can {
+            debug!(
+                component = "ah-mux",
+                ?version,
+                "zellij older than 0.44 (or its version unreadable) cannot split a chosen pane"
+            );
+        }
+        can
     }
 
     #[instrument(
@@ -2212,11 +2429,11 @@ esac"#
             vec!["terminal_6", "terminal_1", "terminal_4", "terminal_0"]
         );
         assert_eq!(
-            live_terminal_panes_named(&panes, "ah_attach_session=s-1"),
+            live_terminal_panes_marked(&panes, "ah_attach_session", "s-1"),
             vec!["terminal_1"],
             "the exited pane with the same name is not live"
         );
-        assert!(live_terminal_panes_named(&panes, "ah_attach_session=s-9").is_empty());
+        assert!(live_terminal_panes_marked(&panes, "ah_attach_session", "s-9").is_empty());
         let tabs: Vec<ZellijTabInfo> =
             serde_json::from_str(r#"[{"tab_id":0,"active":false},{"tab_id":3,"active":true}]"#)
                 .expect("parse tabs");
@@ -2268,6 +2485,114 @@ esac"#
             "plugin 3 is not terminal 3"
         );
         assert!(find_terminal_pane(&after, "terminal_9").is_none());
+    }
+
+    /// `split_pane` names the pane `zellij run` opened, or fails: the id it
+    /// printed, else the one pane the session's listing gained. When `run`
+    /// printed nothing and no pane appeared (a loaded machine), or the pane
+    /// cannot be told apart or looked for, it is an error, never an id that
+    /// names no pane (it was `zellij-pane-<window>`, which the split routine
+    /// took for an opened, unmarked pane while nothing had opened).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_split_pane_reports_an_error_when_run_opened_no_pane() {
+        let unasked = || -> ZellijNewPane { panic!("a printed id needs no listing") };
+        assert_eq!(
+            pane_opened_by_run(Some("s"), "terminal_7", unasked).expect("printed id"),
+            "s.terminal_7"
+        );
+        assert_eq!(
+            pane_opened_by_run(Some("s"), "", || ZellijNewPane::Found("terminal_8".into()))
+                .expect("found by the listing"),
+            "s.terminal_8"
+        );
+
+        for (outcome, says) in [
+            (ZellijNewPane::NoneListed, "opened no pane in session s"),
+            (
+                ZellijNewPane::Several(vec!["terminal_8".into(), "terminal_9".into()]),
+                "terminal_8, terminal_9",
+            ),
+            (ZellijNewPane::NotListable, "cannot be listed"),
+        ] {
+            let label = format!("{outcome:?}");
+            match pane_opened_by_run(Some("s"), "", move || outcome) {
+                Err(MuxError::CommandFailed(message)) => {
+                    assert!(message.contains(says), "{label}: {message}");
+                }
+                other => panic!("{label}: expected an error, got {other:?}"),
+            }
+        }
+        // Without a session either: still an error, not a placeholder id.
+        assert!(matches!(
+            pane_opened_by_run(None, "", || ZellijNewPane::NotListable),
+            Err(MuxError::CommandFailed(_))
+        ));
+    }
+
+    /// `tag_pane` merges the marker into the name it read from a listing; an
+    /// attempt whose listing fails renames nothing and the next attempt
+    /// reads the name again. Otherwise the first attempt would rename the
+    /// pane to the new marker alone, erasing the `ah_side_split` marker it
+    /// carries, and the confirming listing would confirm the erased name.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tag_pane_never_renames_from_a_name_it_could_not_read() {
+        use std::cell::RefCell;
+        let side = "ah_side_split=s.terminal_0";
+        let pane_name = RefCell::new(side.to_string());
+        let lists = RefCell::new(0);
+        let renames = RefCell::new(Vec::<String>::new());
+        let listing = |name: &str| -> Vec<ZellijPaneInfo> {
+            serde_json::from_value(serde_json::json!([
+                {"id": 0, "title": "viewer", "tab_id": 0},
+                {"id": 4, "title": name, "tab_id": 0},
+            ]))
+            .expect("listing")
+        };
+        let tagged = tag_listed_pane(
+            "terminal_4",
+            "ah_workspace_tool",
+            "s-1:terminal",
+            Duration::from_secs(10),
+            || {
+                *lists.borrow_mut() += 1;
+                if *lists.borrow() == 1 {
+                    return Err(MuxError::CommandFailed("list-panes timed out".into()));
+                }
+                Ok(listing(&pane_name.borrow()))
+            },
+            |name| {
+                renames.borrow_mut().push(name.to_string());
+                *pane_name.borrow_mut() = name.to_string();
+                Ok(())
+            },
+        );
+        assert_eq!(tagged, Ok(()));
+        let both = format!("{side},ah_workspace_tool=s-1:terminal");
+        assert_eq!(*pane_name.borrow(), both);
+        assert_eq!(
+            *renames.borrow(),
+            [both],
+            "renamed once, from the name read"
+        );
+
+        // A listing that never answers renames nothing and fails.
+        let renamed = RefCell::new(false);
+        let failed = tag_listed_pane(
+            "terminal_4",
+            "ah_workspace_tool",
+            "s-1:terminal",
+            Duration::from_millis(400),
+            || Err(MuxError::CommandFailed("list-panes timed out".into())),
+            |_| {
+                *renamed.borrow_mut() = true;
+                Ok(())
+            },
+        );
+        let (_, failure) = failed.expect_err("never confirmed");
+        assert!(failure.contains("list-panes timed out"), "{failure}");
+        assert!(!*renamed.borrow(), "no rename from a name never read");
     }
 
     /// `poll_until` returns the first `Some`, tries at least once even with
@@ -2339,18 +2664,79 @@ esac"#
         env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
-    /// Verifies current_pane() returns value from ZELLIJ_PANE_ID variable.
+    /// Verifies current_pane() reports the pane ZELLIJ_PANE_ID names, in
+    /// the form the adapter's other operations take (`<session>.terminal_<n>`).
     #[test]
     #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_pane_with_env() {
         let _env = crate::test_env::EnvSnapshot::take();
         env::set_var("ZELLIJ_PANE_ID", "5");
+        env::set_var("ZELLIJ_SESSION_NAME", "zs");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_pane().unwrap();
-            assert_eq!(result, Some("5".to_string()));
+            assert_eq!(result, Some("zs.terminal_5".to_string()));
         }
         env::remove_var("ZELLIJ_PANE_ID");
+        env::remove_var("ZELLIJ_SESSION_NAME");
+    }
+
+    /// The pane zellij names in a process's environment is reported in the
+    /// form `focus_pane`, `tag_pane` and a marker lookup use, so the split
+    /// routine's anchor can be focused and recognised.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_current_pane_id_is_the_adapters_pane_id() {
+        let id = |pane: Option<&str>, session: Option<&str>| {
+            current_pane_id(pane.map(str::to_string), session.map(str::to_string))
+        };
+        assert_eq!(id(Some("0"), Some("ah-s")), Some("ah-s.terminal_0".into()));
+        assert_eq!(
+            split_zellij_pane_id(&id(Some("12"), Some("ah-s")).expect("id")),
+            Some((Some("ah-s"), "terminal_12"))
+        );
+        assert_eq!(id(Some("3"), None), Some("terminal_3".into()));
+        assert_eq!(id(Some("3"), Some("")), Some("terminal_3".into()));
+        assert_eq!(id(Some(""), Some("ah-s")), Some(String::new()));
+        assert_eq!(id(Some("plugin"), Some("ah-s")), Some("plugin".into()));
+        assert_eq!(id(None, Some("ah-s")), None);
+        assert!(ZellijMultiplexer.split_pane_splits_the_focused_pane());
+    }
+
+    /// zellij can split a chosen pane from 0.44 on (`list-panes`, operator
+    /// decision 2026-12-03); an older release, a version that cannot be read
+    /// and no version at all count as one that cannot.
+    #[test]
+    fn zellij_split_capability_follows_its_version() {
+        for version in [
+            "0.44.0",
+            "0.44.1",
+            "0.44.3",
+            "zellij 0.44.1",
+            "v0.45.0",
+            "1.0.0",
+        ] {
+            assert!(
+                zellij_version_can_split_a_chosen_pane(Some(version)),
+                "{version}"
+            );
+        }
+        for version in [
+            "0.43.1",
+            "0.43.99",
+            "0.40.0",
+            "zellij 0.43.1",
+            "",
+            "zellij",
+            "0",
+            "x.y",
+        ] {
+            assert!(
+                !zellij_version_can_split_a_chosen_pane(Some(version)),
+                "{version}"
+            );
+        }
+        assert!(!zellij_version_can_split_a_chosen_pane(None));
     }
 
     /// Verifies current_pane() returns None when ZELLIJ_PANE_ID is unset.

@@ -1185,10 +1185,11 @@ driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and th
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
 Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; ☐ creating a feedback request (`POST /tasks/{id}/feedback` and its
-content upload), whose `reframes` the server stamps from the item the Manager evaluates
-(approved 2026-11-27 by ZK (ah-manager-questions q2): "The manager should be able to create
-feedback requests", FM-AREQ55); no secret-bearing read, no terminal, no stop or delete. General scoped
+to any session of its tenant; every feedback route (`/tasks/{id}/feedback…`), as for any
+session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
+"The manager should be able to create feedback requests", FM-AREQ55;
+_Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+routes)._); no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1919,8 +1920,10 @@ agent's environment ahead of those the launch sets itself, which win),
 `appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
 after its own arguments) and `pinnedExecutor` (the executor every process runs on,
 without executor selection: a resume or a fork finds the baseline's transcript only
-on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
-default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
+on the host and in the directory that wrote it), `sandbox` (`"local"`, the
+default, or `"none"`; § The seed script, "The sandbox") and `account` (the stored
+account every process runs on, as `--account` names it: the event forks' task
+requests carry it as `settings.account`; § The seed script, "One account"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
 carries a launch configuration runs in the launching user's own home
@@ -2163,6 +2166,28 @@ Claude Code keeps a conversation under its working directory, so a fork started
 anywhere else wouldn't find S. S's own requests never reach the model, but its warm
 calls do, and they warm only the prefix the forks share if S was launched the same
 way.
+
+<a id="the-seeded-launch-account"></a>
+
+**One account** (operator ruling, 2026-12-07). Anthropic's prompt cache is per account, so
+a fork reads S's cached prefix only on S's account (§ "The native fork works
+only on one account"). The launcher runs S, the operator's fork and every event
+fork on one stored account. `ah manager tui --account <NAME>` names it. Without
+it, in local mode, the launcher chooses it before S starts, by the selection
+policy a host-home launch of Claude Code in the same sandbox posture uses
+(`--accounts-strategy`, else the configured strategy, `balanced` for the
+prompting default; [Credentials-Management.md § Stored accounts with the host
+HOME](Credentials-Management.md#stored-accounts-with-the-host-home)). It passes `--account` to S and the operator's
+fork and registers the account in the launch configuration (`launchConfig.account`), so the
+host starts each event fork on it. When there is no stored account to choose,
+nothing is pinned and every process keeps Claude Code's own login; the command
+says so. In remote
+mode the fleet proxy chooses, and keeps each continuation on the account that
+served the conversation it continues (decision Q119 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#decisions)),
+so the launcher pins an account only when `--account` names one.
+
+_Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
 
 <a id="the-seeded-launch-sandbox"></a>
 
@@ -3513,10 +3538,26 @@ descriptions, and the one optional way to relate options, `requires`
    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
 4. **Citations**: the URLs of the online sources that informed the options without
    settling them, each with what it showed.
-5. **`reframes`**: the original item, its session and its request. The server stamps it
-   from the item the scheduler spawned the fork for, and refuses a `reframes` that names any
-   other item, so a fork links only the item it was given and routes nothing to another
-   session.
+5. **`reframes`**: the original item, its session and its request, sent by the Manager
+   itself. The server checks only that the named item is waiting in the caller's
+   organization's inbox; a `reframes` naming no such item is `400`.
+
+   _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
+   routes)._
+   - **A Manager token has the full feedback routes,** as any session token has: create,
+     content upload, list, read, delete, withdraw and record an exploration
+     (§ The consent boundary).
+
+   _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+   - **The reframed question is the Manager's own wait.** It is created on the original
+     item's task, so it shows beside the original, and raised as the Manager's session: the
+     server sets `sessionId` to the Manager session the credential names, and refuses (`403`)
+     a request whose `sessionId` names any other session, since the answer to a request is
+     routed to its session.
+
+   - **An item of another server is not reframed.** Its session's task is on its owning
+     server, so the Manager has no task there to create the request on (§ The evaluation
+     scheduler, "Sessions on other servers").
 
 **Ownership.** While a reframed question is open, the Manager **owns** the original item.
 Ownership is not a claim: the claim keeps its rules (§ Its claim) and is released when the

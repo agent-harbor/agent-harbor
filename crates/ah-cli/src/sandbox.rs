@@ -415,6 +415,35 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
 #[cfg(target_os = "linux")]
 pub(crate) fn relaunches_into_delegated_scope() -> bool {
     std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+        && !matches!(in_place_delegated_root(), Ok(Some(_)))
+}
+
+/// The delegated root this process may use where it runs, without a scope of
+/// its own: the cgroup-namespace root an outer sandbox that allows nesting
+/// delegated to it (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.3).
+///
+/// - `Ok(Some(root))`: use it in place; no user manager is involved.
+/// - `Ok(None)`: nothing is delegated here; ask the user manager.
+/// - `Err`: refuse the launch. Either the delegation is marked but unusable
+///   (fail closed: never fall back to the user manager), or this process runs
+///   in an Agent Harbor sandbox that does not allow nesting, where the user
+///   manager is hidden and the cgroupfs read-only, so the only useful answer
+///   is which flag its creator has to pass.
+#[cfg(target_os = "linux")]
+fn in_place_delegated_root() -> Result<Option<PathBuf>> {
+    use sandbox_core::nested_cgroups;
+    match nested_cgroups::detect_in_place_root() {
+        Ok(Some(root)) => Ok(Some(root)),
+        Ok(None) => {
+            if nested_cgroups::inside_sandbox_without_delegation(
+                std::env::var_os("container").as_deref(),
+            ) {
+                return Err(anyhow::anyhow!(nested_cgroups::NOT_OPTED_IN_MESSAGE));
+            }
+            Ok(None)
+        }
+        Err(refusal) => Err(anyhow::Error::new(refusal)),
+    }
 }
 
 /// What [`acquire_delegated_scope`] did.
@@ -504,6 +533,8 @@ pub(crate) fn acquire_delegated_scope(
     >,
     handover: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<DelegatedScope> {
+    // The relaunched invocation (marker set) is checked first: a relaunch is
+    // never redirected to an in-place delegation.
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -512,6 +543,15 @@ pub(crate) fn acquire_delegated_scope(
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
         None => {
+            // Inside a sandbox that allows nesting, the delegated subtree is
+            // used where it is (§31.3); it needs no relaunch and no handover.
+            if let Some(root) = in_place_delegated_root()? {
+                tracing::info!(
+                    root = %root.display(),
+                    "using the cgroup subtree delegated by the enclosing sandbox"
+                );
+                return Ok(DelegatedScope::Entered(root));
+            }
             return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
         }
     };
@@ -539,6 +579,10 @@ pub(crate) fn acquire_delegated_scope(
 /// process's `ah-supervisor` leaf, which is what the marker check accepts.
 #[cfg(target_os = "linux")]
 pub(crate) fn hand_delegated_scope_to_rerun(root: &Path) -> Result<()> {
+    // An in-place delegation keeps no state: the re-run detects it again.
+    if matches!(in_place_delegated_root(), Ok(Some(ref in_place)) if in_place == root) {
+        return Ok(());
+    }
     let leaf = root.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
         anyhow::anyhow!("delegated cgroup root {} has no scope name", root.display())
     })?;
@@ -1284,6 +1328,15 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub overrides: crate::sandbox_selection::SandboxOverrideArgs,
 
+    /// Let the workload start its own `ah sandbox` (Linux, default: no). The
+    /// sandbox delegates a cgroup subtree below its own limits, in a cgroup
+    /// namespace of its own; only the creator of this sandbox can allow it
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31). Not one of the
+    /// shared override flags: no other launching command offers nesting.
+    #[arg(long = "allow-nested-sandbox", value_name = "BOOL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_nested_sandbox: Option<String>,
+
     /// Accepted for compatibility and has no effect: seccomp-based file access
     /// gating is the dynamic mode (`--mode dynamic`), which enables it
     /// (`specs/Sandboxing/Sandbox-Spec.md` § The type).
@@ -1425,6 +1478,27 @@ impl From<SandboxModeArg> for SandboxMode {
 }
 
 impl SandboxRunArgs {
+    /// `--allow-nested-sandbox`, refused off Linux
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.1). There is
+    /// deliberately no configuration key for it: only the creator of a
+    /// sandbox decides, per launch.
+    pub(crate) fn allow_nested_sandbox(&self) -> Result<bool> {
+        let allowed = self
+            .allow_nested_sandbox
+            .as_deref()
+            .map(parse_bool_flag)
+            .transpose()
+            .context("invalid --allow-nested-sandbox value")?
+            .unwrap_or(false);
+        if allowed && !cfg!(target_os = "linux") {
+            anyhow::bail!(
+                "--allow-nested-sandbox yes is supported only on Linux: nested sandboxes \
+                 rely on cgroup v2 delegation with a cgroup namespace"
+            );
+        }
+        Ok(allowed)
+    }
+
     /// The deprecated `--type` alias as an extra selection.
     fn extra_selections(&self) -> Vec<crate::sandbox_selection::ExtraSelection> {
         self.deprecated_type
@@ -1518,6 +1592,11 @@ impl SandboxRunArgs {
         }
         let mut fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let phase_clock = std::time::Instant::now();
+        // Read before anything is acquired: a refused value must cost
+        // nothing (§31.1).
+        let allow_nested_sandbox = self.allow_nested_sandbox()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_nested_sandbox;
         tracing::info!(
             target: "ah::sandbox::phases",
             phase = "start",
@@ -2378,6 +2457,7 @@ impl SandboxRunArgs {
                     .as_deref()
                     .and_then(Path::parent)
                     .filter(|dir| dir.is_absolute()),
+                allow_nested_sandbox,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -5150,6 +5230,10 @@ pub struct SandboxArgs<'a> {
     /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
     /// resolves it from this process's environment.
     pub agent_harbor_daemon_dir: Option<&'a Path>,
+    /// Let the workload start its own `ah sandbox`: delegate a cgroup subtree
+    /// below the sandbox's limits (`--allow-nested-sandbox`,
+    /// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31).
+    pub allow_nested_sandbox: bool,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -5464,6 +5548,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     let _ = (args.seccomp, args.seccomp_debug);
 
     sandbox = sandbox.with_cgroups(args.cgroup);
+    if args.allow_nested_sandbox {
+        sandbox = sandbox.allowing_nested_sandboxes();
+    }
 
     // If allow_network is true, configure network manager for internet access via slirp4netns
     // If false (default), network is isolated (loopback only)
@@ -5704,6 +5791,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         data_source_hidden,
         data_source_read_only,
         agent_harbor_daemon_dir,
+        allow_nested_sandbox: false,
     })
 }
 
@@ -9644,6 +9732,7 @@ mod tests {
             deprecated_type: None,
             selection: Default::default(),
             overrides: Default::default(),
+            allow_nested_sandbox: None,
             seccomp: None,
             agentharborfs_socket: None,
             branch_id: None,
@@ -12034,6 +12123,7 @@ exit 0"#;
             data_source_hidden: &[],
             data_source_read_only: &[],
             agent_harbor_daemon_dir: Some(&run_root),
+            allow_nested_sandbox: false,
         })
         .expect("ah sandbox run builds its sandbox");
         let first = assert_proposal_dir(&run_root, "ah sandbox run");

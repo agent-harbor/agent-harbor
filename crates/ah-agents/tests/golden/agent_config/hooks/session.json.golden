@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "session": "5e55a1d2-0000-4000-8000-000000000001",
+  "agent": "claude",
+  "agent_version": "2.1.322 (Claude Code)",
+  "dialect": "claude",
+  "shared_location": false,
+  "hooks": [
+    {
+      "id": "guard",
+      "key": "agent-config.hooks.guard",
+      "event": "pre-tool-use",
+      "matcher": "shell",
+      "argv": [
+        "sh",
+        "-c",
+        "./scripts/guard.sh"
+      ],
+      "timeout_secs": 60,
+      "deadline_ms": 59000,
+      "on_failure": "allow"
+    },
+    {
+      "id": "bye",
+      "key": "agent-config.hooks.bye",
+      "event": "session-end",
+      "matcher": null,
+      "argv": [
+        "notify-send",
+        "bye"
+      ],
+      "timeout_secs": 10,
+      "deadline_ms": 9000,
+      "on_failure": "allow"
+    }
+  ]
+}

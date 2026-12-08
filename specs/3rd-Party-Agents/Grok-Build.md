@@ -308,20 +308,28 @@ recommended for permission and project-picker guarantees but is not required whe
 
 #### Environment variables and CLI flags for automation
 
-| Variable / flag                            | Purpose                                               | AH adapter mapping                                   |
-| ------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------- |
-| `GROK_HOME`                                | Override config/session directory (default `~/.grok`) | `prepare_launch()` sets to `$home_dir/.grok`         |
-| `XAI_API_KEY`                              | API-key auth (CI/CD, no browser)                      | `AgentLaunchConfig::api_key` or inherited env        |
-| `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                      |
-| `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
-| `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
-| `--no-subagents`                           | Disable subagent spawning (deterministic smoke)       | Non-interactive headless default in adapter          |
-| `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
-| `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
-| `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |
-| `GROK_DEFAULT_SELECTED_PERMISSION`         | Preselect permission row without editing config       | Optional test harness override                       |
-| `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                                        | Documented; M18 acquisition                          |
-| `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary stdout → `auth.json`             | Headless enterprise path                             |
+The launch mode never sets a value (SAC-M11, approval: pending): no launch
+mode passes a default turn limit; `--max-turns` is passed only when
+`agent-config.max-turns` or the session's `AH_GROK_MAX_TURNS` sets one,
+and `--no-subagents` only for `subagent-delegation = false`. Unset, Grok keeps
+its own defaults.
+
+| Variable / flag                            | Purpose                                               | AH adapter mapping                                                                       |
+| ------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GROK_HOME`                                | Override config/session directory (default `~/.grok`) | `prepare_launch()` sets to `$home_dir/.grok`                                             |
+| `XAI_API_KEY`                              | API-key auth (CI/CD, no browser)                      | `AgentLaunchConfig::api_key` or inherited env                                            |
+| `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                                                          |
+| `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive                                     |
+| `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                                                               |
+| `--no-subagents`                           | Disable subagent spawning                             | Only for `subagent-delegation = false` (SAC-M11)                                         |
+| `--max-turns <N>`                          | Turn limit (headless; accepted by the TUI too)        | `agent-config.max-turns` (SAC-M11) or a session's `AH_GROK_MAX_TURNS`; unset: not passed |
+| `GROK_MEMORY=0` / `GROK_MEMORY=1`          | Cross-session memory off / on (`--no-memory` unused)  | `auto-memory = false` / `true`; unset: neither                                           |
+| `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                                                         |
+| `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                                                            |
+| `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                                                                 |
+| `GROK_DEFAULT_SELECTED_PERMISSION`         | Preselect permission row without editing config       | Optional test harness override                                                           |
+| `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                                        | Documented; M18 acquisition                                                              |
+| `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary stdout → `auth.json`             | Headless enterprise path                                                                 |
 
 #### Empirical verification (M2, 2026-06-29, v0.2.73)
 

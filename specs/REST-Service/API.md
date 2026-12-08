@@ -1266,6 +1266,8 @@ Notes:
 
 - `allowedTools` (optional): the **per-task tool allow-list**. See [Per-task tool allow-list](#per-task-tool-allow-list) below.
 
+- `completionCriteria` (optional): the files that must exist and the validator command that must pass for the task's sessions to complete. Evaluated at every turn end and every exit with status 0, against the workspace as the agent left it; a met verdict publishes `completed` (for a supervised session, through the authorized terminal action `complete`), and a not-met one is sent to the agent as a `completion.unmet` notification and the agent continues. A required path is relative to the workspace or absolute inside one of the task's `sandbox.rw-paths`. Invalid criteria, criteria for a session this server's executor does not run, and on a multi-tenant deployment any criteria with a `validator`, are refused with `400`. `POST /api/v1/sessions` takes the same field. See [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
+
 - `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
   - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
   - `patterns`: Enable the detect-secrets-style backstop for undeclared secrets.
@@ -3022,7 +3024,7 @@ and `project_id` query filters.
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
-  `interactive_command` or `call_verdict`. A blocked question carries its text as
+  `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
@@ -3080,7 +3082,7 @@ and `project_id` query filters.
     PTY stream that carries the command's terminal), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
-    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
     `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
@@ -3092,7 +3094,9 @@ and `project_id` query filters.
     where `enteredAt` is that event's `ts`, so the id carries no command id
     (when the session's own wait, or another of its items, already holds
     that millisecond, the item takes the next free one, as every side item
-    does). It
+    does). The recorder, its control socket and `ah agent ask-user` quote no
+    item id: they name a hand-over by its session id, command id and `ts`,
+    and a client takes the item's id from the inbox. It
     leaves on the command's `command_returned`, whatever the `outcome`, or
     when the execution whose terminal holds the command ends (the session
     stops, is interrupted or ends, or a later execution starts; a pause and
@@ -3109,19 +3113,46 @@ and `project_id` query filters.
   ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
   confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
-- `session.label` is how every client names the session: its `title` (the
+- _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._ An `unreviewed_note` item is
+  one rough note of the caller's not yet reviewed
+  ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)). A server
+  lists one for each note `GET /api/v1/voice/notes?status=unreviewed` returns to the caller.
+  - Its `id` is `note:<note id>`; its `priority` is the one the hub's
+    `[voice.notes] inbox_priority` gave it when the note was stored (default `low`); its
+    `enteredAt` is the note's capture time.
+  - It carries `note`: `id`, `capturedAt`, `surface` and `excerpt` (the start of the
+    redacted transcript, at most 120 characters, or `null` when transcription failed).
+  - It has no `session`. Its id has no `@`, so no session is read from it: `claim`, its
+    release and `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
+    skips it.
+  - It has no answer route: the client opens `/notes?note=<note id>` on the hub that holds
+    it. It leaves when the note is reviewed or deleted.
+  - It is listed to the user who captured the note, on a read with no filter or with that
+    user's `org_id`, and to a daemon whose fleet credential for the hub is that user's. A read with a
+    `project_id` filter, or scoped to a team, does not list it.
+  - A note stored, reviewed or deleted wakes `GET /api/v1/inbox/events`, whose `changed`
+    frame names the item in `entered` or `left`.
+
+- `session` is optional
+  (_Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._): it is absent on
+  an `unreviewed_note` item and on a
+  `call_verdict` that no session raised, and every client shows an item
+  without one, naming it by its `explanation`.
+- `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
   agent, the host and the first segment of the id
   (`Claude Code on gpu-server-001 · 420a67fa`). How long the item has waited
   is its `explanation`.
 - `id` is the session and the start of its wait: it stays the same while the
-  item waits and differs for the session's next wait.
+  item waits and differs for the session's next wait. An item without a
+  `session` has an id with no `@` (`verdict:…`, `note:…`).
 - `boost` is present only while the item is boosted. `reasons` lists every
   reason that applies (`cache_warm`, `recent`). `deadline` is when the boost
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
-- `enteredAt` is when the agent stopped, or when the feedback was requested.
+- `enteredAt` is when the agent stopped, or when the feedback was requested;
+  on an `unreviewed_note` item, the note's capture time.
 - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
   LLM request id), `manager` (the session's `manager` block) and
@@ -3140,15 +3171,21 @@ and `project_id` query filters.
   A wait's request is the latest one of a park at least as specific as the
   wait (a question while a login is pending leaves the login's). A wait the
   server stored before this shows its request from its session's next park.
-- ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
+- `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2)): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
   `sources` and, for `reframed`, `reframedRequestId`
   ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
-  `reframes` naming it. The field is in the contract
-  (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
-  server fills it yet.
+  `reframes` naming it. The field is the contract's `InboxManagerDisposition`.
+  The server's evaluation scheduler fills it from its record of the item
+  when an evaluation on this server answers the item (a delivered answer or
+  product decision: `answered`), reframes it (`reframed`, naming the
+  request whose `reframes` names the item, and the Manager session that
+  raised it) or passes it on (`passed_on`). A `continue`, and a decision
+  the consent boundary or the held rule did not carry out, records none.
+  The record goes with the item: a session's next wait is a new item, with
+  none.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000
@@ -5376,12 +5413,17 @@ A feedback request flows through four stages:
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
-  - ☐ `reframes` _(set by the server, never by the caller)_: on a request a
-    Manager's event fork creates while it evaluates an inbox item,
-    `{inboxItemId, sessionId, requestId?}` naming that item. A caller that
-    sends `reframes` naming any other item is refused with `400`
-    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
-    approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+  - `reframes` _(optional)_: on a request a Manager creates to reframe an
+    inbox item, `{inboxItemId, sessionId, requestId?}` naming that item. The
+    caller sends it; the server checks only that the named item is waiting in
+    the caller's organization's inbox, and refuses one that is not with `400`.
+    Reads carry it as stored. A Manager's request is raised as the Manager's
+    own session (`sessionId`); one that names another session is refused with
+    `403`. A Manager token has every feedback route, as any session token has
+    ([Manager-Agent.md → A sub-agent's question](../Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
+    _Approved 2026-12-01 by ZK (whose request a reframed question is)._
+    _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes,
+    full feedback routes)._
   - `origin` _(optional)_: the channel to deliver on. Normally omitted:
     the server copies the origin recorded on the task, so the request
     returns on the channel the task arrived on. A task with no recorded
@@ -6895,6 +6937,43 @@ of:
 
 `message` is the human-readable text the log carries.
 
+##### Adopt a Seeded Baseline
+
+- `POST /api/v1/manager/baseline`
+
+The local daemon's Manager adopts a baseline conversation S that
+`ah manager tui` seeded, and forks it at events
+([Manager-Agent.md → The seed script](../Manager-Agent.md#the-seed-script);
+[CLI/manager.md](../CLI/manager.md)).
+
+Request:
+
+```json
+{
+  "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+  "stateDir": "<ah state>/manager-seed/4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f/feed",
+  "workspaceRoot": "/home/op/m/manager",
+  "launchConfig": { "workdir": "/home/op/dotfiles", "env": { "PATH": "/usr/bin" } }
+}
+```
+
+Response `200 OK`: `{"adopted": "<S>", "replaced": "<the previously adopted S>" | null}`.
+
+The route admits only a human UI credential (a GUI token or the WebUI
+cookie) of an owner or admin of the server's own organization, since the
+launch configuration chooses what the Manager's forks run. It refuses:
+
+- `403 Forbidden`: another role, another organization, or an agent's session
+  token;
+- `409 Conflict`: the server runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` is
+  unset), or its Manager is for another workspace than `workspaceRoot`;
+- `409 Conflict`: S's seed failed: the seed state the proxy keeps in
+  `stateDir` says so, or cannot be read. S was never handed off, so no fork
+  of it is made. _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
+- `400 Bad Request`: S is not a UUID, `stateDir` is not an absolute
+  directory on this host, or `launchConfig` is unusable, names no `workdir`,
+  or pins an executor.
+
 ##### List Channels
 
 - `GET /api/v1/manager/channels`
@@ -7111,7 +7190,7 @@ this list only names them, so that a client can find them here.
 ##### Voice Input, TTS, and Calls
 
 - `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
-- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused), with `gazeContext` (`{ "session": "...", "page": "..." }`), the session and page they were captured on, against which each record's `ref` is resolved, required when `gaze` is given; `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`. Optional fields: `promptContext`, the identifiers for the ASR prompt ([Voice Transcription](../Voice-Transcription.md)); `gaze`, semantic gaze records for the utterance's span, per [Eye Tracking](../Eye-Tracking.md) (raw coordinates are refused), with `gazeContext` (`{ "session": "...", "page": "..." }`), the session and page they were captured on, against which each record's `ref` is resolved, required when `gaze` is given (a request with a record that is refused, per [Eye Tracking → The gaze record](../Eye-Tracking.md#the-gaze-record), is answered `400`, its Problem+JSON naming the refused record's index in `gaze` and the reason code; approved 2026-12-07 by ZK, VUC milestones-to-specs); `readBack: true`, which returns a `ReadBack` ([Voice Read-Back](../Voice-Read-Back.md)) instead of a bare transcript.
 - `POST /api/v1/voice/readbacks/{readBackId}/answer` — an utterance or text answering a pending read-back; returns the amended read-back, or the commit.
 - `POST /api/v1/voice/readbacks/{readBackId}/confirm` — OK, with the committed text; returns the destination's id: a session message, a task or a draft ([Voice Dictation Intents](../Voice-Dictation-Intents.md#what-ok-commits)).
 - `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
@@ -7123,7 +7202,7 @@ this list only names them, so that a client can find them here.
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
-- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement.
+- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement. _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item):_ the hub keeps the uploading user with the note, a repeated id is the existing note only for that user, and another user's upload with an id the hub holds is refused with `409 Conflict`.
 - `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
@@ -7143,7 +7222,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
-- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response.
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and confidence). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
@@ -7152,7 +7231,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)).
-- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); `GET /api/v1/voice/surfaces` lists the user's, with when each was last seen.
+- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt`. A response to a ring declares its surface the same way.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
@@ -9063,7 +9142,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
-- `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
+- `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules and the spend ledger's measurement of the workspace's circuit breaker and each role's spend this month (`roles[].periodSpend`) ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not (an unreadable ledger leaves the chart drawn with `spendLedger` false).
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (for a workspace in a personal profile, its owner or an organization operator); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
@@ -10053,6 +10132,47 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### Prevented-Halt Leaf Names
+
+The names of the prevented-halt leaves, for a surface that cannot link Rust
+([Prevented-Halts-Metric.md § Leaf counters and their names](../Prevented-Halts-Metric.md#leaf-counters-and-their-names)).
+A session's published level (`SessionEvent::PreventedHalts`) carries leaf keys
+and counts only; the WebUI's halts popup
+([Session-Viewer-Status-Bar.md § Halts popup](../Session-Viewer-Status-Bar.md#halts-popup))
+and its analytics view join them to this table by key and show no name it
+does not hold. The server generates the answer from the one table in code,
+`ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS` and their notes),
+and adds nothing to it.
+
+- `GET /api/v1/analytics/prevented-halt-leaves` → `200`
+  `PreventedHaltLeafTable`, the same for every caller (it names causes and
+  carries no session's data), under the analytics routes' authentication:
+
+  ```json
+  {
+    "leaves": [
+      { "key": "proxy.rate_limit", "name": "Rate limit waited out", "group": "proxy" },
+      { "key": "safety.prompt", "name": "Safety prompt answered", "group": "safety" }
+    ],
+    "groups": [
+      { "key": "proxy", "name": "LLM provider" },
+      {
+        "key": "stall",
+        "name": "Stuck commands",
+        "note": "Agent Harbor told the agent what the command was stuck on, and the agent got going again."
+      }
+    ]
+  }
+  ```
+
+  (abridged: `leaves` holds every leaf of the table, in its order, which is
+  the order a surface lists leaves in; `groups` every group, in the spec's
+  order.) A leaf's `group` is the `<source>` part of its key; a leaf whose
+  `group` names no entry of `groups` (`safety`, a source with one leaf) is
+  never headed. `note` is absent for a group the spec gives no note. A
+  publication key the table does not hold (one a newer host counts) is listed
+  under its key.
 
 #### OpenTelemetry Export Health
 

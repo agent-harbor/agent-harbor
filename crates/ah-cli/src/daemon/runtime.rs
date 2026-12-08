@@ -2538,11 +2538,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Agent Session Supervision §3.3: the `[supervision]` keys of the
         // runners this daemon starts, from the host's own layers, once.
         let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        // The address a supervised runner reconnects to (Agent Session
+        // Supervision §4, operator decision 2026-12-06, requirement 2): the
+        // task-manager socket this daemon serves at a path that does not
+        // depend on its process, `run/` where it is served, else the one
+        // socket it binds.
+        let daemon_task_manager_socket =
+            task_manager_socks.run().or_else(|| task_manager_socks.advertised()).cloned();
         let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
             server_config.clone(),
             cloud_vm_image_backend.clone(),
             per_host_database_path,
             runner_supervision,
+            daemon_task_manager_socket,
         )
         .await
         .context("constructing REST server dependencies")?;
@@ -2570,6 +2578,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // FBAL-M2: the fleet balance is computed here, by the server's
+        // aggregator, for `GET /api/v1/fleet/balance` and the fleet event
+        // stream. Ready work comes from the daemon's workspace index
+        // (`HostedCheckoutReadyWork`), and is reported under `unknown` only
+        // when the server hosts no checkout. The inputs no code measures yet
+        // (host room, the operator signals) are reported under `unknown`
+        // (`ah_rest_server::fleet_balance::providers`). The burn priors are
+        // `[fleet-balance]`'s, from the host's layers.
+        state.fleet_balance = Some(ah_rest_server::fleet_balance::FleetBalanceSource::computed(
+            ah_rest_server::fleet_balance::FleetBalanceSettings {
+                burn_priors: super::serve::configured_fleet_balance_priors(),
+                ..ah_rest_server::fleet_balance::FleetBalanceSettings::default()
+            },
+        ));
         // The sessions whose launch narrowed the browser's network below
         // their stored request keep it narrowed across a restart
         // (`ah_rest_server::browser_network`). A ledger that cannot be read
@@ -4835,7 +4857,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // runtime's bounded shutdown covers it.
     #[cfg(unix)]
     lease_sweeper.abort();
-    {
+    //
+    // A daemon drained for a hand-over says nothing (step 4, amended
+    // 2026-12-08): no `Goodbye`, and its enrollment connections are not
+    // closed either, because a server releases the executor on any closed
+    // connection, `Goodbye` or not. They stay open until this process exits;
+    // the successor's enrollment claims the executor meanwhile, and the
+    // server times the old connection out, as it would a crash's. A
+    // successful hand-over thus never drops the executor, or its sessions,
+    // from the server.
+    if super::handover::drained_for_handover(&pid_file_path, std::process::id()) {
+        info!(
+            "drained for a hand-over: no Goodbye, and the fleet enrollment connections stay open for the successor to take over"
+        );
+        // Never dropped: dropping the pool's live connections would close
+        // them.
+        std::mem::forget(fleet_pool);
+    } else {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),
             "daemon shutting down",

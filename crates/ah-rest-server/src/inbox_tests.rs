@@ -331,7 +331,11 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
     };
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let listed = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let state = state_in(crate::config::DeploymentMode::SingleUser).await;
@@ -431,7 +435,11 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
     crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let ids = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
@@ -533,7 +541,11 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     .await
     .expect("inbox");
     assert_eq!(decodes(), folded, "the inbox decodes no recording");
-    let recorded = inbox.items.iter().filter(|item| item.session.id == recording_only).count();
+    let recorded = inbox
+        .items
+        .iter()
+        .filter(|item| item.session.as_ref().expect("a session item").id == recording_only)
+        .count();
     assert_eq!(recorded, 1, "the recording-only session, from its summary");
 }
 
@@ -1155,7 +1167,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
     InboxItem {
         id: id.to_string(),
         kind: InboxItemKind::EndedTurn,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: id.to_string(),
             title: None,
             host: None,
@@ -1163,7 +1175,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
             status: SessionStatus::Stopped,
             handle: None,
             label: String::new(),
-        },
+        }),
         priority,
         effective_priority: priority,
         boost: boost_until.map(|until| InboxBoost {
@@ -1185,6 +1197,8 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         security: None,
         areq: None,
         command: None,
+        call: None,
+        note: None,
         last_message: None,
         manager_disposition: None,
     }
@@ -1587,7 +1601,11 @@ async fn test_a_legacy_park_store_session_is_an_inbox_item() {
     )
     .await
     .expect("inbox");
-    let items = inbox.items.iter().map(|item| item.session.id.as_str()).collect::<Vec<_>>();
+    let items = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(items, vec![id.as_str()], "the park is an item");
     assert_eq!(inbox.items[0].id, format!("{id}@{}", at(10)));
 }
@@ -1714,14 +1732,18 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
         .unwrap_or_else(|_| panic!("{id} reads back"))
         .0
         .session;
-        let item = inbox.items.iter().find(|item| item.session.id == *id).map(|item| {
-            let kind = serde_json::to_value(item.kind)
-                .expect("kind")
-                .as_str()
-                .expect("a kind is a string")
-                .to_string();
-            (kind, item.id.clone())
-        });
+        let item = inbox
+            .items
+            .iter()
+            .find(|item| item.session.as_ref().expect("a session item").id == *id)
+            .map(|item| {
+                let kind = serde_json::to_value(item.kind)
+                    .expect("kind")
+                    .as_str()
+                    .expect("a kind is a string")
+                    .to_string();
+                (kind, item.id.clone())
+            });
         let view = Views {
             list: (
                 in_list.activity.awaiting_input,
@@ -2227,7 +2249,11 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     assert_eq!(racer.origin, ah_local_db::WaitStateOrigin::Backfill);
     assert!(!racer.needs_input, "the live event survived the backfill");
     // The items: the parks no resume followed, and the partial session.
-    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    let mut listed = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.clone())
+        .collect::<Vec<_>>();
     listed.sort();
     let mut expected = ids
         .iter()
@@ -2335,7 +2361,7 @@ fn local_item(session: &str, entered: u64) -> WaitingItem {
 fn fleet_item(session: &str, entered: u64) -> InboxItem {
     let mut item = wire(session, SessionPriority::Normal, None, entered);
     item.id = format!("{session}@{}", at(entered));
-    item.session.status = SessionStatus::Running;
+    item.session.as_mut().expect("a session item").status = SessionStatus::Running;
     item
 }
 
@@ -2361,7 +2387,7 @@ fn scheduler_items_carry_their_server() {
         ..Default::default()
     });
     question.manager_role = Some("manager".into());
-    question.session.status = SessionStatus::Running;
+    question.session.as_mut().expect("a session item").status = SessionStatus::Running;
     let read = scheduler_inbox(
         vec![local_item("own", 1)],
         time(10),
@@ -2587,10 +2613,10 @@ async fn test_restart_with_status_drift_answers_in_100ms_for_5k_sessions() {
     );
     for item in &inbox.items {
         assert_eq!(
-            item.session.status,
+            item.session.as_ref().expect("a session item").status,
             SessionStatus::Interrupted,
             "{}",
-            item.session.id
+            item.session.as_ref().expect("a session item").id
         );
     }
     // The idle drifted rows are caught up in the background.
@@ -3060,4 +3086,106 @@ fn test_a_handed_over_commands_text_is_bounded() {
         held.last_output.last().map(String::as_str),
         Some(lines.last().unwrap().as_str())
     );
+}
+
+// ---------------------------------------------------------------------------
+// Unreviewed notes (`specs/Inbox-Prioritization.md` § Inbox Items,
+// `unreviewed_note`; `specs/REST-Service/API.md` § Inbox). Pure functions over
+// a note record; the served inbox is covered over HTTP by
+// `tests/voice_notes_users.rs`.
+// ---------------------------------------------------------------------------
+
+fn note_record(
+    transcript: Option<&str>,
+    priority: ah_voice::NoteInboxPriority,
+) -> crate::voice_notes::NoteRecord {
+    crate::voice_notes::NoteRecord {
+        id: "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f".to_string(),
+        captured_at: "2026-12-07T10:00:00Z".parse().expect("time"),
+        received_at: "2026-12-07T10:00:05Z".parse().expect("time"),
+        surface: "phone-app".to_string(),
+        context: None,
+        transcript: transcript.map(str::to_string),
+        transcription_error: transcript.is_none().then(|| "no provider".to_string()),
+        redactions: 0,
+        status: crate::voice_notes::NoteStatus::Unreviewed,
+        audio_kept: true,
+        user: None,
+        inbox_priority: priority,
+    }
+}
+
+#[test]
+fn a_notes_item_is_note_and_its_id_without_a_session_at_its_stored_priority() {
+    let (candidate, context) = note_item(note_record(
+        Some("rotate the deploy key"),
+        ah_voice::NoteInboxPriority::Normal,
+    ));
+    assert_eq!(candidate.id, "note:0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f");
+    assert!(
+        !candidate.id.contains('@'),
+        "never read as <session>@<enteredAt>"
+    );
+    assert_eq!(candidate.session_id, None);
+    assert_eq!(candidate.kind, Kind::UnreviewedNote);
+    assert_eq!(candidate.priority, SessionPriority::Normal);
+    assert_eq!(
+        candidate.entered_at,
+        "2026-12-07T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert!(candidate.warmth.is_none());
+    assert!(context.session.is_none() && context.status.is_none());
+    let note = context.note.expect("the note block");
+    assert_eq!(note.excerpt.as_deref(), Some("rotate the deploy key"));
+    assert_eq!(note.surface, "phone-app");
+    // The claims and the scheduler read no session from it.
+    assert_eq!(crate::inbox_claims::item_session(&candidate.id), None);
+}
+
+#[test]
+fn a_notes_item_is_named_by_its_note_before_how_long_it_waited() {
+    let now: DateTime<Utc> = "2026-12-07T12:00:00Z".parse().unwrap();
+    let wire = |transcript| {
+        let (candidate, context) =
+            note_item(note_record(transcript, ah_voice::NoteInboxPriority::Low));
+        let ranked = ah_inbox::rank([candidate], &ah_inbox::SelectorConfig::default(), now);
+        wire_item(ranked.into_iter().next().expect("ranked"), context)
+    };
+    let heard = wire(Some("rotate the deploy key"));
+    assert_eq!(
+        heard.explanation,
+        "Note · rotate the deploy key · waiting 2 hours"
+    );
+    assert!(heard.session.is_none());
+    assert_eq!(
+        heard.kind,
+        ah_rest_api_contract::InboxItemKind::UnreviewedNote
+    );
+    let failed = wire(None);
+    assert_eq!(
+        failed.explanation,
+        "Note · couldn't transcribe · waiting 2 hours"
+    );
+    assert_eq!(failed.note.expect("note").excerpt, None);
+}
+
+#[test]
+fn a_notes_excerpt_is_its_transcripts_start_at_most_120_characters() {
+    assert_eq!(
+        note_excerpt("  rotate \n the   key "),
+        Some("rotate the key".to_string())
+    );
+    assert_eq!(note_excerpt("   "), None);
+    let long = "word ".repeat(60);
+    let excerpt = note_excerpt(&long).expect("excerpt");
+    assert!(excerpt.chars().count() <= ah_rest_api_contract::INBOX_NOTE_EXCERPT_CHARS);
+    assert!(
+        excerpt.ends_with('…') && !excerpt.ends_with(" …"),
+        "{excerpt}"
+    );
+    let exact = "x".repeat(120);
+    assert_eq!(note_excerpt(&exact), Some(exact.clone()));
+    // Characters, not bytes: a multi-byte transcript is cut on a boundary.
+    let wide = "ж".repeat(200);
+    assert_eq!(note_excerpt(&wide).expect("excerpt").chars().count(), 120);
 }

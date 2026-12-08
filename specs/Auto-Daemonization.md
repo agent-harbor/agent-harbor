@@ -1695,6 +1695,13 @@ So the daemon acknowledges what it wrote:
    frames written and unconfirmed, and the count of them is logged. A
    producer that predates acknowledgements never sends the request and
    receives nothing.
+5. A registration that claims more events than the recording holds is
+   warned once, naming what tells the lost frames' cause apart: the
+   handshake (`RegisterRunner` with its protocol version, or the older
+   `RegisterSession`), whether the connection's first frame asks for
+   acknowledgements (`unknown` when none comes within 5 s or the
+   connection ends first), and the producer's executable when it is a Nix
+   store path.
 
 **At least once.** With acknowledgements, an event reaches
 `events.ahr` at least once. An event written and not yet acknowledged
@@ -2302,6 +2309,41 @@ AD-AREQ5):
    last acknowledged offset, after any registration still owed
    (step 0).
 
+**A server's slow answers and refusals.** Every request to a server has a
+timeout. A request of one session that times out defers that session alone,
+with a backoff of its own, and the uploader goes on with the other sessions;
+a second session timing out in the same pass means the server is slow for
+every session, and the pass stops and backs off. A bulk registration whose
+request times out is not sent whole again on that connection: its chunk is
+halved, down to one registration per session. A refusal (`4xx`) is one of
+three classes:
+
+- _Permanent_: the upload of the session to that server is given up, and the
+  reason is kept with it. A `403` to any request (the server does not take
+  this machine's upload of the session); a `410` with the code
+  `session_deleted` (the session was deleted there); a registration's `409`
+  (the session is another device's); a registration's `400` whose detail is
+  one of the server's own registration rules
+  (`ah_rest_api_contract::direct_sessions::DIRECT_REGISTRATION_REFUSALS`),
+  which this daemon's registrations pass, so such a refusal is a rule the two
+  disagree on and is logged as an error.
+- _Transient_: `408`, `425`, `429` (after the wait its `retryAfterSeconds`
+  asks for, when it names one) and `413`: retried for that session, never
+  given up.
+- _Bounded_: every other refusal (a `400` with another detail, such as a
+  proxy's or a body-parser's rejection or a server of another version's
+  wording): retried up to 3 times per session and connection, then given up
+  with its reason.
+
+A `401` is no refusal of the session: the uploader stops the pass and backs
+off while the credential is renewed. A finalize the server refuses for
+holding another number of records than it names (`409`,
+`final_event_seq does not match server acknowledged_seq`) resumes the upload
+from the server's acknowledged number and finalizes again when the server
+holds fewer records; when it holds more, the upload is given up, naming both.
+An upload given up on that refusal is taken up again once at a daemon start,
+and its outbox records that it was, so it is never taken up twice.
+
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the
 logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event
@@ -2394,6 +2436,27 @@ What belongs here is the daemon-side lifecycle:
    agents are still not killed (see _Graceful shutdown_); a session that
    outlives the daemon is re-adopted, and its executor re-enrolled, when the
    next daemon starts.
+
+   **A daemon drained for a hand-over says nothing**
+   ([Daemon-Hot-Upgrades.md § Current implementation: signal-based hand-over](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)).
+   It sends no `Goodbye`, and it does not close its enrollment connections
+   either: a server releases an executor on any closed enrollment connection,
+   `Goodbye` or not, and drops the routes of the sessions it runs. The
+   connections stay open until the process exits. The successor's enrollment
+   reuses the executor's identity and claims it meanwhile, so a successful
+   hand-over never drops the executor, or its sessions, from a server. If the
+   successor fails, the server times the old connection out, as it would a
+   crashed daemon's. The daemon knows the shutdown is a hand-over drain from
+   the hand-over record, which names it as the predecessor (`signalling` or a
+   committed phase) before the drain signal arrives.
+
+   _Amended 2026-12-08 (approved by the operator, 2026-12-08, relayed by
+   agent-upgrades; issue
+   `2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over`):
+   every shutdown sent `Goodbye`, a hand-over drain included, so each
+   hand-over took the executor off its servers until the successor enrolled,
+   and a hand-over whose successor failed left it off with nothing to bring
+   it back._
 
 The local executor role itself is unchanged in kind — the daemon multiplexes N
 connection loops in one process, exactly as the per-host enrollment daemon of

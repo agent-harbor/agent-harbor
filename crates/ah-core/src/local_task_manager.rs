@@ -2689,6 +2689,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbedReason(_) => {
+                            "ProxyRateLimitAbsorbedReason".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumedKind(_) => {
+                            "SessionResumedKind".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
                             "SessionGitCommitAttributed".to_string()
                         }
@@ -2739,6 +2745,9 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::CommandReturned(_) => {
                             "CommandReturned".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionSupervision(_) => {
+                            "SessionSupervision".to_string()
                         }
                     };
                     tracing::trace!(
@@ -4385,6 +4394,8 @@ fn convert_api_session_event(
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | ApiSessionEvent::SessionResumedKind(_)
         | ApiSessionEvent::InvestigationVerdict(_)
         // Badge attribution facts feed analytics, not the timeline.
         | ApiSessionEvent::SessionGitCommitAttributed(_)
@@ -4402,6 +4413,7 @@ fn convert_api_session_event(
         // and never recomputed here.
         ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
@@ -4427,6 +4439,9 @@ fn convert_api_session_event(
         // from the session's events; the in-process task model has no view
         // of them yet, so they are not bridged.
         ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => None,
+        // A supervision record (Agent Session Supervision §10.1); the
+        // in-process task model has no view of it.
+        ApiSessionEvent::SessionSupervision(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

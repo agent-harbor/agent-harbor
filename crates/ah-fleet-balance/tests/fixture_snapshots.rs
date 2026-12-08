@@ -222,7 +222,8 @@ fn perishable_surplus() -> BalanceInputs {
         e.auto_stop_at = auto_stop;
         e
     };
-    // Idle since 09:30, auto-stop at 12:00: 0.75 + 1.75 = 2.5 hours.
+    // Idle since 09:30, auto-stop at 12:00: 0.75 hours elapsed, projected
+    // 0.75 + 1.75 = 2.5 hours to the auto-stop.
     i.executors.insert(
         3,
         rented(
@@ -232,7 +233,8 @@ fn perishable_surplus() -> BalanceInputs {
             Some(time(12, 0)),
         ),
     );
-    // Idle exactly the window, since 09:45, no auto-stop: 0.5 hours.
+    // Idle exactly the window, since 09:45, no auto-stop: 0.5 hours, no
+    // projection.
     i.executors.insert(
         4,
         rented("cloud-vm-1", ExecutorOwnership::Cloud, time(9, 45), None),
@@ -460,10 +462,24 @@ fn unknown() -> BalanceInputs {
     i
 }
 
+/// `backlog-unknown.json`: `backlog-binding`'s fleet on a server with no
+/// source of ready work (Balance-Model.md, Backlog supply `B`, decided
+/// 2026-11-27). The backlog is unknown in every pool, so every state is
+/// `unknown`; the macOS ready work is not read, so the spare on linux-1 and
+/// linux-2 still goes to `any` (C = 14, macOS 2), and the fleet-wide supplies
+/// are shared by the running work alone, 6 : 2: I = 40.33 as 30.25 and
+/// 10.08, O = 25.67 as 19.25 and 6.42.
+fn backlog_unknown() -> BalanceInputs {
+    let mut i = backlog_binding();
+    i.ready_work_known = false;
+    i
+}
+
 /// Every fixture, with the inputs that reconstruct it.
 fn reconstructions() -> Vec<(&'static str, BalanceInputs)> {
     vec![
         ("backlog-binding.json", backlog_binding()),
+        ("backlog-unknown.json", backlog_unknown()),
         ("balanced.json", balanced()),
         ("compute-binding.json", compute_binding()),
         ("inference-binding.json", inference_binding()),

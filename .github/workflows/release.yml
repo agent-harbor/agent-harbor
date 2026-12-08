@@ -274,8 +274,20 @@ jobs:
       # HEAD, a version other than electron-app/package.json's, or derivations
       # other than this job's own evaluation; then unpacks the app where the
       # unified packages read it.
+      #
+      # It also copies the app's resources/cli/ binaries (each checked against
+      # the manifest's SHA-256) to a directory that every nFPM package step
+      # below takes them from, through AH_CLI_PAYLOAD_DIR, instead of building
+      # them (scripts/build-lightweight-packages.sh). ah-portable-release is
+      # not byte-reproducible: v0.6.18's run 47553558733 built it here a
+      # second time, got other bytes than the app's, and failed "Check the
+      # unified packages carry the Electron x64 app"
+      # (issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org).
+      # Pinned by tests/lightweight_packages_release_channel_test.py.
       - name: Check and unpack the Electron x64 app
-        run: just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app"
+        run: |
+          just unpack-electron-linux-x64-app "${RUNNER_TEMP}/electron-linux-x64-app" "${RUNNER_TEMP}/electron-linux-x64-cli"
+          echo "AH_CLI_PAYLOAD_DIR=${RUNNER_TEMP}/electron-linux-x64-cli" >> "${GITHUB_ENV}"
 
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries

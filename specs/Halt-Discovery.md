@@ -151,7 +151,9 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), "Rate-limit
   absorbed"): the proxy publishes one episode per request (or WebSocket turn)
   on its notification socket, and the recorder writes it to the session's AHR
-  file as a `ProxyRateLimitAbsorbed` event. A transparent retry and a
+  file as a `ProxyRateLimitAbsorbed` event, followed by the
+  `ProxyRateLimitAbsorbedReason` that records the held answer as an overload,
+  so the metric counts it as `proxy.overload`. A transparent retry and a
   rewrite after output each count; a hand-off at the end of the budget does
   not, because the overload then reaches the agent, and neither do the
   retries of a request (or WebSocket turn) that then fails or is abandoned.

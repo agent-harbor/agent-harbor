@@ -1,0 +1,60 @@
+#+TITLE: The fleet balance shows a team-scoped caller the whole organization's fleet, wider than ah executor list
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor fbal-feed (FBAL-M2, before landing)
+  :area: crates/ah-rest-server/src/fleet_balance/gather.rs, crates/ah-rest-server/src/handlers/fleet_balance.rs
+  :END:
+
+* Observed
+
+  =GET /api/v1/fleet/balance= and =GET /api/v1/fleet/events= serve one
+  snapshot per organization. Gathering reads the organization's gateway
+  leases with no team (=gather.rs=, =list_active_for_team_on(..., None, ...)=),
+  so an entitled caller whose credential carries an active team sees every
+  executor of the organization by name (=fleet.machines.executors=,
+  =?detail=executors=), and every account.
+
+  =ah executor list= (=handlers/capabilities.rs=, =list_executors_legacy=)
+  reads the same leases with the caller's active team, so the same caller
+  lists fewer executors there than the balance names.
+
+  The handler documents this as out of scope ("Team scoping is out of
+  scope … narrowing it to the caller's active team is not specified yet").
+
+* Expected
+
+  =specs/Fleet-Capacity.md= § Surfaces: "Visibility follows =ah executor
+  list=: a caller sees the executors and accounts it may enumerate."
+  =specs/Fleet-Balance/Balance-Model.md= and =Away-Hours.md= defer to it.
+
+  Either the balance narrows to what the caller may enumerate, or the spec
+  states that the balance is organization-wide for every entitled caller.
+
+* Open question
+
+  A balance narrowed per team is a different model input, not a filter of
+  one snapshot: pools, sessions and the binding constraint all change with
+  the executor set. The choices are:
+  - one snapshot per (organization, team) the aggregator is asked for, at
+    the cost of one more sample per team;
+  - one organization snapshot, served only to callers with organization-wide
+    enumeration, and a 403 or a redacted view for team-scoped callers;
+  - amend the spec to make the balance organization-wide.
+
+  This needs an operator decision; FBAL-M2 does not decide it.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/fleet_balance/gather.rs=: the gateway-lease
+    read with no team.
+  - =crates/ah-rest-server/src/handlers/capabilities.rs=: the listing's
+    read with =team_ctx.team()=.
+  - FBAL-M2 verification round 2, finding F7.
+
+* Related
+
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org= (FBAL-M2).
+  - =specs/Fleet-Capacity.md= § Surfaces.

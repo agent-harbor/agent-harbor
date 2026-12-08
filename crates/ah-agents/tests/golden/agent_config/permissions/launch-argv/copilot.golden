@@ -1,0 +1,21 @@
+== interactive
+program <bin>/copilot
+arg --no-auto-update
+arg --stream
+arg off
+arg --allow-all-paths
+arg --allow-all-tools
+env COPILOT_ALLOW_ALL=true
+== prompt
+program <bin>/copilot
+arg --no-auto-update
+arg --prompt
+arg say ok
+arg --allow-all-tools
+arg --add-dir
+arg <workspace>
+arg --stream
+arg off
+arg --allow-all-paths
+arg --allow-all-tools
+env COPILOT_ALLOW_ALL=true

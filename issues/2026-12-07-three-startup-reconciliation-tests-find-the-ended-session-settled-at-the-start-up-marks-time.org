@@ -1,0 +1,34 @@
+#+TITLE: Three startup-reconciliation tests find an ended session's end time at the start-up marking's time instead of its last status event's
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor branch =badges-launchers= at =0d5dd9fd38= with the CKS-M2 working tree (which does not touch these modules), nixos-ci-bare-003, =cargo nextest run -p ah-rest-server --lib= (log =~/ah/fixes/badges-launchers-logs/cksm2-run5-rest.log=)
+  :area: =crates/ah-rest-server/src/startup_reconciliation.rs= (=settle_running_sessions_whose_events_ended=); =ah_local_db::SessionStore::mark_running_sessions_interrupted=
+  :END:
+
+* Observed
+
+  Three tests of =startup_reconciliation::tests= fail on every run of the
+  library's tests here:
+
+  - =a_running_row_whose_log_says_it_ended_is_settled_before_the_start_up_stop=
+    ("ended at the status event's time": left =1793358000000=, right
+    =1793338925989=);
+  - =status_events_are_ordered_by_their_timestamps_not_by_append_order=
+    ("ended at the newest status event's time", the same two values);
+  - =test_ni_od5_a_dormant_status_event_is_kept_not_relabelled_at_start_up=
+    (=("stopped", 1793358000000)= against =("stopped", 1793338925989)=).
+
+  =1793358000000= is =2026-10-30T12:00:00Z=, the time the test passes to
+  =mark_running_sessions_interrupted=; =1793338925989= is the time of the
+  session's last status event. The session's =ended_at= is therefore the
+  marking's, not the settlement's: either the settlement did not record the
+  event's time, or the marking that follows overwrote it.
+
+* Expected
+
+  The tests' own statement (the module's documentation): a running row
+  whose event log ends in a terminal status is settled at that event's
+  time, and the start-up marking that follows leaves it.

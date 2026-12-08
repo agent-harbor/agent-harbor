@@ -135,7 +135,7 @@ That a brief written for one situation covers most of that call's questions is s
 measured.
 
 **Which layers run.** The turn end (a VAD stop after `[voice.call] turn_end_silence_ms` of silence, 600 ms by default, with a semantic turn-end model as a
-veto); the speech-to-speech talker; ASR with the brief's identifiers as its prompt, and domain
+veto); the talker (the cascaded talker by default, [Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)); ASR with the brief's identifiers as its prompt, and domain
 correction ([Voice Transcription](Voice-Transcription.md)), whose corrected transcript the thinking
 assistant reads; the thinking assistant; and the conductor. The talker may answer from the brief,
 in about 1-3 s, but must not state anything the brief does not contain: without a brief it
@@ -288,6 +288,16 @@ WebSocket per call. It asks the engine to prepare the call with its brief when
 the call starts ringing, relays the call's audio between the surface and the
 engine after the answer, and turns the engine's events into the call's event
 stream ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)).
+The choice of talker is the engine's. The engine lists its talkers by id, its
+default first, and prepares a call with the talker its `prepare` names, or else
+its default; it accepts any id it lists. Which talkers it runs, and the models in
+each, are the engine's configuration. Its built-in default is the cascaded
+talker. A speech-to-speech talker is selectable per call for experiments and
+marked experimental (the engine labels it so in its talker list); it is not the
+built-in default
+([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)).
+The hub's `prepare` names no talker, so every product call gets the engine's
+default. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 The surfaces never reach the engine directly. The hub authenticates each
 connection with a bearer token, which the engine checks in constant time; the
 token is a server secret, set only in the environment (`AH_VOICE_ENGINE_TOKEN`,
@@ -298,6 +308,12 @@ hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
 calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by ZK (call-surfaces
 question 1, D2); its bearer token: approved 2026-11-30 by ZK (call-surfaces q4)._
+
+An engine runs **one call at a time**: it refuses another `prepare` as busy while a call is
+staged, ringing or in progress. This is the engine's limit, not a promise of the product: a
+speech-to-speech talker serves one conversation, and a GPU executor serves one call's models. A
+later engine may lift it. The hub does not yet act on the refusal; the second call's ring stays
+without a ready engine (`engineReady` false). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 **The prepared opening.** The call's first words are made before it is answered.
 
@@ -359,6 +375,16 @@ talker, a brain and a conductor, and measured it:
   A talker that reports that text only after it has generated all of its audio cannot have its
   words checked before the user hears them; MiniCPM-o is one (VUC-C9's nudging study). A check
   before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
+- The live responder may instead be a **cascaded talker**: a speech-to-text service, a chat model
+  and a text-to-speech service in sequence (for example Whisper → Qwen → Kokoro), behind the same
+  talker interface ([Realtime-Subset Talker Protocol](#realtime-subset-talker-protocol)): the same
+  events, cancel and inserted items. Its text exists before its audio, so its words can be checked
+  before the user hears them; the delegation contract relies on that. The cascaded talker is the
+  engine's built-in **default talker of the product's calls**; a speech-to-speech talker is
+  selectable per call for experiments, marked experimental, and is not the built-in default
+  ([the call engine](#persistent-voice-call-contract)). Which models fill each stage is the
+  engine's configuration. Why: in the operator's calls, the speech-to-speech talker's replies
+  still had noticeable gaps, where the cascade's did not. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -419,6 +445,36 @@ backend work through tools or handoffs instead of making the spoken responder
 block on deep work
 ([OpenAI Agents SDK voice docs](https://openai.github.io/openai-agents-js/guides/voice-agents/build/),
 [OpenAI Python realtime guide](https://openai.github.io/openai-agents-python/realtime/guide/)).
+
+#### Realtime-Subset Talker Protocol
+
+The call engine drives every talker through one interface: a WebSocket session that speaks a subset
+of the OpenAI Realtime API's events ([OpenAI Realtime API reference](https://platform.openai.com/docs/api-reference/realtime)),
+the **Realtime subset**. A speech-to-speech talker, the cascaded talker and a hosted realtime
+service are interchangeable behind it, so the engine does not change with the talker.
+
+- **Client to talker:** `session.update`; `input_audio_buffer.append`, `input_audio_buffer.commit`
+  and `input_audio_buffer.clear`; `conversation.item.create` (a `user`, `system` or `assistant`
+  message with `input_text`); `conversation.item.truncate`; `response.create`; `response.cancel`.
+- **Talker to client:** `session.created` and `session.updated`; `response.created`;
+  `response.audio.delta` (PCM16); `response.audio_transcript.delta`; `response.done`; `error`.
+
+Every talker meets this contract, and the implementation tests each talker against it:
+
+1. **One event stream per reply:** started (`response.created`), then its audio and transcript
+   deltas, then done (`response.done`).
+2. **Cancel stops audio at once:** after `response.cancel` arrives, the talker sends no further
+   audio of that reply, and the reply ends as cancelled.
+3. **One response at a time:** a `response.create` while a response is running is refused with the
+   error `conversation_already_has_active_response`, and the running response goes on.
+4. **Items inserted mid-call reach the model:** a `system` item inserted during the call (a
+   thinking assistant's finding, a screen update) is part of the conversation the next reply is
+   generated from.
+5. **The first audio delta is not starved:** when a talker trims a reply's leading silence, the
+   reply's first audio delta still carries at least the talker's first-chunk length of sound
+   (`first_chunk_secs`) after the trim, so playback does not stall right after it starts.
+
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 #### Live Responder Prompt Contract
 
@@ -512,6 +568,10 @@ The prompt must contain:
   - one where the brief gives partial evidence: a tentative answer, then a correction when
     the finding differs;
   - one the brief does not cover: an acknowledgement only, with no stated fact.
+
+  The call engine enforces this delegation contract; it does not rely on the talker following its
+  prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
+  constrained-answer form met the contract reliably, with either kind of talker. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_

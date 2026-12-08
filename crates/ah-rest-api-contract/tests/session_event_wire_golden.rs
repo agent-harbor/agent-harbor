@@ -751,8 +751,14 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
         ),
         (
             "PreventedHalts",
+            // Not in the fixture (no fleet pin shipped it), so its sample
+            // follows the current layout: the nested leaves filled in.
             SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
                 count: 1022,
+                leaves: vec![SessionPreventedHaltLeafCount {
+                    leaf: b"leaf".to_vec(),
+                    count: 1022,
+                }],
                 timestamp: 1023,
             }),
         ),
@@ -792,6 +798,39 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 exit_status: Some(1027),
                 last_output: vec![b"line 3".to_vec()],
                 ts: 1028,
+            }),
+        ),
+        (
+            "ProxyRateLimitAbsorbedReason",
+            SessionEvent::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+                upstream_request_id: b"upstream_request_id".to_vec(),
+                reason: ProxyHoldReason::Overload,
+                timestamp: 1029,
+            }),
+        ),
+        (
+            "SessionResumedKind",
+            SessionEvent::SessionResumedKind(SessionResumedKindEvent {
+                kind: AwaitingInputKind::Unknown,
+                timestamp: 1030,
+            }),
+        ),
+        (
+            "SessionSupervision",
+            SessionEvent::SessionSupervision(SessionSupervisionEvent {
+                incident_id: b"incident_id".to_vec(),
+                recovery_generation: 1029,
+                phase: b"phase".to_vec(),
+                subject: b"subject".to_vec(),
+                cause: b"cause".to_vec(),
+                evidence_kind: b"evidence_kind".to_vec(),
+                previous_epoch: 1030,
+                current_epoch: 1031,
+                desired_progress: b"desired_progress".to_vec(),
+                observed_execution: b"observed_execution".to_vec(),
+                presentation_key: b"presentation_key".to_vec(),
+                severity: b"severity".to_vec(),
+                timestamp: 1032,
             }),
         ),
     ]

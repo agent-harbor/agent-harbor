@@ -1113,7 +1113,12 @@ impl AgentExecutor for AntiGravityAgent {
         // sandbox profile. Disable AntiGravity's optional terminal containment
         // so there is one policy owner. Its internal command transport may still
         // use an exebox helper even when this vendor policy is disabled.
-        cmd.arg("--sandbox=false");
+        // `agent-config.agent-sandbox` decides it instead when set: its
+        // `--sandbox=<bool>` arrives among the agent-config arguments
+        // (`crate::agent_config::agent_sandbox`).
+        if !config.agent_config_args.iter().any(|arg| arg.starts_with("--sandbox=")) {
+            cmd.arg("--sandbox=false");
+        }
 
         // The CLI otherwise prints only a generic termination message for
         // bootstrap and tool failures. Keep its detailed native log in the
@@ -1156,6 +1161,9 @@ impl AgentExecutor for AntiGravityAgent {
 
         // The operator's arguments after `--`, verbatim. The prompt below
         // travels as an option value, so their relative order is immaterial.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&config.agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         if non_interactive {

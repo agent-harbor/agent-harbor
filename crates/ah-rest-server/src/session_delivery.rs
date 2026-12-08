@@ -1336,6 +1336,24 @@ impl RestSessionResumer {
         self
     }
 
+    /// Record `workspace` as the session's workspace (its mount path), when
+    /// it is not already.
+    async fn record_resumed_workspace(
+        &self,
+        session_id: &str,
+        workspace: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let mount = workspace.to_string_lossy().into_owned();
+        let Some(mut session) = self.session_store.get_session(session_id).await? else {
+            anyhow::bail!("session {session_id} disappeared while it was resumed");
+        };
+        if session.session.workspace.mount_path != mount {
+            session.session.workspace.mount_path = mount;
+            self.session_store.update_session(session_id, &session).await?;
+        }
+        Ok(())
+    }
+
     /// Materialize the resumed handle: the production continuation recipe when a
     /// machinery is attached (M2), otherwise the M1 minimal live bridge.
     async fn materialize_handle(
@@ -1440,7 +1458,26 @@ impl RestSessionResumer {
             Ok(ResumeOutcome {
                 handle,
                 restore_events,
+                workspace_path,
             }) => {
+                // The resumed process runs in the workspace the resume
+                // branched: it becomes the session's, so the next resume
+                // continues from it rather than from the one before, and the
+                // session's completion criteria judge what the resumed turn
+                // wrote (Task-Completion-Criteria.md TCC-AREQ3).
+                if let Some(workspace_path) = workspace_path {
+                    if let Err(error) =
+                        self.record_resumed_workspace(session_id, &workspace_path).await
+                    {
+                        let stop_error = handle.stop().await.err();
+                        return Err(RunningAgentError::Transport(format!(
+                            "failed to record the resumed session's workspace: {error}{}",
+                            stop_error
+                                .map(|stop| format!("; runtime stop failed: {stop}"))
+                                .unwrap_or_else(|| "; runtime stopped".to_string())
+                        )));
+                    }
+                }
                 // A restore by prompt replay is recorded on the session
                 // (`contextReconstruction: "replay"` and its warning), with
                 // the launched marker, before the resumed handle is adopted.
@@ -3103,6 +3140,10 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
         // Not deliverable to this wait: the session is held on its question
         // and the decision does not answer it. The caller leaves the question
         // open, as for a deferred decision.
+        // A reframe or a pass-on is recorded on the item, never delivered.
+        DeliveryError::NothingToDeliver { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} sends nothing into the session"
+        )),
         DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
             "manager decision {kind} was not delivered: the session is held on its question"
         )),
@@ -5643,6 +5684,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

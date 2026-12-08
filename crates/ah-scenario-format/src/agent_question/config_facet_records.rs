@@ -1,10 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The configuration facet's records of every key but `commands` and
-//! `subagents` (`specs/Agent-Capability-Model.md` § Configuration Facet,
-//! Records; those are [`super::config_facet::COMMAND_RECORDS`] and
-//! [`super::config_facet::SUBAGENT_RECORDS`]).
+//! The configuration facet's records of every key but `commands`,
+//! `subagents` and `permissions.*` (`specs/Agent-Capability-Model.md`
+//! § Configuration Facet, Records; those are
+//! [`super::config_facet::COMMAND_RECORDS`],
+//! [`super::config_facet::SUBAGENT_RECORDS`] and
+//! [`super::config_facet::PERMISSION_RECORDS`]).
 //!
 //! SAC-M10 seeded them on 2026-12-04 from the native-forms tables of
 //! `specs/Shared-Agent-Configuration/` and the survey's measurements
@@ -25,9 +27,16 @@
 //! at that version (`ah_agents::extensions_translate::extension_piece_support`).
 //!
 //! A `supported` record with no native form is a value the agent needs
-//! nothing for: an agent that already reads `AGENTS.md`, an agent that adds no
-//! commit attribution, and `permissions.strict`, which Agent Harbor applies at
-//! launch.
+//! nothing for: an agent that already reads `AGENTS.md` and an agent that adds
+//! no commit attribution.
+//!
+//! The session settings SAC-M7 measured and delivers (`effort`,
+//! `agents.<agent>.effort`, `agents.<agent>.model`, `env`, the context,
+//! switch and `ui.*` keys) are recorded in `config_facet/session_settings.rs` with the Session form;
+//! their seeded records were removed from here, so each agent and key has one
+//! record. What stays here for those keys is every pair SAC-M7 does not
+//! record (the GUI launchers, ZCode's effort, the agents without a
+//! `respect-gitignore` form, and so on).
 //!
 //! The upkeep workflow (`specs/Agent-Capability-Model.md` § Automated
 //! Capability-Model Upkeep CI Workflow, step (c)) proposes its edits to this
@@ -38,7 +47,8 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    Basis, ConfigFacetEntry, ConfigSupport, NO_PATHS, NativeForm, ValueMapping, Via,
+    Basis, ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm,
+    RuleFile, ValueMapping, Via,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -140,24 +150,44 @@ const fn documented(source: &'static str) -> Basis {
 
 const INSTRUCTIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Native forms");
-const PERMISSIONS_TABLE: Basis =
-    documented("specs/Shared-Agent-Configuration/Permissions.md § Native forms");
-// `strict` fails the launch when a rule cannot be expressed in the agent: a
-// check Agent Harbor makes before launching, so no agent needs a form for it.
-const STRICT_SECTION: Basis = documented(
-    "specs/Shared-Agent-Configuration/Permissions.md § Keys (`strict`: fail the launch when a \
-     `deny` or `ask` rule cannot be expressed)",
-);
-const HOOKS_TABLE: Basis =
-    documented("specs/Shared-Agent-Configuration/Hooks.md § Native registration");
+/// The `agents-md` translations of Instructions-and-Rules.md § Delivery, as
+/// SAC-M3 amended them.
+const AGENTS_MD_DELIVERY: Basis = Basis::Documented {
+    source: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery (agents-md)",
+    date: "2026-12-06",
+};
+/// SAC-M3's measurements (2026-12-06, nixos-ci-bare-002): each agent ran
+/// with a scratch home, its model endpoint pointed at a local capture server
+/// and a dummy key, and the captured model request was searched for the
+/// delivered text.
+const fn sac_m3_measured(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M3 \
+                 Implementation Details: Measurements",
+    }
+}
+/// Goose v1.61.1 source: `crates/goose/src/hints/load_hints.rs`
+/// `get_context_filenames` defaults to `.goosehints` and `AGENTS.md` (since
+/// v1.14.0, c62c61cc0).
+const GOOSE_CONTEXT_FILE_NAMES: Basis = Basis::Documented {
+    source: "goose v1.61.1 crates/goose/src/hints/load_hints.rs (CONTEXT_FILE_NAMES defaults \
+             to .goosehints and AGENTS.md since v1.14.0)",
+    date: "2026-12-06",
+};
+// The hooks rows SAC-M5 amended on 2026-12-06 from the agents' bundled
+// documentation and source (Qwen Code 0.23.4, cursor-agent 2026.11.10, the
+// Goose source).
+const HOOKS_TABLE: Basis = Basis::Documented {
+    source: "specs/Shared-Agent-Configuration/Hooks.md § Native registration",
+    date: "2026-12-06",
+};
 const MODEL_SECTION: Basis =
     documented("specs/Shared-Agent-Configuration/Session-Settings.md § Model and reasoning effort");
 const MODEL_LAUNCHERS: Basis = documented(
     "the launcher's model selection (crates/ah-agents/src/{qwen.rs,goose/mod.rs,zcode.rs}); \
      Session-Settings.md has no per-agent model table",
 );
-const ENV_SECTION: Basis =
-    documented("specs/Shared-Agent-Configuration/Session-Settings.md § Session environment");
 const CONTEXT_SECTION: Basis =
     documented("specs/Shared-Agent-Configuration/Session-Settings.md § Context exclusion");
 const SWITCHES_SECTION: Basis =
@@ -168,22 +198,58 @@ const GUI_UNMEASURED_BASIS: Basis = documented(
     "specs/Shared-Agent-Configuration/ (the GUI launchers are measured on macOS, SAC-M9)",
 );
 
-/// The survey's session-settings measurements of 2026-12-04.
-const fn session_measured(version: &'static str) -> Basis {
-    Basis::Measured {
-        version,
-        record: "docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md",
+/// A hook record measured on `version`: `record` names the observations
+/// file under `crates/ah-agents/tests/fixtures/agent-hooks/`.
+const fn hook_fixture(version: &'static str, record: &'static str) -> Basis {
+    Basis::Measured { version, record }
+}
+
+/// A hook registration form (`NativeForm::Hooks`).
+const fn hooks(
+    at: &'static str,
+    registration: HookRegistration,
+    dialect: HookDialect,
+    timeout_caps: &'static [(&'static str, u32)],
+) -> NativeForm {
+    NativeForm::Hooks {
+        at,
+        registration,
+        dialect,
+        timeout_caps,
     }
 }
 
-/// The hook registrations measured for Hooks.md.
-const fn hooks_measured(version: &'static str) -> Basis {
-    Basis::Measured {
-        version,
-        record: "specs/Shared-Agent-Configuration/Hooks.md § Native registration; \
-                 crates/ah-agents/tests/fixtures/agent-hooks/",
-    }
-}
+/// No timeout cap of the agent's own.
+const NO_CAPS: &[(&str, u32)] = &[];
+
+/// An event a measured run registered and did not see fire.
+const REGISTERED_NOT_FIRED: ConfigSupport =
+    Unverified("registered in the measured run and not fired");
+
+/// An event the agent documents that no run registered.
+const NOT_MEASURED: ConfigSupport = Unverified("documented by the agent, not measured");
+
+/// `ask`: no agent's ask answer was measured; the shim answers `deny`.
+const ASK_NOT_MEASURED: ConfigSupport =
+    Unverified("no `ask` answer was measured; the shim applies it as `deny`");
+
+/// `additional_context`: no agent's context answer was measured.
+const CONTEXT_NOT_MEASURED: ConfigSupport =
+    Unverified("no `additional_context` answer was measured; the shim does not pass it on");
+
+const CODEX_NO_EVENT: ConfigSupport = Unsupported(
+    "Codex CLI 0.167.1 has no such hook event (`HookEventName`, codex-rs/protocol/src/protocol.rs)",
+);
+
+const GEMINI_NO_EVENT: ConfigSupport = Unsupported(
+    "Gemini CLI 0.68.0 has no such hook event (`HookEventName`, packages/core/src/hooks/types.ts)",
+);
+
+/// Why ZCode's hooks are not registered (Hooks.md § Native registration).
+const ZCODE_NO_LOCATION: &str = "no-session-private-location: ZCode reads configuration hooks \
+     from ~/.zcode/cli/config.json, one file the agent's sessions share and the launcher \
+     rewrites, and from the workspace configuration, whose hooks run only once `zcode hooks \
+     trust grant` has recorded them, which only running ZCode does";
 
 /// The Extensions translator's skill and MCP facets as SAC-M0 pinned them to
 /// the survey (`crates/ah-agents/tests/sac_m0_capability_facets.rs`), checked
@@ -204,14 +270,55 @@ const NOT_APPLIED_ALWAYS: &str = "the agent has no scoped rules: only an `always
                                   into the instructions, and loading another always would \
                                   change its meaning";
 const NO_SUCH_APPLY: &str = "the agent's rules have no such `apply` value";
+/// An `always` rule folded into the instructions; any other `apply` value
+/// is unsupported (`NOT_APPLIED_ALWAYS`).
+const FOLDED_RULES: &[(&str, ConfigSupport)] = &[
+    ("always", Supported),
+    ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
+    ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
+    ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
+];
+// The instructions' fallbacks (Instructions-and-Rules.md § Delivery). Only
+// Claude Code's launcher carries Agent Harbor's system-prompt delivery
+// (`--append-system-prompt`, `AgentLaunchConfig::system_prompt`;
+// Configuration.md § System Prompt Modes & Delivery Channels); every CLI
+// launcher takes an initial prompt, which the first-turn fallback prepends to.
+const NO_SYSTEM_PROMPT_CHANNEL: &str = "Agent Harbor's launcher has no system-prompt channel for \
+                                        this agent (`lite` needs `--append-system-prompt`)";
+const CLAUDE_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] =
+    &[("system-prompt", Supported), ("first-turn", Supported)];
+const INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
+    ("system-prompt", Unsupported(NO_SYSTEM_PROMPT_CHANNEL)),
+    ("first-turn", Supported),
+];
+// Codex's launcher does carry a system-prompt channel (`-c
+// developer_instructions=…`, used for sub-session reporting), but
+// agent-config instructions are not routed through it yet.
+const CODEX_DEVELOPER_INSTRUCTIONS_UNROUTED: &str = "Agent Harbor's launcher does not route \
+                                                     agent-config instructions through Codex's \
+                                                     developer_instructions channel yet";
+const CODEX_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
+    (
+        "system-prompt",
+        Unsupported(CODEX_DEVELOPER_INSTRUCTIONS_UNROUTED),
+    ),
+    ("first-turn", Supported),
+];
+// Qwen Code reads `AGENTS.md` only when its `context.fileName` setting lists
+// it, and no settings document is the session's own to write: the launcher
+// owns the managed home's `settings.json`, and no other layer is verified
+// (Instructions-and-Rules.md § Delivery).
+const QWEN_NO_SESSION_SETTINGS: &str = "Qwen Code reads AGENTS.md only when its context.fileName \
+                                        setting lists it, and no settings document of the \
+                                        session's own is verified for it (its launcher owns the \
+                                        home's settings.json)";
+const FIRST_TURN_ONLY_CURSOR: &str = "the Cursor CLI reads user-level instructions only from its \
+                                      settings UI, so they travel in the first user turn, outside \
+                                      the cached system prefix";
+const FIRST_TURN_ONLY_UNVERIFIED_FILE: &str = "the agent's own instruction file (AGENTS.md-based) is unverified, so the instructions travel \
+     in the first user turn, outside the cached system prefix";
 const EVENT_NOT_AVAILABLE: &str = "the agent has no such hook event";
-const NO_SUCH_MODE: &str = "the agent has no such approval mode";
 const NO_HOST: &str = "the agent has no local materialization surface";
-// Permissions.md's table says "none documented" for MiniMax Code: no
-// document describes rules, and none was measured. An absent document is not
-// evidence that the agent has none, so the records are unverified, as Muse's.
-const MINIMAX_NO_RULES_DOCUMENTED: &str =
-    "MiniMax Code documents no permission rules, and none was measured";
 
 const fn r(
     agent: A,
@@ -265,17 +372,13 @@ const fn argument(at: &'static str) -> NativeForm {
     native(Via::Argument, at)
 }
 
-const fn environment(at: &'static str) -> NativeForm {
-    native(Via::Environment, at)
+const fn rule(file: RuleFile) -> NativeForm {
+    NativeForm::Rule { file }
 }
 
 impl NativeForm {
     const fn converted(self, conversion: &'static str) -> Self {
         self.mapped(ValueMapping::Converted(conversion))
-    }
-
-    const fn inverted(self) -> Self {
-        self.mapped(ValueMapping::Inverted)
     }
 
     const fn mapped(self, mapping: ValueMapping) -> Self {
@@ -361,28 +464,36 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         pieces("2026-07-13"),
     ),
     // ---- instructions
+    //
+    // The native form is the agent's user-level instruction file; the
+    // `system-prompt` and `first-turn` features are the fallbacks of
+    // Instructions-and-Rules.md § Delivery (Agent Harbor's `lite` append, then
+    // the first user turn). A `partial` record with no form delivers only
+    // through a fallback.
     r(
         A::Claude,
         CLAUDE,
         INSTRUCTIONS,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("2.1.322"),
     )
-    .form(file(
-        "CLAUDE.md in the session home's .claude/, or --append-system-prompt",
-    )),
+    .form(file("CLAUDE.md in the session home's .claude/"))
+    .features(CLAUDE_INSTRUCTION_FALLBACKS),
     r(A::Codex, CODEX, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$CODEX_HOME/AGENTS.md")),
+        .form(file("$CODEX_HOME/AGENTS.md"))
+        .features(CODEX_INSTRUCTION_FALLBACKS),
     r(
         A::Gemini,
         GEMINI,
         INSTRUCTIONS,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("0.68.0"),
     )
-    .form(file("GEMINI.md in the session's .gemini/")),
+    .form(file("GEMINI.md in the session's .gemini/"))
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Qwen, QWEN, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("QWEN.md in the session's .qwen/")),
+        .form(file("QWEN.md in the session's .qwen/"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::Copilot,
         COPILOT,
@@ -390,18 +501,18 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file("$COPILOT_HOME/copilot-instructions.md")),
+    .form(file("$COPILOT_HOME/copilot-instructions.md"))
+    .features(INSTRUCTION_FALLBACKS),
+    // The Cursor CLI keeps user rules in its settings UI, with no file on
+    // disk, and Agent Harbor has no system-prompt channel for it.
     r(
         A::CursorCli,
         CURSOR_CLI,
         INSTRUCTIONS,
-        Supported,
+        Partial(FIRST_TURN_ONLY_CURSOR),
         INSTRUCTIONS_TABLE,
     )
-    .form(argument(
-        "Agent Harbor's system-prompt delivery (lite append): no user-level \
-                        instruction file on disk",
-    )),
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -416,31 +527,36 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file(
-        "AGENTS.md in the session's config directory, or instructions: [...]",
-    )),
+    .form(file("AGENTS.md in the session's config directory"))
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Goose, GOOSE, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file(".goosehints in the session's config directory")),
+        .form(file(".goosehints in the session's config directory"))
+        .features(INSTRUCTION_FALLBACKS),
     r(A::Grok, GROK, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$GROK_HOME/rules/<name>.md")),
+        .form(file("$GROK_HOME/rules/<name>.md"))
+        .features(INSTRUCTION_FALLBACKS),
     r(A::Amp, AMP, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("AGENTS.md in the session's ~/.config/amp/")),
+        .form(file("AGENTS.md in the session's ~/.config/amp/"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::Muse,
         MUSE,
         INSTRUCTIONS,
-        Unverified("AGENTS.md-based; the table marks it unverified"),
+        Partial(FIRST_TURN_ONLY_UNVERIFIED_FILE),
         INSTRUCTIONS_TABLE,
-    ),
+    )
+    .features(INSTRUCTION_FALLBACKS),
     r(A::Zcode, ZCODE, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
-        .form(file("~/.zcode/AGENTS.md in the session home")),
+        .form(file("~/.zcode/AGENTS.md in the session home"))
+        .features(INSTRUCTION_FALLBACKS),
     r(
         A::MinimaxCode,
         MINIMAX,
         INSTRUCTIONS,
-        Unverified("AGENTS.md-based; the table marks it unverified"),
+        Partial(FIRST_TURN_ONLY_UNVERIFIED_FILE),
         INSTRUCTIONS_TABLE,
-    ),
+    )
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::AntiGravity,
         AGY,
@@ -448,7 +564,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file("AGENTS.md in the session's ~/.gemini/")),
+    .form(file("AGENTS.md in the session's ~/.gemini/"))
+    .features(INSTRUCTION_FALLBACKS),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -457,16 +574,18 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- instructions.agents-md
+    //
+    // A `supported` record with no form: the agent reads `AGENTS.md` itself.
     r(
         A::Claude,
         CLAUDE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("2.1.322"),
     )
     .form(file(
-        "an @AGENTS.md import in the delivered user-level CLAUDE.md, when the \
-                    workspace has both files",
+        "an @-import of the workspace's AGENTS.md (by absolute path) in the delivered \
+         user-level CLAUDE.md, when the workspace has both CLAUDE.md and AGENTS.md",
     )),
     r(
         A::Codex,
@@ -480,17 +599,20 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GEMINI,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
+        sac_m3_measured("0.68.0"),
     )
-    .form(setting("context.fileName including AGENTS.md")),
+    .form(
+        setting("context.fileName in the workspace's .gemini/settings.json")
+            .converted("the user's context file names (or GEMINI.md) and AGENTS.md"),
+    ),
     r(
         A::Qwen,
         QWEN,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        INSTRUCTIONS_TABLE,
+        Unsupported(QWEN_NO_SESSION_SETTINGS),
+        AGENTS_MD_DELIVERY,
     )
-    .form(setting("context.fileName including AGENTS.md")),
+    .form(setting("context.fileName").converted("the agent's QWEN.md and AGENTS.md")),
     r(
         A::Copilot,
         COPILOT,
@@ -519,14 +641,15 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     ),
+    // Goose reads `AGENTS.md` by default since v1.14.0: `CONTEXT_FILE_NAMES`
+    // defaults to `.goosehints` and `AGENTS.md`.
     r(
         A::Goose,
         GOOSE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    )
-    .form(environment("CONTEXT_FILE_NAMES including AGENTS.md")),
+        GOOSE_CONTEXT_FILE_NAMES,
+    ),
     r(
         A::Grok,
         GROK,
@@ -577,44 +700,33 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- rules
-    r(A::Claude, CLAUDE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(".claude/rules/<name>.md with paths:"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Supported),
-            ("model-decision", Unsupported(NO_SUCH_APPLY)),
-            ("manual", Unsupported(NO_SUCH_APPLY)),
-        ]),
+    // Measured: a user-level `always` rule is in the first request, a
+    // `paths:` rule is not until a matching file is touched.
+    r(
+        A::Claude,
+        CLAUDE,
+        RULES,
+        Supported,
+        sac_m3_measured("2.1.322"),
+    )
+    .form(rule(RuleFile::ClaudeRule))
+    .features(&[
+        ("always", Supported),
+        ("paths", Supported),
+        ("model-decision", Unsupported(NO_SUCH_APPLY)),
+        ("manual", Unsupported(NO_SUCH_APPLY)),
+    ]),
     r(A::Codex, CODEX, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "folded into $CODEX_HOME/AGENTS.md (Codex rules/ are command policy)",
-        ))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Gemini, GEMINI, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into GEMINI.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Qwen, QWEN, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into QWEN.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Copilot, COPILOT, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "$COPILOT_HOME/instructions/<name>.instructions.md with applyTo:",
-        ))
+        .form(rule(RuleFile::CopilotInstructions))
         .features(&[
             ("always", Supported),
             ("paths", Supported),
@@ -628,7 +740,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Supported,
         INSTRUCTIONS_TABLE,
     )
-    .form(file(".cursor/rules/<name>.mdc (delivery rule 3)"))
+    .form(rule(RuleFile::CursorMdc))
     .features(&[
         ("always", Supported),
         ("paths", Supported),
@@ -643,23 +755,13 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(A::Opencode, OPENCODE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into the session's AGENTS.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Goose, GOOSE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into .goosehints"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(A::Grok, GROK, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("$GROK_HOME/rules/<name>.md (always loaded)"))
+        .form(rule(RuleFile::GrokRule))
         .features(&[
             ("always", Supported),
             ("paths", Unsupported(NO_SUCH_APPLY)),
@@ -667,7 +769,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("manual", Unsupported(NO_SUCH_APPLY)),
         ]),
     r(A::Amp, AMP, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("included files with globs:"))
+        .form(rule(RuleFile::AmpInclude))
         .features(&[
             ("always", Supported),
             ("paths", Supported),
@@ -682,13 +784,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         INSTRUCTIONS_TABLE,
     ),
     r(A::Zcode, ZCODE, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file("folded into ~/.zcode/AGENTS.md"))
-        .features(&[
-            ("always", Supported),
-            ("paths", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("model-decision", Unsupported(NOT_APPLIED_ALWAYS)),
-            ("manual", Unsupported(NOT_APPLIED_ALWAYS)),
-        ]),
+        .form(rule(RuleFile::Folded))
+        .features(FOLDED_RULES),
     r(
         A::MinimaxCode,
         MINIMAX,
@@ -697,9 +794,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         INSTRUCTIONS_TABLE,
     ),
     r(A::AntiGravity, AGY, RULES, Supported, INSTRUCTIONS_TABLE)
-        .form(file(
-            "config/rules/<name>.md with trigger: in the session's ~/.gemini/",
-        ))
+        .form(rule(RuleFile::AntigravityRule))
         .features(&[
             ("always", Supported),
             ("paths", Supported),
@@ -1122,74 +1217,134 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- hooks
+    //
+    // SAC-M5 (specs/Shared-Agent-Configuration/Hooks.md § Native
+    // registration). The native form is the registration the translator
+    // renders: where, in which payload dialect, with the agent's own timeout
+    // caps. The features are the neutral events (an event not listed is
+    // unverified) and, on the measured rows, `deny`, `ask` and
+    // `additional-context`. On a measured row an event the run registered and
+    // did not see fire is `unverified`, never `unsupported`. The measurements
+    // are the recorded fixtures under
+    // `crates/ah-agents/tests/fixtures/agent-hooks/` and the SAC-M5
+    // registration probes (the plan's SAC-M5 Implementation Details); a
+    // documented row lists the events its document names.
     r(
         A::Claude,
         CLAUDE,
         HOOKS,
         Supported,
-        hooks_measured("2.1.322 (Claude Code)"),
+        hook_fixture(
+            "2.1.322 (Claude Code)",
+            "claude-code/2.1.322/observations.md",
+        ),
     )
-    .form(setting("hooks in the session's --settings file"))
+    .form(hooks(
+        "hooks in the session's --settings file",
+        HookRegistration::ClaudeSettingsFlag,
+        HookDialect::Claude,
+        NO_CAPS,
+    ))
     .features(&[
         ("session-start", Supported),
-        ("session-end", Supported),
         ("user-prompt-submit", Supported),
         ("pre-tool-use", Supported),
         ("post-tool-use", Supported),
-        ("post-tool-use-failure", Supported),
-        ("permission-request", Supported),
         ("stop", Supported),
-        ("subagent-start", Supported),
-        ("subagent-stop", Supported),
-        ("pre-compact", Supported),
-        ("notification", Supported),
+        ("session-end", Supported),
+        (
+            "post-tool-use-failure",
+            Unverified(
+                "registered in the 2.1.322 run and not fired, also not for a hook-denied call",
+            ),
+        ),
+        ("permission-request", REGISTERED_NOT_FIRED),
+        ("notification", REGISTERED_NOT_FIRED),
+        ("subagent-start", NOT_MEASURED),
+        ("subagent-stop", NOT_MEASURED),
+        ("pre-compact", NOT_MEASURED),
+        ("deny", Supported),
+        ("ask", ASK_NOT_MEASURED),
+        ("additional-context", CONTEXT_NOT_MEASURED),
     ]),
     r(
         A::Codex,
         CODEX,
         HOOKS,
         Supported,
-        hooks_measured("codex-cli 0.167.1"),
+        hook_fixture("codex-cli 0.167.1", "codex/0.167.1/observations.md"),
     )
-    .form(file(
-        "$CODEX_HOME/hooks.json, each handler trusted by its hash in \
-                    $CODEX_HOME/config.toml",
+    .form(hooks(
+        "the launch's -c hooks={…} override (its session-flags layer), each handler trusted by \
+         its hash in the same override",
+        HookRegistration::CodexConfigFlag,
+        HookDialect::Codex,
+        &[("session-end", 3)],
     ))
     .features(&[
         ("session-start", Supported),
-        ("session-end", Supported),
         ("user-prompt-submit", Supported),
         ("pre-tool-use", Supported),
         ("post-tool-use", Supported),
-        ("post-tool-use-failure", Unsupported(EVENT_NOT_AVAILABLE)),
-        ("permission-request", Supported),
         ("stop", Supported),
-        ("subagent-start", Supported),
-        ("subagent-stop", Supported),
-        ("pre-compact", Supported),
-        ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("session-end", Supported),
+        ("post-tool-use-failure", CODEX_NO_EVENT),
+        ("notification", CODEX_NO_EVENT),
+        ("permission-request", REGISTERED_NOT_FIRED),
+        ("subagent-start", NOT_MEASURED),
+        ("subagent-stop", NOT_MEASURED),
+        ("pre-compact", NOT_MEASURED),
+        ("deny", Supported),
+        (
+            "ask",
+            Unsupported("Codex CLI's PreToolUse hook cannot ask the user"),
+        ),
+        ("additional-context", CONTEXT_NOT_MEASURED),
     ]),
-    r(A::Gemini, GEMINI, HOOKS, Supported, HOOKS_TABLE)
-        .form(file(
-            "$GEMINI_CLI_HOME/.gemini/extensions/agent-harbor/hooks/hooks.json, a \
-                    session-private extension",
-        ))
-        .features(&[
-            ("session-start", Supported),
-            ("session-end", Supported),
-            ("user-prompt-submit", Supported),
-            ("pre-tool-use", Supported),
-            ("post-tool-use", Supported),
-            ("post-tool-use-failure", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("permission-request", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("stop", Supported),
-            ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("pre-compact", Supported),
-            ("notification", Supported),
-        ]),
+    r(
+        A::Gemini,
+        GEMINI,
+        HOOKS,
+        Supported,
+        hook_fixture("0.68.0", "gemini/0.68.0/observations.md"),
+    )
+    .form(hooks(
+        "a session-private extension $GEMINI_CLI_HOME/.gemini/extensions/<name>/ \
+         (gemini-extension.json, hooks/hooks.json)",
+        HookRegistration::GeminiExtension,
+        HookDialect::Gemini,
+        NO_CAPS,
+    ))
+    .features(&[
+        ("session-start", Supported),
+        ("user-prompt-submit", Supported),
+        ("pre-tool-use", Supported),
+        ("post-tool-use", Supported),
+        ("stop", Supported),
+        ("session-end", Supported),
+        ("pre-compact", Supported),
+        ("notification", REGISTERED_NOT_FIRED),
+        ("permission-request", GEMINI_NO_EVENT),
+        ("subagent-start", GEMINI_NO_EVENT),
+        ("subagent-stop", GEMINI_NO_EVENT),
+        ("post-tool-use-failure", GEMINI_NO_EVENT),
+        ("deny", Supported),
+        ("ask", ASK_NOT_MEASURED),
+        ("additional-context", CONTEXT_NOT_MEASURED),
+    ]),
+    // Documented: hooks from a session-private extension, as Gemini CLI's
+    // (Qwen Code 0.23.4 runs an active extension's `hooks/hooks.json` after
+    // the user's own, `HookRegistry.processHooksFromConfig`). The session's
+    // `.qwen/settings.json` the table named is the one document Agent
+    // Harbor's own turn hooks are merged into, which delivery never edits.
     r(A::Qwen, QWEN, HOOKS, Supported, HOOKS_TABLE)
-        .form(setting("hooks in the session's .qwen/settings.json"))
+        .form(hooks(
+            "a session-private extension ~/.qwen/extensions/<name>/ (qwen-extension.json, \
+             hooks/hooks.json)",
+            HookRegistration::QwenExtension,
+            HookDialect::Claude,
+            NO_CAPS,
+        ))
         .features(&[
             ("session-start", Supported),
             ("session-end", Supported),
@@ -1205,7 +1360,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("notification", Supported),
         ]),
     r(A::Copilot, COPILOT, HOOKS, Supported, HOOKS_TABLE)
-        .form(file("$COPILOT_HOME/hooks/agent-harbor.json"))
+        .form(hooks(
+            "$COPILOT_HOME/hooks/<name>.json of the session (version 1)",
+            HookRegistration::CopilotHooksFile,
+            HookDialect::Copilot,
+            NO_CAPS,
+        ))
         .features(&[
             ("session-start", Supported),
             ("session-end", Supported),
@@ -1220,8 +1380,17 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("pre-compact", Supported),
             ("notification", Supported),
         ]),
+    // Documented: the project hooks.json, read without a trust step
+    // (cursor-agent 2026.11.10 loads project hooks by default); the
+    // user-level ~/.cursor/hooks.json is one document Agent Harbor's own
+    // turn hooks are merged into, which delivery never edits.
     r(A::CursorCli, CURSOR_CLI, HOOKS, Supported, HOOKS_TABLE)
-        .form(file("hooks.json in the session's ~/.cursor/"))
+        .form(hooks(
+            "an untracked .cursor/hooks.json in the workspace (delivery rule 3)",
+            HookRegistration::CursorProjectHooks,
+            HookDialect::Cursor,
+            NO_CAPS,
+        ))
         .features(&[
             ("session-start", Supported),
             ("session-end", Supported),
@@ -1234,7 +1403,7 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("subagent-start", Supported),
             ("subagent-stop", Supported),
             ("pre-compact", Supported),
-            ("notification", Supported),
+            ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
         ]),
     r(
         A::Cursor,
@@ -1248,10 +1417,13 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         OPENCODE,
         HOOKS,
         Supported,
-        hooks_measured("1.19.5"),
+        hook_fixture("1.19.5", "opencode/1.19.5/observations.md"),
     )
-    .form(file(
+    .form(hooks(
         "a generated plugin $XDG_CONFIG_HOME/opencode/plugins/<name>.ts of the session",
+        HookRegistration::OpenCodePlugin,
+        HookDialect::OpenCode,
+        NO_CAPS,
     ))
     .features(&[
         ("session-start", Supported),
@@ -1259,10 +1431,20 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         ("pre-tool-use", Supported),
         ("post-tool-use", Supported),
         ("stop", Supported),
+        (
+            "permission-request",
+            Unverified("`permission.ask` was registered in the 1.19.5 run and did not fire"),
+        ),
+        ("deny", Supported),
+        ("ask", ASK_NOT_MEASURED),
+        ("additional-context", CONTEXT_NOT_MEASURED),
     ]),
     r(A::Goose, GOOSE, HOOKS, Supported, HOOKS_TABLE)
-        .form(file(
-            "an Open Plugins hooks/hooks.json in the session's ~/.agents/plugins/",
+        .form(hooks(
+            "a session-private Open Plugins plugin ~/.agents/plugins/<name>/hooks/hooks.json",
+            HookRegistration::GoosePlugin,
+            HookDialect::Goose,
+            NO_CAPS,
         ))
         .features(&[
             ("session-start", Supported),
@@ -1278,115 +1460,193 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
             ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
             ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
         ]),
-    r(A::Grok, GROK, HOOKS, Supported, hooks_measured("1.0.77"))
-        .form(file("$GROK_HOME/hooks/agent-harbor.json"))
-        .features(&[
-            ("session-start", Supported),
-            ("session-end", Supported),
-            ("user-prompt-submit", Supported),
-            ("pre-tool-use", Supported),
-            ("post-tool-use", Supported),
-            ("post-tool-use-failure", Supported),
-            ("permission-request", Supported),
-            ("stop", Supported),
-            ("subagent-start", Supported),
-            ("subagent-stop", Supported),
-            ("pre-compact", Supported),
-            ("notification", Supported),
-        ]),
+    r(
+        A::Grok,
+        GROK,
+        HOOKS,
+        Supported,
+        hook_fixture("1.0.77", "grok/1.0.77/observations.md"),
+    )
+    .form(hooks(
+        "$GROK_HOME/hooks/<name>.json of the session",
+        HookRegistration::GrokHooksFile,
+        HookDialect::Grok,
+        NO_CAPS,
+    ))
+    .features(&[
+        ("session-start", Supported),
+        ("user-prompt-submit", Supported),
+        ("pre-tool-use", Supported),
+        ("post-tool-use", Supported),
+        ("stop", Supported),
+        ("session-end", Supported),
+        ("post-tool-use-failure", REGISTERED_NOT_FIRED),
+        ("permission-request", REGISTERED_NOT_FIRED),
+        ("notification", REGISTERED_NOT_FIRED),
+        ("subagent-start", NOT_MEASURED),
+        ("subagent-stop", NOT_MEASURED),
+        ("pre-compact", NOT_MEASURED),
+        ("deny", Supported),
+        ("ask", ASK_NOT_MEASURED),
+        ("additional-context", CONTEXT_NOT_MEASURED),
+    ]),
     r(
         A::Amp,
         AMP,
         HOOKS,
-        Supported,
-        hooks_measured("0.0.1794369644"),
+        Unverified(
+            "Amp 0.0.1794369644's plugin events fired, but no deny was measured (the run's tool \
+             did not exist), so a pre-tool hook is not known to block",
+        ),
+        hook_fixture("0.0.1794369644", "amp/0.0.1794369644/observations.md"),
     )
-    .form(file(
+    .form(hooks(
         "a generated plugin $XDG_CONFIG_HOME/amp/plugins/<name>.ts of the session",
+        HookRegistration::AmpPlugin,
+        HookDialect::Amp,
+        NO_CAPS,
     ))
     .features(&[
         ("session-start", Supported),
         ("session-end", Unsupported(EVENT_NOT_AVAILABLE)),
         ("user-prompt-submit", Unsupported(EVENT_NOT_AVAILABLE)),
-        (
-            "pre-tool-use",
-            Unverified("the event fires (measured), but its deny was not observed"),
-        ),
+        ("pre-tool-use", Supported),
         ("post-tool-use", Supported),
         ("post-tool-use-failure", Unsupported(EVENT_NOT_AVAILABLE)),
         ("permission-request", Unsupported(EVENT_NOT_AVAILABLE)),
         (
             "stop",
-            Unverified("registered as agent.end, and did not fire"),
+            Unverified("`agent.end` was registered and did not fire"),
         ),
         ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
         ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
         ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
         ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
+        (
+            "deny",
+            Unverified("the plugin's `reject` answer was not measured"),
+        ),
     ]),
-    r(A::Muse, MUSE, HOOKS, Supported, hooks_measured("1.4.15"))
-        .form(setting(
-            "hooks in $XDG_CONFIG_HOME/muse/settings.json of the session",
-        ))
-        .features(&[
-            ("session-start", Supported),
-            ("session-end", Supported),
-            ("user-prompt-submit", Supported),
-            ("pre-tool-use", Supported),
-            ("post-tool-use", Supported),
-            ("post-tool-use-failure", Supported),
-            ("permission-request", Supported),
-            ("stop", Supported),
-            ("subagent-start", Supported),
-            ("subagent-stop", Supported),
-            ("pre-compact", Supported),
-            ("notification", Supported),
-        ]),
-    r(A::Zcode, ZCODE, HOOKS, Supported, HOOKS_TABLE)
-        .form(setting(
-            "hooks.events in the session's ~/.zcode/cli/config.json, trusted with zcode \
-                       hooks trust grant",
-        ))
-        .features(&[
-            ("session-start", Supported),
-            ("session-end", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("user-prompt-submit", Supported),
-            ("pre-tool-use", Supported),
-            ("post-tool-use", Supported),
-            ("post-tool-use-failure", Supported),
-            ("permission-request", Supported),
-            ("stop", Supported),
-            ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
-        ]),
+    // The fixtures registered the hooks in the session's `settings.json`;
+    // the launch passes them as `-c hooks.<Event>=…`, the per-process form
+    // the Muse launcher already uses for its own hook (`crate::muse`
+    // documents it, verified with 1.4.8).
+    r(
+        A::Muse,
+        MUSE,
+        HOOKS,
+        Supported,
+        hook_fixture("1.4.15", "muse/1.4.15/observations.md"),
+    )
+    .form(hooks(
+        "the launch's -c hooks.<Event>=[…] overrides",
+        HookRegistration::MuseConfigFlag,
+        HookDialect::Muse,
+        NO_CAPS,
+    ))
+    .features(&[
+        ("session-start", Supported),
+        ("user-prompt-submit", Supported),
+        ("pre-tool-use", Supported),
+        ("post-tool-use", Supported),
+        ("stop", Supported),
+        ("session-end", Supported),
+        ("post-tool-use-failure", REGISTERED_NOT_FIRED),
+        ("permission-request", REGISTERED_NOT_FIRED),
+        ("notification", REGISTERED_NOT_FIRED),
+        ("subagent-start", NOT_MEASURED),
+        ("subagent-stop", NOT_MEASURED),
+        ("pre-compact", NOT_MEASURED),
+        ("deny", Supported),
+        ("ask", ASK_NOT_MEASURED),
+        ("additional-context", CONTEXT_NOT_MEASURED),
+    ]),
+    // ZCode's configuration hooks have no trust gate in the user's
+    // `~/.zcode/cli/config.json`, but that is one file the agent's sessions
+    // share and the launcher rewrites; the workspace configuration's hooks
+    // run only after `zcode hooks trust grant`, which only running ZCode can
+    // record (ZCode 3.17.2's bundled `diagnosing-hooks` skill and
+    // `zcode.cjs`'s workspace hook trust store). The form is the rendered one.
+    r(
+        A::Zcode,
+        ZCODE,
+        HOOKS,
+        Unsupported(ZCODE_NO_LOCATION),
+        documented(
+            "specs/Shared-Agent-Configuration/Hooks.md § Native registration (ZCode 3.17.2's \
+             bundled diagnosing-hooks skill and zcode.cjs)",
+        ),
+    )
+    .form(hooks(
+        "hooks.events in ~/.zcode/cli/config.json (process hooks, hooks.enabled)",
+        HookRegistration::ZcodeConfig,
+        HookDialect::Claude,
+        NO_CAPS,
+    ))
+    .features(&[
+        ("session-start", Supported),
+        ("session-end", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("user-prompt-submit", Supported),
+        ("pre-tool-use", Supported),
+        ("post-tool-use", Supported),
+        ("post-tool-use-failure", Supported),
+        ("permission-request", Supported),
+        ("stop", Supported),
+        ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
+    ]),
     r(
         A::MinimaxCode,
         MINIMAX,
         HOOKS,
         Unverified(
-            "hooks in a local plugin did not fire in mcode exec 0.7.6, and the tool call \
-                    they should have denied ran",
+            "measured on MiniMax Code 0.7.6 (2026-12-04): hooks in a local plugin \
+             (`plugins/<name>/.claude-plugin/plugin.json` and `hooks/hooks.json`) did not fire \
+             in `mcode exec`, and the tool call they should have denied ran",
         ),
-        hooks_measured("0.7.6"),
+        hook_fixture("0.7.6", "README.md (MiniMax Code 0.7.6)"),
     ),
-    r(A::AntiGravity, AGY, HOOKS, Supported, HOOKS_TABLE)
-        .form(file("config/hooks.json in the session's ~/.gemini/"))
-        .features(&[
-            ("session-start", Supported),
-            ("session-end", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("user-prompt-submit", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("pre-tool-use", Supported),
-            ("post-tool-use", Supported),
-            ("post-tool-use-failure", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("permission-request", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("stop", Supported),
-            ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
-            ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
-        ]),
+    // A session-private plugin, `plugins/<name>/hooks.json` in
+    // `~/.gemini/config/` (Antigravity CLI 1.5.5's embedded plugin and
+    // "Lifecycle Hooks" documents); the table's `config/hooks.json` is one
+    // document Agent Harbor's own turn hooks are merged into, which delivery
+    // never edits. Measured on 1.5.5 (SAC-M5): agy loads the plugin's hooks
+    // and runs none of them under `agy -p`, so the facet is unverified and
+    // nothing is registered. `PreInvocation` fires before every model call,
+    // not once per prompt, so `user-prompt-submit` has no event.
+    r(
+        A::AntiGravity,
+        AGY,
+        HOOKS,
+        Unverified(
+            "measured on Antigravity CLI 1.5.5 (2026-12-06): the session's plugin hooks are \
+             loaded, but no handler ran under `agy -p` (SessionStart, PreToolUse, PostToolUse, \
+             Stop), so a pre-tool hook is not known to block",
+        ),
+        hook_fixture("1.5.5", "antigravity/1.5.5/observations.md"),
+    )
+    .form(hooks(
+        "a session-private plugin ~/.gemini/config/plugins/<name>/ (plugin.json, hooks.json)",
+        HookRegistration::AntigravityPlugin,
+        HookDialect::Antigravity,
+        NO_CAPS,
+    ))
+    .features(&[
+        ("session-start", Supported),
+        ("session-end", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("user-prompt-submit", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("pre-tool-use", Supported),
+        ("post-tool-use", Supported),
+        ("post-tool-use-failure", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("permission-request", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("stop", Supported),
+        ("subagent-start", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("subagent-stop", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("pre-compact", Unsupported(EVENT_NOT_AVAILABLE)),
+        ("notification", Unsupported(EVENT_NOT_AVAILABLE)),
+    ]),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -1394,804 +1654,16 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified(ANTIGRAVITY_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    // ---- permissions.allow
-    r(
-        A::Claude,
-        CLAUDE,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting(
-        "permissions.allow in the session's --settings file",
-    )),
-    r(
-        A::Codex,
-        CODEX,
-        PERMISSIONS_ALLOW,
-        Partial(
-            "only shell rules are expressed (a Starlark prefix_rule); a rule for another tool \
-                 is not",
-        ),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("$CODEX_HOME/rules/agent-harbor.rules")),
-    r(
-        A::Gemini,
-        GEMINI,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(file("a policy file in the session's ~/.gemini/policies/")),
-    r(
-        A::Qwen,
-        QWEN,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.allow in the session's settings")),
-    r(
-        A::Copilot,
-        COPILOT,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(argument("--allow-tool")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting(
-        "permissions.allow in the session's cli-config.json",
-    )),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        PERMISSIONS_ALLOW,
-        Unverified(CURSOR_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting(
-        "permissions: [{action, resource, effect}] in the session's config",
-    )),
-    r(
-        A::Goose,
-        GOOSE,
-        PERMISSIONS_ALLOW,
-        Partial("per tool only: a rule's pattern cannot be expressed"),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("permission.yaml in the session's config directory")),
-    r(
-        A::Grok,
-        GROK,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(argument("--allow")),
-    r(A::Amp, AMP, PERMISSIONS_ALLOW, Supported, PERMISSIONS_TABLE).form(setting(
-        "amp.permissions in the session's settings (tool, matches, action)",
-    )),
-    r(
-        A::Muse,
-        MUSE,
-        PERMISSIONS_ALLOW,
-        Unverified("the table marks Muse's rules unverified"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::Zcode,
-        ZCODE,
-        PERMISSIONS_ALLOW,
-        Partial("a rule's pattern is unverified; a bare tool is expressed"),
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("allow rules")),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        PERMISSIONS_ALLOW,
-        Unverified(MINIMAX_NO_RULES_DOCUMENTED),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        PERMISSIONS_ALLOW,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.allow in the --settings JSON")),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        PERMISSIONS_ALLOW,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    // ---- permissions.ask
-    r(
-        A::Claude,
-        CLAUDE,
-        PERMISSIONS_ASK,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.ask in the session's --settings file")),
-    r(
-        A::Codex,
-        CODEX,
-        PERMISSIONS_ASK,
-        Partial(
-            "only shell rules are expressed (a Starlark prefix_rule); a rule for another tool \
-                 is not",
-        ),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("$CODEX_HOME/rules/agent-harbor.rules")),
-    r(
-        A::Gemini,
-        GEMINI,
-        PERMISSIONS_ASK,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(file("a policy file in the session's ~/.gemini/policies/")),
-    r(A::Qwen, QWEN, PERMISSIONS_ASK, Supported, PERMISSIONS_TABLE)
-        .form(setting("permissions.ask in the session's settings")),
-    r(
-        A::Copilot,
-        COPILOT,
-        PERMISSIONS_ASK,
-        Unsupported("Copilot CLI has no ask rule"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        PERMISSIONS_ASK,
-        Unsupported("the Cursor CLI's permissions have allow and deny lists only"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        PERMISSIONS_ASK,
-        Unverified(CURSOR_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        PERMISSIONS_ASK,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting(
-        "permissions: [{action, resource, effect}] in the session's config",
-    )),
-    r(
-        A::Goose,
-        GOOSE,
-        PERMISSIONS_ASK,
-        Partial("per tool only: a rule's pattern cannot be expressed"),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("permission.yaml in the session's config directory")),
-    r(
-        A::Grok,
-        GROK,
-        PERMISSIONS_ASK,
-        Unverified("the table names Grok Build's allow and deny rules only"),
-        PERMISSIONS_TABLE,
-    ),
-    r(A::Amp, AMP, PERMISSIONS_ASK, Supported, PERMISSIONS_TABLE).form(setting(
-        "amp.permissions in the session's settings (tool, matches, action)",
-    )),
-    r(
-        A::Muse,
-        MUSE,
-        PERMISSIONS_ASK,
-        Unverified("the table marks Muse's rules unverified"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::Zcode,
-        ZCODE,
-        PERMISSIONS_ASK,
-        Unverified("the table names ZCode's disallowed tools and allow rules only"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        PERMISSIONS_ASK,
-        Unverified(MINIMAX_NO_RULES_DOCUMENTED),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        PERMISSIONS_ASK,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.ask in the --settings JSON")),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        PERMISSIONS_ASK,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    // ---- permissions.deny
-    r(
-        A::Claude,
-        CLAUDE,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.deny in the session's --settings file")),
-    r(
-        A::Codex,
-        CODEX,
-        PERMISSIONS_DENY,
-        Partial(
-            "only shell rules are expressed (a Starlark prefix_rule); a rule for another tool \
-                 is not",
-        ),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("$CODEX_HOME/rules/agent-harbor.rules")),
-    r(
-        A::Gemini,
-        GEMINI,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(file("a policy file in the session's ~/.gemini/policies/")),
-    r(
-        A::Qwen,
-        QWEN,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.deny in the session's settings")),
-    r(
-        A::Copilot,
-        COPILOT,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(argument("--deny-tool")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.deny in the session's cli-config.json")),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        PERMISSIONS_DENY,
-        Unverified(CURSOR_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting(
-        "permissions: [{action, resource, effect}] in the session's config",
-    )),
-    r(
-        A::Goose,
-        GOOSE,
-        PERMISSIONS_DENY,
-        Partial("per tool only: a rule's pattern cannot be expressed"),
-        PERMISSIONS_TABLE,
-    )
-    .form(file("permission.yaml in the session's config directory")),
-    r(
-        A::Grok,
-        GROK,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(argument("--deny")),
-    r(A::Amp, AMP, PERMISSIONS_DENY, Supported, PERMISSIONS_TABLE).form(setting(
-        "amp.permissions in the session's settings (tool, matches, action)",
-    )),
-    r(
-        A::Muse,
-        MUSE,
-        PERMISSIONS_DENY,
-        Unverified("the table marks Muse's rules unverified"),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::Zcode,
-        ZCODE,
-        PERMISSIONS_DENY,
-        Partial("a rule's pattern is unverified; a bare tool is expressed"),
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permission.disallowedTools")),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        PERMISSIONS_DENY,
-        Unverified(MINIMAX_NO_RULES_DOCUMENTED),
-        PERMISSIONS_TABLE,
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        PERMISSIONS_DENY,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("permissions.deny in the --settings JSON")),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        PERMISSIONS_DENY,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    // ---- permissions.approval-mode
-    r(
-        A::Claude,
-        CLAUDE,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        argument("--permission-mode")
-            .converted("default / acceptEdits / plan / auto / bypassPermissions"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Codex,
-        CODEX,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        setting("approval_policy")
-            .converted("on-request / — / — / approvals_reviewer=auto_review / never"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Unsupported(NO_SUCH_MODE)),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Gemini,
-        GEMINI,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("approval mode").converted("default / auto_edit / plan / — / yolo"))
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Unsupported(NO_SUCH_MODE)),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Qwen,
-        QWEN,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("approval mode").converted("default / auto-edit / plan / auto / yolo"))
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Copilot,
-        COPILOT,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        setting("defaultPermissionMode").converted("manual / — / defaultMode plan / — / allow-all"),
-    )
-    .features(&[
-        ("ask", Supported),
-        (
-            "accept-edits",
-            Unverified("the table does not say which Copilot mode is accept-edits"),
-        ),
-        ("plan", Supported),
-        (
-            "auto",
-            Unverified("the table does not say whether Copilot's assisted mode is auto"),
-        ),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        argument("--mode / --auto-review / --yolo")
-            .converted("allowlist / — / --mode plan / --auto-review / --yolo"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        PERMISSIONS_APPROVAL_MODE,
-        Unverified(CURSOR_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(argument("--auto, or the plan agent").converted("ask / — / the plan agent / — / --auto"))
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Supported),
-        ("auto", Unsupported(NO_SUCH_MODE)),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Goose,
-        GOOSE,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("GOOSE_MODE").converted("approve / — / — / smart_approve / auto"))
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Unsupported(NO_SUCH_MODE)),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Grok,
-        GROK,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        argument("--permission-mode")
-            .converted("default / acceptEdits / plan / auto / bypassPermissions"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Amp,
-        AMP,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("amp.dangerouslyAllowAll").converted("never-ask only"))
-    .features(&[
-        ("ask", Unsupported(NO_SUCH_MODE)),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Unsupported(NO_SUCH_MODE)),
-        ("auto", Unsupported(NO_SUCH_MODE)),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Muse,
-        MUSE,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        argument("--approval-mode / --permission-profile").converted(
-            "--approval-mode untrusted / — / — / --permission-profile :auto-review \
-                            / never",
-        ),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Unsupported(NO_SUCH_MODE)),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Zcode,
-        ZCODE,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(setting("the session's mode").converted("guarded / edit / plan / build / yolo"))
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        setting("the session's permission mode")
-            .converted("default / — / — / auto / bypassPermissions"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Unsupported(NO_SUCH_MODE)),
-        ("plan", Unsupported(NO_SUCH_MODE)),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::AntiGravity,
-        AGY,
-        PERMISSIONS_APPROVAL_MODE,
-        Supported,
-        PERMISSIONS_TABLE,
-    )
-    .form(
-        setting("the --settings JSON's mode")
-            .converted("request-review / accept-edits / plan / auto / always-proceed"),
-    )
-    .features(&[
-        ("ask", Supported),
-        ("accept-edits", Supported),
-        ("plan", Supported),
-        ("auto", Supported),
-        ("never-ask", Supported),
-    ]),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        PERMISSIONS_APPROVAL_MODE,
-        Unverified(ANTIGRAVITY_GUI_UNMEASURED),
-        GUI_UNMEASURED_BASIS,
-    ),
-    // ---- permissions.strict
-    r(
-        A::Claude,
-        CLAUDE,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Codex,
-        CODEX,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Gemini,
-        GEMINI,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(A::Qwen, QWEN, PERMISSIONS_STRICT, Supported, STRICT_SECTION),
-    r(
-        A::Copilot,
-        COPILOT,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Cursor,
-        CURSOR_GUI,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Goose,
-        GOOSE,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(A::Grok, GROK, PERMISSIONS_STRICT, Supported, STRICT_SECTION),
-    r(A::Amp, AMP, PERMISSIONS_STRICT, Supported, STRICT_SECTION),
-    r(A::Muse, MUSE, PERMISSIONS_STRICT, Supported, STRICT_SECTION),
-    r(
-        A::Zcode,
-        ZCODE,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
-    r(
-        A::Antigravity,
-        ANTIGRAVITY_GUI,
-        PERMISSIONS_STRICT,
-        Supported,
-        STRICT_SECTION,
-    ),
+    // ---- permissions.allow, .ask, .deny, .approval-mode and .strict:
+    // SAC-M6's measured records, `super::config_facet::PERMISSION_RECORDS`.
     // ---- effort
     r(
-        A::Claude,
-        CLAUDE,
-        EFFORT,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(argument("--effort")),
-    r(
-        A::Codex,
-        CODEX,
-        EFFORT,
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("model_reasoning_effort")),
-    r(
-        A::Gemini,
-        GEMINI,
-        EFFORT,
-        Unsupported("Gemini CLI has only a raw thinkingConfig model override"),
-        session_measured("0.68.0"),
-    ),
-    r(
-        A::Qwen,
-        QWEN,
-        EFFORT,
-        Unsupported("Qwen Code has no reasoning-effort setting"),
-        MODEL_SECTION,
-    ),
-    r(
-        A::Copilot,
-        COPILOT,
-        EFFORT,
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(argument("--reasoning-effort")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        EFFORT,
-        Unverified("the effort= model parameter's values come from the server per model"),
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(argument("--model 'id[effort=<level>]'").converted("the model's own effort values")),
-    r(
         A::Cursor,
         CURSOR_GUI,
         EFFORT,
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        EFFORT,
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(argument("--variant")),
-    r(
-        A::Goose,
-        GOOSE,
-        EFFORT,
-        Unsupported("Goose has no reasoning-effort setting"),
-        MODEL_SECTION,
-    ),
-    r(A::Grok, GROK, EFFORT, Supported, session_measured("1.0.77"))
-        .form(argument("--reasoning-effort")),
-    r(
-        A::Amp,
-        AMP,
-        EFFORT,
-        Partial(
-            "--mode has low, medium and high; xhigh and max become ultra, and a mode also \
-                 chooses the model, system prompt and tools",
-        ),
-        session_measured("0.0.1794369644"),
-    )
-    .form(argument("--mode").converted("xhigh and max → ultra")),
-    r(A::Muse, MUSE, EFFORT, Supported, session_measured("1.4.15"))
-        .form(argument("--reasoning-effort")),
     r(
         A::Zcode,
         ZCODE,
@@ -2199,22 +1671,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified("Session-Settings.md does not list ZCode's reasoning effort"),
         MODEL_SECTION,
     ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        EFFORT,
-        Unverified("defaultModelThinking.effort is checked only after login"),
-        session_measured("0.7.6"),
-    )
-    .form(setting("defaultModelThinking.effort")),
-    r(
-        A::AntiGravity,
-        AGY,
-        EFFORT,
-        Supported,
-        session_measured("1.5.5"),
-    )
-    .form(argument("--effort")),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -2224,100 +1680,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- agents.<agent>.effort
     r(
-        A::Claude,
-        CLAUDE,
-        "agents.claude.effort",
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(argument("--effort")),
-    r(
-        A::Codex,
-        CODEX,
-        "agents.codex.effort",
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("model_reasoning_effort")),
-    r(
-        A::Gemini,
-        GEMINI,
-        "agents.gemini.effort",
-        Unsupported("Gemini CLI has only a raw thinkingConfig model override"),
-        session_measured("0.68.0"),
-    ),
-    r(
-        A::Qwen,
-        QWEN,
-        "agents.qwen.effort",
-        Unsupported("Qwen Code has no reasoning-effort setting"),
-        MODEL_SECTION,
-    ),
-    r(
-        A::Copilot,
-        COPILOT,
-        "agents.copilot.effort",
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(argument("--reasoning-effort")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        "agents.cursor-cli.effort",
-        Unverified("the effort= model parameter's values come from the server per model"),
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(argument("--model 'id[effort=<level>]'").converted("the model's own effort values")),
-    r(
         A::Cursor,
         CURSOR_GUI,
         "agents.cursor-gui.effort",
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        "agents.opencode.effort",
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(argument("--variant")),
-    r(
-        A::Goose,
-        GOOSE,
-        "agents.goose.effort",
-        Unsupported("Goose has no reasoning-effort setting"),
-        MODEL_SECTION,
-    ),
-    r(
-        A::Grok,
-        GROK,
-        "agents.grok.effort",
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(argument("--reasoning-effort")),
-    r(
-        A::Amp,
-        AMP,
-        "agents.amp.effort",
-        Partial(
-            "--mode has low, medium and high; xhigh and max become ultra, and a mode also \
-                 chooses the model, system prompt and tools",
-        ),
-        session_measured("0.0.1794369644"),
-    )
-    .form(argument("--mode").converted("xhigh and max → ultra")),
-    r(
-        A::Muse,
-        MUSE,
-        "agents.muse.effort",
-        Supported,
-        session_measured("1.4.15"),
-    )
-    .form(argument("--reasoning-effort")),
     r(
         A::Zcode,
         ZCODE,
@@ -2326,22 +1694,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         MODEL_SECTION,
     ),
     r(
-        A::MinimaxCode,
-        MINIMAX,
-        "agents.minimax-code.effort",
-        Unverified("defaultModelThinking.effort is checked only after login"),
-        session_measured("0.7.6"),
-    )
-    .form(setting("defaultModelThinking.effort")),
-    r(
-        A::AntiGravity,
-        AGY,
-        "agents.agy.effort",
-        Supported,
-        session_measured("1.5.5"),
-    )
-    .form(argument("--effort")),
-    r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
         "agents.antigravity.effort",
@@ -2349,59 +1701,8 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- agents.<agent>.model
-    // A `measured` record rests on the survey's measurement that the agent
-    // takes a model default (Session-Settings-Measurements.md § Secondary,
-    // which names its setting); the form is the flag the agent's launcher
-    // passes (`cmd.arg("--model")` in crates/ah-agents/src/<agent>.rs, `-m`
-    // for Grok Build), which is how Agent Harbor delivers the value.
-    r(
-        A::Claude,
-        CLAUDE,
-        "agents.claude.model",
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(argument("--model")),
-    r(
-        A::Codex,
-        CODEX,
-        "agents.codex.model",
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(argument("--model")),
-    r(
-        A::Gemini,
-        GEMINI,
-        "agents.gemini.model",
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(argument("--model")),
-    r(
-        A::Qwen,
-        QWEN,
-        "agents.qwen.model",
-        Supported,
-        MODEL_LAUNCHERS,
-    )
-    .form(argument("--model")),
-    r(
-        A::Copilot,
-        COPILOT,
-        "agents.copilot.model",
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(argument("--model")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        "agents.cursor-cli.model",
-        Supported,
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(argument("--model")),
+    // The terminal launchers' records (the launcher's model option) are
+    // SAC-M7's, in config_facet/session_settings.rs; ZCode's stays here.
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -2409,45 +1710,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        "agents.opencode.model",
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(argument("--model").converted("<provider>/<model>")),
-    r(
-        A::Goose,
-        GOOSE,
-        "agents.goose.model",
-        Supported,
-        MODEL_LAUNCHERS,
-    )
-    .form(environment("GOOSE_MODEL")),
-    r(
-        A::Grok,
-        GROK,
-        "agents.grok.model",
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(argument("-m")),
-    r(
-        A::Amp,
-        AMP,
-        "agents.amp.model",
-        Unsupported("Amp chooses its model through a mode, and has no model setting"),
-        session_measured("0.0.1794369644"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        "agents.muse.model",
-        Supported,
-        session_measured("1.4.15"),
-    )
-    .form(argument("--model")),
     r(
         A::Zcode,
         ZCODE,
@@ -2460,22 +1722,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     )
     .form(setting("the provider file the launcher writes")),
     r(
-        A::MinimaxCode,
-        MINIMAX,
-        "agents.minimax-code.model",
-        Supported,
-        session_measured("0.7.6"),
-    )
-    .form(argument("--model")),
-    r(
-        A::AntiGravity,
-        AGY,
-        "agents.agy.model",
-        Supported,
-        session_measured("1.5.5"),
-    )
-    .form(argument("--model")),
-    r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
         "agents.antigravity.model",
@@ -2483,18 +1729,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- env
-    r(A::Claude, CLAUDE, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Codex, CODEX, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Gemini, GEMINI, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Qwen, QWEN, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Copilot, COPILOT, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::CursorCli, CURSOR_CLI, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -2502,22 +1736,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    r(A::Opencode, OPENCODE, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Goose, GOOSE, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Grok, GROK, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Amp, AMP, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Muse, MUSE, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::Zcode, ZCODE, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::MinimaxCode, MINIMAX, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
-    r(A::AntiGravity, AGY, ENV, Supported, ENV_SECTION)
-        .form(environment("the agent process's environment")),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -2527,121 +1745,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- context.ignore
     r(
-        A::Claude,
-        CLAUDE,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting(
-        "deny Read(...) rules in the session's --settings file",
-    )),
-    r(
-        A::Codex,
-        CODEX,
-        CONTEXT_IGNORE,
-        Unsupported("the agent reads no configurable ignore file and has no path-scoped deny rule"),
-        session_measured("codex-cli 0.167.1"),
-    ),
-    r(
-        A::Gemini,
-        GEMINI,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting(
-        "context.fileFiltering.customIgnoreFilePaths, naming a session-private \
-                       ignore file",
-    )),
-    r(A::Qwen, QWEN, CONTEXT_IGNORE, Supported, CONTEXT_SECTION).form(setting(
-        "customIgnoreFiles, naming a session-private ignore file",
-    )),
-    r(
-        A::Copilot,
-        COPILOT,
-        CONTEXT_IGNORE,
-        Supported,
-        CONTEXT_SECTION,
-    )
-    .form(argument("--deny-tool read(...)")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(setting(
-        "deny Read(...) rules in the session's cli-config.json",
-    )),
-    r(
         A::Cursor,
         CURSOR_GUI,
         CONTEXT_IGNORE,
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
     ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(setting("permission.read deny rules")),
-    r(
-        A::Goose,
-        GOOSE,
-        CONTEXT_IGNORE,
-        Unsupported("the agent reads no configurable ignore file and has no path-scoped deny rule"),
-        CONTEXT_SECTION,
-    ),
-    r(
-        A::Grok,
-        GROK,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(argument("--deny Read(...)")),
-    r(
-        A::Amp,
-        AMP,
-        CONTEXT_IGNORE,
-        Supported,
-        session_measured("0.0.1794369644"),
-    )
-    .form(setting("amp.permissions with action: \"reject\"")),
-    r(
-        A::Muse,
-        MUSE,
-        CONTEXT_IGNORE,
-        Unsupported("the agent reads no configurable ignore file and has no path-scoped deny rule"),
-        session_measured("1.4.15"),
-    ),
-    r(
-        A::Zcode,
-        ZCODE,
-        CONTEXT_IGNORE,
-        Unsupported("the agent reads no configurable ignore file and has no path-scoped deny rule"),
-        CONTEXT_SECTION,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        CONTEXT_IGNORE,
-        Unsupported("the agent reads no configurable ignore file and has no path-scoped deny rule"),
-        session_measured("0.7.6"),
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        CONTEXT_IGNORE,
-        Unverified("agy accepts a permissions.deny key but checks the rule text only after login"),
-        session_measured("1.5.5"),
-    )
-    .form(setting("permissions.deny")),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -2650,14 +1759,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     // ---- context.respect-gitignore
-    r(
-        A::Claude,
-        CLAUDE,
-        CONTEXT_RESPECT_GITIGNORE,
-        Partial("respectGitignore affects only the file picker"),
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("respectGitignore")),
     r(
         A::Codex,
         CODEX,
@@ -2668,14 +1769,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         ),
         CONTEXT_SECTION,
     ),
-    r(
-        A::Gemini,
-        GEMINI,
-        CONTEXT_RESPECT_GITIGNORE,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting("context.fileFiltering.respectGitIgnore")),
     r(
         A::Qwen,
         QWEN,
@@ -2687,24 +1780,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         CONTEXT_SECTION,
     ),
     r(
-        A::Copilot,
-        COPILOT,
-        CONTEXT_RESPECT_GITIGNORE,
-        Partial("respectGitignore affects only the @ picker"),
-        session_measured("1.0.105"),
-    )
-    .form(setting("respectGitignore")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        CONTEXT_RESPECT_GITIGNORE,
-        Unverified(
-            "Session-Settings.md records no native form of respect-gitignore for this \
-                    agent",
-        ),
-        CONTEXT_SECTION,
-    ),
-    r(
         A::Cursor,
         CURSOR_GUI,
         CONTEXT_RESPECT_GITIGNORE,
@@ -2731,14 +1806,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         ),
         CONTEXT_SECTION,
     ),
-    r(
-        A::Grok,
-        GROK,
-        CONTEXT_RESPECT_GITIGNORE,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(setting("[tools] respect_gitignore")),
     r(
         A::Amp,
         AMP,
@@ -2798,58 +1865,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- telemetry
     r(
-        A::Claude,
-        CLAUDE,
-        TELEMETRY,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(environment("DISABLE_TELEMETRY").converted("false → DISABLE_TELEMETRY=1")),
-    r(
-        A::Codex,
-        CODEX,
-        TELEMETRY,
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("analytics.enabled")),
-    r(
-        A::Gemini,
-        GEMINI,
-        TELEMETRY,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting("privacy.usageStatisticsEnabled")),
-    r(A::Qwen, QWEN, TELEMETRY, Supported, SWITCHES_SECTION).form(setting("telemetry")),
-    r(
-        A::Copilot,
-        COPILOT,
-        TELEMETRY,
-        Partial("client-side only"),
-        session_measured("1.0.105"),
-    )
-    .form(argument("--disable-client-telemetry").converted("false → the flag")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        TELEMETRY,
-        Unsupported("privacy mode is an account setting"),
-        session_measured("2026.10.22-27dcf5f"),
-    ),
-    r(
         A::Cursor,
         CURSOR_GUI,
         TELEMETRY,
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        TELEMETRY,
-        Unsupported("OpenCode has no telemetry switch"),
-        session_measured("1.19.5"),
     ),
     r(
         A::Goose,
@@ -2859,48 +1879,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         SWITCHES_SECTION,
     ),
     r(
-        A::Grok,
-        GROK,
-        TELEMETRY,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(setting("[features] telemetry").converted("false → \"off\"")),
-    r(
-        A::Amp,
-        AMP,
-        TELEMETRY,
-        Unsupported("Amp has no telemetry switch"),
-        session_measured("0.0.1794369644"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        TELEMETRY,
-        Supported,
-        session_measured("1.4.15"),
-    )
-    .form(setting("telemetry.enabled")),
-    r(
         A::Zcode,
         ZCODE,
         TELEMETRY,
         Unverified("Session-Settings.md does not list ZCode's telemetry"),
         SWITCHES_SECTION,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        TELEMETRY,
-        Unverified("MiniMax Code has only dataContribution.enabled and MCODE_DISABLE_EVAL_CAPTURE"),
-        session_measured("0.7.6"),
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        TELEMETRY,
-        Unverified("/config has the switch, but its settings key is unknown"),
-        session_measured("1.5.5"),
     ),
     r(
         A::Antigravity,
@@ -2911,47 +1894,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- auto-memory
     r(
-        A::Claude,
-        CLAUDE,
-        AUTO_MEMORY,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("autoMemoryEnabled")),
-    r(
-        A::Codex,
-        CODEX,
-        AUTO_MEMORY,
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("features.memories")),
-    r(
-        A::Gemini,
-        GEMINI,
-        AUTO_MEMORY,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting("experimental.autoMemory")),
-    r(A::Qwen, QWEN, AUTO_MEMORY, Supported, SWITCHES_SECTION)
-        .form(setting("memory.enableManagedAutoMemory")),
-    r(
-        A::Copilot,
-        COPILOT,
-        AUTO_MEMORY,
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(setting("memory")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        AUTO_MEMORY,
-        Unsupported("the Cursor CLI has no memory switch"),
-        session_measured("2026.10.22-27dcf5f"),
-    ),
-    r(
         A::Cursor,
         CURSOR_GUI,
         AUTO_MEMORY,
@@ -2959,55 +1901,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(
-        A::Opencode,
-        OPENCODE,
-        AUTO_MEMORY,
-        Unsupported("OpenCode has no memory switch"),
-        session_measured("1.19.5"),
-    ),
-    r(
         A::Goose,
         GOOSE,
         AUTO_MEMORY,
         Unverified("Session-Settings.md does not list Goose's memory"),
         SWITCHES_SECTION,
-    ),
-    r(
-        A::Grok,
-        GROK,
-        AUTO_MEMORY,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(setting("[memory] enabled")),
-    r(
-        A::Amp,
-        AMP,
-        AUTO_MEMORY,
-        Unsupported("Amp has no memory switch"),
-        session_measured("0.0.1794369644"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        AUTO_MEMORY,
-        Unsupported("Muse has memory tools but no switch"),
-        session_measured("1.4.15"),
-    ),
-    r(A::Zcode, ZCODE, AUTO_MEMORY, Supported, SWITCHES_SECTION).form(setting("features.memory")),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        AUTO_MEMORY,
-        Unverified("memory.enabled and beta.autoMemory are checked only after login"),
-        session_measured("0.7.6"),
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        AUTO_MEMORY,
-        Unsupported("agy has no memory switch"),
-        session_measured("1.5.5"),
     ),
     r(
         A::Antigravity,
@@ -3018,55 +1916,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- commit-attribution
     r(
-        A::Claude,
-        CLAUDE,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("attribution").converted("none → {commit: \"\", pr: \"\"}")),
-    r(
-        A::Codex,
-        CODEX,
-        COMMIT_ATTRIBUTION,
-        Unsupported(
-            "account-controlled: Codex adds a co-author trailer under the ChatGPT \
-                     workspace's commit_attribution_enabled claim and has no local switch",
-        ),
-        session_measured("codex-cli 0.167.1"),
-    ),
-    r(
-        A::Gemini,
-        GEMINI,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("0.68.0"),
-    ),
-    r(
         A::Qwen,
         QWEN,
         COMMIT_ATTRIBUTION,
         Unverified("Session-Settings.md marks Qwen Code's attribution unverified"),
         SWITCHES_SECTION,
-    ),
-    r(
-        A::Copilot,
-        COPILOT,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(setting("includeCoAuthoredBy").inverted()),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(
-        setting("attribution")
-            .converted("none → {attributeCommitsToAgent: false, attributePRsToAgent: false}"),
     ),
     r(
         A::Cursor,
@@ -3076,13 +1930,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(
-        A::Opencode,
-        OPENCODE,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("1.19.5"),
-    ),
-    r(
         A::Goose,
         GOOSE,
         COMMIT_ATTRIBUTION,
@@ -3090,50 +1937,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         SWITCHES_SECTION,
     ),
     r(
-        A::Grok,
-        GROK,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("1.0.77"),
-    ),
-    r(
-        A::Amp,
-        AMP,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("0.0.1794369644"),
-    )
-    .form(
-        setting("amp.git.commit.coauthor.enabled and amp.git.commit.ampThread.enabled")
-            .converted("none → both false"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("1.4.15"),
-    ),
-    r(
         A::Zcode,
         ZCODE,
         COMMIT_ATTRIBUTION,
         Unverified("Session-Settings.md marks ZCode's attribution unverified"),
         SWITCHES_SECTION,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("0.7.6"),
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        COMMIT_ATTRIBUTION,
-        Supported,
-        session_measured("1.5.5"),
     ),
     r(
         A::Antigravity,
@@ -3144,50 +1952,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- ui.theme
     r(
-        A::Claude,
-        CLAUDE,
-        UI_THEME,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("theme").converted("the nearest theme")),
-    r(
-        A::Codex,
-        CODEX,
-        UI_THEME,
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("tui.theme").converted("the nearest theme")),
-    r(
-        A::Gemini,
-        GEMINI,
-        UI_THEME,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting("ui.theme").converted("the nearest theme")),
-    r(
         A::Qwen,
         QWEN,
         UI_THEME,
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
-    ),
-    r(
-        A::Copilot,
-        COPILOT,
-        UI_THEME,
-        Partial("Copilot's themes have no dark or light value"),
-        session_measured("1.0.105"),
-    )
-    .form(setting("theme").converted("the nearest theme")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        UI_THEME,
-        Unsupported("the Cursor CLI has no theme setting"),
-        session_measured("2026.10.22-27dcf5f"),
     ),
     r(
         A::Cursor,
@@ -3197,14 +1966,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(
-        A::Opencode,
-        OPENCODE,
-        UI_THEME,
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(setting("theme in tui.json").converted("the nearest theme")),
-    r(
         A::Goose,
         GOOSE,
         UI_THEME,
@@ -3212,52 +1973,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         UI_SECTION,
     ),
     r(
-        A::Grok,
-        GROK,
-        UI_THEME,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(setting("[ui] theme").converted("the nearest theme")),
-    r(
-        A::Amp,
-        AMP,
-        UI_THEME,
-        Unsupported("no theme setting was found in Amp"),
-        session_measured("0.0.1794369644"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        UI_THEME,
-        Supported,
-        session_measured("1.4.15"),
-    )
-    .form(setting("tui.terminal_background")),
-    r(
         A::Zcode,
         ZCODE,
         UI_THEME,
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
-    ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        UI_THEME,
-        Supported,
-        session_measured("0.7.6"),
-    )
-    .form(
-        setting("a <name>/light or <name>/dark theme id")
-            .converted("dark → <name>/dark, light → <name>/light"),
-    ),
-    r(
-        A::AntiGravity,
-        AGY,
-        UI_THEME,
-        Unsupported("agy reports theme and colorTheme as unknown settings"),
-        session_measured("1.5.5"),
     ),
     r(
         A::Antigravity,
@@ -3268,55 +1988,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- ui.notifications
     r(
-        A::Claude,
-        CLAUDE,
-        UI_NOTIFICATIONS,
-        Unverified(
-            "preferredNotifChannel is in Claude Code's global config, not verified in \
-                    settings.json",
-        ),
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("preferredNotifChannel")),
-    r(
-        A::Codex,
-        CODEX,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("codex-cli 0.167.1"),
-    )
-    .form(setting("tui.notifications")),
-    r(
-        A::Gemini,
-        GEMINI,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("0.68.0"),
-    )
-    .form(setting("general.enableNotifications")),
-    r(
         A::Qwen,
         QWEN,
         UI_NOTIFICATIONS,
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
     ),
-    r(
-        A::Copilot,
-        COPILOT,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(setting("notifications and beep")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(setting("notifications")),
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -3325,42 +2002,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         GUI_UNMEASURED_BASIS,
     ),
     r(
-        A::Opencode,
-        OPENCODE,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("1.19.5"),
-    )
-    .form(setting("attention.notifications in tui.json")),
-    r(
         A::Goose,
         GOOSE,
         UI_NOTIFICATIONS,
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
-    ),
-    r(
-        A::Grok,
-        GROK,
-        UI_NOTIFICATIONS,
-        Unverified("grok inspect calls [ui.notifications] method unrecognized"),
-        session_measured("1.0.77"),
-    )
-    .form(setting("[ui.notifications] method")),
-    r(
-        A::Amp,
-        AMP,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("0.0.1794369644"),
-    )
-    .form(argument("--no-notifications").converted("false → the flag")),
-    r(
-        A::Muse,
-        MUSE,
-        UI_NOTIFICATIONS,
-        Unsupported("Muse has no notifications off switch"),
-        session_measured("1.4.15"),
     ),
     r(
         A::Zcode,
@@ -3369,22 +2015,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
     ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        UI_NOTIFICATIONS,
-        Unverified("tui.notifications is found only in the bundle"),
-        session_measured("0.7.6"),
-    )
-    .form(setting("tui.notifications")),
-    r(
-        A::AntiGravity,
-        AGY,
-        UI_NOTIFICATIONS,
-        Supported,
-        session_measured("1.5.5"),
-    )
-    .form(setting("notifications")),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,
@@ -3394,57 +2024,11 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- ui.status-line
     r(
-        A::Claude,
-        CLAUDE,
-        UI_STATUS_LINE,
-        Supported,
-        session_measured("2.1.322 (Claude Code)"),
-    )
-    .form(setting("statusLine {type: \"command\", command}")),
-    r(
-        A::Codex,
-        CODEX,
-        UI_STATUS_LINE,
-        Unsupported("Codex's tui.status_line lists built-in items only"),
-        session_measured("codex-cli 0.167.1"),
-    ),
-    r(
-        A::Gemini,
-        GEMINI,
-        UI_STATUS_LINE,
-        Unsupported("Gemini CLI has no status-line command"),
-        session_measured("0.68.0"),
-    ),
-    r(A::Qwen, QWEN, UI_STATUS_LINE, Supported, UI_SECTION).form(setting("ui.statusLine")),
-    r(
-        A::Copilot,
-        COPILOT,
-        UI_STATUS_LINE,
-        Supported,
-        session_measured("1.0.105"),
-    )
-    .form(setting("statusLine {type: \"command\", command}")),
-    r(
-        A::CursorCli,
-        CURSOR_CLI,
-        UI_STATUS_LINE,
-        Supported,
-        session_measured("2026.10.22-27dcf5f"),
-    )
-    .form(setting("statusLine {type: \"command\", command}")),
-    r(
         A::Cursor,
         CURSOR_GUI,
         UI_STATUS_LINE,
         Unverified(CURSOR_GUI_UNMEASURED),
         GUI_UNMEASURED_BASIS,
-    ),
-    r(
-        A::Opencode,
-        OPENCODE,
-        UI_STATUS_LINE,
-        Unsupported("OpenCode has no status-line command"),
-        session_measured("1.19.5"),
     ),
     r(
         A::Goose,
@@ -3454,50 +2038,12 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         UI_SECTION,
     ),
     r(
-        A::Grok,
-        GROK,
-        UI_STATUS_LINE,
-        Supported,
-        session_measured("1.0.77"),
-    )
-    .form(setting("[ui.status_line] type = \"command\", command")),
-    r(
-        A::Amp,
-        AMP,
-        UI_STATUS_LINE,
-        Unverified("no status-line setting was found in Amp"),
-        session_measured("0.0.1794369644"),
-    ),
-    r(
-        A::Muse,
-        MUSE,
-        UI_STATUS_LINE,
-        Unsupported("Muse refuses status_line.command"),
-        session_measured("1.4.15"),
-    ),
-    r(
         A::Zcode,
         ZCODE,
         UI_STATUS_LINE,
         Unverified("Session-Settings.md does not list this agent"),
         UI_SECTION,
     ),
-    r(
-        A::MinimaxCode,
-        MINIMAX,
-        UI_STATUS_LINE,
-        Unverified("tui.customStatusLine.command is found only in the bundle"),
-        session_measured("0.7.6"),
-    )
-    .form(setting("tui.customStatusLine.command")),
-    r(
-        A::AntiGravity,
-        AGY,
-        UI_STATUS_LINE,
-        Unverified("agy's statusLine object was not checked before login"),
-        session_measured("1.5.5"),
-    )
-    .form(setting("statusLine")),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,

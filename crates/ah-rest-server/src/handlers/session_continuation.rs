@@ -844,6 +844,7 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
+        created_from_request: true,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -875,6 +876,9 @@ fn continuation_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                transport: None,
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: cwd.unwrap_or(".").to_string(),
@@ -925,6 +929,7 @@ fn continuation_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     }
 }
 

@@ -718,8 +718,8 @@ of its own; in particular the managed home's stored `claude setup-token` is not
 given to a host-home Claude launch. This fallback exists for agents whose
 logins still stay per host, which in practice means Codex and Grok when they
 have no registry account. The same fallback applies, whatever the registry
-holds, to an agent that has no host-home carrier yet (below) and to a
-sandboxed host-home launch, since neither can be given a projected account.
+holds, to an agent that has no host-home carrier yet (below), since it cannot
+be given a projected account.
 With `--llm-api-proxy-url`, the proxy session uses whichever credential was
 chosen. When the agent keeps its host login and the session's governed
 repositories restrict LLM providers or accounts, the launch is refused with
@@ -854,9 +854,51 @@ Without `--account`, an agent or an account that cannot be projected keeps
 the host login: an OpenCode OAuth account the launch chose itself is skipped
 (logged) for the host login. (Before HL12 agy had no carrier and was never
 auto-selected; a one-shot agy launch on a host without its own agy login
-then failed with "no login found" although the registry held an account.) A sandboxed launch
-with `--account` is refused too, because the projection directory is released
-only by a launcher that waits for its agent.
+then failed with "no login found" although the registry held an account.)
+
+**A sandboxed host-home launch chooses, takes `--account` and projects like an
+unsandboxed one** (operator ruling, 2026-12-07: "(a) is the GENERAL rule. Every
+sandboxed host-home launch selects a stored account by the policy, as an
+unsandboxed one does, and `--account` is accepted there"; the operator,
+2026-12-07: "Regular runs of the third-party agent harnesses can access their own
+credentials files. These are expiring credentials. They are not a big prize for an
+attacker"). The account is projected into its projection home as above, and
+reaches the agent by the carrier in the table:
+
+- **Carried in the environment** (Claude's setup token and claude.ai login,
+  OpenCode, Amp). Agent Harbor reads the projected file itself, before the
+  sandbox starts, and hands the agent only the variable; for a claude.ai login
+  it refreshes an expired token first and passes the access token as
+  `ANTHROPIC_AUTH_TOKEN`. Nothing inside the sandbox reads the projection home.
+- **Carried in a directory the agent reads** (Codex's `CODEX_HOME`, Grok's
+  `GROK_HOME`, agy's `HOME` mirror). The launch's own projection home, and no
+  other, is readable and writable inside the sandbox: the agent refreshes its
+  login there, and a rotating refresh token must land where the launch
+  re-imports it. Every other projection home stays hidden: the projection root
+  is withheld from the sandbox and only the launch's home is carried through it
+  (on Linux a bind of that one directory; on macOS a Seatbelt allowance for that
+  one subpath under a denial of the root).
+
+**Cleanup is the launcher's.** A host-home launch holding a projection never
+replaces itself with its agent: sandboxed or not, the launcher waits for the
+agent, re-imports what the agent refreshed and releases the home when it exits.
+A launch nobody waits on (its launcher killed) leaves a registration whose
+process is gone; the next host-home launch reclaims it, re-importing the
+refresh and deleting the home, as for an unsandboxed launch
+([§ above](#stored-accounts-with-the-host-home)).
+
+**A hardened option, not taken.** An interposer could serve only the projected
+file to the agent and nothing else. Today it would not help: Claude Code never
+reads the file (Agent Harbor does, outside the sandbox), the shim that reaches
+an agent's own process is the command-trace shim, which does not hook file
+access, and on macOS dyld drops the injection for the hardened-runtime `claude`
+binary. Building it would cost a single-path open/read/stat hook with an
+fd consistent under `fstat`, handling of the agent's rewrite on refresh, and
+keeping it out of child processes (estimated 500-900 lines in the shim crate
+plus wiring), and it would work only for dynamically linked agents on Linux
+and Windows.
+
+_Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
 
 In an isolated launch (`--home-isolation isolated`) the account lands where the
 agent reads it in its AH-managed home: OpenCode's
@@ -2259,15 +2301,19 @@ made no inference request yet is the manager's proposal, not the operator's word
     (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
     answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
     A session that has made no inference request counts for 30 minutes after it was issued
-    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    (proposed). The time survives a proxy restart with the session: the proxy keeps it in a file of
+    its own beside the session's record, so a proxy rolled back to a version that does not know it
+    still loads the record (a missing or unreadable file counts as no inference yet). The continuing affinity of an
     AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
     unchanged.
   - _Rationale_: a session waiting for its user is not load on the account, and a session that
     only reconnects or answers auth requests is not working; counting either against the cap
     turns working accounts away (LSM8 D13).
-  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
-    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
-    30 minutes and 3 hours of their last inference.
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule;
+    `ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4, approved by
+    observability-mgr on 2026-12-07) shows how many of them are within 5 minutes (`lt_5m`), 30
+    minutes (`lt_30m`) and 3 hours (`lt_3h`) of their last inference, in cumulative buckets; a
+    session live only by the grace is in none (Remote-LLM-Proxy.md, the metrics table).
 
 #### Design invariants (structural, must hold in any implementation)
 

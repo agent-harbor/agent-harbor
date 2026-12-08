@@ -251,6 +251,7 @@ fn sac_m2_command_golden_per_agent() {
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let command = CommandItem {
         name: "review".into(),
@@ -303,6 +304,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(home),
             workspace,
+            first_turn: true,
         };
         let target = TargetAgent::new(agent, version);
         let launch = plan(&inputs, &target, &context);
@@ -355,6 +357,7 @@ fn sac_m2_command_golden_per_agent() {
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,
@@ -400,6 +403,7 @@ prompt = "Summarise $ARGUMENTS."
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().join("home");
@@ -410,6 +414,7 @@ prompt = "Summarise $ARGUMENTS."
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(home.clone()),
         workspace,
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -479,6 +484,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
             manifest: &extension.manifest,
         }],
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     fs::create_dir_all(root.path().join("workspace")).unwrap();
@@ -486,6 +492,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
         session_dir: root.path().join("session"),
         home: AgentHome::Managed(root.path().join("home")),
         workspace: root.path().join("workspace"),
+        first_turn: true,
     };
     let launch = plan(
         &inputs,
@@ -553,6 +560,7 @@ required = true
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     for (agent, expected) in [
         (AgentSoftware::Claude, ReportResult::Ignored),
@@ -563,6 +571,7 @@ required = true
             session_dir: root.path().join("session"),
             home: AgentHome::Managed(root.path().join("home")),
             workspace: root.path().join("workspace"),
+            first_turn: true,
         };
         let launch = plan(
             &inputs,
