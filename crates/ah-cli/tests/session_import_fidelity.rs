@@ -1865,6 +1865,75 @@ async fn fsa8_claude_code_transcript_of_state_records_is_an_empty_session() {
     assert_refused_as_unknown(&mut log, &input, SessionFileAgent::ClaudeCode).await;
 }
 
+/// FSA8 (high-mem-server, 2026-12-08): a Gemini CLI session file of its
+/// metadata record alone, which Gemini CLI writes when a session starts and
+/// gets no prompt, is an empty session. So is one whose only other records
+/// convert to no event by design (a metadata update, a notice). A message of
+/// the user or the model that converts to nothing (a prompt of an image
+/// only) is input the conversion lost, never part of an empty session, and
+/// so are a record of a shape Gemini CLI does not write and a file without
+/// the metadata record that says it is a Gemini CLI session.
+#[tokio::test]
+async fn fsa8_gemini_session_of_its_metadata_record_is_an_empty_session() {
+    let mut log = FailureLog::new(SUITE, "fsa8_gemini_metadata_only");
+    let temp = TempDir::new().expect("temp dir");
+    let input = gemini_path(temp.path());
+    let t = OTHER_TIMES;
+    let header = json!({"sessionId": GEMINI_SESSION, "projectHash": "synthetic",
+                        "startTime": t[0], "lastUpdated": t[0]})
+    .to_string();
+    let with = |records: &[Value]| {
+        let mut lines = vec![header.clone()];
+        lines.extend(records.iter().map(Value::to_string));
+        lines
+    };
+
+    write_lines(&input, &with(&[]));
+    assert_empty_session(&mut log, &input, SessionFileAgent::Gemini, 1).await;
+
+    write_lines(
+        &input,
+        &with(&[
+            json!({"$set": {"lastUpdated": t[1]}}),
+            json!({"id": "n1", "type": "info", "content": "A notice.", "timestamp": t[1]}),
+        ]),
+    );
+    assert_empty_session(&mut log, &input, SessionFileAgent::Gemini, 3).await;
+
+    // A prompt of an image only: a user message with no text and no call.
+    write_lines(
+        &input,
+        &with(&[json!({"id": "m1", "type": "user", "timestamp": t[1],
+                       "content": [{"inlineData": {"mimeType": "image/png", "data": "AAAA"}}]})]),
+    );
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Gemini).await;
+
+    write_lines(
+        &input,
+        &with(&[json!({"type": "fsa_synthetic_future", "timestamp": t[1]})]),
+    );
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Gemini).await;
+
+    write_lines(
+        &input,
+        &[
+            json!({"id": "n1", "type": "info", "content": "A notice.", "timestamp": t[1]})
+                .to_string(),
+        ],
+    );
+    assert_refused_as_unknown(&mut log, &input, SessionFileAgent::Gemini).await;
+
+    // The control: once a prompt follows, the same session converts.
+    write_lines(
+        &input,
+        &with(&[json!({"id": "m1", "type": "user", "content": "Open the PR.", "timestamp": t[1]})]),
+    );
+    let converted = convert_native_session(&input, &options(SessionFileAgent::Gemini))
+        .await
+        .expect("a session with a prompt converts");
+    assert_eq!(converted.stats.mapped_events, 1, "the prompt");
+}
+
 /// A Muse record envelope (`docs/research/Muse-Session-File-Format.md`).
 fn muse_record(sequence: u64, payload_type: &str, payload: Value) -> String {
     json!({"schema_version": 1, "id": format!("rec-{sequence}"), "sequence": sequence,

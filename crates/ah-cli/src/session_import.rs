@@ -115,7 +115,7 @@ use ah_agents::agy_session::trajectory::{self as agy_trajectory, AgyStoreKind};
 use ah_agents::session_identity::{self, SourceIdentity};
 use ah_agents::session_watchers::claude_code::is_claude_record_type;
 use ah_agents::session_watchers::codex::{CodexSessionEventParser, CodexSessionWatcher};
-use ah_agents::session_watchers::gemini::{GeminiRecord, GeminiRecordReader};
+use ah_agents::session_watchers::gemini::{GeminiNoEventReason, GeminiRecord, GeminiRecordReader};
 use ah_agents::session_watchers::store_records;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, CopilotSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
@@ -342,7 +342,8 @@ pub struct ConvertedSession {
     pub covered: CoveredBytes,
     /// Every native record is one the agent's format is known to write
     /// (`specs/Native-Session-Migration.md` R2): set only for a format whose
-    /// record vocabulary is pinned (Claude Code, Codex, Grok, Muse), and for a
+    /// record vocabulary is pinned (Claude Code, Codex, Gemini CLI, Grok,
+    /// Muse), and for a
     /// store session whose store holds no record of it. A conversion with no
     /// conversation event and this set is an [`EmptySession`], not a refusal
     /// of the wrong file.
@@ -1564,6 +1565,14 @@ fn convert_lines(header: &ImportHeader, format: RecordFormat, bytes: &[u8]) -> C
             // listing (a synthetic `system_reminder` user record) right after
             // it, before the user's first prompt (FSA2m, m1-mini).
             RecordFormat::Grok => builder.stats.native_records > 0,
+            // Gemini CLI's reader converts every record shape Gemini CLI
+            // writes, names a reason for each that converts to no event and
+            // hands any other on as `Unknown` (`GeminiRecordReader::read`).
+            // The file must start with its metadata record, which says it is
+            // a Gemini CLI session: one of that record alone is what Gemini
+            // CLI writes for a session that never got a prompt (FSA8,
+            // high-mem-server).
+            RecordFormat::Gemini => builder.session_headers > 0,
             // No other line format's record vocabulary is pinned yet.
             _ => false,
         };
@@ -1840,9 +1849,15 @@ fn project_record(
                 GeminiRecord::Entries(entries) => projection.take_entries(entries),
                 // A record that converts to nothing by design (a metadata
                 // update, a rewind, a notice).
-                GeminiRecord::NoEvent(_) | GeminiRecord::Carried(..) => {
-                    projection.understood = true
+                GeminiRecord::NoEvent(reason) => {
+                    projection.understood = true;
+                    // A `user` or `gemini` message with no text and no call
+                    // (a prompt of an image only) is input the conversion
+                    // lost, never part of an empty session
+                    // (Native-Session-Migration.md R2).
+                    projection.unconverted_input = reason == GeminiNoEventReason::EmptyMessage;
                 }
+                GeminiRecord::Carried(..) => projection.understood = true,
             }
             if let Some(model) = non_empty_str(value.get("model")) {
                 projection.fields.model = Some(model);
