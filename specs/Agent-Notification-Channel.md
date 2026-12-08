@@ -222,10 +222,12 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   "the primary inter-agent delivery mechanism"). A message addressed to a
   session that has an active channel is delivered on that channel when its
   sender is an agent or the substrate: another agent or session, a Manager
-  Agent, or an automated source outside Agent Harbor such as a webhook.
-  `ah session prompt` run inside a session marks its sender as an
-  agent. That mark is the client's claim: it chooses the route, and never
-  authenticates the sender (below). It travels as the class 3 event
+  Agent, or an automated source such as a webhook. The hub routes only a
+  sender it vouches for: a sender of the substrate's own, a sender kind
+  asserted by a credential allowed to assert it, or a session the hub
+  authenticated by its session credential. A sender the hub cannot vouch
+  for, such as an agent running `ah session prompt` with its user's
+  credential, is taken as the person the credential names. It travels as the class 3 event
   `session.messaged` (§ "3. Messages addressed to this agent"). A Manager
   Agent's correction keeps its own kind, `manager.corrected`.
 - **A human's prompt stays a turn.** A prompt a person sends through the
@@ -247,8 +249,8 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   and ends with a note naming the `follow_up` command. A message from anyone
   else on the channel (a webhook, an automation or a sender the hub could not
   authenticate as a session) is a pointer as before: the summary names the
-  sender as an authenticated identity, or as the role the client claimed,
-  worded as a claim, and the text is read with `ah session delivery`. Every message, inline or not,
+  sender as an authenticated identity, or as the role the asserting
+  credential vouched for, and the text is read with `ah session delivery`. Every message, inline or not,
   stays readable through `ah session delivery`, which is its history.
 - **The fallback mimics the fleet tooling.** A session with no active channel
   receives the message as a prompt, typed at its next turn boundary into an
