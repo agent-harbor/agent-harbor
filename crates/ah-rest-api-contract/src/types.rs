@@ -6199,6 +6199,39 @@ pub struct SessionOverloadResumeEvent {
     pub attempts: u32,
 }
 
+impl SessionOverloadResumeEvent {
+    /// The event in one line, for the views that list session events:
+    /// `opened: turn_ended_after_handoff`, `wake 2: probe overloaded`,
+    /// `wake 3: probe recovered, typing the prompt`,
+    /// `closed: attempts_exhausted after 3 wakes`. A wake has no reason, so
+    /// it shows its attempt and probe instead.
+    pub fn summary(&self) -> String {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        if self.state == OVERLOAD_RESUME_STATE_WAKE.as_bytes() {
+            let probe = if self.probe.is_empty() {
+                "unknown".to_string()
+            } else {
+                text(&self.probe)
+            };
+            let prompted = if self.prompted {
+                ", typing the prompt"
+            } else {
+                ""
+            };
+            format!("wake {}: probe {probe}{prompted}", self.attempt)
+        } else if self.state == OVERLOAD_RESUME_STATE_CLOSED.as_bytes() {
+            let wakes = if self.attempts == 1 { "wake" } else { "wakes" };
+            format!(
+                "closed: {} after {} {wakes}",
+                text(&self.reason),
+                self.attempts
+            )
+        } else {
+            format!("{}: {}", text(&self.state), text(&self.reason))
+        }
+    }
+}
+
 /// Context files tracking event — reports which files are in the agent's context.
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,

@@ -15,9 +15,22 @@
 //! answered while the main turn is handed back, the stopped turn still opens
 //! one episode, and the title call's answer does not close it.
 //!
-//! This is the **Trigger** of `specs/Halt-Discovery.md` § "The recorder
-//! resumes the session" (HD-AREQ6), proven through every layer: proxy →
-//! notification socket → recorder → AHR file. The proxy-side notices
+//! The resume itself runs against Codex's interactive TUI, which stays at
+//! its composer after the stopped turn as a person's session does, and a
+//! provider that stays overloaded for a set time (`repeatForMs`): each
+//! scheduled wake probes the provider through the proxy, a wake inside the
+//! overload types nothing, and the first one after it types the configured
+//! prompt; Codex continues, and the resumed turn's answer closes the
+//! episode. Further cells cover a human keystroke during the wait, a
+//! provider that never recovers (exactly `max_attempts` wakes), the
+//! doubling schedule and its cap, and `max_attempts = 0`. The schedule is
+//! scaled down through `[anti_halting.overload_resume]`, never by mocking
+//! the clock, and each bound is derived from that configuration.
+//!
+//! This is `specs/Halt-Discovery.md` § "The recorder resumes the session"
+//! (HD-AREQ6), proven through every layer: proxy → notification socket →
+//! recorder → AHR file, and back through the probe to the provider and the
+//! prompt to the agent. The proxy-side notices
 //! themselves (one per hand-off on every transport, the sequence's end) are
 //! covered by `crates/llm-api-proxy/tests/codex_overload_absorption.rs`; the
 //! episode rule's corner cases by `ah_recorder::overload_resume`'s unit
@@ -50,7 +63,7 @@ use codex_proxy_record::*;
 
 use std::time::Duration;
 
-use ah_rest_api_contract::types::{AwaitingInputKind, SessionEvent};
+use ah_rest_api_contract::types::{AwaitingInputKind, SessionEvent, SessionOverloadResumeEvent};
 
 /// The key Codex sends; the request-rewriting proxy routes it to the mock.
 const SESSION_KEY: &str = "test-key-main_agent";
@@ -95,6 +108,9 @@ struct Recorded {
     holds: Vec<(String, String, String, u32)>,
     /// `OverloadResume` events: (episode id, state, reason, sequence id).
     episodes: Vec<(String, String, String, String)>,
+    /// The same events whole: their wakes' attempts, probes and prompts,
+    /// and their timestamps.
+    resumes: Vec<SessionOverloadResumeEvent>,
     /// `TurnEnded` waits recorded.
     turn_ends: usize,
 }
@@ -110,12 +126,15 @@ fn recorded(events: &[SessionEvent]) -> Recorded {
                 text(&hold.outcome),
                 hold.handoffs,
             )),
-            SessionEvent::OverloadResume(episode) => recorded.episodes.push((
-                text(&episode.episode_id),
-                text(&episode.state),
-                text(&episode.reason),
-                text(&episode.sequence_id),
-            )),
+            SessionEvent::OverloadResume(episode) => {
+                recorded.episodes.push((
+                    text(&episode.episode_id),
+                    text(&episode.state),
+                    text(&episode.reason),
+                    text(&episode.sequence_id),
+                ));
+                recorded.resumes.push(episode.clone());
+            }
             SessionEvent::SessionAwaitingInputKind(wait)
                 if wait.kind == AwaitingInputKind::TurnEnded =>
             {
@@ -204,22 +223,33 @@ async fn assert_stopped_turn_opens_one_episode(path: ProxyPath) {
         recorded.turn_ends >= 1,
         "the recorder saw Codex's turn end: {recorded:?}; {context}"
     );
+    // One episode for the stop. The default schedule's first wake is two
+    // minutes away, so the session (Codex exits, the command lingers a few
+    // seconds) ends first and closes it (`specs/Halt-Discovery.md` →
+    // Stop).
     assert_eq!(
-        recorded.episodes.len(),
-        1,
-        "exactly one episode for the stop: {recorded:?}; {context}"
+        recorded
+            .episodes
+            .iter()
+            .map(|(_, state, reason, _)| (state.as_str(), reason.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("opened", "turn_ended_after_handoff"),
+            ("closed", "session_ended")
+        ],
+        "exactly one episode for the stop, closed with the session: {recorded:?}; {context}"
     );
-    let (episode_id, state, reason, sequence) = &recorded.episodes[0];
+    for (episode_id, _, _, sequence) in &recorded.episodes {
+        assert_eq!(
+            sequence, &handed[0].0,
+            "the episode names the held sequence; {context}"
+        );
+        assert_eq!(episode_id, &format!("{sequence}#1"), "{context}");
+    }
     assert_eq!(
-        (state.as_str(), reason.as_str()),
-        ("opened", "turn_ended_after_handoff"),
-        "{context}"
+        recorded.resumes[1].attempts, 0,
+        "no wake was due; {context}"
     );
-    assert_eq!(
-        sequence, &handed[0].0,
-        "the episode names the held sequence; {context}"
-    );
-    assert_eq!(episode_id, &format!("{sequence}#1"), "{context}");
     run.cleanup();
 }
 
@@ -411,6 +441,382 @@ async fn assert_title_call_answer_leaves_the_tui_episode_open(path: ProxyPath) {
     run.cleanup();
 }
 
+/// The resume prompt the interactive cells configure: distinctive, so the
+/// mock's request log tells the resumed turn's request from Codex's own.
+const RESUME_PROMPT: &str = "Resume the work after the overload (hd-resume-e2e).";
+
+/// `[anti_halting.overload_resume]` for a cell: the schedule scaled down
+/// through the configuration (`specs/Halt-Discovery.md` → Configuration).
+fn resume_config(max_attempts: u32, first_interval: &str, max_interval: &str) -> String {
+    format!(
+        "[anti_halting.overload_resume]\nmax_attempts = {max_attempts}\n\
+         first_interval = \"{first_interval}\"\nmax_interval = \"{max_interval}\"\n\
+         prompt = \"{RESUME_PROMPT}\"\n"
+    )
+}
+
+/// A provider overloaded until `window_ms` after a request first meets the
+/// overload (`repeatForMs`), then answering every request: Codex's turn, its
+/// title call and every probe inside the window are overloaded, and the
+/// probe and the resumed turn after it are answered.
+fn overloaded_for(window_ms: u64) -> String {
+    format!(
+        "name: \"overload-resume-window\"\ntimeline:{}          repeatForMs: {window_ms}\n{}",
+        OVERLOAD.trim_end_matches(' '),
+        PONG.repeat(6)
+    )
+}
+
+/// The distinct requests (by request id) in the mock's log whose body `pick`
+/// chooses.
+fn mock_requests(log: &std::path::Path, pick: impl Fn(&serde_json::Value) -> bool) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    upstream_requests(log)
+        .iter()
+        .filter(|entry| pick(&entry["body"]))
+        .filter(|entry| seen.insert(entry["request_id"].to_string()))
+        .count()
+}
+
+/// The provider probes the mock received: the proxy's probe sends one user
+/// input, `ping` (`specs/Halt-Discovery.md` → "The probe request").
+fn probe_requests(log: &std::path::Path) -> usize {
+    mock_requests(log, |body| body["input"][0]["content"][0]["text"] == "ping")
+}
+
+/// The requests that carry the resume prompt: the resumed turn, and any
+/// later request whose conversation holds it.
+fn prompt_requests(log: &std::path::Path) -> usize {
+    mock_requests(log, |body| body.to_string().contains(RESUME_PROMPT))
+}
+
+/// One interactive cell: Codex's TUI recorded through `path` against
+/// `scenario_yaml`, with `ah_config` as the recorder's configuration. The
+/// cell watches the AHR file until `done` says the scenario played out (at
+/// most `limit`; a cell that runs out fails on its own assertions), sends
+/// one human keystroke through the session socket as soon as an episode
+/// opens when `keystroke_on_open`, waits `settle` more for anything that
+/// should not happen to show, and returns the run and the events recorded
+/// by then.
+// Each cell states its whole scenario at the call, one argument per knob,
+// as the other test helpers of this workspace that take many do.
+#[allow(clippy::too_many_arguments)]
+async fn record_tui(
+    path: ProxyPath,
+    name: &str,
+    scenario_yaml: String,
+    ah_config: String,
+    keystroke_on_open: bool,
+    done: fn(&Recorded) -> bool,
+    limit: Duration,
+    settle: Duration,
+) -> (CodexRecordOutcome, Recorded) {
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<SessionEvent>>));
+    let slot = snapshot.clone();
+    let run = record_codex_interactive(
+        CodexRecordRun {
+            path,
+            name: name.to_string(),
+            scenario_yaml,
+            proxy_args: TUI_PROXY_POLICY.map(str::to_string).to_vec(),
+            prompt: "say pong".to_string(),
+            api_key: SESSION_KEY.to_string(),
+            work_files: Vec::new(),
+        },
+        CodexRecordOptions {
+            watch_codex_session: true,
+            provider_fields: vec![
+                "request_max_retries = 0".to_string(),
+                "stream_max_retries = 0".to_string(),
+            ],
+            ah_config: Some(ah_config),
+            ..CodexRecordOptions::default()
+        },
+        move |session| {
+            Box::pin(async move {
+                let deadline = std::time::Instant::now() + limit;
+                let mut typed = false;
+                while std::time::Instant::now() < deadline {
+                    let so_far = session.events_so_far().map(|events| recorded(&events));
+                    if let Some(so_far) = so_far {
+                        if keystroke_on_open
+                            && !typed
+                            && so_far.episodes.iter().any(|episode| episode.1 == "opened")
+                        {
+                            // A person typing at a follower's terminal: the
+                            // session socket's input counts as a human's.
+                            session
+                                .send(&[
+                                    ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                                        b"x".to_vec(),
+                                    ),
+                                ])
+                                .await;
+                            typed = true;
+                        }
+                        if done(&so_far) {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                tokio::time::sleep(settle).await;
+                *slot.lock().expect("snapshot slot") = session.events_so_far();
+            })
+        },
+    )
+    .await;
+    let context = run.context.clone();
+    let events =
+        snapshot.lock().expect("snapshot slot").take().unwrap_or_else(|| {
+            panic!("the AHR file could not be read during the session; {context}")
+        });
+    (run, recorded(&events))
+}
+
+/// The wakes recorded, in order.
+fn wakes(recorded: &Recorded) -> Vec<&SessionOverloadResumeEvent> {
+    recorded.resumes.iter().filter(|event| event.state == b"wake").collect()
+}
+
+/// The one episode's event in `state`.
+fn the_event<'a>(recorded: &'a Recorded, state: &str) -> &'a SessionOverloadResumeEvent {
+    let found: Vec<_> = recorded
+        .resumes
+        .iter()
+        .filter(|event| event.state == state.as_bytes())
+        .collect();
+    assert_eq!(found.len(), 1, "one {state} event: {recorded:?}");
+    found[0]
+}
+
+fn closed_episode(recorded: &Recorded) -> bool {
+    recorded.episodes.iter().any(|episode| episode.1 == "closed")
+}
+
+/// HD-AREQ6 end to end: the provider stays overloaded for a while after
+/// the turn's hand-off, so the turn ends and an episode opens. Each wake
+/// probes the provider; the wakes inside the overload find it `overloaded`
+/// and type nothing; the first wake after it finds it `recovered`, and the
+/// recorder types the prompt into Codex's TUI as Agent Harbor's input. Codex
+/// continues: the mock receives the resumed turn with the prompt and answers
+/// it, the answer ends the held sequence, and the episode closes as
+/// `llm_traffic_succeeded`, its one prompt recorded.
+async fn assert_resume_after_recovery(path: ProxyPath) {
+    let (run, recorded) = record_tui(
+        path,
+        "hd-resume-recover",
+        overloaded_for(4_000),
+        resume_config(10, "1s", "2s"),
+        false,
+        closed_episode,
+        Duration::from_secs(90),
+        Duration::from_secs(2),
+    )
+    .await;
+    let context = &run.context;
+    let wakes = wakes(&recorded);
+    let (last, earlier) = wakes
+        .split_last()
+        .unwrap_or_else(|| panic!("at least one wake: {recorded:?}; {context}"));
+    assert_eq!(
+        (last.probe.as_slice(), last.prompted),
+        (&b"recovered"[..], true),
+        "the last wake found the provider answering and typed the prompt: {recorded:?}; {context}"
+    );
+    for wake in earlier {
+        assert_eq!(
+            (wake.probe.as_slice(), wake.prompted),
+            (&b"overloaded"[..], false),
+            "a wake inside the overload types nothing: {recorded:?}; {context}"
+        );
+    }
+    assert_eq!(
+        wakes.iter().map(|wake| wake.attempt).collect::<Vec<_>>(),
+        (1..=u32::try_from(wakes.len()).expect("few wakes")).collect::<Vec<_>>(),
+        "{context}"
+    );
+    let closed = the_event(&recorded, "closed");
+    assert_eq!(
+        (closed.reason.as_slice(), closed.attempts as usize),
+        (&b"llm_traffic_succeeded"[..], wakes.len()),
+        "the resumed turn's answer closed the episode: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.holds.iter().any(|hold| hold.1 == "ended" && hold.2 == "answered"),
+        "the resumed turn's answer ended the held sequence: {recorded:?}; {context}"
+    );
+    assert_eq!(
+        probe_requests(&run.request_log),
+        wakes.len(),
+        "one provider probe per wake; {context}"
+    );
+    assert!(
+        prompt_requests(&run.request_log) >= 1,
+        "Codex sent the resumed turn with the prompt; {context}"
+    );
+    run.cleanup();
+}
+
+/// A human who types into the session while the episode waits for its
+/// first wake ends it as `human_input`: no wake follows, no probe is sent
+/// and the prompt is never typed.
+async fn assert_human_keystroke_ends_the_episode(path: ProxyPath) {
+    const FIRST_INTERVAL: Duration = Duration::from_secs(5);
+    let (run, recorded) = record_tui(
+        path,
+        "hd-resume-human",
+        overloaded_for(600_000),
+        resume_config(10, "5s", "10s"),
+        true,
+        closed_episode,
+        Duration::from_secs(90),
+        // Past the first wake the episode would have taken.
+        FIRST_INTERVAL + Duration::from_secs(2),
+    )
+    .await;
+    let context = &run.context;
+    let opened = the_event(&recorded, "opened");
+    let closed = the_event(&recorded, "closed");
+    assert_eq!(
+        (closed.reason.as_slice(), closed.attempts),
+        (&b"human_input"[..], 0),
+        "the keystroke ended the episode: {recorded:?}; {context}"
+    );
+    assert!(
+        closed.timestamp - opened.timestamp < FIRST_INTERVAL.as_millis() as u64,
+        "the keystroke landed while the episode waited for its first wake: {recorded:?}; {context}"
+    );
+    assert!(
+        wakes(&recorded).is_empty(),
+        "no wake: {recorded:?}; {context}"
+    );
+    assert_eq!(probe_requests(&run.request_log), 0, "no probe; {context}");
+    assert_eq!(prompt_requests(&run.request_log), 0, "no prompt; {context}");
+    run.cleanup();
+}
+
+/// A provider that never recovers: exactly `max_attempts` wakes, each
+/// probe `overloaded`, then the episode closes as `attempts_exhausted`. No
+/// prompt is typed.
+async fn assert_exhausted_wakes_send_no_prompt(path: ProxyPath) {
+    let (run, recorded) = record_tui(
+        path,
+        "hd-resume-exhaust",
+        overloaded_for(600_000),
+        resume_config(3, "500ms", "1s"),
+        false,
+        closed_episode,
+        Duration::from_secs(90),
+        Duration::from_secs(2),
+    )
+    .await;
+    let context = &run.context;
+    let wakes = wakes(&recorded);
+    assert_eq!(
+        wakes
+            .iter()
+            .map(|wake| (wake.attempt, wake.probe.as_slice(), wake.prompted))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, &b"overloaded"[..], false),
+            (2, &b"overloaded"[..], false),
+            (3, &b"overloaded"[..], false),
+        ],
+        "exactly max_attempts wakes: {recorded:?}; {context}"
+    );
+    let closed = the_event(&recorded, "closed");
+    assert_eq!(
+        (closed.reason.as_slice(), closed.attempts),
+        (&b"attempts_exhausted"[..], 3),
+        "{recorded:?}; {context}"
+    );
+    assert_eq!(
+        probe_requests(&run.request_log),
+        3,
+        "one probe per wake; {context}"
+    );
+    assert_eq!(prompt_requests(&run.request_log), 0, "no prompt; {context}");
+    run.cleanup();
+}
+
+/// The schedule: the wait before each wake doubles from `first_interval`
+/// (0.5 s) to `max_interval` (2 s) and stays there: 0.5, 1, 2, 2, 2, 2 s.
+/// A wake is recorded once its probe answers and the next wait starts then,
+/// so each gap between consecutive events is the interval plus one probe's
+/// round trip to the local mock: at least the interval, and under it plus
+/// 400 ms.
+async fn assert_wake_times_double_to_the_cap(path: ProxyPath) {
+    let (run, recorded) = record_tui(
+        path,
+        "hd-resume-schedule",
+        overloaded_for(600_000),
+        resume_config(6, "500ms", "2s"),
+        false,
+        closed_episode,
+        Duration::from_secs(90),
+        Duration::from_secs(1),
+    )
+    .await;
+    let context = &run.context;
+    let opened = the_event(&recorded, "opened");
+    let wakes = wakes(&recorded);
+    let times: Vec<u64> = std::iter::once(opened.timestamp)
+        .chain(wakes.iter().map(|wake| wake.timestamp))
+        .collect();
+    let gaps: Vec<u64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let intervals = [500u64, 1_000, 2_000, 2_000, 2_000, 2_000];
+    assert_eq!(
+        gaps.len(),
+        intervals.len(),
+        "six wakes: gaps {gaps:?}; {recorded:?}; {context}"
+    );
+    for (gap, interval) in gaps.iter().zip(intervals) {
+        assert!(
+            *gap >= interval && *gap < interval + 400,
+            "each wake waits its interval: gaps {gaps:?}, intervals {intervals:?}; {context}"
+        );
+    }
+    assert_eq!(
+        the_event(&recorded, "closed").reason,
+        b"attempts_exhausted",
+        "{context}"
+    );
+    run.cleanup();
+}
+
+/// `max_attempts = 0` turns the resume off: the stopped turn opens no
+/// episode, and with a schedule that would wake every half second no probe
+/// is sent and no prompt typed.
+async fn assert_disabled_resume_sends_no_probe(path: ProxyPath) {
+    let (run, recorded) = record_tui(
+        path,
+        "hd-resume-disabled",
+        overloaded_for(600_000),
+        resume_config(0, "500ms", "1s"),
+        false,
+        |recorded| {
+            recorded.turn_ends >= 1 && recorded.holds.iter().any(|hold| hold.1 == "handed_off")
+        },
+        Duration::from_secs(90),
+        // Six first intervals: several wakes, were the resume on.
+        Duration::from_secs(3),
+    )
+    .await;
+    let context = &run.context;
+    assert!(
+        recorded.turn_ends >= 1 && recorded.holds.iter().any(|hold| hold.1 == "handed_off"),
+        "the turn was handed the overload and ended: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.resumes.is_empty(),
+        "no episode: {recorded:?}; {context}"
+    );
+    assert_eq!(probe_requests(&run.request_log), 0, "no probe; {context}");
+    assert_eq!(prompt_requests(&run.request_log), 0, "no prompt; {context}");
+    run.cleanup();
+}
+
 macro_rules! per_path {
     ($check:ident: $($name:ident => $path:expr),+ $(,)?) => {
         $(
@@ -454,6 +860,28 @@ per_path!(assert_disabled_resume_opens_no_episode:
 // the request's (`codex_turn_metadata_reaches_the_role_decision` in the
 // MITM, `responses_websocket_keeps_the_role_headers_of_its_handshake` in
 // the request-rewriting proxy).
+// The resume on every path: on the Responses WebSocket, Codex answers the
+// hand-off by falling back to HTTPS and re-sending, which the overload's
+// window answers with the same overload, so the turn still ends.
+per_path!(assert_resume_after_recovery:
+    resume_after_recovery_rewriting => ProxyPath::Rewriting,
+    resume_after_recovery_mitm_http => ProxyPath::MitmHttp,
+    resume_after_recovery_mitm_websocket => ProxyPath::MitmWebSocket,
+);
+// The stop conditions and the schedule are the recorder's, after the
+// transport: one path each.
+per_path!(assert_human_keystroke_ends_the_episode:
+    human_keystroke_during_the_wait_ends_the_episode_rewriting => ProxyPath::Rewriting,
+);
+per_path!(assert_exhausted_wakes_send_no_prompt:
+    exhausted_wakes_send_no_prompt_rewriting => ProxyPath::Rewriting,
+);
+per_path!(assert_wake_times_double_to_the_cap:
+    wake_times_double_to_the_cap_rewriting => ProxyPath::Rewriting,
+);
+per_path!(assert_disabled_resume_sends_no_probe:
+    disabled_resume_sends_no_probe_rewriting => ProxyPath::Rewriting,
+);
 per_path!(assert_title_call_answer_leaves_the_tui_episode_open:
     title_call_answer_leaves_the_tui_episode_open_rewriting => ProxyPath::Rewriting,
     title_call_answer_leaves_the_tui_episode_open_mitm_http => ProxyPath::MitmHttp,

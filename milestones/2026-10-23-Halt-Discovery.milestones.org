@@ -694,9 +694,26 @@
       green; =ah_recorder::overload_resume=, =llm_api_proxy::overload_sequence=
       and =an_overload_notice_reaches_only_a_reader_that_declared_it= unit
       tests.)
-    - [ ] The schedule (doubling from =first_interval= to =max_interval=), the
+    - [X] The schedule (doubling from =first_interval= to =max_interval=), the
       provider probe before each prompt, the prompt typed as Agent Harbor
       input, and the four stop conditions.
+      (The recorder's loop drives the episode (=overload_resume_driver=): a
+      due wake probes the provider through the proxy in a task of its own,
+      only a =recovered= probe pastes =prompt= and presses Enter after the
+      submit delay, as =InjectedInputOrigin::OverloadResume= input, which
+      neither attends the session nor ends the episode; a human's input
+      (the attended clock) ends it as =human_input=, the session's end as
+      =session_ended=, the resumed turn's answer as =llm_traffic_succeeded=
+      and the =max_attempts=-th failed wake as =attempts_exhausted=. The
+      headless passthrough recorder only opens and closes episodes. A
+      Responses WebSocket probe no longer carries the socket's
+      =OpenAI-Beta: responses_websockets= beta. =codex_overload_resume_episode.rs=
+      =resume_after_recovery_*= (rewriting, MITM HTTP and WebSocket),
+      =human_keystroke_during_the_wait_ends_the_episode_*=,
+      =exhausted_wakes_send_no_prompt_*=, =wake_times_double_to_the_cap_*=
+      and =disabled_resume_sends_no_probe_*= on 0.154.0 and 0.167.1, red
+      then green; the driver's and the monitor's unit tests, each proven by
+      a mutation. The Class 1 line at exhaustion is the next deliverable's.)
     - [X] =[anti_halting.overload_resume]= with the spec's keys and defaults;
       =max_attempts = 0= disables it; durations refuse a bare number.
       (=OverloadResumeSettings= refuses, naming the key, a unitless

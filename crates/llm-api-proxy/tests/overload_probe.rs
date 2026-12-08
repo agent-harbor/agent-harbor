@@ -285,6 +285,8 @@ impl Rig {
                 "--request-log".to_string(),
                 request_log.display().to_string(),
                 "--log-body".to_string(),
+                // The probe's headers are checked too.
+                "--log-headers".to_string(),
                 // One JSON record per line.
                 "--minimize-logs".to_string(),
             ],
@@ -477,6 +479,11 @@ impl Rig {
             .header("connection", "Upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-version", "13")
+            // Codex's Responses WebSocket handshake names the beta it
+            // speaks (`OpenAI-Beta: responses_websockets=2026-02-06`,
+            // `codex-rs/core/src/client.rs`); it says nothing of an HTTP
+            // request.
+            .header("openai-beta", "responses_websockets=2026-02-06")
             .header(
                 "sec-websocket-key",
                 tokio_tungstenite::tungstenite::handshake::client::generate_key(),
@@ -523,6 +530,15 @@ impl Rig {
     /// probe's, one per request (the mock may record a request more than
     /// once, under its one request id).
     fn probe_requests(&self) -> Vec<Value> {
+        self.probe_entries().into_iter().map(|entry| entry["body"].clone()).collect()
+    }
+
+    /// The headers of those requests, as the provider received them.
+    fn probe_request_headers(&self) -> Vec<Value> {
+        self.probe_entries().into_iter().map(|entry| entry["headers"].clone()).collect()
+    }
+
+    fn probe_entries(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         std::fs::read_to_string(&self.request_log)
             .unwrap_or_default()
@@ -531,7 +547,6 @@ impl Rig {
             .filter(|entry| entry["type"] == "request")
             .filter(|entry| entry["body"]["input"][0]["content"][0]["text"] == "ping")
             .filter(|entry| seen.insert(entry["request_id"].to_string()))
-            .map(|entry| entry["body"].clone())
             .collect()
     }
 
@@ -622,6 +637,33 @@ async fn assert_overloaded_then_recovered(path: ProxyPath) {
                 "{path:?}: {dropped} dropped: {probe}"
             );
         }
+    }
+
+    // The probe is an HTTPS request on every path: it carries none of a
+    // WebSocket handshake's own headers, the Responses WebSocket's beta
+    // among them, and it does carry the session's credential.
+    for headers in rig.probe_request_headers() {
+        let headers = headers.as_object().cloned().unwrap_or_else(|| {
+            panic!(
+                "{path:?}: the mock logged the probe's headers; {}",
+                rig.logs()
+            )
+        });
+        for (name, value) in &headers {
+            let name = name.to_ascii_lowercase();
+            let from_the_handshake = name.starts_with("sec-websocket-")
+                || (name == "openai-beta"
+                    && value.as_str().unwrap_or_default().contains("responses_websockets"));
+            assert!(
+                !from_the_handshake,
+                "{path:?}: the probe sent the handshake's {name}: {value}; {}",
+                rig.logs()
+            );
+        }
+        assert!(
+            headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")),
+            "{path:?}: the probe carries the session's credential: {headers:?}"
+        );
     }
 
     // A probe of the same sequence still finds it open.

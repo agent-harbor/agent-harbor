@@ -499,7 +499,11 @@ configured budget stands:
     the request was sent to, as the proxy mapped it; on the MITM to the
     upstream URL with the forwarded headers, through the credential broker
     when the session has one. A Responses WebSocket turn is probed with an
-    HTTPS `POST` to the socket's URL. A provider path the proxy does not
+    HTTPS `POST` to the socket's URL, without the headers that describe
+    only the socket: the WebSocket handshake's own (`Sec-WebSocket-*`,
+    `Upgrade`, `Connection`) and the Responses WebSocket's beta in
+    `OpenAI-Beta` (Codex sends `responses_websockets=2026-02-06`), any other
+    beta it names staying. A provider path the proxy does not
     probe (a browser backend, OpenRouter, a subscription login that may
     not be cloaked or is not the ChatGPT backend) keeps no copy, and its
     probe fails.
@@ -543,7 +547,24 @@ configured budget stands:
     wake; with no answer by then the wake's probe is `unanswered`.
 - **Resume.** When the probe succeeds, the recorder types `prompt` into the
   session as input, the way Agent Harbor's own input replay does (it does not
-  count as a human keystroke for the attendance rule).
+  count as a human keystroke for the attendance rule, and it does not end
+  the episode as a human's input does): it pastes the prompt, inside
+  bracketed-paste markers when the agent has turned bracketed paste on,
+  and presses Enter (a carriage return) after the recorder's submit delay
+  (`--initial-input-submit-delay-ms`, 500 ms), as the replay does. The
+  Enter is not pressed when the episode closed in between (a human typed),
+  since the composer then holds the human's text too. The wake's event
+  is written before the paste.
+- **Where the schedule runs.** The recorder that relays the agent's
+  terminal (`ah agent record`, interactive or `--headless`) runs the
+  schedule, the probe and the prompt in its own loop, never blocking it:
+  the probe runs aside and its answer comes back to the loop. The headless
+  passthrough recorder (`--passthrough --headless`, which a REST-launched
+  session with a session socket runs) has no way to type into the agent:
+  it opens and closes episodes by the same rule, but takes no wakes, sends
+  no probe and types no prompt, and its episodes close only when the
+  agent's LLM traffic succeeds again; when its session ends, the recording
+  ends with the episode still open, without a `session_ended` close.
 - **Stop.** The episode ends when the agent's LLM traffic succeeds again (a
   resumed session, counted as below), when a human types into the session,
   when the session ends, or when `max_attempts` is reached. In the last case
@@ -560,6 +581,21 @@ configured budget stands:
   without an answer. The episode then closes at once, after exactly
   `max_attempts` wakes, rather than at a further wake one interval
   later.
+  - **A human types** is the recorder's input stream as the attendance rule
+    reads it (§ "Session silence detection"): keys and pastes at the
+    recorder's terminal, a forwarded Ctrl-C, input on the session socket
+    (a follower's terminal, the WebUI's), the dashboard's Stop, and a
+    human's answer to a question the session parked. Agent Harbor's own
+    input (its `--initial-input` replay, its injected notices, the resume
+    prompt) is not. The recorder reads it from the attended clock that
+    input stamps, so a keystroke from before the episode opened does not
+    end it.
+  - **The session ends** when the agent exits or the recorder closes the
+    session (a stop request, `SIGTERM`). The close is written after the
+    proxy's notices that were queued when the session ended, so an answer
+    among them closes the episode as `llm_traffic_succeeded` instead. An
+    upgrade's hand-over to a new recorder process is not the session's
+    end: the old recorder writes no close.
 - **Count it.** A resumed session is a prevented halt
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), source "Resumed
   after an overload"), one count per episode.

@@ -665,9 +665,23 @@ fn episode_event(
 
 /// A recording's [`OverloadResumeTracker`], shared by the places that write
 /// its session events. Cloning shares it.
-#[derive(Debug, Clone, Default)]
+///
+/// The events reach it from several tasks (the notification listener, the
+/// session-file watcher, the recorder's own loop), while the resume schedule
+/// is driven by one: the recorder's driver. So an observed event that opens,
+/// closes or re-arms an episode also tells the driver
+/// ([`Self::subscribe_schedule`]), which then reads the next wake afresh.
+#[derive(Debug, Clone)]
 pub struct OverloadResumeMonitor {
     tracker: Arc<Mutex<OverloadResumeTracker>>,
+    /// Bumped whenever [`Self::observe`] changed the schedule.
+    schedule: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for OverloadResumeMonitor {
+    fn default() -> Self {
+        Self::new(OverloadResumeConfig::default())
+    }
 }
 
 impl OverloadResumeMonitor {
@@ -676,13 +690,41 @@ impl OverloadResumeMonitor {
     pub fn new(config: OverloadResumeConfig) -> Self {
         Self {
             tracker: Arc::new(Mutex::new(OverloadResumeTracker::new(config))),
+            schedule: Arc::new(tokio::sync::watch::channel(0).0),
         }
     }
 
     /// [`OverloadResumeTracker::observe_at`] now.
     pub fn observe(&self, event: &SessionEvent) -> Option<SessionEvent> {
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-        self.with_tracker(|tracker| tracker.observe_at(event, now_ms))
+        self.observe_at(event, now_ms)
+    }
+
+    /// [`OverloadResumeTracker::observe_at`] at `now_ms`. When the event
+    /// changed the schedule (an episode opened or closed, or the resumed
+    /// turn's end re-armed the next wake), the subscribers of
+    /// [`Self::subscribe_schedule`] are told.
+    pub fn observe_at(&self, event: &SessionEvent, now_ms: u64) -> Option<SessionEvent> {
+        let (written, changed) = self.with_tracker(|tracker| {
+            let before = tracker.next_wake();
+            let written = tracker.observe_at(event, now_ms);
+            let changed = written.is_some() || tracker.next_wake() != before;
+            (written, changed)
+        });
+        if changed {
+            self.schedule.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        written
+    }
+
+    /// A receiver that changes whenever an observed event changed the
+    /// resume schedule. The driver's own transitions
+    /// ([`OverloadResumeTracker::wake_at`] and the rest, through
+    /// [`Self::with_tracker`]) do not signal: the driver reads the schedule
+    /// again after each of them.
+    #[must_use]
+    pub fn subscribe_schedule(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.schedule.subscribe()
     }
 
     /// Run `f` on the tracker. A poisoned lock still holds a consistent
@@ -1314,5 +1356,53 @@ mod tests {
         );
         assert!(!tracker.prompt_sent_at(800));
         assert_eq!(tracker.next_wake(), None);
+    }
+
+    /// The monitor tells its driver when an observed event changes the
+    /// schedule: the episode opens, the resumed turn's end re-arms the next
+    /// wake, the sequence's answer closes the episode. An event that changes
+    /// nothing (a hand-off arming the trigger, a turn end with nothing armed)
+    /// does not wake the driver, and nor do the driver's own transitions.
+    #[test]
+    fn the_monitor_signals_each_schedule_change_it_observes() {
+        let monitor = OverloadResumeMonitor::new(scaled(5));
+        let mut schedule = monitor.subscribe_schedule();
+        let mut changed = || {
+            let changed = schedule.has_changed().expect("the monitor holds the sender");
+            schedule.mark_unchanged();
+            changed
+        };
+        assert_eq!(
+            monitor.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 0),
+            None
+        );
+        assert!(!changed(), "arming the trigger schedules nothing");
+        assert!(monitor.observe_at(&turn_ended(), 10).is_some());
+        assert!(changed(), "the episode opened: its first wake is due");
+        assert_eq!(
+            monitor.with_tracker(|tracker| tracker.next_wake()),
+            Some(510)
+        );
+
+        let probe_id = monitor
+            .with_tracker(|tracker| tracker.wake_at(510))
+            .expect("the wake is due")
+            .probe_id;
+        monitor.with_tracker(|tracker| {
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 520);
+            tracker.prompt_sent_at(1_020)
+        });
+        assert!(!changed(), "the driver's own steps signal nothing");
+        assert_eq!(monitor.observe_at(&turn_ended(), 2_000), None);
+        assert!(changed(), "the resumed turn's end re-armed the schedule");
+        assert_eq!(
+            monitor.with_tracker(|tracker| tracker.next_wake()),
+            Some(3_000),
+            "attempt 2, 1 s after the turn's end"
+        );
+        assert_eq!(monitor.observe_at(&turn_ended(), 2_100), None);
+        assert!(!changed(), "a turn end that changes nothing");
+        assert!(monitor.observe_at(&ended("seq", "answered"), 2_200).is_some());
+        assert!(changed(), "the episode closed");
     }
 }

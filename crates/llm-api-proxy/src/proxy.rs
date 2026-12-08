@@ -408,6 +408,38 @@ pub fn is_connection_or_framing_header(name: &str) -> bool {
         || name.starts_with("sec-websocket-")
 }
 
+/// The beta a Responses WebSocket handshake names in `OpenAI-Beta` (Codex
+/// sends `responses_websockets=2026-02-06`, `codex-rs/core/src/client.rs`;
+/// an older build `responses_websockets_v2`): it describes the socket, and
+/// says nothing of an HTTP request.
+const RESPONSES_WEBSOCKET_BETA: &str = "responses_websockets";
+
+/// One header of a WebSocket handshake as it goes on an HTTP request the
+/// proxy makes from that handshake's headers (the MITM's provider probe of a
+/// Responses WebSocket turn, `specs/Halt-Discovery.md` → "The probe
+/// request"): `None` when the header describes only the connection or the
+/// socket, and otherwise the value to send.
+///
+/// The connection's and the WebSocket handshake's own headers are
+/// [`is_connection_or_framing_header`]'s, the list the request-rewriting
+/// proxy drops from what an agent sent it. The Responses WebSocket's beta is
+/// the one header of the handshake that names the WebSocket in its value:
+/// it is dropped from `OpenAI-Beta`, which keeps any other beta it names.
+pub fn http_header_from_websocket_handshake(name: &str, value: &str) -> Option<String> {
+    if is_connection_or_framing_header(name) {
+        return None;
+    }
+    if !name.eq_ignore_ascii_case("openai-beta") {
+        return Some(value.to_string());
+    }
+    let kept: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty() && !beta.starts_with(RESPONSES_WEBSOCKET_BETA))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(", "))
+}
+
 /// Whether `name` is an account the agent claims or a session it carries
 /// that is not the proxy's to send on: the OpenAI account, organization and
 /// project (`chatgpt-account-id`, `openai-organization`, `openai-project`;
@@ -6120,6 +6152,50 @@ pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str)
 mod tests {
     use super::*;
     use crate::config::ProxyConfig;
+
+    /// A WebSocket handshake's headers on an HTTP request made from them
+    /// (HD-AREQ6, the MITM's probe of a Responses WebSocket turn): the
+    /// handshake's and the connection's own go, and so does the Responses
+    /// WebSocket's beta, while every other beta and header stays.
+    #[test]
+    fn an_http_request_from_a_websocket_handshake_drops_its_handshake_headers() {
+        for (name, value) in [
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("sec-websocket-version", "13"),
+            ("Upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("host", "api.openai.com"),
+            ("OpenAI-Beta", "responses_websockets=2026-02-06"),
+            ("openai-beta", "responses_websockets_v2"),
+        ] {
+            assert_eq!(
+                http_header_from_websocket_handshake(name, value),
+                None,
+                "{name}: {value}"
+            );
+        }
+        assert_eq!(
+            http_header_from_websocket_handshake(
+                "openai-beta",
+                "responses_websockets=2026-02-06, assistants=v2"
+            )
+            .as_deref(),
+            Some("assistants=v2"),
+            "another beta stays"
+        );
+        for (name, value) in [
+            ("authorization", "Bearer token"),
+            ("chatgpt-account-id", "account"),
+            ("originator", "codex_cli_rs"),
+            ("x-codex-turn-metadata", "{}"),
+        ] {
+            assert_eq!(
+                http_header_from_websocket_handshake(name, value).as_deref(),
+                Some(value),
+                "{name} stays"
+            );
+        }
+    }
 
     // =========================================================================
     // M9 Verification: Error Classification Tests

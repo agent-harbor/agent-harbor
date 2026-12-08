@@ -2773,7 +2773,9 @@ const MAX_PROBE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 /// broker when the session has one, as [`upstream_request_builder`] sends
 /// it. For a WebSocket turn, `request_body` is its `response.create` and
 /// `forwarded_headers` the upgrade's: the probe is an HTTPS request to the
-/// same URL, so the handshake's own headers are dropped. `None` when the
+/// same URL, so the handshake's own headers, the Responses WebSocket's beta
+/// among them, are dropped
+/// ([`crate::proxy::http_header_from_websocket_handshake`]). `None` when the
 /// body is not a JSON request naming a model, or the broker refuses the URL.
 fn mitm_probe_template(
     context: &MitmProxyContext,
@@ -2800,12 +2802,14 @@ fn mitm_probe_template(
         ))
     };
     for (name, value) in forwarded_headers {
-        if should_forward_request_header(name)
-            && !name.to_ascii_lowercase().starts_with("sec-websocket-")
-        {
-            if let Some((name, value)) = header(name, value) {
-                headers.append(name, value);
-            }
+        if !should_forward_request_header(name) {
+            continue;
+        }
+        let Some(value) = crate::proxy::http_header_from_websocket_handshake(name, value) else {
+            continue;
+        };
+        if let Some((name, value)) = header(name, &value) {
+            headers.append(name, value);
         }
     }
     // Last, as `upstream_request_builder` adds them.

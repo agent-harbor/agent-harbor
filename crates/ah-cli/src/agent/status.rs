@@ -769,10 +769,9 @@ impl AgentStatusArgs {
             }
             SessionEvent::OverloadResume(e) => {
                 println!(
-                    "[{}] OVERLOAD_RESUME {}: {}",
+                    "[{}] OVERLOAD_RESUME {}",
                     format_timestamp(e.timestamp / 1000),
-                    String::from_utf8_lossy(&e.state),
-                    String::from_utf8_lossy(&e.reason)
+                    e.summary()
                 );
             }
             SessionEvent::AgentSessionReport(e) => {
