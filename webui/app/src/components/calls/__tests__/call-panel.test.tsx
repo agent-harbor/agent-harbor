@@ -345,6 +345,31 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(shown).toContain('turns 2, 4');
   });
 
+  it('wcall_areq10_back_closes_the_verdict_editor_then_collapses_the_panel', () => {
+    const onCollapse = vi.fn();
+    const { call } = mount({ events: [...ENDED] }, { onCollapse });
+    call.emit(toConfirm());
+    fireEvent.click(screen.getByTestId('call-verdict-edit'));
+    fireEvent.keyDown(screen.getByTestId('call-verdict-editor'), { key: 'Escape' });
+    expect(screen.queryByTestId('call-verdict-editor')).toBeNull();
+    expect(onCollapse).not.toHaveBeenCalled();
+    // A remote's Back (webOS keyCode 461) collapses the panel; it never confirms.
+    fireEvent.keyDown(screen.getByTestId('call-verdict-confirm'), {
+      key: 'Unidentified',
+      keyCode: 461,
+    });
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('call-verdict').dataset['state']).toBe('to_confirm');
+  });
+
+  it('wcall_areq10_back_during_a_call_collapses_the_panel_and_never_hangs_up', () => {
+    const onCollapse = vi.fn();
+    mount({}, { onCollapse });
+    fireEvent.keyDown(screen.getByTestId('call-hang-up'), { key: 'Escape' });
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('call-state').textContent).toMatch(/^Listening/);
+  });
+
   it('a low confidence is shown first', () => {
     mount({
       events: [
