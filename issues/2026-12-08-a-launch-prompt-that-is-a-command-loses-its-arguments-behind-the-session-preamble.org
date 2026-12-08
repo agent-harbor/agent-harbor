@@ -1,0 +1,37 @@
+#+TITLE: A launch prompt that is a command loses its arguments behind the session preamble (Copilot CLI)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =9586b5146069= plus the SAC-M8 residuals, Copilot CLI 1.0.105
+  :area: =crates/ah-cli/src/agent/start.rs= (composing the first turn, =compose_first_turn_for=)
+  :END:
+
+* Observed
+
+  =ah copilot … "/sacm8-review src/lib.rs"= (interactive, so Copilot CLI
+  gets =--interactive <prompt>=) sent the model the skill's template with
+  =$ARGUMENTS= empty ("SACM8CMD7Q: Review  for correctness bugs", SAC-M8
+  matrix run of 2026-12-08, =.result/sac-m8-residuals/matrix-copilot-1.log=).
+  The pane shows why: Copilot CLI has no system-prompt channel, so =ah=
+  put its session preamble (the Agent Harbor environment instructions) in
+  front of the line, and the first turn Copilot CLI received was the
+  preamble followed by =/sacm8-review src/lib.rs=. Copilot CLI given the
+  bare line (=--interactive "/sacm8cmd src/lib.rs"=, outside =ah=) or the line
+  typed into its TUI replaced =$ARGUMENTS= with =src/lib.rs=.
+
+* Expected
+
+  =specs/Shared-Agent-Configuration/README.md= (SAC-AREQ1): typing
+  =/<name> <args>= runs the command with those arguments. A launch whose
+  prompt is a command line should reach the agent as that line, with the
+  preamble on another channel or a later turn, as an empty start's preamble
+  rides the first follow-up.
+
+* Notes
+
+  - Typed into the TUI, the command expands with its arguments; the SAC-M8
+    matrix types it (=Drive::Tui=) for Copilot CLI.
+  - Other agents without a system-prompt channel are likely affected the same
+    way; only Copilot CLI was observed.
