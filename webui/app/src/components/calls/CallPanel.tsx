@@ -37,7 +37,7 @@ import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
 
-const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
+export const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
   live: 'Microphone on',
   muted: 'Microphone muted',
   unavailable: 'No microphone',
