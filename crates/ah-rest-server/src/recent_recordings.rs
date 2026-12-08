@@ -244,7 +244,7 @@ impl RecentRecordings {
 mod tests {
     use super::*;
 
-    /// HPA-AREQ4 (production 0.6.18 hff15): the newest recordings load on
+    /// HPA-AREQ5 (production 0.6.18 hff15): the newest recordings load on
     /// the read pool, so a session list's candidates come while every
     /// connection of the main pool is held (as production's saturated pool,
     /// 10 of 10 in use with about 25 waiting, held them).
