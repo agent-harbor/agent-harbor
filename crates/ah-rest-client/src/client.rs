@@ -2946,7 +2946,7 @@ impl RestClient {
     ) -> RestClientResult<ah_rest_api_contract::InboxClaimOutcome> {
         let url = self.inbox_item_claim_url(item_id)?;
         let request = self.http_client.post(url).json(&ah_rest_api_contract::InboxClaimRequest {
-            claimant: claimant.to_string(),
+            claimant: Some(claimant.to_string()),
         });
         let response = self.send_authenticated(request).await?;
         let status = response.status();

@@ -4083,8 +4083,14 @@ pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration:
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InboxClaimRequest {
-    /// The session id of the deciding Manager.
-    pub claimant: String,
+    /// The session id of the deciding Manager, or a scheduler's
+    /// `evaluation-scheduler:` key. Every caller names it except a Manager
+    /// session claiming with its own token, whose claimant is its own session
+    /// id: for that caller it may be left out, and naming any other claimant
+    /// is refused `403` (`specs/REST-Service/API.md` § Claim an inbox item, "A
+    /// Manager session's own claim").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimant: Option<String>,
 }
 
 /// An inbox item's claim: who holds it and when it lapses. The answer to a

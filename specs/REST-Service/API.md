@@ -3307,9 +3307,8 @@ loop's decision point and an agentic campaign manager all claim here.
     take a scheduler's claim nor deliver a decision, on any server.
 
     <a id="a-manager-sessions-own-claim"></a>**A Manager session's own claim**
-    (☐ Proposed, approval pending: the operator's direction of 2026-12-06,
-    relayed by fm-mgr, "Most likely the answer is that the manager can do
-    most things a normal session can do"). A Manager session claims, renews
+    (the operator: "Most likely the answer is that the manager can do most
+    things a normal session can do"; _Approved 2026-12-06 by ZK (Manager session's own claim)._). A Manager session claims, renews
     and releases an item with its own credential, the Manager token of
     § A Manager's credential and the session's consent (an owner JWT with the
     signed claim naming the Manager session), as a scheduler does with its
@@ -3327,7 +3326,12 @@ loop's decision point and an agentic campaign manager all claim here.
       § A Manager's credential and the session's consent reads it). Otherwise
       the claim is refused with `403`, naming consent, as the scheduler takes
       no claim on an item outside the session's consent. A release needs no
-      consent.
+      consent. An ended turn asks for a prompt, so its claim needs the
+      consent a prompt needs (`continue`, or any category that implies it),
+      and an item of any other kind (a login, an approval, a budget, async
+      feedback, a sudo or egress gate, an AREQ's approval, an interactive
+      command) is a person's to decide, which no consent covers: a Manager's
+      claim on it is refused with `403` (☐ Proposed, approval pending).
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -7388,7 +7392,7 @@ router is refused until it is listed. The allowlist
   answers `404` for another tenant's session.
 - the Manager session's own claim: `POST` and `DELETE /inbox/items/{itemId}/claim`, under
   the Manager session's id and only on an item whose session consented to its act
-  (☐ Proposed, approval pending: the operator's direction of 2026-12-06, relayed by fm-mgr;
+  (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with

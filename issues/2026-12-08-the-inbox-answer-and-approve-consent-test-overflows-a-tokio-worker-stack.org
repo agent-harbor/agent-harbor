@@ -1,0 +1,34 @@
+#+TITLE: The inbox answer and approve consent test overflows a tokio worker's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor origin/agents 2eaeb76eff; also mgr-substrate 1f679f1a33 with and without the Manager-claim change
+  :area: crates/ah-rest-server/tests/manager_consent_routes.rs (the_inbox_answer_and_approve_routes_need_the_matching_consent)
+  :spec: specs/REST-Service/API.md § A Manager's credential and the session's consent
+  :owner: unassigned
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server --test manager_consent_routes=
+  aborts =the_inbox_answer_and_approve_routes_need_the_matching_consent=
+  with "thread 'tokio-rt-worker' has overflowed its stack" (SIGABRT), every
+  run: alone after 48–109 s, and in the binary after 85–123 s. The other 15
+  tests of the binary pass. It reproduces on origin/agents 2eaeb76eff in a
+  clean worktree, so it predates the Manager-claim change
+  (=issues/2026-12-06-a-manager-session-cannot-claim-an-inbox-item-with-its-own-credential.org=),
+  which neither edits this test nor the routes it drives.
+
+* Not yet known
+
+  Which future overflows: a deep async state machine on the answer/approve
+  path (the feedback respond route with the consent check) built on the
+  default 2 MiB worker stack is the first suspect. No bisection done.
+
+* Work
+
+  Find the overflowing frame (=RUST_MIN_STACK= raised as a probe only, then
+  a backtrace under a debugger), fix it at the cause (box the large future),
+  not by raising the stack size for the test.
