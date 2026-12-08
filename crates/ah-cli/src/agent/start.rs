@@ -6905,13 +6905,17 @@ impl AgentStartArgs {
     ///    enters that view first ([`Self::enter_branch_view`]).
     /// 2. **No workspace of its own** — `--working-copy in-place`, or a VM or
     ///    devcontainer whose guest prepares its own.
-    /// 3. **A fresh workspace.** When the provider made a ZFS or Btrfs clone, the
-    ///    launch re-runs itself inside the clone's path-preserving view —
-    ///    `specs/FS-Snapshots/FS-Snapshots-Overview.md`: "Cow‑overlay:
-    ///    mount/bind so the agent sees the workspace at the original repo path"
-    ///    — then settles a session row it registered from how the re-run
-    ///    ended, removes the clone and exits with the re-run's status. Other
-    ///    providers' workspaces are returned and used where they are, as before.
+    /// 3. **A fresh workspace.** When the provider made a ZFS or Btrfs clone,
+    ///    or on Linux an AgentHarborFS branch through the kernel transport
+    ///    (FUSE), the launch re-runs itself inside the working copy's
+    ///    path-preserving view — `specs/FS-Snapshots/FS-Snapshots-Overview.md`:
+    ///    "Cow‑overlay: mount/bind so the agent sees the workspace at the
+    ///    original repo path", and "Adaptations vs the legacy plan" for
+    ///    AgentHarborFS — then settles a session row it registered from how
+    ///    the re-run ended, removes the clone or branch and exits with the
+    ///    re-run's status. Other workspaces (a Git worktree, an AgentHarborFS
+    ///    interpose branch, any AgentHarborFS branch off Linux) are returned
+    ///    and used where they are; an AgentHarborFS one is recorded first.
     ///
     /// The second value is a workspace an *outer* launch prepared and re-ran
     /// this one inside ([`hand_prepared_workspace_to_rerun`]): reported (the
@@ -6955,12 +6959,46 @@ impl AgentStartArgs {
         let Some((workspace, branch_id)) = self.prepare_isolated_workspace().await? else {
             return Ok((None, None));
         };
+        // The transport an AgentHarborFS branch was made through, which
+        // decides whether it is bound like a clone; `None` for every other
+        // provider.
+        let agentharborfs_transport = (workspace.provider
+            == ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs)
+            .then(|| self.agentharborfs_transport_of(&workspace));
         let provider = match workspace.provider {
             ah_fs_snapshots::SnapshotProviderKind::Zfs => "zfs",
             ah_fs_snapshots::SnapshotProviderKind::Btrfs => "btrfs",
-            // AgentHarborFS presents its own branch view (and in interpose mode
-            // `exec_path` is a backstore, not a view at all); git worktrees are
-            // never bound. Both keep running where they were prepared.
+            // On Linux a branch of the kernel transport's mount (FUSE) is a
+            // working copy at another path, bound over the source path as a
+            // clone is (`specs/FS-Snapshots/FS-Snapshots-Overview.md`,
+            // "Adaptations vs the legacy plan").
+            ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs
+                if agentharborfs_transport.is_some_and(|transport| {
+                    crate::run_sessions::agentharborfs_branch_is_bound_over_source(
+                        transport,
+                        std::env::consts::OS,
+                    )
+                }) =>
+            {
+                "agentharborfs"
+            }
+            // Any other AgentHarborFS branch (interpose, or any transport off
+            // Linux) presents its own host-visible branch directory (the
+            // daemon's interpose branch view, the FSKit, WinFsp or FUSE-T
+            // mount), and the agent runs there; it is recorded so the
+            // session's workspace tools run there too.
+            ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs => {
+                self.record_launch_workspace(
+                    "agentharborfs",
+                    &workspace,
+                    branch_id.as_deref(),
+                    None,
+                )
+                .await;
+                return Ok((Some(workspace), None));
+            }
+            // Git worktrees are never bound; they keep running where they
+            // were prepared.
             _ => return Ok((Some(workspace), None)),
         };
         let view = match crate::branch_context::plan_workspace_branch_view(
@@ -6984,9 +7022,18 @@ impl AgentStartArgs {
             source_path,
         } = &view
         else {
+            if agentharborfs_transport.is_some() {
+                // Not bindable after all: the agent runs in the branch
+                // directory, recorded as an unbound AgentHarborFS branch is.
+                self.record_launch_workspace(provider, &workspace, branch_id.as_deref(), None)
+                    .await;
+            }
             return Ok((Some(workspace), None));
         };
 
+        // The `ah branch` id, recorded as an AgentHarborFS branch's provider
+        // metadata; the view's id falls back to the cleanup token.
+        let recorded_branch_id = branch_id.clone();
         let branch_id = branch_id.unwrap_or_else(|| workspace.cleanup_token.clone());
         crate::branch_context::export_branch_env(&BranchContext {
             branch_id: &branch_id,
@@ -6999,14 +7046,19 @@ impl AgentStartArgs {
             branch_id = %branch_id,
             clone = %exec_path.display(),
             repository = %source_path.display(),
-            "running the agent launch inside the clone's path-preserving view"
+            "running the agent launch inside the working copy's path-preserving view"
         );
         // Recorded before the agent starts (`specs/CLI/README.md` § "Session
         // Workspace Recording"): the row the launcher registered names the
         // source checkout and no provider, and the re-run, which only finds
         // itself inside a branch, prepares nothing it could record.
-        self.record_bound_launch_workspace(provider, &workspace, exec_path, source_path)
-            .await;
+        self.record_launch_workspace(
+            provider,
+            &workspace,
+            recorded_branch_id.as_deref(),
+            Some((exec_path, source_path)),
+        )
+        .await;
         // The re-run sees a branch it did not prepare, and so would not know
         // the workspace exists; what it reports about it (the ACP
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
@@ -7031,8 +7083,9 @@ impl AgentStartArgs {
         if let Ok(outcome) = &rerun {
             outcome.settle(self.adopted_session_row.as_ref()).await;
         }
-        // This process prepared the clone, so it removes it, however the re-run
-        // ended — a launch that could not start must not leave a dataset behind.
+        // This process prepared the clone (or AgentHarborFS branch), so it
+        // removes it, however the re-run ended — a launch that could not
+        // start must not leave a dataset or branch behind.
         // The re-run has returned only once nothing is left running in the
         // view, so the clone is no longer held by it.
         let cleanup = cleanup_prepared_workspace_after_session(&workspace).await;
@@ -7061,28 +7114,16 @@ impl AgentStartArgs {
         crate::agent::launch_wait::exit_like(ended.status)
     }
 
-    /// Record the clone this launch prepared, and bound over `source_path` for
-    /// its agent, on the session row its launcher registered for it
-    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the resolved
-    /// `provider` and working-copy mode, `source_path` as the workspace path
-    /// (where the agent sees its files, and the checkout the session's other
-    /// readers keep using once the clone is gone), and the clone's own path
-    /// and dataset as its bound clone. `ah session show` reports it as an
-    /// isolated run, and `ah session run` enters the same view of it
-    /// (`crate::session_run`).
-    ///
-    /// Only a row registered for this very launch is written: the recording
-    /// launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached launch's, or
-    /// the one this launch adopted. An inherited `AH_SESSION_ID` may name an
-    /// enclosing session, whose workspace this is not. Without such a row
-    /// (a bare `--no-record` launch) nothing is recorded.
-    async fn record_bound_launch_workspace(
+    /// The session row registered for this very launch, opened for writing:
+    /// the recording launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached
+    /// launch's, or the one this launch adopted. An inherited `AH_SESSION_ID`
+    /// may name an enclosing session, whose workspace this is not. `None`
+    /// without such a row (a bare `--no-record` launch): `workspace` is then
+    /// not recorded.
+    async fn launch_registered_runs(
         &self,
-        provider: &str,
-        workspace: &PreparedWorkspace,
-        exec_path: &Path,
-        source_path: &Path,
-    ) {
+        workspace: &Path,
+    ) -> Option<crate::run_sessions::RunSessions> {
         let session_id = self
             .adopted_session_row
             .as_ref()
@@ -7091,26 +7132,12 @@ impl AgentStartArgs {
             .or_else(crate::session_priority::launch_registered_session_id);
         let Some(session_id) = session_id else {
             tracing::debug!(
-                clone = %exec_path.display(),
+                workspace = %workspace.display(),
                 "no session row was registered for this launch; its workspace is not recorded"
             );
-            return;
+            return None;
         };
-        let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await else {
-            return;
-        };
-        // Empty when the provider's cleanup token names no dataset; the
-        // contract says so (`BoundClone::dataset`).
-        let dataset =
-            crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
-                .unwrap_or_default();
-        runs.record_workspace(
-            provider,
-            source_path,
-            Some((exec_path, dataset.as_str())),
-            Some(workspace.working_copy.as_str()),
-        )
-        .await;
+        crate::run_sessions::RunSessions::open(&session_id).await
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -8836,6 +8863,7 @@ impl AgentStartArgs {
             repo_root: self.cwd.clone().or_else(|| std::env::current_dir().ok()),
             agent: Some(self.agent),
             branch: self.branch.clone(),
+            continuous_snapshots: self.recorded_continuous_snapshots(),
             priority: resolved.level,
             description: self.description.clone(),
             // `ah agent start` takes no `--name`. A launcher's name travels on
@@ -11556,10 +11584,16 @@ impl AgentStartArgs {
                 // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
                 // carve-out like them.
+                let projection_exposure = host_home_projection::sandbox_projection_exposure();
                 let macos_mount_rw: Vec<PathBuf> = self
                     .sandbox_rw_paths()
                     .into_iter()
                     .chain(self.directory_exposure.read_write.iter().cloned())
+                    .chain(
+                        projection_exposure
+                            .iter()
+                            .flat_map(|exposure| exposure.writable_homes.iter().cloned()),
+                    )
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
@@ -11576,6 +11610,14 @@ impl AgentStartArgs {
                 // SDS7: every directory data source the session is not granted is
                 // denied like Agent Harbor's own state (Seatbelt denies by rule, so
                 // files created later are covered too).
+                // The projection root is denied like a hidden data source; the
+                // launch's own home, a write allowance inside it, is re-opened
+                // (`ah_sandbox_macos::SbplBuilder`).
+                if let Some(exposure) = &projection_exposure {
+                    for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
+                        launcher_config.deny_read(form.to_string_lossy().into_owned());
+                    }
+                }
                 for path in &self.directory_exposure.hidden {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
@@ -11715,6 +11757,10 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
+                // The agent has exited: re-import its refreshes and release
+                // the projection homes before `process::exit`, which runs no
+                // destructors.
+                Self::release_host_home_projections_of_this_process().await;
                 let status = status?;
                 let code = ah_proc_contain::forward_signals::stand_in_exit_code(status);
                 // `process::exit` runs nothing after it, so the session row
@@ -12064,6 +12110,15 @@ impl AgentStartArgs {
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
+                // A host-home account's projection home: this launch's own,
+                // writable, under a hidden projection root (operator ruling
+                // 2026-12-07; `host_home_projection::sandbox_projection_exposure`).
+                let projection_exposure = host_home_projection::sandbox_projection_exposure();
+                let mut hidden_paths = self.directory_exposure.hidden.clone();
+                if let Some(exposure) = &projection_exposure {
+                    hidden_paths.push(exposure.hidden_root.clone());
+                    extended_mount_rw.extend(exposure.writable_homes.iter().cloned());
+                }
 
                 // M-S4 (a)+(b): the safety preflight measures this sandbox
                 // from inside it, before the agent starts, and its probe
@@ -12116,7 +12171,7 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    &self.directory_exposure.hidden,
+                    &hidden_paths,
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -15624,16 +15679,12 @@ impl AgentStartArgs {
                 );
             }
         }
-        if self.sandboxed() {
-            // The projection home lives under the AH state root and is
-            // released when this process has waited for its agent; neither is
-            // arranged for a sandboxed launch.
-            anyhow::bail!(
-                "--home-isolation host with --account '{}' is supported for unsandboxed launches \
-                 only; add --no-sandbox, or use --home-isolation isolated",
-                account.name
-            );
-        }
+        // A sandboxed launch projects as an unsandboxed one does (operator
+        // ruling 2026-12-07): an environment carrier is read here, outside the
+        // sandbox, and a directory carrier's home is the one projection home
+        // the sandbox exposes (`host_home_projection::sandbox_projection_exposure`).
+        // The launcher waits for the agent on both sandbox paths and releases
+        // the home then.
         let projected = self.project_account_for_host_home(account).await?;
         if account.agent == AgentSoftware::AntiGravity {
             // agy reads its login only from `$HOME/.gemini` and the OS
@@ -15864,14 +15915,13 @@ impl AgentStartArgs {
     }
 
     /// Whether this is a host-home launch without `--account` that no stored
-    /// account can serve (an agent without a host-home carrier, or a
-    /// sandboxed launch), so the agent keeps its own host login and no
-    /// account is chosen.
+    /// account can serve (an agent without a host-home carrier), so the agent
+    /// keeps its own host login and no account is chosen. A sandboxed launch
+    /// chooses like an unsandboxed one (operator ruling 2026-12-07).
     fn host_home_keeps_its_own_login(&self) -> bool {
         !self.home_isolation.enabled()
             && self.account.is_none()
-            && (self.sandboxed()
-                || !host_home_projection::has_host_home_carrier(self.credential_agent()))
+            && !host_home_projection::has_host_home_carrier(self.credential_agent())
     }
 
     /// The agent whose accounts `--account` is limited to, when the command
@@ -18260,7 +18310,7 @@ impl AgentStartArgs {
                 SessionEvent::WorkspacePrepared {
                     working_dir: ws.exec_path.clone(),
                     working_copy: working_copy.to_string(),
-                    provider: provider.clone(),
+                    provider,
                     ts: chrono::Utc::now(),
                 },
             ));
@@ -18276,27 +18326,9 @@ impl AgentStartArgs {
             // safe isolated run could not be told from one editing the host
             // checkout. See `crate::run_sessions::RunSessions::record_workspace`
             // and issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org.
-            let is_in_place = ws.working_copy == ah_domain_types::WorkingCopyMode::InPlace;
-            let recorded_provider = if is_in_place {
-                "in_place".to_string()
-            } else {
-                provider.clone()
-            };
-            let clone_dataset = if is_in_place {
-                None
-            } else {
-                crate::run_sessions::clone_dataset_from_cleanup_token(&ws.cleanup_token)
-            };
+            let record = self.acp_workspace_record(ws);
             if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
-                let bound =
-                    clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
-                runs.record_workspace(
-                    &recorded_provider,
-                    &ws.exec_path,
-                    bound,
-                    Some(ws.working_copy.as_str()),
-                )
-                .await;
+                runs.record_workspace(&record).await;
             }
         }
 
@@ -21926,6 +21958,10 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 // Stored-account projection for `--home-isolation host` launches (HL5).
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
+
+// Recording the workspace a direct or ACP launch prepared on its session row.
+#[path = "start_launch_workspace.rs"]
+mod launch_workspace;
 
 // The launch's sandbox selection, reduced to one spec (SBP-M3).
 #[path = "start_sandbox.rs"]

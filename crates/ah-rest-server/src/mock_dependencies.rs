@@ -901,6 +901,11 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -960,6 +965,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
@@ -1141,7 +1147,9 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => {
                         self.push_event(session_id, diff_event)?;
                     }
@@ -1373,6 +1381,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
+                        created_from_request: false,
                         extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,

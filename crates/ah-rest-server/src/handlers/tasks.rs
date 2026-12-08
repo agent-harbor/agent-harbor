@@ -187,6 +187,7 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -205,6 +206,11 @@ pub(crate) fn hosted_task_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()
@@ -616,6 +622,7 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -634,6 +641,11 @@ async fn create_executor_startup_anchor_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()

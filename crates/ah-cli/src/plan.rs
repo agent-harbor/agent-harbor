@@ -726,6 +726,7 @@ impl PlanNewArgs {
             agent: None,
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
