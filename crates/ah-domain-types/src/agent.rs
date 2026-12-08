@@ -1417,8 +1417,24 @@ impl AgentSoftware {
         // token. In remote mode it is session-scoped
         // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]). `api.openai.com` stays
         // hermetic-test-only (the matrix cell's BYOK provider).
+        //
+        // A Copilot plan has its own API host beside it, which Copilot CLI
+        // uses once it has read the account's endpoints: Copilot CLI 1.0.105
+        // on a Copilot Individual login asked `api.individual.githubcopilot.com`
+        // for its models (2026-12-08, SAC-M8). GitHub's allowlist names the
+        // three plan hosts (<https://docs.github.com/en/copilot/reference/allowlist-reference>).
+        // They share `api.githubcopilot.com`'s addresses, so the capture
+        // redirect already reaches them; routing them gives each its own
+        // certificate and captures their requests. They are forward-only:
+        // no scripted backend emulates them, and the remote proxy, which
+        // presents stored credentials only to backend-serviced hosts
+        // ([`remote_proxy_provider_hosts`]) and whose fleet CA is constrained
+        // to those, does not claim them.
         const COPILOT: &[ProviderHost] = &[
             ProviderHost::new(REMOTE_PROXY_GITHUB_COPILOT_HOST, Prod),
+            ProviderHost::forward_only("api.individual.githubcopilot.com", Prod),
+            ProviderHost::forward_only("api.business.githubcopilot.com", Prod),
+            ProviderHost::forward_only("api.enterprise.githubcopilot.com", Prod),
             ProviderHost::new("api.openai.com", TestOnly),
         ];
         // agy is a Cloud Code client. Stable and daily builds use the public
@@ -3055,7 +3071,13 @@ mod tests {
         );
         assert_eq!(
             host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
-            vec!["api.githubcopilot.com", "api.openai.com"]
+            vec![
+                "api.githubcopilot.com",
+                "api.individual.githubcopilot.com",
+                "api.business.githubcopilot.com",
+                "api.enterprise.githubcopilot.com",
+                "api.openai.com"
+            ]
         );
         assert_eq!(
             host_names(AgentSoftware::AntiGravity.provider_model().connect_redirect_hosts()),
@@ -3171,7 +3193,12 @@ mod tests {
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Copilot.provider_model()),
-            vec!["api.githubcopilot.com"]
+            vec![
+                "api.githubcopilot.com",
+                "api.individual.githubcopilot.com",
+                "api.business.githubcopilot.com",
+                "api.enterprise.githubcopilot.com"
+            ]
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::AntiGravity.provider_model()),

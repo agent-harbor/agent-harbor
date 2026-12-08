@@ -5893,8 +5893,8 @@ the archived resume).
   close (the lookup itself would have to change). The PostgreSQL latency
   issue for (b) stays open. Recorded in Encrypted-Chat-History-Database.md
   "The default is option (b)". FSA8 now waits only on the hub pin.
-- [ ] Backfill: =ah session import --upload --all= on every host except
-  home-pc (home-pc too, if the operator approves). For each host, the
+- [ ] Backfill: =ah session import --upload --all= on every host, home-pc
+  included (operator decision 2026-11-17, dotfiles =560ff6d=). For each host, the
   server's session counts reconcile with the host's store census, with
   exclusions accounted for. The reconciliation table and the stored size
   against the native size go in Implementation Details.
@@ -6061,12 +6061,19 @@ paused since 2026-12-05, so no run has deferred a finalize.
 | nixos-ci-bare-002 | 0.6.22 |    3,439 |     2,633 |           80 |             0 |      726 |      294 |
 | nixos-ci-bare-003 | 0.6.22 |    6,318 |     4,567 |          541 |             0 |    1,210 |      186 |
 | nixos-ci-bare-004 | 0.6.20 |    6,118 |     2,442 |            1 |             0 |    3,675 |      463 |
-| home-pc           | 0.6.22 |   64,944 | running  |              |               |          |          |
+| home-pc           | 0.6.22 |   64,944 |     5,081 |        2,952 |             3 |   56,908 |  232,331 |
 
-home-pc's dry run was still reading its OpenCode store, at about 2,200
-sessions an hour, when this was recorded (05:33 EET: 44,760 of 64,944
-done, 4,982 =unchanged=, 2,738 =would-upload=, 37,037 =excluded=, 3
-=unconvertible=); its row is filled in when it ends.
+home-pc's dry run took 10 h 7 min (01:16 to 11:23 EET), most of it in its
+OpenCode store, at 2,000 to 4,000 sessions an hour; it was checked at 98%
+of one CPU midway, so it was slow and not stuck. Its =excluded= are =empty=
+18,561, =test-pollution:temporary-cwd= 36,447,
+=test-pollution:mock-agent-originator= 1,654, =recorded-by-agent-harbor=
+244 and =test-pollution:test-dataset-cwd= 2; =left out= is mostly
+=empty= 148,535 and =duplicate-copy= 80,932. Its =would-upload=: goose
+1,114, codex 1,093, claude-code 465, cursor 101, copilot-chat 86, opencode
+72, anti-gravity 12, gemini 6, grok 3. home-pc imports like every other
+host (operator decision 2026-11-17, dotfiles =560ff6d=; =excludeHosts= is
+empty), so these wait only on the hourly import's resumption.
 
 =would-upload= by agent: arch claude-code 93, codex 1; eli-pc claude-code
 1,846, codex 503, opencode 241, anti-gravity 22; gpu-server-001
@@ -6089,7 +6096,7 @@ The =excluded= column is =empty=, =recorded-by-agent-harbor= and the
 discovery's =empty=, =active=, =duplicate-copy=, =empty-store= and
 =not-a-session:*=.
 
-The six =unconvertible=, read from structure only (=ah session-file audit=
+The nine =unconvertible=, read from structure only (=ah session-file audit=
 by agent, the store's table row counts):
 - *m1, ZCode, 1:* =sqlite-not-jsonl=. m1's =ah= 0.6.17 predates the ZCode
   fix of 2026-12-06 above.
@@ -6112,6 +6119,14 @@ by agent, the store's table row counts):
   is pinned (R2 amended; a =user= or =gemini= message that converts to no
   event is never part of an empty session), so the files are =empty=; test
   =fsa8_gemini_session_of_its_metadata_record_is_an_empty_session=.
+- *home-pc, Codex 2 and Goose 1:* files of 0 bytes (two rollouts of
+  2026-02-28 and 2026-05-22, a Goose log of 2025-06-25), which the agents
+  created and never wrote. The audit counts a file with no line =empty=;
+  the upload's converter refused it as =no conversation events= from 0
+  records. Fixed: a session file of no bytes is an empty session in every
+  line format (R2 amended), while one whose only line has no newline yet
+  is still refused; test
+  =fsa8_a_session_file_of_no_bytes_is_an_empty_session=.
 
 eli-pc, observed while running its census and not touched (read-only):
 about 25 =ah= processes have run since 2026-11-25, some with about 27,000

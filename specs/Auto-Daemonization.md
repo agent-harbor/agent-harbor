@@ -2326,8 +2326,15 @@ with a backoff of its own, and the uploader goes on with the other sessions;
 a second session timing out in the same pass means the server is slow for
 every session, and the pass stops and backs off. A bulk registration whose
 request times out is not sent whole again on that connection: its chunk is
-halved, down to one registration per session. A refusal (`4xx`) is one of
-three classes:
+halved, down to one registration per session. The uploader's own steps for
+a session (reading the daemon's description of it, adopting the name a
+server gave it, deleting the copy a server deleted) have the same bound: one
+that runs out is logged at WARN with the session and the step, and defers
+that session alone, like a request that timed out, so no session's local
+state can hold back another's registration (issue
+`2026-12-08-the-daemons-upload-worker-stops-registering-owed-sessions-without-a-log-line`).
+An uploader that ended while its server is still configured is started again,
+and that is logged at WARN. A refusal (`4xx`) is one of three classes:
 
 - _Permanent_: the upload of the session to that server is given up, and the
   reason is kept with it. A `403` to any request (the server does not take

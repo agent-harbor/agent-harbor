@@ -16529,11 +16529,25 @@ impl AgentStartArgs {
     /// Review-session cleanup shares this derivation with launch-time
     /// credential projection so cleanup cannot drift to a different agent
     /// directory as new launchers are added.
+    ///
+    /// Every agent has a home of its own (`specs/Shared-Agent-Configuration/README.md`
+    /// § "Delivery", rule 2: the managed home `$AH_HOME/agents/<agent>` is
+    /// shared only by that agent's sessions). The match names every variant,
+    /// so a new agent cannot fall into another's home: Amp and Qwen Code once
+    /// shared `agents/unknown` through a catch-all arm
+    /// (`issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org`).
     pub(crate) fn managed_agent_home_path(
         base_dir: &Path,
         agent_software: AgentSoftware,
     ) -> PathBuf {
-        let agent_name = match agent_software {
+        base_dir.join("agents").join(Self::managed_agent_home_name(agent_software))
+    }
+
+    /// The directory name of `agent_software`'s managed home under
+    /// `$AH_HOME/agents/` ([`Self::managed_agent_home_path`]). The existing
+    /// names are kept as they are (homes on disk use them).
+    pub(crate) fn managed_agent_home_name(agent_software: AgentSoftware) -> &'static str {
+        match agent_software {
             AgentSoftware::Claude => "claude",
             AgentSoftware::Codex => "codex",
             AgentSoftware::CursorCli => "cursor-cli",
@@ -16548,10 +16562,14 @@ impl AgentStartArgs {
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
-            _ => "unknown",
-        };
-
-        base_dir.join("agents").join(agent_name)
+            AgentSoftware::Amp => "amp",
+            AgentSoftware::Qwen => "qwen",
+            AgentSoftware::Antigravity => "antigravity",
+            AgentSoftware::CloudCodex => "cloud-codex",
+            AgentSoftware::CloudCopilot => "cloud-copilot",
+            AgentSoftware::CloudCursor => "cloud-cursor",
+            AgentSoftware::CloudJules => "cloud-jules",
+        }
     }
 
     async fn read_agent_home_projection_marker(

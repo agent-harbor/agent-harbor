@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- the session view reads the daemon's attested-recorder record and its live-recorder index (ah_core::recorder_process, handlers/recorder_liveness.rs)
   :recorded: 2026-12-08
   :observed_in: agent-harbor agents ed05a2c673, nixos-ci-bare-003 (Linux), fleet =ah claude= launches (agent-harbor-cli from the home profile)
   :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=RecorderProcesses=, =walk_recorder_processes_impl=, =agent_record_session_id_arg=), its readers in =handlers/watch.rs= and =roster.rs=

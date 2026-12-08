@@ -2024,22 +2024,37 @@ connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key`
   A command the agent answered once and then left idle at a prompt (`Continue? [y/N]`)
   reaches a person a full timeout after the agent's last keys. Every deadline that arrives
   therefore ends a window with no agent action in it, so on a pseudo-terminal the deadline
-  routes the command and never terminates it, except after a hand-back (below). (ICH1 D3
+  routes the command and never terminates it, except after a hand-back with the same prompt
+  still on the screen (below). (ICH1 D3
   first terminated a command the agent had acted on at any time; since 2026-12-07 only the
   current window counts, so that a prompt a person could answer is not killed because the
   agent once typed into the command, AAH-AREQ5.)
 
-**After a hand-back** the deadline restarts with the full timeout, and the fallback does
-not bounce the command straight back to the person. A command that has been with a person
-once, whoever handed it over, is not routed at a later deadline: the person saw it and gave
-it back, and the agent was told (`command_returned`). It is terminated at the restarted
-deadline unless the agent acts on it or hands it over again, and the window rule above does
-not change that: an agent action after the hand-back restarts the timer, and the deadline
-that ends the agent's last window terminates the command. A secret prompt that was
-already on the screen at the hand-back is not routed again either. Only one the command
-prints **after** the hand-back is (its screen counts output past the hand-back), with the
-grace above. So a `sudo` that asks again after a wrong password reaches a person again,
-and a prompt the person chose to hand back does not.
+**After a hand-back** the deadline restarts with the full timeout, and the window rule
+above applies again, bounded by progress: the deadline routes the command to a person again
+(with the fallback's reason and a new hand-over time) when the agent took no action in the
+window, **unless the same prompt is still on the screen**. The person already saw that prompt
+and gave it back, and the agent was told (`command_returned`), so a command still showing it
+at the deadline is terminated, as any command without a terminal is. **The same prompt**
+means the command's terminal wrote nothing since the hand-back: its byte counter (the one
+the tick reads, recorded at the hand-back) has not moved. Anything written since counts as
+a new prompt, including a prompt with the same text: the agent answers `Continue? [y/N]`
+and the command asks `Continue? [y/N]` again, so it is routed again. The terminal's echo of
+the agent's keys is written by the terminal too and counts the same way (a half-typed answer
+the agent left on the screen is one a person can finish). So every re-route needs the
+command's output to have moved since the person last had it, and the watchdog alone cannot
+bounce a command between the person and the agent: with nothing new, the next deadline
+terminates it. An agent action after the hand-back restarts the timer as above, and the
+deadline that ends the agent's last window decides the same way. (ICH1 D3 terminated every
+command at the deadline after a hand-back; since 2026-12-08 only one whose screen has not
+changed since is, so a prompt the command prints after the hand-back is not killed
+silently, AAH-AREQ5.)
+
+A secret prompt follows the same bound. One that was already on the screen at the hand-back
+is not routed again, at the grace or at the deadline. Only one the command prints **after**
+the hand-back is (its screen counts output past the hand-back), with the grace above. So a
+`sudo` that asks again after a wrong password reaches a person again, and a prompt the
+person chose to hand back does not.
 
 **Where it looks, and what it costs.** The check reads the command's own terminal screen,
 the `vt100` screen that `pty-snapshot` and the item's last output read; there is no second
