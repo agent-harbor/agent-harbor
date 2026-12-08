@@ -106,11 +106,19 @@ or published by a token that does not name the kind, is refused; two digests
 leave one entry whose count is 2, `ah notify show` prints both and
 acknowledges neither, `--ack` acknowledges both and the entry is retracted;
 with no monitor attached the entry still reaches the session through its
-other readers, and no human sink receives it
+other readers, and no human sink receives it; when the responsibility moves to
+another session, that session gets the entry with the count and the former
+holder's entry is retracted, without a new digest; acknowledging one of two
+digests, or one expiring, restates the count; an unbind while the holder's
+daemon was away is retracted when it reconnects
 (`anc_areq3_digest_reaches_only_the_responsibility_holder`,
 `anc_areq3_one_standing_entry_counts_unacknowledged_digests`,
 `anc_areq3_show_reads_and_ack_retracts`,
-`anc_areq3_digest_never_falls_through_to_a_person`).
+`anc_areq3_digest_never_falls_through_to_a_person`,
+`anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted`,
+`anc_areq3_answering_one_digest_restates_the_count`,
+`anc_areq3_an_expired_digest_leaves_the_count`,
+`anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`).
 
 ### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
 

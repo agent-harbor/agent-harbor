@@ -372,6 +372,14 @@ impl Hub {
         assert_eq!(status, 200, "bind {label}: {body}; {}", log.hint());
     }
 
+    async fn unbind(&self, log: &TestLog, label: &str) {
+        let path = format!("/api/v1/responsibilities/{label}");
+        log.line(&format!("DELETE {path}"));
+        let request = self.client.delete(format!("{}{path}", self.url));
+        let (status, body) = self.send(log, request).await;
+        assert_eq!(status, 204, "unbind {label}: {body}; {}", log.hint());
+    }
+
     /// Issue a source token for `AlertsDigest` to `reference`; its secret.
     async fn issue(&self, log: &TestLog, name: &str, reference: &str) -> String {
         let path = "/api/v1/notification-source-tokens";
@@ -392,7 +400,29 @@ impl Hub {
 
     /// Publish a digest to `reference` with `secret` under `key`; its id.
     async fn publish(&self, log: &TestLog, secret: &str, reference: &str, key: &str) -> String {
-        let body = json!({
+        self.publish_with(log, secret, reference, key, None).await
+    }
+
+    /// Publish a digest to [`REFERENCE`] that expires at `expires_at`; its id.
+    async fn publish_expiring(
+        &self,
+        log: &TestLog,
+        secret: &str,
+        key: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        self.publish_with(log, secret, REFERENCE, key, Some(expires_at)).await
+    }
+
+    async fn publish_with(
+        &self,
+        log: &TestLog,
+        secret: &str,
+        reference: &str,
+        key: &str,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> String {
+        let mut body = json!({
             "recipient": { "kind": "session", "id": { "reference": reference } },
             "kind": "AlertsDigest",
             "urgency": "High",
@@ -406,6 +436,9 @@ impl Hub {
                 "body_format": "text",
             },
         });
+        if let Some(at) = expires_at {
+            body["expires_at"] = json!(at.to_rfc3339());
+        }
         log.line(&format!("POST /api/v1/notifications {body} (token)"));
         let request = self
             .client
@@ -608,12 +641,59 @@ impl Fleet {
         found.unwrap_or_else(|| panic!("{what}: holder's queue {events:#?}; {}", self.log.hint()))
     }
 
+    /// Wait for `session`'s standing entry to read `summary`.
+    async fn standing_reads(&self, session: &str, summary: &str, what: &str) -> NotificationEvent {
+        self.standing_reads_within(session, summary, Duration::from_secs(30), what)
+            .await
+    }
+
+    async fn standing_reads_within(
+        &self,
+        session: &str,
+        summary: &str,
+        timeout: Duration,
+        what: &str,
+    ) -> NotificationEvent {
+        let found = eventually(timeout, || async move {
+            self.standing(session).await.filter(|entry| entry.summary == summary)
+        })
+        .await;
+        let events = self.events(session).await;
+        found
+            .unwrap_or_else(|| panic!("{what}: {session}'s queue {events:#?}; {}", self.log.hint()))
+    }
+
+    /// Wait until no entry stands in `session`'s queue, its last line a
+    /// retraction.
+    async fn retracted(&self, session: &str, what: &str) {
+        let gone = eventually(Duration::from_secs(30), || async move {
+            self.standing(session).await.is_none().then_some(())
+        })
+        .await;
+        let events = self.events(session).await;
+        assert!(
+            gone.is_some(),
+            "{what}: {session}'s queue {events:#?}; {}",
+            self.log.hint()
+        );
+        let last = events.last().expect("the retraction is a line");
+        assert_eq!(
+            last.supersession,
+            Some(SupersessionKind::Retraction),
+            "{what}: {events:#?}"
+        );
+    }
+
     fn stop(mut self) {
         if let Some(upstream) = self.upstream.take() {
             upstream.shutdown();
         }
         self.pool.shutdown();
     }
+}
+
+fn two_digests() -> String {
+    "alert-digest: 2 unacknowledged digests for main-manager".to_string()
 }
 
 async fn daemon_events(store: &NotificationStore, session: &str) -> Vec<NotificationEvent> {
@@ -771,6 +851,30 @@ async fn anc_areq3_digest_reaches_only_the_responsibility_holder() {
 
     let id = fleet.publish("digest-1").await;
     fleet.standing_for(&id, "the holder receives the entry").await;
+    // Not vacuous: the hub did send the line for the session m4 never sent
+    // it, and m4's daemon answered it.
+    let path = fleet.log.path.clone();
+    let answered = eventually(Duration::from_secs(30), || {
+        let path = path.clone();
+        async move {
+            std::fs::read_to_string(&path)
+                .ok()
+                .filter(|log| {
+                    log.lines().any(|line| {
+                        line.contains("standing_digest_")
+                            && line.contains("night-duty")
+                            && line.contains("s-never-sent")
+                    })
+                })
+                .map(|_| ())
+        }
+    })
+    .await;
+    assert!(
+        answered.is_some(),
+        "premise: the hub sent the line for the session m4 never sent it; {}",
+        fleet.log.hint()
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let refused = fleet.events(never_sent).await;
     assert!(
@@ -874,5 +978,165 @@ async fn anc_areq3_show_reads_and_ack_retracts() {
         Some(SupersessionKind::Retraction),
         "{events:#?}"
     );
+    fleet.stop();
+}
+
+/// ANC-AREQ3, "never a stale one": the entry stands in the queue of the
+/// session holding the responsibility now. When the holder changes (here the
+/// operator binds the label to another session's handle) the new holder is
+/// sent the count without waiting for a new digest, and the former holder's
+/// entry is retracted. A further digest counts on the new holder.
+#[tokio::test(flavor = "current_thread")]
+async fn anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted() {
+    let fleet = Fleet::start("new-holder").await;
+    fleet.publish("digest-1").await;
+    let second = fleet.publish("digest-2").await;
+    let entry = fleet.standing_for(&second, "premise: the holder's entry").await;
+    assert_eq!(entry.summary, two_digests(), "{}", fleet.log.hint());
+    assert!(
+        fleet.standing(OTHER).await.is_none(),
+        "premise: the other session holds no entry"
+    );
+
+    fleet.hub.bind(&fleet.log, LABEL, "m4:other-agent").await;
+    fleet
+        .standing_reads(
+            OTHER,
+            &two_digests(),
+            "the new holder is sent the count without a new digest",
+        )
+        .await;
+    fleet.retracted(HOLDER, "the former holder's entry is retracted").await;
+
+    let third = fleet.publish("digest-3").await;
+    let entry = fleet
+        .standing_reads(
+            OTHER,
+            "alert-digest: 3 unacknowledged digests for main-manager",
+            "a further digest counts on the new holder",
+        )
+        .await;
+    assert_eq!(
+        entry.follow_up.as_deref(),
+        Some(format!("ah notify show {third}").as_str())
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        fleet.standing(HOLDER).await.is_none(),
+        "nothing stands again in the former holder's queue: {:#?}; {}",
+        fleet.events(HOLDER).await,
+        fleet.log.hint()
+    );
+    fleet.stop();
+}
+
+/// ANC-AREQ3: the count changes with each digest leaving it, not only when
+/// the last one does. `/respond` does not close a digest (it has no delivery
+/// to answer through; only an acknowledgement does,
+/// `nr_publish_show_reads_and_only_ack_acknowledges`), so the count stays;
+/// acknowledging one of two replaces the entry with a count of one, pointed
+/// at the one left.
+#[tokio::test(flavor = "current_thread")]
+async fn anc_areq3_answering_one_digest_restates_the_count() {
+    let fleet = Fleet::start("answer-one").await;
+    let first = fleet.publish("digest-1").await;
+    let second = fleet.publish("digest-2").await;
+    fleet.standing_reads(HOLDER, &two_digests(), "premise: two digests").await;
+
+    let (status, body) = fleet
+        .hub
+        .post(
+            &fleet.log,
+            &format!("/api/v1/notifications/{first}/respond"),
+            json!({ "kind": "text", "value": "handled" }),
+        )
+        .await;
+    assert!(
+        !(200..300).contains(&status),
+        "a digest is not answered through /respond: {status} {body}"
+    );
+    let (state, _) = fleet.hub.notification(&fleet.log, &first).await;
+    assert_eq!(state, "pending", "{}", fleet.log.hint());
+
+    let (status, body) = fleet
+        .hub
+        .post(
+            &fleet.log,
+            &format!("/api/v1/notifications/{first}/acknowledge"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 204, "acknowledge {first}: {body}");
+    let entry = fleet
+        .standing_reads(
+            HOLDER,
+            "alert-digest: 1 unacknowledged digest for main-manager",
+            "acknowledging one of two digests restates the count",
+        )
+        .await;
+    assert_eq!(
+        entry.follow_up.as_deref(),
+        Some(format!("ah notify show {second}").as_str())
+    );
+    assert_eq!(entry.supersession, Some(SupersessionKind::Replacement));
+    fleet.stop();
+}
+
+/// ANC-AREQ3: a digest past its `expires_at` leaves the count. When the TTL
+/// reaper expires it, the holder's entry is restated with the digests left,
+/// without waiting for another change.
+#[tokio::test(flavor = "current_thread")]
+async fn anc_areq3_an_expired_digest_leaves_the_count() {
+    let fleet = Fleet::start("expired-digest").await;
+    let lasting = fleet.publish("digest-lasting").await;
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(2);
+    let short = fleet
+        .hub
+        .publish_expiring(&fleet.log, &fleet.secret, "digest-short", expires_at)
+        .await;
+    let entry = fleet.standing_for(&short, "premise: both digests counted").await;
+    assert_eq!(entry.summary, two_digests(), "{}", fleet.log.hint());
+
+    // The hub's reaper sweeps every 30 s.
+    let entry = fleet
+        .standing_reads_within(
+            HOLDER,
+            "alert-digest: 1 unacknowledged digest for main-manager",
+            Duration::from_secs(75),
+            "the reaper's expiry restates the count",
+        )
+        .await;
+    assert_eq!(
+        entry.follow_up.as_deref(),
+        Some(format!("ah notify show {lasting}").as_str())
+    );
+    let (state, _) = fleet.hub.notification(&fleet.log, &short).await;
+    assert_eq!(state, "expired", "{}", fleet.log.hint());
+    fleet.stop();
+}
+
+/// ANC-AREQ3, "never a stale one": a responsibility unbound while its
+/// holder's daemon was away leaves no entry standing. When the daemon
+/// reconnects it is told about the responsibility though no binding names it
+/// any more, and the entry is retracted.
+#[tokio::test(flavor = "current_thread")]
+async fn anc_areq3_unbinding_retracts_the_entry_after_a_reconnect() {
+    let mut fleet = Fleet::start("unbind-while-away").await;
+    let id = fleet.publish("digest-1").await;
+    fleet.standing_for(&id, "premise: the holder's entry").await;
+    fleet.stop_daemon().await;
+
+    fleet.hub.unbind(&fleet.log, LABEL).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        fleet.standing(HOLDER).await.is_some(),
+        "premise: nothing reaches a daemon that is not connected; {}",
+        fleet.log.hint()
+    );
+
+    fleet.start_daemon().await;
+    fleet.retracted(HOLDER, "the reconnecting daemon retracts the entry").await;
+    let (state, _) = fleet.hub.notification(&fleet.log, &id).await;
+    assert_eq!(state, "pending", "the digest itself stays pending");
     fleet.stop();
 }

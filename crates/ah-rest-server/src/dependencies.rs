@@ -5317,20 +5317,9 @@ impl DefaultServerDependencies {
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
 
-        // Notification-Routing A.6: spawn the TTL reaper when the store
-        // is wired.  The reaper sweeps notifications past `expires_at`
-        // on a 30-second cadence, transitioning them to Expired and
-        // cancelling any in-flight `publish_and_await` futures.  The
-        // JoinHandle is intentionally dropped — the reaper runs for
-        // the lifetime of the process.  Tests that need deterministic
-        // expiry call `TtlReaper::run_once` directly via the typed
-        // API.
+        // The TTL reaper is spawned once the state exists (below): it tells
+        // the responsibility feed of each digest it expires.
         if let Some(store) = notification_routes.as_ref() {
-            let reaper = ah_notification_routing::TtlReaper::new(
-                store.clone(),
-                notification_awaiters.clone(),
-            );
-            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
             let _watch =
@@ -6412,6 +6401,26 @@ impl DefaultServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures; an expired
+        // digest's responsibility is restated to its holder
+        // (Agent-Notification-Channel.md ANC-AREQ3).  The JoinHandle is
+        // intentionally dropped — the reaper runs for the lifetime of the
+        // process.  Tests that need deterministic expiry call
+        // `TtlReaper::run_once` directly via the typed API.
+        if let Some(store) = state.notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                state.notification_awaiters.clone(),
+            )
+            .with_holder_feed(Arc::new(crate::responsibility_feed::DaemonHolderFeed {
+                state: state.clone(),
+            }));
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
 
         // Best-effort: pick up adapter manifests from
         // $AH_AMPA_MANIFEST_DIR when set so operators can drop

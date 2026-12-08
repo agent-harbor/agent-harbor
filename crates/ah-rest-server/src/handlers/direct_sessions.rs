@@ -669,6 +669,12 @@ pub async fn register_direct_session(
         Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
     };
     publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
+    // The first registration claims the session's handle, which may take a
+    // bound one over (`--replace`): each responsibility's standing digest
+    // entry follows its holder (Agent-Notification-Channel.md ANC-AREQ3).
+    if created && registration.name.is_some() {
+        crate::responsibility_feed::restate_every_bound(&state, &org_id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {

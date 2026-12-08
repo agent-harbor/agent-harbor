@@ -98,10 +98,11 @@ pub use agent_session_anti_halting::{
     stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
 pub use agent_session_duties::{
-    ALERTS_DIGEST, DutyError, HolderFeed, RESPONSIBILITY_DUTY_SOURCE, StandingDigest,
-    StandingOutcome, alerts_digest_kind, apply_standing_digest, digest_correlation_id,
-    digest_reference, register_responsibility_duty_producers, responsibility_duty_queue,
-    standing_digest_follow_up, standing_digest_for, standing_digest_summary,
+    ALERTS_DIGEST, DigestCondition, DutyError, HolderFeed, RESPONSIBILITY_DUTY_SOURCE,
+    StandingDigest, StandingOutcome, alerts_digest_kind, apply_standing_digest,
+    digest_correlation_id, digest_reference, register_responsibility_duty_producers,
+    responsibility_duty_queue, standing_digest_follow_up, standing_digest_for,
+    standing_digest_summary,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

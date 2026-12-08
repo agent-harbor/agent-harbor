@@ -22,11 +22,15 @@
 //! executor-side copy into the holder's queue ([`apply_standing_digest`]).
 //!
 //! * [`standing_digest_for`] is the hub's half: the condition of one
-//!   responsibility, read from the hub's inbox tables, and the session whose
-//!   queue holds its entry. It is recomputed whenever the condition may have
-//!   changed (a digest published, one acknowledged, the holder's daemon
-//!   reconnecting), never carried as a delta, so a line that is sent twice,
-//!   or late, restates the latest condition rather than a stale one.
+//!   responsibility, read from the hub's inbox tables, and every session an
+//!   open or recent digest of it was addressed to. The hub sends the count to
+//!   the responsibility's current holder and zero to each of the others, so
+//!   an entry left in a former holder's queue is retracted. It is recomputed
+//!   whenever the condition or the holder may have changed (a digest
+//!   published, acknowledged, answered or expired; the label bound or
+//!   unbound; a session claiming a handle; a daemon reconnecting), never
+//!   carried as a delta, so a line that is sent twice, or late, restates the
+//!   latest condition rather than a stale one.
 //! * [`apply_standing_digest`] is the daemon's half: one standing entry per
 //!   responsibility under `correlation_id: "alerts.digest:<label>"`. A new
 //!   count **replaces** the entry (`supersession: replacement`); the same
@@ -74,6 +78,11 @@ const RESPONSIBILITY_PREFIX: &str = "responsibility:";
 /// expires within 72 hours and a producer posts one per wake, so a real
 /// responsibility stays far below it; past it the count reads as this.
 const MAX_COUNTED_DIGESTS: u32 = 1000;
+
+/// How many of a responsibility's most recent digests, in any state, name
+/// the sessions a standing entry may have been written for (with its open
+/// ones): the former holders a count of zero is sent to.
+const RECENT_DIGESTS_ADDRESSED: u32 = 200;
 
 /// The longest source token name (the token store's own bound).
 const MAX_TOKEN_NAME_CHARS: usize = 64;
@@ -240,19 +249,33 @@ pub async fn apply_standing_digest(
     }
 }
 
-/// The condition of `reference`'s standing entry on the hub, and the session
-/// whose queue holds it: the count of its open, unexpired `AlertsDigest`
-/// notifications (whichever session the reference named when each was
-/// published), pointed at the newest of them, in the session that newest one
-/// was addressed to. With none open, a count of zero for the session the last
-/// digest was addressed to, so a standing entry there is retracted. `None`
-/// when `reference` is not a responsibility or nothing was ever published to
-/// it.
+/// The condition of a responsibility's standing entry on the hub
+/// ([`standing_digest_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestCondition {
+    /// What the current holder's entry says.
+    pub digest: StandingDigest,
+    /// Every session an open digest of the responsibility, or one of its
+    /// most recent digests in any state, was addressed to: the queues an
+    /// entry for it may stand in. Each but the current holder is sent a
+    /// count of zero.
+    pub addressed: std::collections::BTreeSet<String>,
+}
+
+/// The condition of `reference`'s standing entry on the hub: the count of
+/// its open, unexpired `AlertsDigest` notifications (whichever session the
+/// reference named when each was published), pointed at the newest of them
+/// (with none open, at the last one published, and a count of zero), and the
+/// sessions those and its recent digests were addressed to. `None` when
+/// `reference` is not a responsibility or nothing was ever published to it.
+///
+/// Which session holds the responsibility now is not read here: the hub
+/// resolves the reference and sends the count there.
 pub async fn standing_digest_for(
     store: &NotificationStore,
     org_id: &str,
     reference: &str,
-) -> Result<Option<(String, StandingDigest)>, StoreError> {
+) -> Result<Option<DigestCondition>, StoreError> {
     let Some(label) = reference.strip_prefix(RESPONSIBILITY_PREFIX) else {
         return Ok(None);
     };
@@ -270,55 +293,58 @@ pub async fn standing_digest_for(
         ..ListNotificationsFilters::default()
     };
     let now = chrono::Utc::now();
-    // Newest first.
+    // Newest first; open ones the reaper has not expired yet included.
     let open: Vec<Notification> = store
         .list_notifications(org_id, &recipient, &digests(true, MAX_COUNTED_DIGESTS))
-        .await?
-        .into_iter()
+        .await?;
+    let recent: Vec<Notification> = store
+        .list_notifications(
+            org_id,
+            &recipient,
+            &digests(false, RECENT_DIGESTS_ADDRESSED),
+        )
+        .await?;
+    let addressed = open
+        .iter()
+        .chain(&recent)
+        .filter_map(|notification| match &notification.recipient {
+            NotificationRecipient::Session {
+                session_id: Some(session_id),
+                ..
+            } => Some(session_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let unexpired: Vec<&Notification> = open
+        .iter()
         .filter(|notification| notification.expires_at.is_none_or(|at| at > now))
         .collect();
-    let (newest, unacknowledged) = match open.first() {
-        Some(newest) => (
-            newest.clone(),
-            u32::try_from(open.len()).unwrap_or(u32::MAX),
-        ),
-        None => {
-            let last = store
-                .list_notifications(org_id, &recipient, &digests(false, 1))
-                .await?
-                .into_iter()
-                .next();
-            match last {
-                Some(last) => (last, 0),
-                None => return Ok(None),
-            }
-        }
-    };
-    let NotificationRecipient::Session {
-        session_id: Some(session_id),
-        ..
-    } = &newest.recipient
-    else {
-        return Ok(None);
+    let (newest, unacknowledged) = match unexpired.first() {
+        Some(newest) => (*newest, u32::try_from(unexpired.len()).unwrap_or(u32::MAX)),
+        None => match recent.first() {
+            Some(last) => (last, 0),
+            None => return Ok(None),
+        },
     };
     let NotificationSource::ExternalService { token_name } = &newest.source else {
         return Ok(None);
     };
-    Ok(Some((
-        session_id.clone(),
-        StandingDigest {
+    Ok(Some(DigestCondition {
+        digest: StandingDigest {
             label: label.to_string(),
             token_name: token_name.clone(),
             unacknowledged,
             notification_id: newest.id.to_string(),
         },
-    )))
+        addressed,
+    }))
 }
 
-/// Told by the routes of `crate::handlers` that the condition of a
-/// responsibility's standing entry may have changed: a digest addressed to it
-/// was published, or one was acknowledged. The hub implements it by sending
-/// the holder's daemon the condition as it stands then
+/// Told by the routes of `crate::handlers` and by the TTL reaper
+/// (`crate::reaper`) that the condition of a responsibility's standing entry
+/// may have changed: a digest addressed to it was published, acknowledged,
+/// answered, or expired. The hub implements it by sending the holder's daemon
+/// the condition as it stands then, and every former holder's a count of zero
 /// (`ah_rest_server::responsibility_feed`). It returns at once; the delivery
 /// runs on its own.
 pub trait HolderFeed: Send + Sync {

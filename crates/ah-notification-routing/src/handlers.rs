@@ -447,8 +447,8 @@ pub struct NotificationApiState {
     /// ([`crate::source_publish`]). `None`: a session recipient is refused
     /// `503`, as on a hub that serves no session store.
     pub session_resolver: Option<Arc<dyn crate::source_publish::SessionRecipientResolver>>,
-    /// Told when the digests of a responsibility change (one published, one
-    /// acknowledged), so the holder's standing entry is restated
+    /// Told when the digests of a responsibility change (one published,
+    /// acknowledged or answered), so the holder's standing entry is restated
     /// (Agent-Notification-Channel.md ANC-AREQ3,
     /// [`crate::agent_session_duties`]). `None`: the digest stays `pending`
     /// on the hub and reaches no queue.
@@ -1049,6 +1049,15 @@ async fn respond_notification(
         )
             .into_response());
     };
+
+    // A digest answered here leaves its responsibility's count, as an
+    // acknowledged one does (Agent-Notification-Channel.md ANC-AREQ3).
+    if let (Some(feed), Some(reference)) = (
+        state.holder_feed.as_ref(),
+        crate::agent_session_duties::digest_reference(&notif),
+    ) {
+        feed.restate(&tenant.0, reference);
+    }
 
     // Wake the in-flight publish_and_await awaiter (no-op when no
     // awaiter is registered for this id).
