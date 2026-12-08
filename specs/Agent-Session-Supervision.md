@@ -966,6 +966,32 @@ connection is still served: fencing it is the reconciliation's decision
 identity the obligation published, so a daemon that restarted after a
 hand-over refuses it until the hand-over publishes its successor's identity.
 
+**Pausing and resuming a daemon-launched session.** _Operator decision
+2026-12-08; this text is pending the operator's review of this edit._ This is
+an authoritative requirement for every supervised session the daemon launched
+or adopted:
+
+- **Outcome.** A pause freezes the session's own cgroup (the session cgroup
+  of §3.4, through the cgroup v2 `cgroup.freeze` interface), and with it every
+  process in that cgroup: the agent and the builds and helpers it started. A
+  resume thaws that cgroup. A pause is answered as paused only once the kernel
+  reports the cgroup frozen (`frozen 1` in its `cgroup.events`), and a resume
+  as running only once it reports it thawed. The freeze touches nothing
+  outside the session cgroup: not the runner's own unit, not the daemon, and
+  not a shared service prepared outside the session's containment (§9.1).
+- **Refused fallback.** Where the session has no session cgroup (a runner
+  started without the containment of §3.4, or a platform without cgroup v2),
+  pause and resume are refused with an error that says this session cannot be
+  paused, and the session's state is not changed. The daemon never answers
+  that a session is paused while its processes keep running.
+- **Rationale.** A session's work is every process in its containment, so
+  signalling only the agent lets its builds and helpers run on, and a pause
+  that reports success while the work goes on misleads the operator.
+- **Observation.** Satisfaction is observed in a paused session whose process
+  tree makes no progress while it is paused and continues after the resume,
+  and in a pause of a session without a session cgroup that is refused while
+  the session keeps running and its recorded state is unchanged.
+
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
