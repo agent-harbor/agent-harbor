@@ -180,6 +180,37 @@ impl PolkitPresence {
         self.confirm_on(&bus, "").await
     }
 
+    /// Ask polkit to authenticate the person for this action with process
+    /// `pid` (started at `start_time`, polkit's clock-tick count, running as
+    /// `uid`) as the subject, letting its agent prompt, and wait for the
+    /// answer. The key-custody broker asks this about the approval
+    /// front-end whose decision it signs (`specs/Interactive-Login-Requests.md`
+    /// APR-AREQ14); polkit finds that process's session agent, or its text
+    /// agent on its terminal.
+    pub async fn confirm_process(
+        &self,
+        pid: u32,
+        start_time: u64,
+        uid: u32,
+    ) -> Result<PresenceOutcome, PresenceError> {
+        let bus = self.connect().await.map_err(PresenceError::Unavailable)?;
+        let subject = Subject::Process {
+            pid,
+            start_time,
+            uid,
+        };
+        match self.check_subject_on(&bus, &subject, true, "").await {
+            Ok(Answer {
+                authorized: true, ..
+            }) => Ok(PresenceOutcome::Confirmed),
+            Ok(_) => Ok(PresenceOutcome::Declined(
+                "polkit did not authenticate the person (cancelled, wrong password or no agent)"
+                    .to_string(),
+            )),
+            Err(why) => Err(PresenceError::Unavailable(why)),
+        }
+    }
+
     /// [`Self::confirm`] over `bus`, under `cancellation_id` (empty: not
     /// cancellable), so that [`cancel`] on the same connection withdraws it.
     async fn confirm_on(
@@ -210,7 +241,17 @@ impl PolkitPresence {
         cancellation_id: &str,
     ) -> Result<Answer, String> {
         let subject = subject(bus).await?;
-        let (kind, details) = subject_dbus(&subject);
+        self.check_subject_on(bus, &subject, interactive, cancellation_id).await
+    }
+
+    async fn check_subject_on(
+        &self,
+        bus: &Connection,
+        subject: &Subject,
+        interactive: bool,
+        cancellation_id: &str,
+    ) -> Result<Answer, String> {
+        let (kind, details) = subject_dbus(subject);
         let empty: HashMap<&str, &str> = HashMap::new();
         let reply = bus
             .call_method(
@@ -865,6 +906,50 @@ mod tests {
 
         let refuses = FakePolkit::start(Reply::Answer(false, false));
         assert!(!refuses.presence().availability().await.is_available());
+    }
+
+    /// A decision check (APR-AREQ14) names the front-end process as the
+    /// subject, not this process or a session, with the decide action and
+    /// user interaction, and reads polkit's answer as the person's.
+    #[tokio::test]
+    async fn a_process_check_names_that_process_and_reads_polkits_answer() {
+        const DECIDE: &str = "dev.agentharbor.approvals.decide";
+        let granted = FakePolkit::start(Reply::Answer(true, false));
+        let presence = PolkitPresence {
+            action_id: DECIDE.to_string(),
+            bus: granted.presence().bus,
+        };
+        assert_eq!(
+            presence.confirm_process(4242, 99, 1000).await,
+            Ok(PresenceOutcome::Confirmed)
+        );
+        match granted.calls().as_slice() {
+            [
+                Call::Check {
+                    subject_kind,
+                    pid,
+                    action,
+                    flags,
+                    ..
+                },
+            ] => {
+                assert_eq!(subject_kind, "unix-process");
+                assert_eq!(*pid, Some(4242), "the front-end process, not this one");
+                assert_eq!(action, DECIDE);
+                assert_eq!(*flags, ALLOW_USER_INTERACTION);
+            }
+            calls => panic!("one check: {calls:?}"),
+        }
+
+        let declines = FakePolkit::start(Reply::Answer(false, true));
+        let presence = PolkitPresence {
+            action_id: DECIDE.to_string(),
+            bus: declines.presence().bus,
+        };
+        assert!(matches!(
+            presence.confirm_process(4242, 99, 1000).await,
+            Ok(PresenceOutcome::Declined(_))
+        ));
     }
 
     /// The server asks for availability from async handlers, on whatever
