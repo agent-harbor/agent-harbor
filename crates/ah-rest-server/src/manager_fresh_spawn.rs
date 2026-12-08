@@ -550,6 +550,15 @@ pub fn manager_task_request(
     // sandbox off (operator ruling 2026-12-04). A task without `sandbox` runs
     // unsandboxed, which is what the host's own Manager keeps doing.
     let sandbox = feed_launch(&settings).and_then(|launch| launch.sandbox());
+    // Every fork runs on the account the baseline's launch configuration
+    // pins (`settings.account`, the REST `--account`): Claude Code's native
+    // fork works only on one account (Manager-Agent.md).
+    let mut settings = settings;
+    if let Some(account) =
+        feed_launch(&settings).and_then(|launch| launch.account().map(String::from))
+    {
+        settings.insert("account".to_string(), serde_json::Value::String(account));
+    }
     let workdir = if feed_launch(&settings).is_some() {
         Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
     } else if run_in_fixed_dir && executor.is_none() {
@@ -1367,5 +1376,45 @@ mod tests {
             .is_none()
         );
         assert!(request(None).get("sandbox").is_none());
+    }
+
+    /// Every event fork of a baseline whose launch configuration pins an
+    /// account runs on that account (`agents[].settings.account`, the REST
+    /// `--account`): Claude Code's native fork works only on one account
+    /// (Manager-Agent.md). Without a pin the request names no account.
+    #[test]
+    fn a_launch_configurations_account_pins_every_event_fork() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        };
+        let request = |launch_config: serde_json::Value| {
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "managerFeed".to_string(),
+                serde_json::json!({
+                    "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                    "launch": "fork",
+                    "stateDir": "/state",
+                    "launchConfig": launch_config,
+                }),
+            );
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        let pinned = request(serde_json::json!({ "workdir": "/w", "account": "work_a" }));
+        assert_eq!(pinned["agents"][0]["settings"]["account"], "work_a");
+        let unpinned = request(serde_json::json!({ "workdir": "/w" }));
+        assert!(unpinned["agents"][0]["settings"].get("account").is_none());
     }
 }
