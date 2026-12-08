@@ -657,6 +657,11 @@ test-user-daemon-module-nix:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# NixOS VM test: a switch whose hand-over fails is recovered through the
+# startup unit, or reported when no daemon serves, and never runs two daemons.
+test-nixos-failed-handover:
+    {{root-dir}}/tests/nix-nixos-system-switch/run-failed-handover-test.sh
+
 # Self-Hosted-Fleet M3: NixOS VM test of the fleet-hub module and declarative
 # executor enrollment, against the locally built `ah` (build it first).
 test-nixos-fleet-hub:

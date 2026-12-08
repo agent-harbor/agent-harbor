@@ -213,6 +213,29 @@ pub(crate) fn read_handover_record(pid_file: &Path) -> Option<HandoverRecord> {
     }
 }
 
+/// The successor of a hand-over in progress for `pid_file`: the record names a
+/// successor that is alive, in a phase before `serving` (`preparing` to
+/// `starting`). `None` when there is no record, the hand-over ended (served,
+/// aborted or failed) or its successor is gone.
+///
+/// The per-user startup service asks this before it takes the instance lock:
+/// it never becomes a second candidate daemon beside a hand-over
+/// (`specs/Auto-Daemonization.md` § Toggling afterwards, "A hand-over in
+/// progress"). Liveness, not age, decides: a record left by a successor that
+/// died names a dead pid.
+pub(crate) fn handover_in_progress(pid_file: &Path) -> Option<u32> {
+    let record = read_handover_record(pid_file)?;
+    let under_way = matches!(
+        record.phase,
+        HandoverPhase::Preparing
+            | HandoverPhase::Signalling
+            | HandoverPhase::Committed
+            | HandoverPhase::Draining
+            | HandoverPhase::Starting
+    );
+    (under_way && super::is_pid_alive(record.successor_pid)).then_some(record.successor_pid)
+}
+
 /// Whether this daemon, `own_pid`, is being drained for a hand-over: the
 /// hand-over record beside `pid_file` names it as the predecessor, and the
 /// successor has asked it to drain or is about to (`signalling`, which the

@@ -466,6 +466,29 @@ async fn run_server_start(
         }
         return Ok(());
     }
+    // The startup service beside a hand-over in progress: the hand-over
+    // decides which daemon serves, so the service exits successfully at once
+    // rather than queue behind the instance lock and take it from a failing
+    // successor (Auto-Daemonization.md § Toggling afterwards, "A hand-over in
+    // progress"). Exit 0, as beside a serving daemon (`startup_service_outcome`).
+    if args.at_startup
+        && args.upgrade_from.is_none()
+        && launchd_request.is_none()
+        && !crate::daemon::exec_in_place::started_by_exec()
+    {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(successor) = crate::daemon::handover::handover_in_progress(&pid_file) {
+            use std::io::Write as _;
+            let message = format!(
+                "a hand-over to daemon pid {successor} is in progress for {}; the startup \
+                 service exits rather than start a second daemon beside it",
+                pid_file.display()
+            );
+            tracing::info!(%message, "startup service exiting");
+            let _ = writeln!(std::io::stderr(), "{message}");
+            return Ok(());
+        }
+    }
     // Under a unit with `Delegate=yes` (the packaged per-user service), the
     // daemon moves into the unit's `daemon` leaf, so the unit holds no
     // process and a runner it forks can make its session cgroups beside it

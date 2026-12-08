@@ -5596,12 +5596,11 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token or listener has nothing to narrow
-    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
-    /// Any failure stops the launch: starting the agent un-narrowed would
-    /// let its browser reach a network its sandbox does not.
+    /// A launch without a session token (no daemon session) has nothing to
+    /// narrow. Any failure stops the launch: starting the agent un-narrowed
+    /// would let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {
@@ -15235,6 +15234,24 @@ impl AgentStartArgs {
         )
         .await;
         let session_record = launch_affinity.record().await;
+        // FM2 Spec Changes record 23: the launch records its workspace facts
+        // (the repositories the workspace includes and whether the session's
+        // view is a subset of it) on the session's exposure record, beside
+        // the exposure set, whatever account it then runs on and whether or
+        // not a policy restricts the workspace. They narrow no account choice
+        // below. The recording's account handoff carries them from its next
+        // refresh point on (`ah_rest_api_contract::account_handoff`).
+        if let Some(record) = session_record.as_ref() {
+            let start = match &self.cwd {
+                Some(cwd) => Some(cwd.clone()),
+                None => std::env::current_dir().ok(),
+            };
+            let facts = start
+                .as_deref()
+                .map(crate::agent::repo_llm_policy::launch_workspace_facts)
+                .unwrap_or_default();
+            launch_affinity.record_workspace_facts(record, &facts).await;
+        }
 
         // The repository LLM policy of the session's governed repositories
         // (RAR3): every credential choice below — the launch account, the

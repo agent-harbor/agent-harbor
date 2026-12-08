@@ -7786,8 +7786,8 @@ pub struct SessionAccountHandoffEvent {
     /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
     /// `associated_provider`, `effective_allowed_providers`,
     /// `effective_allowed_accounts`, `history_exposed_repositories`,
-    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
-    /// a flat list; the JSON surface renders the object.
+    /// `governing_data_sources`, `workspace_facts`). Stored as JSON bytes so
+    /// the SSZ union stays a flat list; the JSON surface renders the object.
     #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
     #[serde(
         serialize_with = "session_event_json::serialize_json_bytes",
@@ -9373,6 +9373,19 @@ pub fn replay_account_lineage<'a>(
 /// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
 /// recorded after it. `None` when the events carry no handoff, as a
 /// recording written before the recording carried it does not.
+///
+/// Each handoff is folded into the ones before it with the merge the
+/// session's row applies to every write
+/// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`];
+/// `specs/Credentials-Management.md`, "History exposure, in general" and
+/// "What the record holds, and how it grows"): the exposure record never
+/// shrinks and every writer merges. So the exposed repositories and the
+/// governing data sources are unioned, the allow-lists only narrow, the
+/// workspace facts are the latest a handoff carried (one that carries none
+/// keeps them), and the account and provider are the last handoff's. A
+/// session that two writers see (the producer of its launch, and a REST
+/// store whose row holds less, such as the empty handoff) so replays to its
+/// whole exposure whichever wrote last.
 pub fn replay_account_handoff<'a>(
     events: impl IntoIterator<Item = &'a SessionEvent>,
 ) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
@@ -9383,7 +9396,13 @@ pub fn replay_account_handoff<'a>(
                 // A payload this build cannot decode is skipped rather than
                 // dropping the handoff already reconstructed.
                 if let Some(recorded) = event.account_handoff() {
-                    handoff = Some(recorded);
+                    let mut merged = recorded.policy();
+                    if let Some(earlier) = &handoff {
+                        merged.keep_exposure_of(&earlier.policy());
+                    }
+                    handoff = Some(crate::switch_os::SwitchOsAccountHandoff::from_affinity(
+                        &merged,
+                    ));
                 }
             }
             SessionEvent::SessionAccountSwitched(switched) => {
