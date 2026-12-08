@@ -28,6 +28,18 @@
 //!   with a trust hash that is not its own (a hook changed since the user
 //!   trusted it) still opens the review: the carried trust is the user's,
 //!   never a blanket one.
+//! * `real_codex_acp_isolated_home_keeps_the_users_hook_trust`: the ACP
+//!   client (`ah agent start --agent acp --acp-agent-cmd <codex-acp>
+//!   --home-isolation isolated --non-interactive`) runs the real Codex behind
+//!   the real `codex-acp` bridge, whose Codex reads its configuration from a
+//!   copy of the user's `config.toml` too. The prompt's `UserPromptSubmit`
+//!   runs the user's trusted hook, which reaches Codex only through the
+//!   bridge's `CODEX_CONFIG` (decision Q127 of
+//!   `specs/Remote-LLM-Proxy-Placeholder-Logins.md`; a non-interactive Codex
+//!   skips an untrusted hook silently, so the hook's marker is the evidence),
+//!   the turn completes on the user's provider, and the user's Codex files
+//!   and the operator's real `~/.codex/config.toml` and `hooks.json` are
+//!   byte-identical afterwards.
 //!
 //! The launch runs in a pane of a private tmux server (`tmux -L <unique> -f
 //! /dev/null` under its own `TMUX_TMPDIR`, killed at the end). HOME,
@@ -50,11 +62,28 @@
 //!   replacing the other. The TUI, the hooks and their trust are the real
 //!   Codex's.
 //!
+//! - **The model provider** (the ACP test): a local HTTP stand-in
+//!   (`common/responses_stand_in.rs`, which says why) that the user's
+//!   `config.toml` selects as its provider, so the bridged Codex completes
+//!   its turn offline.
+//!
 //! Needs `tmux` and the real Codex (`AH_CODEX_BINARY`, else `codex` on
-//! `PATH`); skips with a message naming the missing one.
+//! `PATH`); skips with a message naming the missing one. The ACP test needs
+//! no tmux but the current `codex-acp` bridge (`AH_CODEX_ACP_BINARY`, else
+//! `codex-acp` on `PATH`; `@agentclientprotocol/codex-acp` 1.0 or later),
+//! which it runs with `CODEX_PATH` naming the Codex under test; it skips when
+//! only the deprecated `@zed-industries/codex-acp` is found.
 
+#[path = "common/bounded_command.rs"]
+mod bounded_command;
+#[path = "common/codex_acp_bridge.rs"]
+mod codex_acp_bridge;
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
+#[path = "common/responses_stand_in.rs"]
+mod responses_stand_in;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -367,5 +396,162 @@ fn real_codex_isolated_home_still_reviews_a_changed_hook() {
         user_config_bytes(&world),
         before,
         "the user's config.toml is not written"
+    );
+}
+
+/// The stand-in provider's reply to the bridged Codex.
+const ACP_REPLY: &str = "Q127-BRIDGED-CODEX-REPLY";
+
+/// Every regular file under `dir` (recursively, links not followed), with
+/// its bytes.
+fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                walk(&entry.path(), out);
+            } else if kind.is_file() {
+                out.insert(
+                    entry.path(),
+                    std::fs::read(entry.path()).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    walk(dir, &mut files);
+    files
+}
+
+/// Decision Q127: an ACP client bridged to Codex through `codex-acp` in an
+/// isolated session home carries the user's hook trust into the bridge's
+/// `CODEX_CONFIG`, so the user's trusted hook runs (see the header).
+#[test]
+fn real_codex_acp_isolated_home_keeps_the_users_hook_trust() {
+    let name = "real_codex_acp_isolated_home_keeps_the_users_hook_trust";
+    let Some(codex) = real_codex() else {
+        eprintln!("SKIP {name}: Codex is not installed (AH_CODEX_BINARY or codex on PATH)");
+        return;
+    };
+    let (bridge, bridge_version) = match codex_acp_bridge::current_codex_acp() {
+        Ok(found) => found,
+        Err(reason) => {
+            eprintln!("SKIP {name}: {reason}");
+            return;
+        }
+    };
+    let mut log = TestLog::new(name);
+    log.line(format!(
+        "codex: {}\nbridge: {} ({bridge_version})",
+        codex.display(),
+        bridge.display()
+    ));
+    let world = World::new();
+    let daemon = private_daemon::PrivateDaemon::new(world.root.path().join("ah-home"));
+    let stand_in = responses_stand_in::StandIn::start(ACP_REPLY);
+    let work = world.root.path().join("work").canonicalize().expect("canonical work");
+
+    // The user's `config.toml`: the trusted hook (as `write_user_config`
+    // writes it), with the stand-in as the provider and the working copy as
+    // a trusted project, so the bridged Codex asks nothing and reaches no
+    // real provider.
+    world.write_user_config(&world.user_hook_hash());
+    let config_path = world.user_codex().join("config.toml");
+    let mut config = std::fs::read_to_string(&config_path).expect("user config.toml");
+    config.insert_str(
+        0,
+        &format!(
+            "model = \"q127-user-model\"\nmodel_provider = \"q127_user\"\n\n\
+             [model_providers.q127_user]\nname = \"Q127 user provider\"\n\
+             base_url = {base_url}\nwire_api = \"responses\"\nrequires_openai_auth = true\n\
+             request_max_retries = 0\nstream_max_retries = 0\n\n\
+             [projects.{work}]\ntrust_level = \"trusted\"\n\n",
+            base_url = toml::Value::String(format!("http://127.0.0.1:{}/v1", stand_in.port)),
+            work = toml::Value::String(work.display().to_string()),
+        ),
+    );
+    std::fs::write(&config_path, config).expect("user config.toml");
+    let user_files_before = files_under(&world.home().join(".codex"));
+    let operator_before = codex_acp_bridge::operator_codex_files();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+    command
+        .env_clear()
+        .args([
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+        ])
+        .arg(shell_quote(&bridge.display().to_string()))
+        .args([
+            "--home-isolation",
+            "isolated",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&work)
+        .args(["--prompt", "Reply with one short sentence."])
+        .current_dir(&work)
+        // `PATH` finds `node` for the bridge, and `git`.
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", world.home())
+        .env("_AH_TEST_HOME", world.home())
+        .env("XDG_RUNTIME_DIR", world.runtime.path())
+        .env("CODEX_PATH", &codex)
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(std::process::Stdio::null());
+    for keep in ["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(keep) {
+            command.env(keep, value);
+        }
+    }
+    daemon.configure(&mut command);
+    let output = bounded_command::output_within(command, Duration::from_secs(300));
+    log.line(format!(
+        "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status_code, output.stdout, output.stderr
+    ));
+    let hook_ran = std::fs::read_to_string(world.marker()).unwrap_or_default();
+    let responses = stand_in.responses_requests();
+    log.line(format!(
+        "hook marker: {hook_ran:?}\nresponses requests: {}",
+        responses.len()
+    ));
+
+    assert!(
+        !responses.is_empty(),
+        "the bridged Codex reached the user's provider; log: {}",
+        log.path.display()
+    );
+    assert!(
+        hook_ran.contains("user-hook"),
+        "the user's trusted hook ran in the bridged Codex; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        output.status_code,
+        Some(0),
+        "the ACP client completed the turn; log: {}",
+        log.path.display()
+    );
+    assert!(
+        files_under(&world.home().join(".codex")) == user_files_before,
+        "the user's Codex files are byte-identical; log: {}",
+        log.path.display()
+    );
+    assert!(
+        codex_acp_bridge::operator_codex_files() == operator_before,
+        "the operator's real ~/.codex config.toml and hooks.json are byte-identical"
     );
 }

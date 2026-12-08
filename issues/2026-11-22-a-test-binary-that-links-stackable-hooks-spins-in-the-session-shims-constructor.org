@@ -1,0 +1,139 @@
+#+TITLE: A test binary that links stackable-hooks spins in the session shim's constructor
+* Issue
+  :PROPERTIES:
+  :status: open (found by S4 on gpu-server-001, 2026-11-17; re-measured 2026-11-22)
+  :recorded: 2026-11-22
+  :observed_in: gpu-server-001, an =ai --ah-lite= session preloading the fleet's command-trace shim (0.6.16 on 2026-11-17, 0.6.17 =/nix/store/xqpnsnz4grw2xz5ifk79wkg0pfy1d6nn-agent-harbor-cli-0.6.17= on 2026-11-22); agent-harbor @ origin/agents 6efaec2ca8 (and the H1 merge tree a6f4bce264)
+  :area: crates/stackable-hooks (copy detection, =ld_preload.rs=); crates/ah-command-trace-shim (ctor)
+  :END:
+
+* Observed
+
+  Inside an Agent Harbor session that preloads the command-trace shim,
+  =just test-rust-package stackable-hooks= (and
+  =test-rust-package-focused=) never finishes. The test binary builds,
+  then nextest's =--list= of it runs for ever: one thread, state =R=,
+  100% CPU, before =main=. On 2026-11-17 a run sat there for hours; on
+  2026-11-22 a run was killed by a 3000 s =timeout= with no test started.
+
+  A core taken by running the binary as our own child
+  (=timeout -s ABRT 20 <binary> --list=, then =coredumpctl dump=, then
+  =eu-stack=) shows the shim's constructor calling into the test
+  executable and back:
+
+  #+begin_example
+  #0  __stackable_dispatch_getpid     - libah_command_trace_shim.so
+  #1  __stackable_call_real_getpid    - stackable_hooks-963533673bd77d2f
+  #2  __stackable_dispatch_getpid     - stackable_hooks-963533673bd77d2f
+  #3  getpid                          - stackable_hooks-963533673bd77d2f
+  #4  ah_command_trace_shim::platform::linux::initialize_shim (ctor) - libah_command_trace_shim.so
+  #5  call_init / _dl_init / _dl_start_user - ld-linux-x86-64.so.2
+  #+end_example
+
+  On 2026-11-17, under 0.6.16 and the H1 merge tree, the same shape had
+  =fcntl= in place of =getpid=, reached from
+  =ah_command_trace_client::CommandTraceClient::connect= in the same
+  constructor.
+
+  What we measured beyond the stack, 2026-11-22:
+
+  - =nm -D= on the test binary lists no stackable-hooks symbol at all
+    (0 matches for =stackable=, case-insensitive): neither the copy
+    marker =__STACKABLE_PROPAGATION_REGISTRY= that =count_copies= looks
+    for nor the =__STACKABLE_SHARED_<symbol>= names that
+    =is_stackable_copy= looks for. It does export =getpid=, =fcntl=, and
+    so on. The linker puts a definition that interposes a shared
+    library's symbol into the dynamic table, and nothing else.
+  - =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 <binary> --list= lists all
+    24 tests and exits 0.
+  - =env -u LD_PRELOAD <binary> --list= still spins (timeout, 0 tests
+    listed). Removing the preload from the command line does not help,
+    because the session shim puts it back in the child's environment (it
+    is pinned, Command-Execution-Tracing.md § 8). So it is not a
+    workaround here, unlike for cargo in
+    [[file:2026-11-06-cargo-run-by-an-agent-under-the-0-6-16-command-trace-shim-can-hang-holding-the-target-lock.org]].
+
+* Likely cause (inferred, not proven)
+
+  Two stackable-hooks copies are loaded: the session shim (a preloaded
+  shared library) and the test executable, which links the crate
+  statically and whose =hook!= definitions interpose libc's functions.
+  The executable is first in lookup order, so the shim's own calls to
+  =getpid= or =fcntl= bind to the executable's hooks. Their real function
+  is =dlsym(RTLD_NEXT)= from the executable, which is the shim's exported
+  hook. The stacked-copy defences (=resolve_original= skipping copies,
+  =later_copy_original=; DESIGN.md, Linux, item 3) recognise a copy by
+  marker symbols in its dynamic table. An executable does not export
+  those, so neither copy sees the other, and the call goes round between
+  the two dispatchers instead of reaching libc. Frame #0 is the only
+  frame above #1, which suggests tail calls rather than visible recursion.
+  We have not stepped through it to confirm this.
+
+  The executable is a test binary here, but anything that links
+  stackable-hooks into an executable and runs under the session shim has
+  the same shape.
+
+* Reproduction
+
+  In an =ai --ah-lite= session on Linux, where =LD_PRELOAD= names the
+  session's =libah_command_trace_shim.so=:
+
+  #+begin_src sh
+  just test-rust-package-focused stackable-hooks absent_entry_point   # never finishes
+  # or, once built, directly:
+  timeout 20 <cargo-target>/debug/deps/stackable_hooks-<hash> --list; echo $?   # 124
+  timeout 20 env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 <same> --list; echo $?  # 0
+  #+end_src
+
+* Workaround
+
+  Run the stackable-hooks tests with
+  =env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 ./scripts/nix-env.sh -c "just test-rust-package stackable-hooks"=.
+  The commit and push hooks are not affected: they already drop the shim
+  and set that variable.
+
+* Expected
+
+  A process with two stackable-hooks copies reaches the real function
+  whichever copy is an executable. A test should run an executable that
+  links the crate under a preloaded copy, and should fail with the copy
+  detection reverted. Running the crate's own tests inside a session
+  should then finish.
+
+* Also observed 2026-12-04: still spins under the 0.6.19 shim
+
+  Re-measured on nixos-ci-bare-001 on a plain build of =origin/agents=
+  =90f39781cc= (=cargo build --tests -p stackable-hooks=, built without the
+  session shim), run from a session whose =LD_PRELOAD= is the fleet shim
+  0.6.19 (=/nix/store/rvvr2dd3…-agent-harbor-cli-0.6.19/lib/libah_command_trace_shim.so=):
+
+  #+begin_example
+  timeout 20 stackable_hooks-5673f51cb72590d8 --list --format terse
+      # rc=124, nothing listed
+  timeout 20 env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 stackable_hooks-5673f51cb72590d8 --list --format terse
+      # rc=0, 25 lines
+  #+end_example
+
+  Under =strace -f=, the same crate's test binary built from the
+  =rq-ahsbx/monitor-blessed-daemon-v2= branch stops making system calls
+  right after its start-up =getrandom= and stays in state =R=.
+  =ptrace= attach is refused on this host, so no new stack was taken; the
+  shape matches the cores above. Found while running the blessed-daemon
+  tests, which now clear the preload with the leave marker for that
+  reason.
+
+  specs/Stackable-Hooks-Coordination-ABI.md (version 1, approved
+  2026-12-02) does not cover this process shape. Its "Terms" define a
+  participant as "a shared library that registers hooks through this ABI",
+  and § 4 counts participants as the objects that export
+  =__STACKABLE_PROPAGATION_REGISTRY=, with "the main program and the vDSO
+  ... excluded". An executable that links stackable-hooks statically still
+  defines and interposes =F= (the test binary exports =getpid=, =fcntl=,
+  …) but is neither a participant nor skipped as one, so § 4's "first
+  definition of =F=, in the loader's search order, that belongs to no
+  participant" finds the executable's own hook. The ABI should either say
+  that an executable must not interpose a hooked function while a
+  participant is loaded, or treat such an executable as a participant
+  (copy detection by symbol in the main program); the § 8 conformance
+  suite then needs the case "an executable that links the crate, under a
+  preloaded participant".

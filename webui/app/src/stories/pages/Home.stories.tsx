@@ -23,6 +23,7 @@ import { AnswerNotAcceptedError } from '@agent-harbor/rest-client';
 import { createMockChangesApi } from '../../stand-ins/changes';
 import { createFixtureHomeApi } from '../../stand-ins/home';
 import { page } from './home-page';
+import { phoneStory } from '../phone-frame';
 
 const meta = {
   title: 'Pages/Home',
@@ -234,6 +235,17 @@ export const CodingTaskChosen: Story = {
 /** A Manager conversation with turns from two forks (TDP-AREQ17). */
 export const Conversation: Story = { render: () => page({ conversationId: 'conv-areq-ledger' }) };
 
+/** The status bar's bell pressed on the Manager conversation: the inbox list over the page. */
+export const ConversationInboxOpen: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('input-required-trigger'));
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('inbox-list'),
+    ).toBeVisible();
+  },
+};
+
 /**
  * A conversation the Manager started on an event (HOME-22): the event row with
  * a link to its source, then the Manager's turn, and its waiting question at
@@ -404,3 +416,9 @@ export const RapidFireCodingTasks: Story = {
     );
   },
 };
+
+/** The new-conversation page on an iPhone 13, its safe areas shown (WUI-PHONE-AREQ1). */
+export const NewConversationIPhone: Story = { render: () => page(), ...phoneStory('iphone13') };
+
+/** The same on a Pixel 7. */
+export const NewConversationPixel: Story = { render: () => page(), ...phoneStory('pixel7') };

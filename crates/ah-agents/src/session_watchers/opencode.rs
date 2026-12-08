@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, recorded_time_span_ms,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, TailWake, recorded_time_span_ms,
 };
 
 // ============================================================================
@@ -501,6 +501,9 @@ pub struct OpenCodeSessionWatcher {
     force_sqlite: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
+    /// How the SQLite watch waits at the end of the store
+    /// ([`SessionFileWatcher::set_tail_wake`]); the JSON formats poll.
+    tail_wake: TailWake,
 }
 
 /// Progress a watch loop publishes back to the [`OpenCodeSessionWatcher`]
@@ -591,7 +594,7 @@ struct JsonWatchMode {
 /// How the SQLite watch loop reads the store: whether it skips what is
 /// already there, and whether the store is complete
 /// ([`OpenCodeSessionWatcher::complete_read`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SqliteWatchMode {
     start_from_end: bool,
     complete_read: bool,
@@ -599,6 +602,10 @@ struct SqliteWatchMode {
     dialect: &'static SqliteStoreDialect,
     /// [`OpenCodeSessionWatcher::with_history_before`], Unix ms.
     history_before_ms: Option<u64>,
+    /// How the watcher waits for the store to change: nudged by the
+    /// recording's discovery watch, or polling (`specs/AHR-Event-Fusion.md`
+    /// § "Tail wakeups").
+    tail_wake: TailWake,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -850,6 +857,7 @@ impl OpenCodeSessionWatcher {
             sqlite_dialect: &OPENCODE_SQLITE,
             force_sqlite: false,
             shutdown_tx: None,
+            tail_wake: TailWake::polling(),
         }
     }
 
@@ -1622,10 +1630,18 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSessionRow>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
-        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // untrusted-database hardening, and no file is created or written
+        // beside the store (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        // Its `quick_check` runs once per state of the store in this process
+        // (`IntegrityScan::QuickCheckOncePerFileState`): a bulk import reads
+        // every session of one store, and a whole-file scan per session made
+        // an import of a 72 MB store of 8,781 sessions take a day (m4,
+        // 2026-12-01).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let directory_column = Self::sqlite_directory_column(&conn)?;
         let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
         let query = format!(
@@ -1678,10 +1694,18 @@ impl OpenCodeSessionWatcher {
     ) -> SessionWatcherResult<Vec<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
         // OpenCode's store is a foreign file; a one-shot read gets the full
-        // untrusted-database hardening, `quick_check` included, and no file is created or written beside the store
-        // (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
-        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().without_side_files())
-            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        // untrusted-database hardening, and no file is created or written
+        // beside the store (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`).
+        // Its `quick_check` runs once per state of the store in this process
+        // (`IntegrityScan::QuickCheckOncePerFileState`): a bulk import reads
+        // every session of one store, and a whole-file scan per session made
+        // an import of a 72 MB store of 8,781 sessions take a day (m4,
+        // 2026-12-01).
+        let conn = open_foreign_sqlite(
+            db_path,
+            ForeignOpenOptions::new().without_side_files().checked_once_while_unchanged(),
+        )
+        .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
@@ -2013,6 +2037,7 @@ impl OpenCodeSessionWatcher {
             complete_read,
             dialect,
             history_before_ms,
+            tail_wake,
         } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
@@ -2047,8 +2072,9 @@ impl OpenCodeSessionWatcher {
                     return;
                 }
                 // Nothing to consume yet, and nothing learned about whether we
-                // are caught up — leave the flag as it stands.
-                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                // are caught up — leave the flag as it stands. Its creation is
+                // a change discovery reports, so a nudged wake ends then.
+                tail_wake.wait().await;
                 continue;
             }
 
@@ -2115,7 +2141,10 @@ impl OpenCodeSessionWatcher {
                 }
             }
 
-            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+            // Wait for the store to change: a nudge from the recording's
+            // watch (OpenCode writes the `-wal` sidecar, which discovery
+            // routes here), or the poll interval when nothing nudges.
+            tail_wake.wait().await;
         }
     }
 
@@ -2413,6 +2442,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let progress = self.progress.clone();
         let complete_read = self.complete_read;
         let history_before_ms = self.history_before_ms;
+        let tail_wake = self.tail_wake.clone();
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -2441,6 +2471,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                         complete_read,
                         dialect,
                         history_before_ms,
+                        tail_wake,
                     },
                 )
                 .await;
@@ -2500,6 +2531,8 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        // A nudged wait would otherwise last until its fallback.
+        self.tail_wake.interrupt();
 
         debug!(
             "OpenCodeSessionWatcher: Stopped watching {}",
@@ -2510,6 +2543,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 
     /// **Not a byte offset.** OpenCode's session state lives in a SQLite
@@ -4234,7 +4271,8 @@ mod tests {
     }
 
     /// OpenCode's store belongs to OpenCode: every read (the one-shot
-    /// selection and listing, and the watcher's poll) leaves its directory as
+    /// selection and listing, the watcher's poll, and the import's
+    /// whole-session read) leaves its directory as
     /// it was, creating no `-wal` or `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
@@ -4266,6 +4304,14 @@ mod tests {
                 )
                 .expect("poll the store");
                 assert!(!scan.events.is_empty(), "the poll read the session");
+                // `ah session import`'s whole-session read of the same store.
+                let records = crate::session_watchers::store_records::opencode_sqlite_records(
+                    db_path,
+                    Some("ses_sqlite"),
+                )
+                .expect("read the session's records")
+                .expect("the session is in the store");
+                assert!(!records.records.is_empty(), "the import read the session");
             },
         );
     }

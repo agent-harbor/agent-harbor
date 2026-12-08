@@ -10,9 +10,11 @@ license = "AGPL-3.0-only"
 [dependencies]
 ah-process-output = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 blake3 = { workspace = true }
 cpal = "0.17"
 dirs = { workspace = true }
+futures = { workspace = true }
 hound = "3.5"
 libc = { workspace = true }
 serde = { workspace = true }
@@ -56,6 +58,13 @@ optional = true
 default-features = false
 features = ["shared"]
 
+# The `realtime-ws` dialogue backend's WebSocket client and its audio
+# encoding (feature realtime-ws).
+[dependencies.tokio-tungstenite]
+version = "0.24"
+optional = true
+features = ["rustls-tls-webpki-roots"]
+
 [dependencies.whisper-rs]
 version = "0.16"
 optional = true
@@ -64,6 +73,14 @@ optional = true
 default = []
 local-whisper = ["dep:whisper-rs"]
 cloud-whisper = ["dep:reqwest"]
+# Self-hosted server backends (`kind = "openai-audio-http"`): speech-to-text
+# and text-to-speech over an OpenAI-compatible audio server such as the
+# Agent Harbor inference node (Voice-Backend-System.md).
+openai-audio-http = ["dep:reqwest"]
+# The full voice-dialogue backend (`kind = "realtime-ws"`): the talker's
+# Realtime-subset WebSocket protocol (Voice-Backend-System.md). It reuses the
+# server backends' key handling and manifest discovery.
+realtime-ws = ["openai-audio-http", "dep:tokio-tungstenite"]
 communication-channel = ["dep:ah-core"]
 semantic-index = ["dep:ah-semantic-index"]
 neural-vad-onnx = ["dep:ort"]
@@ -79,5 +96,7 @@ default-features = false
 features = ["load-dynamic"]
 
 [dev-dependencies]
+# The fixture audio server of tests/openai_audio_http.rs.
+axum = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }

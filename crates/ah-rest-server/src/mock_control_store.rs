@@ -281,6 +281,11 @@ impl SessionStore for MockControlSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: ah_rest_api_contract::WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -327,12 +332,14 @@ impl SessionStore for MockControlSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -387,7 +394,8 @@ impl SessionStore for MockControlSessionStore {
                 }
             }
             return Ok(Some(InternalSession {
-                extras_request: None,
+                created_from_request: false,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
@@ -396,6 +404,7 @@ impl SessionStore for MockControlSessionStore {
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             }));
         }
 
@@ -788,7 +797,8 @@ mod tests {
     fn make_internal_session(session_id: &str) -> InternalSession {
         let now = Utc::now();
         InternalSession {
-            extras_request: None,
+            created_from_request: false,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
@@ -819,6 +829,9 @@ mod tests {
                     resources: None,
                 },
                 workspace: ah_rest_api_contract::WorkspaceInfo {
+                    branch_id: None,
+                    continuous_snapshots: None,
+                    transport: None,
                     snapshot_provider: "git".to_string(),
                     snapshot_preference: Vec::new(),
                     mount_path: "/tmp/workspace".to_string(),
@@ -851,12 +864,14 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                manager: None,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 allowed_tools: None,
             },
             logs: Vec::new(),
@@ -864,6 +879,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         }
     }
 

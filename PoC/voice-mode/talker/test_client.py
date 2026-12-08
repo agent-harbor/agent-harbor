@@ -61,6 +61,9 @@ import numpy as np
 import soundfile as sf
 import websockets
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "keys"))
+from inference_node_key import auth_headers  # noqa: E402
+
 SR = 24000
 DEFAULT_INSTRUCTIONS = (
     "You are Harbor, the voice of Agent Harbor, a coding assistant. You talk with a developer. "
@@ -218,7 +221,9 @@ async def run(args) -> tuple[list[dict], list[dict]]:
         wavs[k] = work / f"q-{k}.wav"
         make_wav(wavs[k], q)
     results = []
-    async with websockets.connect(args.url, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
+    # The inference node's key on the upgrade, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with websockets.connect(args.url, max_size=32 * 1024 * 1024, open_timeout=30,
+                                  additional_headers=auth_headers(args.url)) as ws:
         c = Client(ws)
         await c.expect("session.created")
         await c.send(type="session.update", session=session_config(args))
@@ -335,7 +340,9 @@ def talker_clients(url: str) -> int | None:
 
     u = urlparse(url)
     try:
-        with urllib.request.urlopen(f"http://{u.hostname}:{u.port or 80}/health", timeout=5) as r:
+        health = f"http://{u.hostname}:{u.port or 80}/health"
+        # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+        with urllib.request.urlopen(urllib.request.Request(health, headers=auth_headers(health)), timeout=5) as r:
             return json.loads(r.read().decode()).get("clients")
     except (OSError, ValueError):
         return None
@@ -360,8 +367,10 @@ async def bench(args) -> list[dict]:
     async with contextlib.AsyncExitStack() as stack:
         clients = {}
         for m in modes:
+            # The inference node's key on the upgrade, when this host has one (IN-AREQ9).
             ws = await stack.enter_async_context(websockets.connect(args.url, max_size=32 * 1024 * 1024,
-                                                                    open_timeout=30))
+                                                                    open_timeout=30,
+                                                                    additional_headers=auth_headers(args.url)))
             c = Client(ws)
             await c.expect("session.created")
             await c.send(type="session.update", session=session_config(args, m))

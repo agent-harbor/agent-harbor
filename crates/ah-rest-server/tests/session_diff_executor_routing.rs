@@ -315,6 +315,9 @@ async fn insert_vm_session(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: workspace_provider.to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/home/agent/agent-harbor".to_string(),
@@ -347,19 +350,22 @@ async fn insert_vm_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
     state
         .session_store
         .insert_session(
             InternalSession {
-                extras_request: None,
+                created_from_request: false,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
@@ -368,6 +374,7 @@ async fn insert_vm_session(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             },
             None,
             None,

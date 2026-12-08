@@ -104,9 +104,8 @@ pub(crate) enum SignalOrigin {
     /// the recorder's command supervisor retiring the recorded tree, which
     /// signals the agent too. On Linux it is queued with the mark
     /// `ah_proc_contain::walk::TREE_SIGNAL` (`SI_QUEUE`); on macOS, which has
-    /// no queued signals, it is a `kill(2)` whose sender is the supervisor
-    /// the launch was started under
-    /// (`ah_proc_contain::walk::tree_signal_sender`).
+    /// no queued signals, it is a `kill(2)` the supervisor the launch was
+    /// started under wrote down for it first (`ah_proc_contain::tree_stops`).
     TreeWide = 1,
     /// Sent by a process any other way: `kill(2)` (`SI_USER`), an unmarked
     /// `sigqueue(3)`, `tgkill(2)`.
@@ -667,7 +666,7 @@ impl<'a> LaunchWait<'a> {
 /// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
 /// by the signal, as the launch would have under `exec`, which it had not
 /// reached yet.
-async fn stop_before_spawn(
+pub(crate) async fn stop_before_spawn(
     location: Option<&crate::session_priority::AdoptedRowLocation>,
     received: ReceivedSignal,
 ) -> ! {
@@ -997,6 +996,53 @@ pub(crate) struct HandedOver {
     pub(crate) signals: tokio::sync::mpsc::UnboundedReceiver<ReceivedSignal>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl HandedOver {
+    /// Stop handling the stop signals, and return one that reached the
+    /// launch before the handling stopped and was not acted on yet (the
+    /// caller acts on it: [`stop_before_spawn`] at a launch's handoff, or
+    /// [`die_by`] once its row is settled).
+    ///
+    /// With `restore_prior`, each signal that had the default action when the
+    /// handling was installed gets it back, **before** the handling's actions
+    /// are removed, so a signal arriving meanwhile takes the default action
+    /// rather than reach `signal-hook-registry`'s handler with no action left
+    /// (which ignores it: the registry does not restore the default by
+    /// itself). Without it, only the actions are removed, and the registry's
+    /// handler stays installed.
+    ///
+    /// # Hazard
+    ///
+    /// The registry installs its handler for a signal only when it first
+    /// registers an action for it, and keeps it registered, as far as it
+    /// knows, after this. So after a release with `restore_prior`, a later
+    /// `signal-hook`, `tokio::signal` or other `signal-hook-registry`
+    /// registration of one of these signals in this process silently never
+    /// runs: the kernel delivers the signal by its default action. Restore
+    /// only where nothing in the process registers these signals through the
+    /// registry afterwards (a forwarder with `sigaction` of its own, or none);
+    /// an arm that does (the ACP arm's
+    /// `ah_agents::agent_process_group::retire_agents_on_termination_signals`,
+    /// the macOS Seatbelt stand-in's `signal_hook::iterator::Signals`
+    /// forwarder) releases without it.
+    pub(crate) fn release(mut self, restore_prior: bool) -> Option<ReceivedSignal> {
+        if restore_prior {
+            for signal in &self._listener.default_before {
+                // SAFETY: restores the default action, which needs no handler.
+                unsafe {
+                    libc::signal(*signal, libc::SIG_DFL);
+                }
+            }
+        }
+        // Read after the restore: a signal the handling took before it, and
+        // has not acted on, is the caller's. (A record still in flight from
+        // the handler to the reader task is not seen.)
+        let pending = self.signals.try_recv().ok();
+        drop(self);
+        pending
+    }
+}
+
 /// The stop signals of a launch about to register its own session row,
 /// handled from **before** the row is written: installed, not yet acted on.
 /// Turned into [`AdoptedStopSignals`] once the row is registered
@@ -1161,7 +1207,13 @@ async fn watch_before_spawn(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct StopSignalListener {
     actions: Vec<signal_hook_registry::SigId>,
+    /// The stop signals whose disposition was the default action when this
+    /// was installed ([`HandedOver::release`]).
+    default_before: Vec<libc::c_int>,
     reader: tokio::task::JoinHandle<()>,
+    /// The tree-wide stops the command supervisor wrote down (macOS; read by
+    /// the actions, closed once the last of them is gone).
+    _tree_stops: std::sync::Arc<ah_proc_contain::tree_stops::TreeStops>,
 }
 
 /// One delivery as the handler writes it: signal, origin tag, sender pid.
@@ -1233,6 +1285,19 @@ fn record_channel() -> std::io::Result<(RecordWriter, RecordReader)> {
     ))
 }
 
+/// Whether `signal`'s current disposition is the default action.
+#[cfg(unix)]
+fn is_default(signal: libc::c_int) -> std::io::Result<bool> {
+    // SAFETY: a null new action only queries; `current` is written on success.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(current.sa_sigaction == libc::SIG_DFL)
+    }
+}
+
 /// Whether `signal`'s current disposition is "ignore".
 #[cfg(unix)]
 fn is_ignored(signal: libc::c_int) -> std::io::Result<bool> {
@@ -1255,10 +1320,16 @@ impl StopSignalListener {
         let writer = std::sync::Arc::new(writer);
         let launcher = std::process::id() as libc::pid_t;
         // Read through the launch, which keeps it past the scrub of its
-        // environment (`AH_TREE_SIGNAL_SENDER` is gone by the time a launch
-        // with an adopted row prepares its wait).
-        let tree_sender = crate::agent::start::launch_tree_signal_sender().unwrap_or(0);
+        // environment (`AH_TREE_STOP_RECORD` is gone by the time a launch
+        // with an adopted row prepares its wait). Linux reads the queued
+        // signal's mark instead, and is named no record. A record that cannot
+        // be opened is not used: every stop is then passed on, as with none.
+        let tree_stops = std::sync::Arc::new(ah_proc_contain::tree_stops::TreeStops::new());
+        if tree_stops.open(crate::agent::start::launch_tree_stop_record()).is_err() {
+            let _ = tree_stops.open(None);
+        }
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
+        let mut default_before = Vec::new();
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {
                 signal_hook_registry::unregister(id);
@@ -1274,7 +1345,11 @@ impl StopSignalListener {
                     return Err(error);
                 }
             }
+            if is_default(signal).unwrap_or(false) {
+                default_before.push(signal);
+            }
             let writer = std::sync::Arc::clone(&writer);
+            let stops = std::sync::Arc::clone(&tree_stops);
             let action = move |info: &libc::siginfo_t| {
                 // Async-signal-safe only: getpid, signal, raise, send.
                 // SAFETY: plain syscalls.
@@ -1288,7 +1363,7 @@ impl StopSignalListener {
                         return;
                     }
                 }
-                let (origin, sender) = siginfo_origin(info, tree_sender);
+                let (origin, sender) = siginfo_origin(info, signal, &stops);
                 writer.send([signal, origin as i32, sender]);
             };
             // SAFETY: the action only makes async-signal-safe calls.
@@ -1319,7 +1394,15 @@ impl StopSignalListener {
                 }
             }
         });
-        Ok((Self { actions, reader }, receiver))
+        Ok((
+            Self {
+                actions,
+                default_before,
+                reader,
+                _tree_stops: tree_stops,
+            },
+            receiver,
+        ))
     }
 }
 
@@ -1333,13 +1416,15 @@ impl Drop for StopSignalListener {
     }
 }
 
-/// The origin and sender of a delivery, read in the signal handler.
-/// Async-signal-safe. (`tree_sender` is for macOS, where a tree-wide stop is
-/// told by its sender; Linux reads the queued signal's mark.)
+/// The origin and sender of a delivery of `signal`, read in the signal
+/// handler. Async-signal-safe. (`tree_stops` is for macOS, where a tree-wide
+/// stop is told by the supervisor's record; Linux reads the queued signal's
+/// mark.)
 #[cfg(target_os = "linux")]
 fn siginfo_origin(
     info: &libc::siginfo_t,
-    _tree_sender: libc::pid_t,
+    _signal: libc::c_int,
+    _tree_stops: &ah_proc_contain::tree_stops::TreeStops,
 ) -> (SignalOrigin, libc::pid_t) {
     match info.si_code {
         libc::SI_KERNEL => (SignalOrigin::Kernel, 0),
@@ -1370,44 +1455,37 @@ fn siginfo_origin(
 #[cfg(target_os = "macos")]
 const DARWIN_SI_USER: libc::c_int = 0x10001;
 
-/// The origin and sender of a delivery, read in the signal handler.
-/// Async-signal-safe.
+/// The origin and sender of a delivery of `signal`, read in the signal
+/// handler. Async-signal-safe.
 ///
 /// Darwin 25 delivers a `kill(2)`, the terminal's Ctrl-C and its hangup
-/// alike with `si_code` 0 and `si_pid` set (to the sender, or to the process
-/// that wrote the `^C` or closed the terminal; measured, see
-/// [`DARWIN_SI_USER`]). So `si_pid` is read whatever `si_code` says: a
-/// delivery from `tree_sender` (the command supervisor the launch runs under,
-/// `AH_TREE_SIGNAL_SENDER`) is one of its tree-wide stop, which reached the
-/// agent too (`specs/CLI/server.md` § Signals and exit status: "a `kill(2)`
-/// whose sender (`si_pid`) is that supervisor is read as tree-wide"). Any
-/// other delivery is a `kill(2)` only when `si_code` says so, and otherwise
-/// has no origin, which [`agent_already_received`] reads by the terminal rule
-/// (the rule `ah_proc_contain::walk::darwin_command_received_forwarded_signal`
-/// applies for the same reason).
+/// alike with `si_code` 0, and `si_pid` names the sender only of a signal
+/// delivered at once: one that was pending reads 0, or the pid of a child
+/// whose exit, stop or continue was posted meanwhile (measured, see
+/// [`DARWIN_SI_USER`] and `specs/CLI/server.md` § Signals and exit status).
+/// So the sender decides nothing. A delivery the command supervisor the
+/// launch runs under wrote down for it before sending it to the whole tree
+/// (`tree_stops`, its record named in `AH_TREE_STOP_RECORD`;
+/// [`ah_proc_contain::tree_stops::TreeStops::take`]) is one of its tree-wide
+/// stop, which reached the agent too (`specs/CLI/server.md` § Signals and
+/// exit status). Any other delivery is a `kill(2)` only when `si_code` says
+/// so, and otherwise has no origin, which [`agent_already_received`] reads by
+/// the terminal rule (the rule
+/// `ah_proc_contain::walk::darwin_command_received_forwarded_signal` applies
+/// for the same reason). `si_pid` is kept for diagnostics.
 #[cfg(target_os = "macos")]
-fn siginfo_origin(info: &libc::siginfo_t, tree_sender: libc::pid_t) -> (SignalOrigin, libc::pid_t) {
-    let sender = info.si_pid;
-    if sender > 0 && sender == tree_sender {
+fn siginfo_origin(
+    info: &libc::siginfo_t,
+    signal: libc::c_int,
+    tree_stops: &ah_proc_contain::tree_stops::TreeStops,
+) -> (SignalOrigin, libc::pid_t) {
+    let sender = info.si_pid.max(0);
+    if tree_stops.take(signal) {
         (SignalOrigin::TreeWide, sender)
     } else if info.si_code == DARWIN_SI_USER {
-        (killed_by(sender, tree_sender), sender)
+        (SignalOrigin::Sent, sender)
     } else {
-        (SignalOrigin::Unknown, sender.max(0))
-    }
-}
-
-/// The origin of a `kill(2)` from `sender` (`si_pid`), where `tree_sender`
-/// (0 for none) is the command supervisor the launch was started under, every
-/// signal of which is one of a stop sent to the whole tree. The kernel fills
-/// in `si_pid`; a sender cannot pass for another. Used on macOS, which has no
-/// queued signals to mark a tree-wide stop with.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn killed_by(sender: libc::pid_t, tree_sender: libc::pid_t) -> SignalOrigin {
-    if tree_sender > 0 && sender == tree_sender {
-        SignalOrigin::TreeWide
-    } else {
-        SignalOrigin::Sent
+        (SignalOrigin::Unknown, sender)
     }
 }
 

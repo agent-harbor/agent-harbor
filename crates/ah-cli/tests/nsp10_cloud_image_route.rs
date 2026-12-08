@@ -43,7 +43,7 @@
 //! (`.claude/.credentials.json`, the file `ah agent start` projects into a
 //! VM it launches for its own operator), an `ANTHROPIC_API_KEY` in the
 //! daemon's environment, and the Extras entitlement token
-//! (`AH_PLATFORM_TOKEN`, `ah_cli::agent::extras_entitlement`). Each holds a
+//! (`AH_PLATFORM_TOKEN`, `ah_cli::agent::extensions_entitlement`). Each holds a
 //! distinct marker. The process environment is set once, before any runtime
 //! starts, and every test in this binary sets the same values.
 //!
@@ -101,7 +101,7 @@ use ah_local_db::{
     Database, RecordLayer4BranchStartingPointArtifactParams, StartingPointStore, TenantContext,
 };
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExtrasRequest, LlmProviderConfig, OutputConfig,
+    CreateTaskRequest, CreateTaskResponse, ExtensionsRequest, LlmProviderConfig, OutputConfig,
     RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionEvent, SessionStatus,
 };
 use ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot;
@@ -322,7 +322,7 @@ fn task_request(
     starting_point_id: &str,
     workspace: &std::path::Path,
     llm_provider: Option<LlmProviderConfig>,
-    extras: Option<ExtrasRequest>,
+    extras: Option<ExtensionsRequest>,
 ) -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
@@ -364,7 +364,7 @@ fn task_request(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras,
+        extensions: extras,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -379,7 +379,9 @@ fn task_request(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -556,7 +558,7 @@ impl Route {
         &self,
         log: &TestLog,
         llm_provider: Option<LlmProviderConfig>,
-        extras: Option<ExtrasRequest>,
+        extras: Option<ExtensionsRequest>,
     ) -> String {
         let response = self
             .http
@@ -1063,9 +1065,9 @@ fn e2e_nsp10_cloud_route_refuses_credentials_it_cannot_carry_before_boot() {
         }
 
         // A task that requests Extras.
-        let extras = ExtrasRequest {
+        let extras = ExtensionsRequest {
             without: vec!["nsp10-extra".to_string()],
-            ..ExtrasRequest::default()
+            ..ExtensionsRequest::default()
         };
         let extras_session = route.create_task(&log, Some(session_provider()), Some(extras)).await;
         let (final_status, all) = route.wait_end(&log, &extras_session, 30).await;

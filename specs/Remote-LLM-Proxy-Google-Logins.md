@@ -14,6 +14,8 @@ interception of `oauth2.googleapis.com` and the per-host CA check
 the same refresher with Gemini CLI's client, the placeholder shape
 `gemini-google`, the token-info answer on `oauth2.googleapis.com`, checked
 against the real Gemini CLI 0.64.0 and 0.40.1.
+☐ The replay of a request after a refreshed `401`
+([§ Serving without custody](#serving-without-custody), the _When._ item).
 
 **Problem.** agy (the AntiGravity CLI) signs in with a Google account. Its
 login carries a Google OAuth refresh token, so the proxy's rotating-credential
@@ -111,8 +113,21 @@ payload.
   expires within five minutes (agy itself, a Go `oauth2.TokenSource`,
   refreshes ten seconds before `expiry`; the wider margin keeps a long
   streaming request inside the token's life), and after an upstream `401`
-  answered to a request that carried the current access token (the `401`
-  is then passed on, as for a held login, Q21). One refresh in flight per
+  answered to a request that carried the current access token. A refresh
+  after a `401` that succeeds is followed by **one replay** of that request
+  with the new access token, and the replay's answer is the one the agent
+  receives: agy and Gemini CLI report a `401` to an unexpired token as an
+  error and do not retry it ([§ What the device's agy sees](#what-the-devices-agy-sees),
+  [§ Gemini CLI](#gemini-cli)), so a `401` passed on would fail the
+  agent's request although the login works. The replay has the conditions
+  of a switch's replay
+  ([Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out](Remote-LLM-Proxy-Account-Selection.md#runtime-switching-and-wait-out)):
+  the `401`'s whole body (at most 64 KiB) is read before any byte of it is
+  passed on, and the body sent again is the one the agent sent. A `401`
+  whose body is larger, a `401` to the replay itself, and the organization
+  refusal are passed on; a refresh that fails answers as § Failures says.
+  This differs from a held login, whose `401` is passed on for the agent's
+  own recovery to retry (Q21). One refresh in flight per
   account (an in-process single-flight); requests that need it wait for it.
   The stored access token is used first while it is valid.
 - **Nothing is written back.** The refreshed access token lives in the
@@ -212,7 +227,7 @@ placeholder `StoredToken`:
 - **Which app data directories** (decision Q58). The default one, and the
   one each `--app_data_dir` among agy's arguments names — the operator's
   arguments after `--` (`ah agy … -- --app_data_dir=antigravity`, as
-  `ai --ah-lite` passes them) — read as agy reads them: `--app_data_dir=X`,
+  the fleet's launches pass them) — read as agy reads them: `--app_data_dir=X`,
   `-app_data_dir=X`, `--app_data_dir X` and `-app_data_dir X`; the value of
   another option that takes one (`--add-dir --app_data_dir=x`) and anything
   after `--` are not occurrences. agy uses the last occurrence; the launch
@@ -240,11 +255,11 @@ placeholder `StoredToken`:
   the managed home has meanwhile gained and never moving the login file or
   the markers.
 - **The OS keyring.** agy reads the OS keyring before its token file unless
-  a keyring-unavailable marker is less than an hour old, so the fresh
-  markers keep it on the placeholder (the existing rule of AntiGravity.md
-  § Known limitations applies: a session that outlives the marker's hour may
-  read a keyring login of the device's own, which the proxy then replaces on
-  every Cloud Code request).
+  a keyring-unavailable marker is less than an hour old. The launch keeps
+  the markers fresh for as long as the session runs
+  ([AntiGravity.md § Launching a stored account](3rd-Party-Agents/AntiGravity.md#launching-a-stored-account-ah-agy---account-name)),
+  so agy stays on the placeholder for the whole session and never reads a
+  keyring login of the device's own.
 - **agy never refreshes during a session.** agy refreshes only when its
   token's `expiry` has passed (observed with agy 1.4.5: a Cloud Code `401`
   answered to an unexpired token is reported as an error, not refreshed),
@@ -319,7 +334,8 @@ recorded client the proxy answers `remote_proxy_google_login_needs_login`
 says so and names `ah credentials pull` on the proxy host. Gemini CLI
 refreshes five minutes before `expiry_date`
 (`eagerRefreshThresholdMillis`) and, with an `expiry_date` set, never after
-a `401`; the proxy's own margin and `401` rule are agy's.
+a `401`; the proxy's own margin and `401` rule (a refresh, then one replay)
+are agy's.
 
 **Hosts.** The access token is presented as `Authorization: Bearer` on
 Gemini CLI's Code Assist host `cloudcode-pa.googleapis.com` only
@@ -410,7 +426,8 @@ with test clients as devices): a capture session for an agy Google account
 is issued with the `agy-google` descriptor; Cloud Code requests carry the
 access token the proxy obtained, never the placeholder; an expiring access
 token is refreshed on the proxy host once per expiry with agy's grant shape
-(the stored refresh token, form-encoded) and an upstream `401` refreshes it;
+(the stored refresh token, form-encoded) and an upstream `401` refreshes it
+and the same request is answered with the new token;
 the key file is unchanged; the identity host forwards the user-info lookup
 and refuses another Google API with `remote_proxy_identity_path_refused`;
 a placeholder refresh grant to
@@ -608,7 +625,7 @@ Resolved open questions of this part. The index of every decision
 
 - **agy's login under another app data directory** (FC8). The placeholder
   login was written only to `.gemini/antigravity-cli/`, so an agy launched
-  with any other `--app_data_dir` (`ai --ah-lite` passes
+  with any other `--app_data_dir` (the fleet's launches pass
   `--app_data_dir=antigravity` to share its data with the Antigravity app)
   found no login there — the session home linked the managed home's
   directory of that name — and started its browser sign-in, or would have

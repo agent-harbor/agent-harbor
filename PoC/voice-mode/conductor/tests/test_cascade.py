@@ -27,8 +27,11 @@ PCM_PER_CHAR = 480  # bytes of 24 kHz PCM16 the TTS stub returns per character (
 
 class Stubs:
     def __init__(self, heard="What failed?", reply="It was the test step. Let me check the rest.",
-                 tts_delay=0.0, chat_delay=0.0):
-        self.heard, self.reply = heard, reply
+                 tts_delay=0.0, chat_delay=0.0, sample=b"\x01\x00", chat_failures=0):
+        """`sample`: the one 16-bit sample the TTS stub repeats; a loud one (b"\x00\x40")
+        is audible to the conductor (its --audible-rms), the default is not."""
+        self.heard, self.reply, self.sample = heard, reply, sample
+        self.chat_failures = chat_failures  # the first N chat requests answer 500
         self.tts_delay, self.chat_delay = tts_delay, chat_delay
         self.stt_bodies, self.chat_bodies, self.tts_texts = [], [], []
 
@@ -40,6 +43,9 @@ class Stubs:
     async def chat(self, request):
         body = await request.json()
         self.chat_bodies.append(body)
+        if self.chat_failures > 0:
+            self.chat_failures -= 1
+            return web.Response(status=500, text="model unavailable")
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await resp.prepare(request)
         for word in self.reply.split(" "):
@@ -55,7 +61,7 @@ class Stubs:
         assert body["response_format"] == "pcm"
         resp = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
         await resp.prepare(request)
-        pcm = b"\x01\x00" * (PCM_PER_CHAR // 2) * len(body["input"])
+        pcm = self.sample * (PCM_PER_CHAR // 2) * len(body["input"])
         for i in range(0, len(pcm), 4801):  # odd-sized chunks: the talker keeps samples whole
             await asyncio.sleep(self.tts_delay)
             await resp.write(pcm[i:i + 4801])
@@ -192,3 +198,112 @@ def test_vuc_d1_cascade_sentences(text, sentences):
         out += split.push(ch)
     out += split.flush()
     assert out == sentences
+
+
+async def test_vuc_d1_cascade_warm_primes_the_models_prefix_and_tts_without_a_reply():
+    """Window 2: the cascade's first reply took 17-26 s, cold. Warming while the
+    call rings sends the exact prefix the opening will send (the instructions,
+    then the brief as a note), for one token, and wakes TTS; nothing is spoken."""
+    async with Stubs() as s:
+        t = s.talker
+        await t.inject_text("[call brief] Fixture summary.", role="system", respond=False)
+        timing = await t.warm()
+        assert set(timing) >= {"llm_secs", "tts_secs"} and "error" not in timing
+        warm = s.chat_bodies[0]
+        assert warm["max_tokens"] == 1 and warm["stream"] is False and warm.get("cache_prompt") is True
+        assert warm["messages"] == [{"role": "system", "content": "You are Harbor."},
+                                    {"role": "user", "content": "(System note: [call brief] Fixture summary.)"}]
+        assert len(s.tts_texts) == 1
+        assert t.queue.empty() or all(e.kind in ("ready", "item_created") for e in list(t.queue._queue))
+        # The opening's request starts with the warmed prefix.
+        await t.inject_text("[call opens] Speak first.", role="system", respond=True)
+        await collect(t)
+        opening = s.chat_bodies[1]["messages"]
+        assert opening[0] == warm["messages"][0]
+        assert opening[1]["content"].startswith(warm["messages"][1]["content"])
+
+
+async def test_vuc_d1_cascade_warm_failure_is_reported_not_raised():
+    t = CascadedTalker(stt_url="http://127.0.0.1:9", llm_url="http://127.0.0.1:9/v1",
+                       tts_url="http://127.0.0.1:9/v1", instructions="x")
+    await t.connect()
+    try:
+        timing = await t.warm()
+        assert "error" in timing
+    finally:
+        await t.close()
+
+
+async def test_q17_a_a_prepared_reply_is_made_unheard_and_replayed_in_order_on_release():
+    """Question 17, A (approved 2026-11-28): the opening's words and speech are made while
+    the call rings and play the instant it is answered. prepare_response() makes the reply
+    with no event reaching the conductor; release_prepared() replays its events in order,
+    and the conversation holds the opening as the talker's own first turn."""
+    async with Stubs() as s:
+        t = s.talker
+        await t.inject_text("[call brief] Fixture summary.", role="system", respond=False)
+        await t.inject_text("[call opens] Speak first.", role="system", respond=False)
+        while not t.queue.empty():
+            t.queue.get_nowait()  # item_created, ready: not the reply's
+        await t.prepare_response()
+        async with asyncio.timeout(10):
+            while not t.prepared_done():
+                await asyncio.sleep(0.01)
+        assert t.queue.empty()  # nothing was heard while it rang
+        assert s.tts_texts == ["It was the test step.", "Let me check the rest."]
+        assert t.messages[-1] == {"role": "assistant", "content": s.reply}
+        assert await t.release_prepared() is True
+        seen = await collect(t)
+        kinds = [e.kind for e in seen]
+        assert kinds[0] == "response_started" and kinds[-1] == "response_done" and "audio" in kinds
+        assert "".join(e.text for e in seen if e.kind == "transcript").split() == s.reply.split()
+        assert sum(len(e.audio) for e in seen if e.kind == "audio") == PCM_PER_CHAR * len("".join(s.tts_texts))
+        assert await t.release_prepared() is False  # once only
+        # The next reply continues the conversation after the opening.
+        await t.inject_text("[from the agent] More.", role="system", respond=True)
+        await collect(t)
+        assert s.chat_bodies[-1]["messages"][-2] == {"role": "assistant", "content": s.reply}
+
+
+async def test_q17_a_a_reply_released_while_still_being_made_goes_on_live():
+    """Answered before the opening is fully made: what exists is replayed, the rest is live."""
+    async with Stubs(tts_delay=0.05) as s:
+        t = s.talker
+        await t.inject_text("[call opens] Speak first.", role="system", respond=False)
+        while not t.queue.empty():
+            t.queue.get_nowait()
+        await t.prepare_response()
+        await asyncio.sleep(0.05)
+        assert not t.prepared_done()
+        assert await t.release_prepared() is True
+        seen = await collect(t)
+        assert seen[0].kind == "response_started" and seen[-1].kind == "response_done"
+        assert seen[-1].status == "completed"
+        assert sum(len(e.audio) for e in seen if e.kind == "audio") == PCM_PER_CHAR * len("".join(s.tts_texts))
+
+
+async def test_q17_a_nothing_prepared_releases_nothing():
+    async with Stubs() as s:
+        assert await s.talker.release_prepared() is False
+        assert s.talker.prepared_done() is False
+
+
+async def test_q17_a_a_prepared_reply_that_failed_is_made_again_live_on_release():
+    """The opening could not be made ahead (the model failed while it rang): the answer
+    still opens the call, with the opening made live from the same conversation."""
+    async with Stubs(chat_failures=1) as s:
+        t = s.talker
+        await t.inject_text("[call opens] Speak first.", role="system", respond=False)
+        while not t.queue.empty():
+            t.queue.get_nowait()
+        await t.prepare_response()
+        async with asyncio.timeout(10):
+            while not t.prepared_done():
+                await asyncio.sleep(0.01)
+        assert t.prepared_failed() and t.queue.empty()
+        assert await t.release_prepared() is True
+        seen = await collect(t)
+        assert seen[-1].status == "completed" and any(e.kind == "audio" for e in seen)
+        assert not any(e.kind == "error" for e in seen)  # the failed attempt stays unheard
+        notes = [m for m in s.chat_bodies[-1]["messages"] if "[call opens]" in m["content"]]
+        assert len(notes) == 1  # the opening's note once, not twice

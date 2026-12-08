@@ -72,6 +72,8 @@
 //! Every token here is a fake test value.
 
 use ah_process_output::ReliableOutput;
+#[path = "common/codex_acp_bridge.rs"]
+mod codex_acp_bridge;
 #[path = "../../llm-api-proxy/tests/support/cursor_provider.rs"]
 mod cursor_provider;
 #[path = "common/host_names.rs"]
@@ -893,7 +895,8 @@ struct LaunchOptions {
     operator_keys: &'static [(&'static str, &'static str)],
     /// Launch as `ai --ah-lite` does: the direct launcher with
     /// `--home-isolation host`, the caller's HOME being the device's scratch
-    /// one (`_AH_TEST_HOME`).
+    /// one (`_AH_TEST_HOME`). For the ACP client, `ah agent start` with
+    /// `--home-isolation host`.
     host_home: bool,
 }
 
@@ -959,7 +962,20 @@ async fn launch_with(
         .any(|prefix| name.starts_with(prefix))
             || name.to_ascii_lowercase().ends_with("_proxy")
             || name == "LLM_API_PROXY";
-        if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
+        // The test run's own isolation stays: the suite identity binds the
+        // daemon this launch starts to the run (it ends with the run, and the
+        // suite guard sees it), and `AH_MANAGED_CONFIG` keeps the host's
+        // managed configuration, which declares the production server, out
+        // of it. Without them, test daemons of this file signed in to the
+        // production hub and outlived their run (issues/2026-12-03-test-
+        // daemons-signed-in-to-the-production-hub-through-the-hosts-managed-
+        // config-security.org).
+        let test_run_isolation = name.starts_with("AH_TEST_SUITE_")
+            || ["AH_TEST_HARNESS", "AH_MANAGED_CONFIG"].contains(&name);
+        if ambient
+            && !test_run_isolation
+            && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name)
+        {
             command.env_remove(name);
         }
     }
@@ -987,14 +1003,20 @@ async fn launch_with(
             std::iter::once(binary.to_string_lossy().into_owned())
                 .chain(agent_args.iter().map(|arg| arg.to_string())),
         );
+        // Unsandboxed, as `ah agent start` was by default before Sandbox
+        // Profiles SBP-M3 made the `local` profile its default.
         command.args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-agent-cmd",
             &bridge,
         ]);
+        if options.host_home {
+            command.args(["--home-isolation", "host"]);
+        }
     } else if sandboxed_under.is_some() {
         // The default launch: `ah <agent>` sandboxes by default on Linux.
         command.arg(agent).args(["--fs-snapshots", "disable"]);
@@ -1010,7 +1032,7 @@ async fn launch_with(
             "host",
         ]);
     } else if agent_args.is_empty() {
-        command.args(["agent", "start", "--agent", agent]);
+        command.args(["agent", "start", "--no-sandbox", "--agent", agent]);
     } else {
         // Never `--home-isolation host`: that runs the agent in the real
         // home of the user running the tests, not in the device's `HOME`.
@@ -1051,7 +1073,7 @@ async fn launch_with(
         // Only `ah agent start` takes `--session-id` and `--prompt`; the
         // direct launcher takes the prompt as its positional argument.
         .args(
-            if sandboxed_under.is_none() && !passes_agent_args && !options.host_home {
+            if sandboxed_under.is_none() && !passes_agent_args && (acp || !options.host_home) {
                 vec![
                     "--session-id".to_string(),
                     format!("ses-held-login-{run}"),
@@ -7614,6 +7636,125 @@ async fn e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review() {
         let _ = std::fs::remove_file(&config_marker);
         let _ = std::fs::remove_file(&json_marker);
     }
+}
+
+/// Decision Q127 (`specs/Remote-LLM-Proxy-Placeholder-Logins.md`): an ACP
+/// client whose agent is the real Codex bridged through the real
+/// `codex-acp` (`@agentclientprotocol/codex-acp` 1.0 or later,
+/// `AH_CODEX_ACP_BINARY` else `PATH`; Codex from `CODEX_PATH`, the Codex under
+/// test), launched in remote mode on a held ChatGPT login with the caller's
+/// own home (`ah agent start --agent acp --home-isolation host`), keeps the
+/// user's hook trust. The bridged Codex runs in the session-scoped
+/// `held-login-<id>/`, which links the user's `~/.codex/config.toml` and
+/// `hooks.json` under new paths; the bridge passes no `-c` on, so the
+/// re-keyed trust reaches Codex only in the bridge's `CODEX_CONFIG`. A
+/// non-interactive Codex skips an untrusted hook without asking, so the
+/// evidence is that both of the user's trusted hooks ran when the prompt
+/// was submitted. The turn completes on the held login, and the user's Codex
+/// files and the operator's real `~/.codex/config.toml` and `hooks.json` are
+/// byte-identical afterwards.
+///
+/// Skips without the current bridge (the deprecated
+/// `@zed-industries/codex-acp` is not covered) or without Codex.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_bridged_codex_on_a_held_login_keeps_the_users_hook_trust() {
+    let (codex, version) = match real_agent("AH_CODEX_BINARY", "codex") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real Codex CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    let (bridge, bridge_version) = match codex_acp_bridge::current_codex_acp() {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the codex-acp bridge is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_bridged_codex_on_a_held_login_keeps_the_users_hook_trust");
+    log.line(format!(
+        "codex: {} ({version})\nbridge: {} ({bridge_version})",
+        codex.display(),
+        bridge.display()
+    ));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let codex_dir = device.home.join(".codex");
+    let (config_marker, json_marker) = write_trusted_user_codex_hooks(&device, &codex_dir);
+    let user_files_before = files_under(&[codex_dir.as_path()])
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("user codex file");
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    let operator_before = codex_acp_bridge::operator_codex_files();
+
+    let codex_path = codex.display().to_string();
+    let launched = launch_with(
+        &device,
+        "acp",
+        HELD_CODEX,
+        &bridge,
+        "codex-acp-hooks",
+        &[
+            ("CODEX_PATH", codex_path.as_str()),
+            ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+        ],
+        &[],
+        None,
+        LaunchOptions {
+            host_home: true,
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success(),
+        format!(
+            "the ACP client bridged to the real Codex succeeded ({})",
+            launched.status
+        ),
+    );
+    log.check(
+        sim.inferences()
+            .iter()
+            .any(|record| record.path.starts_with("/backend-api/codex/")),
+        "the bridged Codex ran on the held login (ChatGPT mode)",
+    );
+    log.check(
+        std::fs::read_to_string(&config_marker).is_ok_and(|text| text.contains("ran")),
+        "the user's trusted config.toml hook ran in the bridged Codex",
+    );
+    log.check(
+        std::fs::read_to_string(&json_marker).is_ok_and(|text| text.contains("ran")),
+        "the user's trusted hooks.json hook ran in the bridged Codex",
+    );
+    let user_files_after = files_under(&[codex_dir.as_path()])
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("user codex file");
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    log.check(
+        user_files_after == user_files_before,
+        format!(
+            "the user's Codex files are byte-identical (trust keys now {:?})",
+            user_hook_state_keys(&codex_dir)
+        ),
+    );
+    log.check(
+        codex_acp_bridge::operator_codex_files() == operator_before,
+        "the operator's real ~/.codex config.toml and hooks.json are byte-identical",
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
+<!-- cspell:words executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
 
 # Settings, account limits and the shared secondary-page controls (SET)
 
@@ -14,7 +14,7 @@ This brief has two jobs:
 1. It judges the **Settings page** (`/settings`: `pages/settings/SettingsPageView.tsx`
    over `createSettingsPageVM`, eight tabs; its stories run over the stand-in
    services of `stand-ins/settings.ts`), the **account-limits dashboard** (`/portal/account-limits`),
-   and the settings-like components (Extras default editors, notification
+   and the settings-like components (Extensions default editors, notification
    channel settings, the executor summary).
 2. It owns the **shared secondary-page controls**: the page frame, inputs,
    selects, toggles, checkboxes, segmented controls, buttons, validation and
@@ -37,8 +37,8 @@ Top workflows the surfaces must make fast:
    explicit Save) within 1 s.
 2. **Look up a shortcut**: open Keyboard Shortcuts, scan a two-column table,
    read the key caps.
-3. **Turn agents and Extras on or off**: scan a list of rows, flip a switch,
-   add or remove an Extra by name, see installed/clamped/disabled badges.
+3. **Turn agents and Extensions on or off**: scan a list of rows, flip a switch,
+   add or remove an Extension by name, see installed/clamped/disabled badges.
 4. **Diagnose telemetry and publish a badge**: read exporter health, run a
    test export, configure and save the public badge, copy the embed snippet.
 5. **Check account limits at a glance**: which agent accounts are usable now,
@@ -91,8 +91,7 @@ Top workflows the surfaces must make fast:
   an optional 32–40 px line icon at ≥ 3:1, a one-line title (14 px, 500,
   `--text-primary`), one line saying what to do next (13 px,
   `--text-secondary`), and the primary action when one exists. Never text
-  dimmed with `opacity-30/60` on top of `--text-muted` (ChannelSettings does
-  this today: the hint is under 2:1).
+  dimmed with `opacity-30/60` on top of `--text-muted`.
 - **SET-7 Loading.** Skeleton rows of the final layout's height (no layout
   shift > 8 px when data arrives) or one inline "Loading …" line in
   `--text-secondary`; a spinner only for actions. Skeleton pulse stops with
@@ -123,7 +122,7 @@ Top workflows the surfaces must make fast:
   one `--border-input` token.
 - **SET-12 Label.** Every control has a visible label (above for stacked
   forms, left for setting rows), 13–14 px, 500. Placeholder text is an
-  example, never the label (the Extras "Extra name to add" input relies on placeholder + `aria-label`
+  example, never the label (the Extensions "Extension name to add" input relies on placeholder + `aria-label`
   only).
   Placeholder colour ≥ 4.5:1 is not required, but ≥ 3:1 is, and it must look
   different from a value.
@@ -132,7 +131,8 @@ Top workflows the surfaces must make fast:
   12 px, `--status-error` at ≥ 4.5:1 on its background, with a 14 px error
   icon, linked by `aria-describedby`, and the control's border turns
   `--status-error` (≥ 3:1). Never 10 px error text.
-- **SET-14 Focus.** Every control shows a 2 px focus ring at ≥ 3:1 against
+- **SET-14 Focus.** Every control shows the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) at ≥ 3:1 against
   both the control and the page (`--border-active` dark is 50 % cyan: verify
   ≥ 3:1 on `#111a2e`, else use solid `--brand-primary`), offset 1–2 px, on
   `:focus-visible` only. No control removes the outline without a ring
@@ -154,7 +154,7 @@ Top workflows the surfaces must make fast:
   `--surface-hover` on `--surface-overlay`, 1.15:1: invisible); on:
   `--brand-primary` fill with a knob ≥ 3:1 against it. The state is also said
   in words or by position plus an accessible name ("Enable Codex"). One
-  switch component everywhere (Settings, ChannelSettings, Badge panel).
+  switch component everywhere (Settings, notification channels, Badge panel).
 - **SET-18 Checkbox.** 16 px box, boundary ≥ 3:1, checked fill
   `--brand-primary` with a `--text-inverse` check ≥ 4.5:1; label clickable;
   24 px row target. The sign-in `KeepSignedInCheckbox` is the reference.
@@ -176,7 +176,7 @@ Top workflows the surfaces must make fast:
   - ghost/link: no boundary, `--brand-primary` text ≥ 4.5:1 (light
     `#2881ff` on white is 3.7:1: fails at 14 px), underline on hover.
     The "translucent brand" button (`border-brand/50 bg-brand/20 text-brand`)
-    used by Extras and Marketplace is a fifth look: replace with primary or
+    used by Extensions and Marketplace is a fifth look: replace with primary or
     secondary. No glow shadows on buttons (`shadow-[0_0_15px_…]`).
 - **SET-21 Button states.** Hover changes fill or border visibly (ΔL ≥ 5 %);
   active darkens further; disabled is 50 % opacity **and** `cursor:
@@ -248,10 +248,12 @@ implement [Voice-Channel.md → WebUI and desktop voice surfaces](../../Voice-Ch
 [Public-Telemetry-Badges → WebUI badge settings](../../Public-Telemetry-Badges.md#webui-badge-settings)
 and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors).
 
-- **SET-50 Tab bar.** Eight tabs: General, Voice, Keyboard Shortcuts, Agent
-  Settings, Active Agents, Extras, Telemetry, Public Badge, per SET-34. At
-  900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
-  padding: use 12 px padding or a scroller). The selected tab is also in the
+- **SET-50 Tab bar.** Nine tabs: General, Voice, Calls
+  ([WebUI-PRD.md → WCALL-AREQ8](../../WebUI-PRD.md#wcall-areq8-calls-settings-statusproposed);
+  ☐ proposed, call-surfaces question 1), Keyboard Shortcuts, Agent
+  Settings, Active Agents, Extensions, Telemetry, Public Badge, per SET-34. At
+  900 px all nine fit or scroll without wrapping (eight needed ~900 px at 16 px
+  padding, so nine need 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
 - **SET-51 General.** Rows: Theme, Motion, Motion speed, Default IDE (VS
   Code / Cursor / Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
@@ -261,7 +263,8 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     Theme submenu ([top-bar.md TOP-64](top-bar.md), the one `ThemeList`
     component in its `page` layout), laid out as a grid of preview cards (190
     px columns, 12 px gaps; three per row in the tab's `max-w-2xl` column):
-    "System (dark/light)" first, then every theme of
+    "System (dark/light)" first (its meta text the theme it shows now,
+    "→ Graphite"), then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
     one, and the live `ThemePreview` of the UI in that theme. The card is
@@ -272,7 +275,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     its sample card (the page, card, button, input and chips are fills of
     that theme). The chosen card is the card's own edge and fill: a 2 px
     `--brand-primary` border and a 12 % brand tint, with the leading check
-    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    (not colour alone); hover fills `--surface-hover`; focus shows the
     focus ring. (Until 2026-11-24 the card had the control edge and the
     preview its own hairline frame 7 px inside it, four frames deep.)
   - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s
@@ -340,11 +343,11 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   px `--text-secondary`), a switch (SET-17). No hover glow
   (`hover:shadow-[0_0_15px_var(--brand-glow)]`) on a non-interactive row; if
   the row is clickable, the whole row toggles and shows a hover fill.
-- **SET-56 Extras.** Heading, description, the add form (input + Add button,
-  same height, SET-10), a list of default Extras: name, `installed` badge
+- **SET-56 Extensions.** Heading, description, the add form (input + Add button,
+  same height, SET-10), a list of default Extensions: name, `installed` badge
   (brand tone), `clamped` badge (error tone, with a tooltip saying what
   clamped means), and a Remove button (secondary, turns danger on hover).
-  States: loading line, empty ("No default Extras configured." per SET-6), an
+  States: loading line, empty ("No default Extensions configured." per SET-6), an
   error banner (SET-8), a disabled Add button while the input is empty. Below
   it, separated by 40 px, the Default editors (SET-60).
 - **SET-57 Telemetry.** `TelemetryHealthPanel`: configured export (preset,
@@ -365,14 +368,14 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   load error, disabled (no preview), enabled, dirty, saving, saved, save
   error (400/409 reason shown), copied, copy failed.
 
-### 2.5 Extras default editors (`Components/Settings/ExtrasDefaultEditors`)
+### 2.5 Extensions default editors (`Components/Settings/ExtensionsDefaultEditors`)
 
 Spec: [default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors),
 [disabled-Extension card](../../Extensions-Marketplace-WebUI.md#disabled-extension-card).
 
 - **SET-60** Scope picker (label + select: org / team / workspace / repo) at
   SET-10 height, on one line with its label.
-- **SET-61** Add form: Extra name and option overrides (`key=value, …`) inputs
+- **SET-61** Add form: Extension name and option overrides (`key=value, …`) inputs
   with visible labels and an example under the overrides field; an Enable
   button. A malformed override is a field error (SET-13), not a banner.
 - **SET-62** Enabled-set rows: name, tier badge, an options chip (`k=v` in mono
@@ -385,10 +388,13 @@ Spec: [default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per
   that scopes add up. Empty scope: "No defaults at this scope." with the
   effective union still shown (spec).
 
-### 2.6 Notification channel settings (`Components/Portal/ChannelSettings`)
+### 2.6 Notification channel settings (to be built)
 
-Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel)
-(the component is exported but not routed today; see §9).
+Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel).
+No page lists the notification channels yet. The earlier
+`ChannelSettings` component, which no route rendered, was removed
+(2026-11-26); the panel is to be built in the Settings page over its
+services, to SET-70..SET-74.
 
 - **SET-70** Header: title (14–16 px 600, sans, not mono for a heading),
   description, and an "Add channel" primary button whose label is
@@ -519,8 +525,7 @@ Limits`, in the portal frame over the stand-in daemon
 
 - **SET-110** Manrope for UI; JetBrains Mono only for code, key caps,
   commands, ids, endpoints, numbers in dense tables. Headings and labels are
-  not mono (the ChannelSettings title is `font-mono`: fails consistency with
-  the Settings headings).
+  not mono.
 - **SET-111 Sizes.** Page title 20–24 px / 1.3; section heading 14–16 px 600;
   label 14 px 500; body and values 14 px / 1.45; descriptions and helper
   12–13 px; table header 11–12 px; badges 11–12 px; minimum anywhere 11 px,
@@ -622,7 +627,6 @@ The family side by side at 1280 and 1600:
 | `pages-settings--agent-settings`                    | 1280                  |             |
 | `pages-settings--voice-settings`                    | 1280, 1600            |             |
 | `components-settings-extrasdefaulteditors--default` | 1280                  |             |
-| `components-portal-channelsettings--default`        | 1280                  |             |
 
 plus the representative stories named in the other three briefs.
 
@@ -640,10 +644,6 @@ plus the representative stories named in the other three briefs.
 | `components-settings-extrasdefaulteditors--default`              | 900, 1280 |
 | `components-settings-extrasdefaulteditors--empty`                | 1280      |
 | `components-settings-extrasdefaulteditors--disabled-remediation` | 900, 1280 |
-| `components-portal-channelsettings--default`                     | 900, 1280 |
-| `components-portal-channelsettings--all-disconnected`            | 1280      |
-| `components-portal-channelsettings--empty`                       | 1280      |
-| `components-portal-channelsettings--test-success`                | 1280      |
 | `components-layout-executorsummary--empty`                       | 1280      |
 | `components-layout-executorsummary--single-os`                   | 1280      |
 | `components-layout-executorsummary--multi-os`                    | 1280      |
@@ -655,24 +655,23 @@ plus the representative stories named in the other three briefs.
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
 
-- `pages-settings--keyboard-shortcuts`, `pages-settings--active-agents`,
-  `pages-settings--extras` (with installed and clamped badges),
-  `pages-settings--extras-error`;
-- `pages-settings--telemetry` with variants `--telemetry-loading`,
-  `--telemetry-forbidden`, `--telemetry-dropped-items`,
-  `--telemetry-test-running`, `--telemetry-test-failed` (a stand-in
-  `client` prop already exists on `TelemetryHealthSettings`);
-- `pages-settings--public-badge` with `--public-badge-disabled`,
-  `--public-badge-dirty`, `--public-badge-saved`,
-  `--public-badge-save-error`, `--public-badge-copy-failed` (stand-in
-  `client`/`clipboard` props exist);
-- every `Pages/Settings` story rendered inside the real `Navbar` shell
-  instead of the inline stand-in (SET-1);
-- `components-portal-channelsettings--add-menu-open` ("needs a popup-open
-  story": play clicks "Add channel") and `--test-failed`;
-- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
-  and `--all-unavailable-open` (the stories exist: their play clicks the
-  trigger);
+- (Done 2026-11-26, over the stand-in settings services'
+  options, `stand-ins/settings.ts`: `pages-settings--keyboard-shortcuts`,
+  `--active-agents`, `--extras` (installed, and one clamped out of the
+  default set), `--extras-error` (the list's read refused: the reason and
+  Retry in place of the list, SET-8; until 2026-11-26 the tab threw); `--telemetry` (every process reporting),
+  `--telemetry-loading`, `--telemetry-forbidden`, `--telemetry-dropped-items`,
+  `--telemetry-test-running`, `--telemetry-test-failed`; `--public-badge`,
+  `--public-badge-disabled`, `--public-badge-dirty`, `--public-badge-saved`,
+  `--public-badge-save-error`, `--public-badge-copy-failed`. The Telemetry
+  and Public Badge tabs' clients and the snippet's clipboard are page
+  services (`SettingsServices.telemetryHealth`, `telemetryBadge`,
+  `clipboard`), so the stories need no prop of their own. Every
+  `Pages/Settings` story renders in the shell's frame, `AppPageFrame`. The
+  `popups` group lists `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open`.)
+- the notification channels panel's states (default, empty, add menu
+  open, test success and failure): once the panel is built (§2.6);
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

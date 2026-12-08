@@ -416,6 +416,10 @@ pub struct PassthroughRecorderConfig {
     /// ([`crate::handover`]): the agent's exit is then the hand-over, not the
     /// session's. `None` for a recording nothing replaces.
     pub handover: Option<Arc<crate::handover::HandoverSignal>>,
+    /// The session cgroup's `cgroup.procs` the agent joins before it
+    /// executes ([`PtyRecorderConfig::session_cgroup_join`]). Honoured by the
+    /// Unix PTY backend only.
+    pub session_cgroup_join: Option<PathBuf>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -495,6 +499,7 @@ impl Default for PassthroughRecorderConfig {
             telemetry: None,
             input_gate: None,
             handover: None,
+            session_cgroup_join: None,
         }
     }
 }
@@ -1831,6 +1836,8 @@ pub struct PassthroughRecorder {
     /// When installed, the spawned recorder sets it as soon as the child exits
     /// and waits for the producer to close the feed before finalizing the AHR.
     session_event_source_stop: Option<Arc<AtomicBool>>,
+    /// Notified when `session_event_source_stop` is set.
+    session_event_source_stop_notice: Option<Arc<tokio::sync::Notify>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
     /// (in-VM AgentHarborFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
@@ -2019,6 +2026,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid,
@@ -2063,10 +2071,17 @@ impl PassthroughRecorder {
     /// exits, then waits for the producer to finish its bounded catch-up and
     /// close the feed. This ordering prevents late native events from arriving
     /// after the AHR writer has already been finalized.
+    ///
+    /// `stop_notice`, when given, is notified (`Notify::notify_waiters`) when
+    /// `source_stop` is set, so a producer waiting for changes learns it at
+    /// once instead of polling the flag (`specs/AHR-Event-Fusion.md`
+    /// § "Tail wakeups").
     pub fn session_event_feed_sender_with_source_stop(
         &mut self,
         source_stop: Arc<AtomicBool>,
+        stop_notice: Option<Arc<tokio::sync::Notify>>,
     ) -> mpsc::Sender<SessionEventFeed> {
+        self.session_event_source_stop_notice = stop_notice;
         self.install_session_event_feed(Some(source_stop))
     }
 
@@ -2181,6 +2196,7 @@ impl PassthroughRecorder {
             env_remove: config.env_remove.clone(),
             cwd: config.cwd.clone(),
             non_interactive: config.non_interactive,
+            session_cgroup_join: config.session_cgroup_join.clone(),
             ..Default::default()
         };
 
@@ -2498,6 +2514,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid: None,
@@ -2716,6 +2733,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid: None,
@@ -2832,6 +2850,7 @@ impl PassthroughRecorder {
         // pre-FM1 passthrough behavior — nothing to drain, no regression).
         let mut session_event_rx = self.session_event_rx.take();
         let session_event_source_stop = self.session_event_source_stop.take();
+        let session_event_source_stop_notice = self.session_event_source_stop_notice.take();
         let session_feed_active = session_event_rx.is_some();
         // Periodically flush fusion items whose correlated snapshot never
         // arrived (e.g. a read-only ToolUse with no shim snapshot), mirroring
@@ -3086,6 +3105,9 @@ impl PassthroughRecorder {
         // only reliable proof that no valid late event can still arrive.
         if let Some(stop) = session_event_source_stop.as_ref() {
             stop.store(true, Ordering::SeqCst);
+            if let Some(notice) = &session_event_source_stop_notice {
+                notice.notify_waiters();
+            }
         }
         if let Some(rx) = session_event_rx.as_mut() {
             let coordinated = session_event_source_stop.is_some();
@@ -4902,7 +4924,8 @@ mod tests {
         let mut recorder =
             PassthroughRecorder::start(config).await.expect("start passthrough recorder");
         let source_stop = Arc::new(AtomicBool::new(false));
-        let feed_tx = recorder.session_event_feed_sender_with_source_stop(Arc::clone(&source_stop));
+        let feed_tx =
+            recorder.session_event_feed_sender_with_source_stop(Arc::clone(&source_stop), None);
         assert_eq!(
             feed_tx.max_capacity(),
             SESSION_EVENT_FEED_CAPACITY,
@@ -5735,6 +5758,7 @@ mod tests {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
             child_pid: None,

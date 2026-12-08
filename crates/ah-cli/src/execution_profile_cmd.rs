@@ -612,6 +612,11 @@ mod tests {
                     "secretShielding": { "mode": "strict", "patterns": true },
                     "sudo": { "allow-dynamic": true, "allowed-commands": "apt-get *", "run-as": "root" },
                     "allowedTools": ["Read", "Edit(./report/**)"],
+                    "completionCriteria": {
+                        "requiredPaths": ["report.md"],
+                        "validator": { "argv": ["lint-report", "report.md"], "timeoutSecs": 60 },
+                        "maxAttempts": 2
+                    },
                     "agents": [
                         {
                             "agent": { "software": "claude", "version": "1.2" },
@@ -635,7 +640,7 @@ mod tests {
                     "output": { "format": "json", "flavor": "ah", "nonInteractive": true },
                     "taskExecutor": { "engine": "agent-harbor", "nodejsInterpreter": "electron" },
                     "manager": { "autoAnswer": ["questions", "permissions"] },
-                    "extras": { "with": ["figma-wireframing"], "without": ["spec-review"] },
+                    "extensions": { "with": ["figma-wireframing"], "without": ["spec-review"] },
                     "labels": { "team": "web" },
                     "sub_session_launch": full_envelope(),
                     "origin": { "channel": "telegram", "conversationId": "-1001", "threadId": "42" },

@@ -43,6 +43,12 @@ pub trait InboxApi: Send + Sync {
     /// `specs/REST-Service/API.md` § Viewing heartbeat): the operator is
     /// looking at the session's waiting item, so the Manager holds it.
     async fn viewing(&self, session_id: &str) -> Result<(), String>;
+
+    /// The client attention reporter's transport (UI-Broker M1a), when this
+    /// source reaches a server. `None` for sources that do not (fixtures).
+    fn attention_api(&self) -> Option<Arc<dyn crate::attention::AttentionApi>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -64,6 +70,10 @@ impl InboxApi for ah_rest_client::RestClient {
 
     async fn viewing(&self, session_id: &str) -> Result<(), String> {
         self.put_session_viewing(session_id).await.map_err(|error| error.to_string())
+    }
+
+    fn attention_api(&self) -> Option<Arc<dyn crate::attention::AttentionApi>> {
+        Some(Arc::new(self.clone()))
     }
 }
 
@@ -286,10 +296,13 @@ impl DashboardInbox {
     /// this server's own items: one relayed from a connected server
     /// (`item.server`) is a session no card here shows.
     pub fn item_for<'a>(&'a self, session_ids: &[&str]) -> Option<&'a InboxItem> {
-        self.response
-            .items
-            .iter()
-            .find(|item| item.server.is_none() && session_ids.contains(&item.session.id.as_str()))
+        self.response.items.iter().find(|item| {
+            item.server.is_none()
+                && item
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session_ids.contains(&session.id.as_str()))
+        })
     }
 
     /// What a card of `session_ids` shows of its item at `now`.

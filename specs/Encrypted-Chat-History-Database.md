@@ -9,13 +9,13 @@
 | Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                |
 | ------------------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                                                                                                                                                             |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                                                                                                                                                                |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ☐      | To be removed (SDS-AREQ13, SDS30): search is served by FTS5 inside the encrypted databases ([Dropping the blind indices](#-dropping-the-blind-indices-sds30))                                                                                                                                                                        |
 | Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                                                                                                                                                   |
 | `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                                                                                                                                                          |
 | Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                                                                                                       |
 | Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                                                                                                    |
 | History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                                                                                                                  |
-| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                             |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints require a data credential ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                                                    |
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` store, migration and keyed `daemon.sqlite` open built and tested on Linux (SDS3), not yet wired into the daemon ([Page-level encryption](#-page-level-encryption-of-the-history-database-sds2-sds3)); the lockable key is planned |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                                                                                                             |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                                                                                                       |
@@ -50,6 +50,123 @@ item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
    `recording_summaries`
    ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
    operator decision, 2026-11-11).
+
+---
+
+## Authoritative Requirements
+
+Stated by the developer on 2026-12-01, relayed by agent-upgrades. They share the
+`SDS` series of [Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#authoritative-requirements),
+whose milestones implement them (SDS30).
+
+### SDS-AREQ13: Search is served by FTS5 inside the encrypted databases; the blind indices are dropped
+
+Every search of history and coding sessions (`ah chat-history search`, the
+session index behind `GET /api/v1/search/sessions` and `ah search --sessions`,
+the conversation model's search, and the MCP tools over them) is answered by
+SQLite FTS5 tables inside the page-encrypted databases. No blind word or
+trigram index, no HMAC token table, no BM25 ranker over blind-index candidates
+and no encrypted FTS snapshot remains in the code or in the schema, and a
+migration drops their tables from existing databases. Rationale: since pin
+25.3 both `history.sqlite` and `daemon.sqlite` are page-encrypted with
+SQLCipher, so the blind indices protect nothing the page encryption does not,
+while they are heavy and complicate the session import that hub-synced search
+depends on. Observed: after the migration, a database that held the
+blind-index tables holds none of them; the code defines none of
+`build_session_blind_index`, the HMAC token tables, the blind-index ranker or
+the snapshot; and the same queries through the CLI, REST, MCP and
+`ah chat-history search` find the same sessions as before, ranking aside.
+_Approved 2026-12-01 by ZK (drop the blind indices; relayed by agent-upgrades)._
+
+### SDS-AREQ14: Converting an existing database at rest is a gated, operator-scheduled step
+
+An existing database (`daemon.sqlite`, `history.sqlite`, or any later store) is
+converted to encryption at rest only by an explicit step that an operator runs
+in a planned window. The step writes a backup and verifies it before it changes
+the file, logs its progress, and refuses to run when it cannot do either. No
+start, upgrade or open converts an existing file implicitly, on any platform.
+A new database may be created encrypted. Rationale: pin 25.3 converted the
+fleet hub's 42 GB `daemon.sqlite` at its first start, with no switch, no
+backup and no escrow: 53 minutes down, and no rollback. Observed: a release
+daemon started against a plaintext database leaves the file plaintext and
+serves it; the conversion step refuses without a new backup path, writes and
+verifies the backup before it touches the database, and reports each phase as
+it runs. _Approved 2026-12-01 by ZK (gated conversion; relayed by
+agent-upgrades)._
+
+### SDS-AREQ15: A database key is escrowed outside its database's directory before a conversion runs
+
+An at-rest conversion runs only when the key it encrypts under has an escrow:
+a copy held outside the directory of the database it protects. The conversion
+checks that the escrow exists, lies outside that directory and holds the same
+key, and refuses otherwise. For the fleet hub, infra escrows `daemon-db.key` as
+an agenix secret encrypted to the host's and the devops keys, and the hub
+module installs the key from there; that is agent-upgrades' deploy lane.
+Rationale: a key kept only beside its database is lost with that directory, so
+an encrypted database without an escrow turns any loss of the directory or the
+keystore into a loss of the data. Observed: the conversion refuses when the
+escrow is missing, when it lies inside the database's directory, and when it
+holds another key; with a matching escrow outside the directory it runs.
+_Approved 2026-12-01 by ZK (key custody; relayed by agent-upgrades)._
+
+**Workstations.** A workstation's daemon key is escrowed the same way as the
+hub's: as an agenix secret in the infra repository, encrypted to the host's
+and the devops keys, never in dotfiles. `ah` exports the key age-encrypted to
+given recipients, and the conversion accepts a _declared_ escrow (the
+committed agenix secret, which the workstation cannot decrypt), so a
+workstation converts only after its key has been committed to infra.
+Observed: the export writes nothing but ciphertext and a fingerprint; the
+conversion refuses a declared escrow whose fingerprint is another key's, or
+that is not committed and published in its repository.
+_Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
+infra)._
+
+### SDS-AREQ17: Chat-history and coding-session search rank by one rule, read from the index
+
+A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
+and the structured search) and a coding-session search (the session index
+behind `GET /api/v1/search/sessions` and `ah search --sessions`) rank their
+hits by one rule, read from the search index rather than from decompressed
+transcripts. The filters on plaintext columns apply first, so a record they
+exclude is never decompressed. Every query word must be found by the index,
+as a word of the stemmed word table or as a quoted substring of the trigram
+table; a record missing one is not a hit. A record's score is the sum over
+the query words of its best FTS5 `bm25()`, with the title weighted 3 and a
+substring-only match at half weight; ties go to the most recently updated
+record, then the id; the score is the hit's `bm25_score`. Only the hits
+returned are decompressed, for their snippet and matched turn. The losses
+stated in [One ranking for chat-history and coding-session
+search](#one-ranking-for-chat-history-and-coding-session-search) are
+accepted. This replaces the session index's tiered rank
+(`index_rank`, `(2 × tier + phrase + ½ × event) / 8`). Rationale: verifying
+and ranking every candidate against its decompressed transcript grows with
+the candidates (seconds on 173 sessions, Fleet-Session-Archive.md §4), and
+two rankings for one index would make the same query order differently in
+`ah chat-history search` and session search. Observed: a search whose filters
+exclude a record, or whose limit leaves it out, succeeds although that
+record's payload cannot be decompressed; a record missing a query word is not
+returned; a title match ranks above the same word in a body, and a word match
+above a substring-only one; equal scores order by recency, then id.
+_Approved 2026-12-03 by ZK (one ranking for chat and coding-session search)._
+
+Three further rules belong to the same ranking. **Class weights:** each
+row's `bm25()` is weighted by its text class: created 4, authored 2 (with the
+title at 3 within it), observed 1, the URL list ½. A session that wrote a
+pull request so outranks one that only printed it. A chat's text is all
+authored, so one formula serves both searches, and hits keep reporting their
+tier and phrase flag for the federated merge. **PostgreSQL:** the PostgreSQL
+session index scores with its built-in `ts_rank_cd`, with the same class
+weights, not with a re-implementation of BM25. The two backends therefore
+agree on which sessions a search finds, but not necessarily on their order
+or scores, and the parity test (`tests/sds3_session_index_features.rs`)
+compares hit sets only (see
+[issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
+**The PostgreSQL chat store** (`PgContentStore`) has no index of its own.
+It applies the one rule in memory, over an FTS5 index of the records it
+already reads, so chat search orders the same on both backends and FHA-M3's
+conformance test stays as it is. A persistent PostgreSQL index for it waits
+for FSA12's per-tenant design. _Approved 2026-12-05 by ZK (class weights;
+ts_rank_cd on PostgreSQL with hit-set parity)._
 
 ---
 
@@ -90,7 +207,7 @@ At the same time, Agent Harbor strictly separates **coding sessions**, **human-t
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key.                                                                                                                                                                                |
 | **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.                                                                                                                                                                                              |
-| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                                           |
+| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `session_kind`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD, §3.1) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                     |
 | **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                                                                                                                                                                                                      |
 | **Compromised post-unlock process memory scraping**                                                                                                                                             | **Mitigated** | Master keys, subkeys, and per-session DEKs are wrapped in `ah_vault_crypto::SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`), wiping key bytes immediately on drop or daemon lock.                                                                                                                                                                                                                                                                                                |
 | **Frequency / co-occurrence analysis on the blind index** (attacker with full read access to the SQLite file observes how many conversations share an opaque 128-bit blind token)               | **Bounded**   | Tokens are keyed HMAC-SHA-256 (never unkeyed SHA-256), stop-words are stripped, per-session token sets are deduplicated (hiding within-document term frequency), and secrets are excluded from blind-index tokenization: `sk-…`, `sk-ant-…`, `xai-…` keys, JWTs and PEM blocks are blanked from the text before it is split (`ah_domain_types::secret_patterns`, shared with response masking), and remaining hex/base64 blobs and prefixed tokens are dropped word by word. |
@@ -136,7 +253,10 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   "mirror" at `<state dir>/chat-history.master.key` or
   `$AH_CHAT_HISTORY_KEY_FILE`) is imported into an empty store, read back to
   confirm it was stored, and then deleted. When the store already holds a key
-  the file is deleted (the store's key is authoritative). `key-storage =
+  the store's key is used, and the file is deleted only when it holds that
+  same key. A file that holds a different key is kept and the load warns
+  that two keys exist: the file may be the only key of a restored state
+  directory, so only the operator removes it. `key-storage =
 "file"` is ignored there with a warning.
 - **Linux** uses the `0600` key file only when `key-storage = "file"` is
   configured or when no Secret Service exists (connecting to it fails), and
@@ -147,7 +267,8 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   remedy. With the default `"os-store"` a key file left by an earlier version
   is migrated as on macOS and Windows (imported into an empty Secret Service,
   confirmed, deleted). It is still read while the Secret Service fails, and it
-  is deleted the next time the Secret Service confirms it holds the key.
+  is deleted the next time the Secret Service confirms it holds the file's
+  key; a file holding another key is kept, as on macOS and Windows.
 - **Key files are created atomically and owner-only**
   (`crates/ah-local-db/src/secret_file.rs`): created under a temporary name
   with `O_CREAT | O_EXCL` and mode `0600` passed to `open(2)`, the mode set
@@ -458,7 +579,7 @@ Plaintext JSON (ChatConversationPayload)
   ▼  1. Serialize UTF-8 JSON bytes (P, length L_raw <= MAX_UNCOMPRESSED_BYTES)
   │
   ▼  2. Compress with zstd (default level 3) -> C_zstd
-  │     Prepend 9-byte inner framing header:
+  │     Prepend 8-byte inner framing header:
   │     ┌──────────────┬────────────────────────┬──────────────────────┐
   │     │ magic: "AHZ1"│ uncompressed_len: u32le│ zstd_frame: [u8; ..] │
   │     │   (4 bytes)  │       (4 bytes)        │                      │
@@ -466,10 +587,17 @@ Plaintext JSON (ChatConversationPayload)
   │
   ▼  3. Seal with ah_vault_crypto::aead::seal(alg, &K_conv, inner_frame, aad)
   │     - alg: AeadAlg::Aes256Gcm (0x02) or AeadAlg::XChaCha20Poly1305 (0x01)
-  │     - aad: "AH/chat-history/blob/v1|{session_id}|{origin_kind}|{provider}|{schema_version}"
+  │     - aad: "AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}"
   │
   ▼  4. Resulting on-disk blob (`AV\x01` + alg + nonce + 32B key-commit + ciphertext + 16B Poly1305/GCM tag)
 ```
+
+The AAD binds `session_kind`, so a row whose `session_kind` column was changed
+without the key fails authentication when its summary or payload is opened. The
+summary (`encrypted_summary_blob`) is sealed with the same AAD under its own
+role in place of `blob`. A row sealed under `v1` is opened with the `v1` AAD
+and re-sealed under `v2` on its next write.
+☐ Not implemented: [the AAD does not bind `session_kind`](../issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org).
 
 **Decompression Bomb Defense:**
 On `decrypt_and_decompress_payload`:
@@ -799,11 +927,11 @@ pub enum ChatSurface {
 1. **Default Ephemeral Behavior Inside `IN_AGENT_SHELL` (`crates/ah-cli/src/ask.rs`):**
    - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-private` / `--private=false`, `incognito` resolves to `true`.
    - Under `incognito = true`, the browser adapter uses an ephemeral/temporary chat mode (e.g., `https://chatgpt.com/?temporary-chat=true` or fresh incognito context), so no persistent thread is created in the user's cloud sidebar.
-   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
+   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). A temporary chat has no `provider_conversation_id`, so it is not recorded in `chat_sessions` and not sent to the hub ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created), Decision 3).
 
 2. **Explicit `--private=no` Override Inside `IN_AGENT_SHELL`:**
    - If an agent or tool explicitly passes `ah ask --private=false` (or `--no-private`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
-   - Immediately upon completion of `ah ask`, the CLI records `(provider, profile_name, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`.
+   - Immediately upon completion of `ah ask`, the CLI records the chat of `(provider, account_key, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`. An `ah ask` outside an agent shell that creates or continues a provider thread is recorded the same way, with `in_agent_shell = 0`. The account key needs the `providerAccountId` that `submitResearchBrief` returns ([Chat-History-Sync-State.md §4.1.2](Chat-History-Sync-State.md#412-account-ids-per-provider)); without it the chat is not recorded and the ask reports `account-id-unavailable`. The recorded chat is sent to the device's hub at once ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
 
 3. **Backfill Deduplication & Origin Preservation Rule (Monotonic `agent_ask` Precedence):**
    - When the background backfill worker later scrapes `listThreads` from the provider sidebar and encounters a `provider_conversation_id` that already exists in `chat_sessions` with `origin_kind = 'agent_ask'`, **upsert MUST preserve `origin_kind = 'agent_ask'`** (along with its `in_agent_shell`, `ahr_session_id`, and `ahr_path` fields) and MUST NEVER overwrite it to `Human { surface: Backfill }`.
@@ -1413,7 +1541,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 - **`GET /api/v1/chat-history/facets`:**
   - Returns `{ providers: [{value, count}], accounts: [{value, provider, count}], profiles: [{value, provider, count}], models: [{value, count}] }`, every list ordered by descending count and then by value. It carries no titles, snippets or turn content.
-  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
+  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind`, `session_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
   - Like every other endpoint, it opens the store with the master key from `AppState::chat_history_keys` and answers `503` `history-unavailable` when that key cannot be loaded; neither the routing-column counts nor the cached models are served without it.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
@@ -1429,7 +1557,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix chiv phraseto dbstat -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -1447,6 +1575,282 @@ leaks. Rebuilding the index in memory removes the leak but does not scale with
 an index that grows without bound. The index has to stay on disk, inside
 encryption that hides its structure. That means encrypting the database pages.
 
+### ☐ Dropping the blind indices (SDS30)
+
+Serves: SDS-AREQ13. Milestone SDS30 in
+[milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
+
+Search is served by FTS5 inside the encrypted databases, with no blind index,
+no HMAC token tables, no BM25 ranker over blind-index candidates and no
+encrypted FTS snapshot. The FTS5 store (`Fts5HistoryStore`, behind
+`ChatSessionStore`, `SessionIndexStore` and `HistoryStore`) already holds the
+data; what SDS30 removes is what the blind-index design left beside it:
+
+- **Code.** `build_session_blind_index` and the session index's blind-token
+  writer; the SDS8 stores' token writers and readers
+  (`chat_history.rs`, `chat_history/session_index.rs`,
+  `chat_history/structured.rs`, `history/adapter_store.rs`); the BM25 ranker
+  over blind-index candidates and its snapshot (`chat_fts_snapshots`,
+  `save_fts_snapshot`); the blind-index phases of the session-file audit
+  (`ah-cli` `session_file_audit/phases.rs`) and of `ah-migrate`.
+- **Schema.** A migration drops `chat_blind_index` (with
+  `idx_chat_blind_index_session` and `idx_chat_blind_index_org_token`),
+  `history_blind_index` and `chat_fts_snapshots` from SQLite databases.
+  `K_idx` (the blind-index HKDF subkey) stays only in its other role: it is
+  the key that mints adapter conversation ids (`adapter_store::keyed`, and
+  `Fts5HistoryStore::adopt_adapter_id_key`), so migrated conversations keep
+  their ids; it keys no index.
+- **The chat-history candidate rule** ("The chat-history candidate rule"
+  above) stops checking candidates against the blind index's tokens
+  (`for_each_session_token`): a chat-history search takes its candidates from
+  the segment tables by the lookup rule of the session index
+  (`history::segments`) and ranks them from the index, as the session search
+  does ("Search ranks from the index"). **Ranking changes:** the order of
+  hits of equal relevance may differ from the SDS8 store's, because the
+  scores come from FTS5's `bm25()` over the segment tables rather than from
+  BM25 over the blind index's per-session token sets. Which sessions a query
+  finds is meant not to change for word, prefix, phrase and substring
+  queries of three or more characters; SDS30's regression runs of the SDS6,
+  SDS7 and SDS8 suites check it, and any difference they find is recorded
+  here.
+- **`ah chat-history search`** answers from the FTS5 store only. With no
+  history key, it fails as `ah chat-history list` does, instead of falling
+  back to the SDS8 store.
+- **The import path** (FSA5 and FSA8's session import, `index_coding_session`)
+  writes the segment tables only: no blind tokens are computed or stored, so
+  an imported session costs one payload and its segments.
+
+**As implemented (2026-12-01, SQLite).**
+
+- `Fts5HistoryStore::record_candidates` returns the segment lookup's
+  records with no second check against the blind index's tokens: a word
+  past the old per-session cap (`MAX_WORDS_PER_SESSION`, 4,096 distinct
+  words) is found, and no payload is decompressed to choose candidates.
+  The ranking over the candidates is still `SearchProbes::rank` (BM25 over
+  the decrypted candidates); ranking from the index is the next step.
+- The SDS8 stores (`EncryptedChatHistoryStore`, its session index,
+  `EncryptedHistoryStore`) serve only in-memory databases (tests, and the
+  `HistoryBackend::Sealed` fallback) and the sync state. They keep their
+  interfaces without an index: a search takes the newest
+  `MAX_SEARCH_CANDIDATES` (1,000) sessions, and the session index the
+  tenant's newest entries, and verification on the decrypted text decides
+  the hits. So an in-memory store misses a match older than its newest
+  1,000 sessions, finds substring matches the blind index did not (stop
+  words, secret-shaped strings are still blanked by the tokenizer for
+  ranking), and scores BM25 over every candidate.
+- No HMAC token is computed or stored. `K_idx` keeps two roles: it mints
+  adapter conversation ids and keys the model-facet cache's store
+  identity. `K_fts` is no longer derived. `save_fts_snapshot` writes
+  nothing, and `ah chat-history status` reports the sessions and their
+  latest `updated_at` for both stores.
+- The session-file audit (`ah-cli` `session_file_audit`) counts the
+  distinct words a session yields instead of blind-index tokens: its
+  report field is `index_distinct_words`, its failure class
+  `text-without-words`.
+- Opening the store drops the retired tables when they are small and
+  reports them otherwise (`chat_history::retired_tables`; § "Converting an
+  existing database is a gated step").
+
+**Query operators the FTS5 store supports** (for Hub-Synced Session Search,
+HSS2 to HSS8, which query only through `SessionIndexStore` and
+`ChatSessionStore`). The language is `history::query`'s, on SQLite and
+PostgreSQL alike:
+
+| Operator                                                    | Supported                                           | How                                                                                                                            |
+| ----------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Several words (implicit AND)                                | Yes                                                 | Every term must match                                                                                                          |
+| `"a phrase"`                                                | Yes                                                 | An FTS5 phrase over the stemmed word table                                                                                     |
+| `prefix*`                                                   | Yes                                                 | At least 3 characters (`MIN_PREFIX_CHARS`)                                                                                     |
+| Substring anywhere (identifiers, paths)                     | Yes, with `full-trigrams` (the default, option (b)) | A term of 3 or more characters matches inside words through the `trigram` table; without the feature it is reported `unserved` |
+| Stemming (`running` finds `run`)                            | Yes                                                 | `porter` on SQLite, Snowball English on PostgreSQL                                                                             |
+| Identifier parts (`SessionArchive` finds `session_archive`) | With `identifier-parts`                             | Off by default                                                                                                                 |
+| Typo tolerance, did-you-mean                                | With `vocabulary-trigrams`                          | Off by default. Suggestions only: a misspelled term does not match by itself. Trigrams of the text do not give typo tolerance  |
+| `OR`, `NOT`, `-term`, `NEAR`, columns                       | No                                                  | Read as literal words, by design (`history::query`)                                                                            |
+| Regular expressions                                         | No                                                  | Not offered on either backend. A regular expression would need a scan of every payload, which the index-only ranking rules out |
+
+A planner of the hub's search must not assume `pg_trgm`-backed regular
+expressions: the hub runs SQLite, and the shared query language has none.
+
+**PostgreSQL.** The SDS8 PostgreSQL store still keeps blind indices. FSA12's
+direction is a per-tenant PostgreSQL database with `pg_trgm`. Dropping the
+PostgreSQL blind index needs that store's search design, which this section
+does not invent. Decided 2026-12-01 (fsa-mgr, relaying the operator): it is
+out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
+`pg_trgm`; SDS30 removes the SQLite side.
+
+#### One ranking for chat-history and coding-session search
+
+Serves: SDS-AREQ17 (_Approved 2026-12-03 by ZK (one ranking for chat and
+coding-session search)._). Cited by the session index's ranking (§ "Search
+ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
+it replaces. Before it, the FTS5 store found a chat-history search's
+candidates from the index and then decompressed every candidate to verify and
+rank it with BM25 over its words (`rank_decrypted_candidates`), the ranker the
+blind index needed; the session index ranked by tiers of text classes.
+
+- **Filters first.** The kind, origin, provider and profile filters of
+  `ChatSessionStore::search`, and the column filters of the structured search
+  (kind, provider, account, profile, origin, the update window), apply to the
+  plaintext columns of `chat_sessions` in `history.sqlite`, so a record they
+  exclude is never decompressed. The structured search's content filters
+  (`model`, `has`) need the record: the records are read in rank order and
+  only until `limit` pass them.
+- **Verification by the index.** Each query word (`tokenize_words`: two or
+  more characters, stop words and high-entropy strings dropped) must be found
+  in the record: as a word of the stemmed word table (`history_words`, a
+  quoted term, so `porter` stems it), else (with `full-trigrams`, three or
+  more characters) as an exact substring, a quoted term of the `trigram` table
+  (`history_subs`), which FTS5 matches as a contiguous run
+  (<https://www.sqlite.org/fts5.html#the_trigram_tokenizer>). A record missing
+  a word is not a hit. A query with no such word (stop words or one-letter
+  words only) must be a substring of the record as a whole. Without
+  `full-trigrams` a substring-only word finds nothing.
+- **Score.** For each word, the record's best FTS5 `bm25()` over its
+  segments (<https://www.sqlite.org/fts5.html#the_bm25_function>), negated so
+  that higher is better, with the title column weighted 3 (the weight the
+  decrypted ranker gave a title): the word table's, else the trigram table's
+  at half weight (`fts_segments::best_scores`, `TITLE_BM25_WEIGHT`,
+  `SUBSTRING_SCORE_WEIGHT`). The record's score is the sum over the words
+  (`Fts5HistoryStore::index_scores`). Ties go to the most recently updated
+  record, then the id (`chat_history::order_index_ranked`).
+  `ChatSearchHit::bm25_score` carries the score: still BM25, now FTS5's over
+  the index's statistics rather than over the candidate set, so its values
+  change.
+- **Details for the hits returned only.** The `limit` hits returned are
+  decompressed for their snippet and matched turn
+  (`chat_history::index_search_hit`): the first turn holding the whole query,
+  else the first holding every word, else the first holding any word; with
+  none (the words are in the title only, or only a stemmed form matched) the
+  session's preview. Unlike the decrypted ranker, a word in the title does
+  not make a turn without it the match.
+- **What changes, accepted.** Occurrence counts within a record and the
+  candidate set's document frequencies no longer rank (FTS5's `bm25()` uses
+  the segments' statistics); a word that a turn holds only across a segment
+  boundary is not verified; the phrase-in-title bonus of the decrypted ranker
+  is gone; a stemmed match is a hit (`pelicans` finds `pelican`).
+- **Unchanged.** The SDS8 store (in-memory databases, `daemon.sqlite`) keeps
+  the decrypted ranking, so `tests/sds3_chat_session_seam.rs` compares the two
+  stores' hit sets, not their scores or order.
+- **Class weights** (operator decision 2026-12-05). Each word-table row's
+  `bm25()` is multiplied by its text class's weight (`TextClass::weight`):
+  created 4, authored 2, observed 1, the URL list ½. A word-table row's class
+  is `rowid % 4`. The previous segment format's rows carry no class, and the
+  trigram table has one row per segment, so both weigh as authored text (the
+  trigram table's at half that). A chat's text is all authored.
+- **Coding sessions** (the session index, `SessionIndexStore`). The
+  candidates are the lookup rule's, capped at 2,000 as before ("Search ranks
+  from the index" below). They are ordered by the sum over the query words
+  of each word's best class-weighted score (`chat_history::session_index::rank_index_candidates`),
+  then recency, then id; `SessionIndexHit::score` carries the sum, no longer
+  a value in `[0, 1)`. A candidate that the lookup found through another
+  alternative of a word (a vocabulary term, an identifier phrase) gains
+  nothing for that word. Each hit still reports the tier and phrase flag of
+  `index_rank`, for the federated merge (Federated-Session-Search.md,
+  "Ordering across sources") and for where its details look for the matched
+  turn. The tiered score `(2 × tier + phrase + ½ × event) / 8` is gone; an
+  observed hit's details look in every class but the URL list first, then
+  in any turn.
+  - **SQLite:** each word's best class-weighted FTS5 `bm25()` over the
+    entry's segments, in the snapshot of the lookup
+    (`fts_segments::word_scores`).
+  - **PostgreSQL** (operator decision 2026-12-05): each word's best
+    `ts_rank_cd` over the entry's `history_index_segments` rows, times the
+    row's class weight (`pg_session_index::rank_scores`). A word found only
+    as a substring adds nothing there. The rows hold the title in the
+    header's authored text, so the title has no weight of its own. The two
+    backends find the same sessions with the same details. Their order and
+    scores may differ, so `tests/sds3_session_index_features.rs` compares
+    hit sets
+    ([issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
+- **The PostgreSQL chat-history store** (`PgContentStore`, FSA12) has no
+  index of its own: it applies the same rule over the records the reader may
+  see, in an in-memory FTS5 index of them, one row per session, with the
+  segment tables' tokenizers and weights
+  (`chat_history::rank_by_index_rule_in_memory`). It still reads those
+  records to build that index; only the statistics `bm25()` reads differ
+  from the SQLite store's. FHA-M3's `tests/history_store_conformance.rs`
+  requires the two backends to return the same chat hits in the same order,
+  which this keeps. Decided 2026-12-05 (operator, relayed by fsa-mgr): it
+  stays so; a persistent PostgreSQL index for chat history waits for FSA12's
+  per-tenant design. Chat search is therefore order-equal across backends,
+  while the session index is compared on hit sets only.
+- **Tests.** `tests/sds30_ranking_from_index.rs`: the filters apply before a
+  record is decompressed; only the hits returned are decompressed; a record
+  missing a word is not a hit; a title match ranks above a body match, a word
+  match above a substring-only one; without `full-trigrams` a substring-only
+  word finds nothing; ties order by recency, then id. "Not decompressed" is
+  observed by overwriting a record's payload frame with bytes that do not
+  decompress.
+
+#### A coding session's source on its index entry (HSS6)
+
+Serves: HSS-AREQ7, through the `source:` key of
+[Hub-Synced-Session-Search.md → "The `source:` key on the hub"](Hub-Synced-Session-Search.md#the-source-key-on-the-hub)
+(Decision 5 there; session-search-mgr, 2026-12-08; fsa-mgr may object). A
+session index entry stores whether its session was recorded by Agent Harbor
+or imported from a native store, so the hub filters coding sessions by source
+inside the index, before the candidate cap, on both backends.
+
+- **The column.** `coding_source`, a text column that is either NULL or one
+  of two values:
+
+  | Value      | The entry's session                                                                         |
+  | ---------- | ------------------------------------------------------------------------------------------- |
+  | `native`   | Has no `imported_sessions` row: a session Agent Harbor recorded                             |
+  | `imported` | Has an `imported_sessions` row (Fleet-Session-Archive.md §3): converted from a native store |
+  | NULL       | The row is not a session index entry (a chat, an adapter conversation), or not yet filled   |
+
+  Where it is:
+  - **SQLite:** `chat_sessions.coding_source TEXT` in `history.sqlite`,
+    where an entry is the `chat_sessions` record of kind `coding`, and the
+    same column on `daemon.sqlite`'s `chat_sessions` for the SDS8 store's
+    entries. The open-time guard that appends `org_id` and
+    `index_source_seq` (`ensure_schema`) appends it, nullable, with no
+    default and
+    `CHECK (coding_source IS NULL OR (session_kind = 'coding' AND coding_source IN ('native', 'imported')))`.
+  - **PostgreSQL:** `conversations.coding_source text`, appended by a
+    migration, nullable, with no default and
+    `CHECK (coding_source IS NULL OR (source = 'session-history' AND owner_user_id = '' AND coding_source IN ('native', 'imported')))`,
+    the rows `conversations_index_check` allows an index entry on.
+
+- **Written.** The session index writes it each time it builds or rebuilds
+  an entry (a replace, a rebuild of the backlog), from whether the session
+  has an `imported_sessions` row: `daemon.sqlite`, read on the caller's
+  connection as the backlog reads the sessions, on SQLite; the same database,
+  in the transaction the index writes in, on PostgreSQL. A live append does
+  not change it. A session's value never changes, because the registration
+  writes the `imported_sessions` row in the same transaction as the session
+  row, before any recording of it is indexed.
+- **Existing entries.** An entry written before the column exists has NULL.
+  The catch-up that brings the index up to date before a search finds such
+  entries a keyset page at a time and sets `coding_source` from
+  `imported_sessions`, an update of that column only: the transcript is not
+  rendered again and the segments are not touched. An entry not yet reached
+  matches neither `source:native` nor `source:imported`.
+  - **While the fill runs, a filtered search misses older sessions.** A
+    `source:` filter returns no entry whose `coding_source` is still NULL,
+    so until the fill finishes a search filtered by source can miss older
+    sessions that the same search without the filter finds. The catch-up
+    before a search fills at most its budget (`CATCH_UP_BUDGET`) and hands
+    the rest to the background task, so on a large index the fill spans
+    several searches.
+  - **No completion marker.** Nothing records that the fill has finished,
+    and the search response does not say whether entries are still
+    unfilled. The fill is complete when no coding entry has a NULL
+    `coding_source`: on SQLite, no `chat_sessions` row with
+    `session_kind = 'coding' AND coding_source IS NULL`; on PostgreSQL, no
+    `conversations` row of `source = 'session-history'` and
+    `owner_user_id = ''` with `coding_source IS NULL`. Only an operator with
+    access to the store can run that check; a REST caller cannot tell.
+- **Read.** The session index's lookup filters its candidates by the column
+  before the candidate cap, and every coding hit carries the value as its
+  `source` (Federated-Session-Search.md §5).
+- **Tests.** `ah-local-db` `coding_source_is_written_and_filled_on_both_backends`:
+  a built entry of a native and of an imported session carries `native` and
+  `imported`; an entry with NULL is filled by the catch-up without a
+  re-render; the CHECK refuses a value on a chat row; a filter by each value
+  finds only its entries past a candidate cap of other entries.
+
 ### ☐ Page-level encryption of the history database (SDS2, SDS3)
 
 - History moves to its own database file, `history.sqlite`, next to
@@ -1459,7 +1863,9 @@ encryption that hides its structure. That means encrypting the database pages.
   builds two indexes: `unicode61` for words and `trigram` for substrings.
   Ranking is FTS5's built-in `bm25()` with a title weight. The index lives on
   disk, grows with the data, and leaks nothing beyond page counts and file
-  size.
+  size. Where the blind index and its ranker still survive, SDS30 removes
+  them ([Dropping the blind indices](#-dropping-the-blind-indices-sds30),
+  SDS-AREQ13).
 - **The engine is SQLCipher through `libsqlite3-sys`.** Use
   `bundled-sqlcipher` with CommonCrypto on macOS, and
   `bundled-sqlcipher-vendored-openssl` on Linux and Windows. Feature
@@ -1581,7 +1987,9 @@ encryption that hides its structure. That means encrypting the database pages.
     a crash between the two commits leaves the record without its new
     account or sync row, which the next write of the session restores
     (`update_sync_after_write` links or inserts it).
-  - **Search keeps the blind index's candidate rule.** The chat-history
+  - **Search keeps the blind index's candidate rule** (its token rows are
+    replaced by the segment tables, operator decision 2026-11-25; the rule
+    itself is kept, see "The chat-history candidate rule" below). The chat-history
     search ranks its candidates over the candidate set (document counts and
     lengths), so a different candidate set changes the scores. `history.sqlite`
     therefore keeps the tokens the blind index keys, in the clear inside the
@@ -1638,10 +2046,15 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     (`transcript_of`), whose partition, participants and own-message authors
     name the label; a merged-away session's conversation and tokens are
     removed, and the winner's conversation re-derived.
-  - **Every write to both files** takes the `daemon.sqlite` write lock first
-    and commits `history.sqlite` first. A crash between the two commits
-    therefore leaves records ahead of the sync state, never a sync row
-    naming a record that is not there. **The open-time repair** restores
+  - **Every write to both files** takes the `daemon.sqlite` write lock first.
+    A write that adds or changes records commits `history.sqlite` first; a
+    write that removes one commits `daemon.sqlite` first: the duplicate
+    merge (§6.3 of `Chat-History-Sync-State.md`) re-points the loser's sync
+    row and records its alias, and only then deletes the loser. A crash
+    between the two commits therefore leaves records ahead of the sync
+    state, or a loser beside its winner that the next open merges again,
+    never a sync row or an alias naming a record that is not there.
+    **The open-time repair** restores
     what such a crash leaves: a keyed session whose account has no row gets
     one with the session's label (as the lost commit would have created
     it); the seeding links a session with no sync row; and the sessions of
@@ -1771,8 +2184,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       lacks is answered honestly: the answer says which part of the query
       the store cannot serve, instead of returning a silently incomplete
       result. Changing the setting rebuilds the affected index tables. The
-      default is a measured recommendation, recorded with the numbers of
-      FSA13's re-run, not a final choice.
+      default is option (b), chosen by the operator on the numbers of
+      FSA13's re-run (2026-11-29, below).
     - **Identifier parts (operator direction, 2026-11-25).** camelCase,
       PascalCase, snake_case and kebab-case terms (and dotted or path
       segments where that is cheap) are indexed both whole and as their
@@ -1786,6 +2199,587 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     - **FSA13's re-run adds option (d)**: words plus identifier parts, with
       its size, latency, and which of the substring queries that option (a)
       misses it recovers.
+    - **The default is option (b) (operator requirement, 2026-11-29,
+      Zahary Karadjov, relayed by fsa-mgr).** A new store builds `words` and
+      `full-trigrams`: stemmed words plus a trigram table over all the
+      text. Measured, that is about 3.5 MB per session, about 119 GB for
+      the fleet's 34,000 sessions, and it answers every query class; its
+      p95 on SQLite at fleet size is at most about 372 ms. The features
+      stay configurable per store (`[history] index-features`). The
+      PostgreSQL latency issue for (b) stays open as recorded. The one
+      SQLite class over the 300 ms target, (b)'s `prefixes` (372 ms), is a
+      known gap rather than a target met: what keeps it over is mapping
+      the smallest word's segments to their records (a table page each)
+      and FTS5 reading the substring's trigram posting lists whole ("The
+      bounded candidate lookup" below), and the switch rule was already
+      chosen by measurement, so bringing it under needs a change to the
+      lookup itself, not a cheap one.
+    - **As implemented (2026-11-25; amendments to the bullets above, to be
+      confirmed by the operator).**
+      - **The setting** is `[history] index-features` (a list of `words`,
+        `identifier-parts`, `vocabulary-trigrams`, `full-trigrams`;
+        `ah_domain_types::history_index_features`), carried to the server as
+        `ServerConfig::history_index_features`. Absent, a store keeps the
+        features it was built with; a new store builds `words` and
+        `full-trigrams`, option (b), the operator's default (2026-11-29). A search reports its store's features, the query
+        words it cannot serve fully (`unserved`: the word, the feature that
+        would serve it, a reason) and, with `vocabulary-trigrams`,
+        did-you-mean suggestions; `GET /api/v1/search/sessions` carries them
+        as optional `index_features`, `unserved` and `suggestions` fields
+        (absent when empty, so existing clients are unaffected), and
+        `ah search --sessions` prints them. Without `full-trigrams` every
+        query word of three or more characters is reported unserved (it is
+        matched as a whole stemmed word, and as an identifier part with that
+        feature), except that with `vocabulary-trigrams` only a word spanning
+        several words (`heron_log`) is: a substring inside one word is then
+        served through the vocabulary.
+      - **One lookup rule on both backends** (`history::segments`): each
+        query word finds an entry as a substring of its title or text with
+        `full-trigrams` (three or more characters), otherwise as a stemmed
+        word or phrase of the word index, or of the identifier parts, or as
+        any vocabulary word that holds it; its identifier phrase (the word's
+        parts, `SessionArchive` as `session archive`) finds it too. The
+        ranker's verification accepts the identifier phrase in the text's
+        parts (`identifiers::parts_normalized`) when the store indexes
+        identifier parts, so `SessionArchive` matches `session_archive`. The
+        candidate set is therefore smaller than the blind index's (every
+        3-gram of every word), and `tests/sds3_session_index_seam.rs`
+        compares the SDS8 store's hits, ranking and features, not its
+        candidate counts; `tests/sds3_session_index_features.rs` compares
+        the SQLite and PostgreSQL stores on every read, candidate counts
+        included, for each feature set.
+      - **SQLite layout** (`history::fts_segments`): `history_segments` (one
+        row per segment: record, tenant, source, turn range) whose rowid
+        keys the contentless `history_words` (`title`, `body`, `parts`;
+        `porter unicode61 remove_diacritics 2`) and `history_subs` (`title`,
+        `body`; `trigram`); with `vocabulary-trigrams`, `history_vocab` (the
+        distinct words of a tenant's segments, lowercased, as typed) and
+        `history_vocab_subs` (an external-content `trigram` table over it).
+        The vocabulary is our own word list, not `fts5vocab`: `fts5vocab`
+        lists the porter stems, and a substring of a stem is not a substring
+        of the word (porter cuts the final letter of `walrus`); and it is
+        kept per tenant, so a suggestion never names another tenant's word.
+        `spellfix1` is not in the bundled SQLCipher. The header
+        segment holds the title and the first three turns (the metadata,
+        linked pull requests and URL list); an append rewrites those, so it
+        re-indexes the header segment as well as inserting segments for its
+        new turns. Event segments hold consecutive turns, about 64 KiB each.
+        The indexed text has secrets blanked, as the token rows had (the
+        conversations' text too, which the old FTS5 tables indexed whole). A
+        rebuild in batches removes the old payload's segments a batch at a
+        time before it writes the new payload, then inserts the new segments
+        a batch at a time while the row still holds that payload (a
+        contentless `delete` needs the values the insert had), and keeps the
+        pending mark of FSA13's protocol throughout.
+      - **One index for coding sessions, chat history and adapter
+        conversations** (the operator's decision covers chat history too:
+        "one kind of index for both coding sessions and chat history"; it
+        supersedes "Search keeps the blind index's candidate rule" above).
+        Every `chat_sessions` record (coding: source `session-history`; chat:
+        `llm-chat-history`) and every adapter conversation (one segment of
+        its title and searchable body, keyed `conversation:<id>`) is in the
+        segment tables; `chat_session_tokens`, `conversations_words` and
+        `conversations_subs` are dropped. Opening a store whose segment
+        format is older (format 2, 2026-11-25) rebuilds the segment tables
+        from every record's payload and every conversation's stored title and
+        body, in bounded, resumable transactions, and drops the replaced
+        tables.
+      - **The chat-history candidate rule.** A chat-history search
+        (`search_unified`, the structured search, and the narrowing of Agent
+        Harbor's own sources in the conversation model) finds its candidates
+        through the segment tables, by the blind index's rule (every 3-gram
+        of every query word in the full-trigram table, or with no 3-gram
+        every word in the word table), and checks each against the tokens its
+        payload yields (`chat_history::for_each_session_token`: stop words,
+        secrets and the caps excluded). The candidate set, and so the ranking
+        over it, is the SDS8 store's; without `full-trigrams` the candidates
+        come from the word table only, so a substring-only match is not
+        found. The adapter conversations are narrowed by the word table
+        (stemmed) and, with `full-trigrams`, the trigram table, and ranked in
+        memory as before, so their hits are unchanged.
+      - **Changing the setting.** On SQLite the server rebuilds the segment
+        tables when it opens a store built with other features
+        (`open_history_backend_with`), before serving it, in bounded
+        transactions that resume after an interruption. On PostgreSQL an
+        entry records the features it was indexed with
+        (`conversations.index_features`; one from before counts as the
+        default) and the backlog treats one with other features as stale, so
+        the ordinary catch-up rebuilds it.
+      - **PostgreSQL** (migration `20261125006000_history_index_features`):
+        the `ah_history_stem` configuration (the Snowball English stemmer,
+        no stop words); `ah_history_words_text` (the unaccented text with the
+        separators of identifiers, paths, host names and e-mail addresses
+        made spaces, so the parser splits where `unicode61` does); the stored
+        `words_vector` with its GIN index, which serves word queries; an
+        application-written `parts_vector`; and `history_index_words` (the
+        vocabulary, the tenant's rows, with a `pg_trgm` GIN index; the tenant
+        floor and owner policy of `conversations`, request privileges SELECT,
+        INSERT and DELETE). `search_vector` stays (an earlier release reads
+        it; rule 8). FTS5's `porter` and PostgreSQL's Snowball English
+        stemmer differ on some words, so the two stores agree on the words
+        both stem alike, not on every word.
+      - **The measurement** is the `index_features_measure` example of
+        `ah-local-db` (`history::measure`): it reads the coding entries of a
+        server's `history.sqlite` read-only under its master key and builds
+        options (a) to (d) on SQLite and, with `--postgres` under
+        `scripts/with-ephemeral-postgres.sh`, on PostgreSQL, printing bytes
+        per table and index, per session and a fleet estimate, plain
+        `unicode61` against `porter` for the word table, and latency per
+        query class with how many queries find fewer sessions than option
+        (b). It prints numbers and class names only.
+        **Amended 2026-11-26** (operator direction relayed by fsa-mgr): it
+        also reports the identifier-substring queries in two classes,
+        `id-substring:whole-part` (one or more whole consecutive parts of
+        the identifier the query was cut from, `archive` of
+        `session_archive`) and `id-substring:mid-word` (a fragment that
+        starts or ends inside a part, `chiv`, `ion_arc`), classified by
+        `history::measure::classify_identifier_substring` rather than by
+        how the query was cut. It times a search as the REST route makes
+        one: ranking the hits the route asks the store for (`--page`,
+        default 80, four times the route's default limit of 20) and
+        reading the details of those it returns (`--shown`, default 20).
+        It reads which sessions an option finds with a second, untimed
+        ranking of every hit. `--options` measures a subset (option (b) is
+        always built, as the others are compared with it),
+        `--synthetic SESSIONS,TURNS,RESULT_BYTES[,SEED]` measures an
+        invented corpus instead of a server's entries (for stores larger
+        than any measured host holds), and each backend's numbers are
+        printed as soon as it is measured.
+    - **Search ranks from the index (Proposed, for operator approval;
+      operator direction 2026-11-26, relayed by fsa-mgr).** Measured on
+      FSA13's re-run store, a search spent nearly all its time
+      decompressing and verifying every candidate's transcript (numbers
+      in "The latency target" below), which grows with the candidates. A
+      search now reads only the index to choose and order its hits, and
+      decompresses the payloads of the hits it shows only, for their
+      snippets and metadata. What a search finds (the candidates, by the
+      lookup rule above) is unchanged; how it ranks changes, because the
+      transcript the old ranking read is no longer read.
+      - **Two steps** (`SessionIndexStore::rank_session_index` and
+        `session_index_hit_details`; `search_session_index` is both). The
+        ranking returns each hit's id, score, tier and phrase flag, read
+        from the index. The details (snippet, matched turn and kind,
+        metadata) need the entry's payload, so they are read only for the
+        hits shown: `GET /api/v1/search/sessions` ranks only the sessions
+        its caller may address (the team admission filters the candidates
+        before the ranking, so hits the caller may not see neither take a
+        place nor set `truncated`), and reads the details of the `limit` it
+        returns, decoding those entries on up to 8 threads.
+      - **Text classes.** The ranking's tiers become classes of indexed
+        text: _created_ (pull-request calls and the linked pull requests),
+        _authored_ (the title, the metadata turn, messages, thinking, tool
+        calls), _observed_ (tool output, logs) and the _URL list_. On
+        SQLite the word table holds one row per class of a segment (rowid
+        `seg * 4 + class`, `segments::render_segment_words`; segment
+        format 3, so a store of format 2 rebuilds its segment tables when
+        it opens); the full-trigram table keeps one row per segment. On
+        PostgreSQL the same rows are `history_index_segments` (below), and
+        an entry row carries `index_updated_at` and `index_agent`, which
+        the ranking orders and filters by.
+      - **The rank** (`chat_history::session_index::index_rank`, shared).
+        **Replaced as the order by SDS-AREQ17 (approved 2026-12-03 and
+        2026-12-05):** hits are ordered by the class-weighted score of
+        [One ranking for chat-history and coding-session
+        search](#one-ranking-for-chat-history-and-coding-session-search);
+        the tier and phrase flag below are still computed and reported. The
+        score formula at the end of this item no longer applies.
+        The tier is _created_ when every query word is a word of created
+        text, _authored_ when every word is a word of created or authored
+        text, _observed_ when every word is a word of any class but the
+        URL list, and _observed_ from the URL list when it needs that. A
+        word is "a word of" a class when the word index finds it there by
+        the lookup rule's word alternatives (the stemmed word, its
+        vocabulary terms, its identifier phrase). A candidate whose words
+        no class holds as words (found only as substrings, through the
+        trigram table) ranks _scattered_. The phrase flag is whether the
+        whole query is a phrase of the word index in the tier's classes,
+        within one row (a segment's text of one class, and on PostgreSQL a
+        piece of at most 64 KiB of it). The score is
+        `(2 × tier + phrase + ½ × event) / 8`, where `event` is 1 unless
+        the tier needed the URL list; ties go to the most recently updated
+        session, then the id. Creator-first ranking is kept.
+      - **What changes against the transcript-verified ranking**, and
+        why. First, "one turn holds every word" becomes "the tier's
+        classes hold every word": the index records classes, not turns,
+        and a turn-level index would multiply its rows by the turns of a
+        session. Second, the occurrence count no longer ranks: neither
+        backend can count occurrences from its index without reading the
+        text, so recency orders sessions within a tier, phrase and event.
+        Third, a word's tier follows the stemmed word index, so a
+        substring-only match ranks after every word match. Fourth, nothing
+        is verified against the transcript, so without `full-trigrams` a
+        stemmed match is a hit (`migrations` finds `migration`), where the
+        substring verification dropped it. Fifth, the cap stays and bounds
+        the ranking (coordinator direction 2026-11-26): only the
+        candidates of the query's agent, the most recently updated first,
+        at most `SESSION_SEARCH_MAX_CANDIDATES` (2,000; `truncated` says
+        when there were more), are ranked, and the classes are read for
+        those only (on SQLite from the rows the candidate lookup already
+        read, `fts_lookup`; on PostgreSQL `class_masks` over their ids), so
+        the ranking's work grows with the cap, not with the store; how the
+        candidate lookup itself stops at the cap is in "The latency target".
+        Sixth, a hit's turn and snippet are
+        the first turn of the tier's classes that holds the query (as a
+        phrase first when the rank is a phrase), else the first turn
+        holding its first word, else the title.
+      - **Unchanged.** A query without a word to look up (stop words or
+        one-letter words only) still verifies the 500 most recent entries;
+        excerpts read the entry as before; masking happens where it did,
+        after ranking, on the hits returned, and the indexed text the rank
+        reads has secrets blanked. The SDS8 store keeps the transcript
+        ranking, so `tests/sds3_session_index_seam.rs` compares the SDS8
+        and SDS3 stores' hit sets and each hit's metadata, not their order
+        or scores; `tests/sds3_session_index_features.rs` still compares
+        the SQLite and PostgreSQL stores on every read, ranking included.
+    - **PostgreSQL indexes segments too (coordinator direction 2026-11-26;
+      amends the "PostgreSQL" bullet above, which put an entry's whole
+      text in the vectors of `conversations`).** PostgreSQL refuses a
+      `tsvector` over 1 MiB
+      (<https://www.postgresql.org/docs/current/textsearch-limitations.html>),
+      and the generated vectors of `conversations` covered a row's whole
+      title and body: FSA13's re-run could not write a coding session of
+      this host on PostgreSQL ("string is too long for tsvector", a 1.3 MB
+      vector), and an adapter conversation as large would fail the same
+      way. Migration `20261126001000_history_index_segments`:
+      - `history_index_segments` holds an entry's index as rows of bounded
+        text: per segment and text class (the SQLite word rows), cut at
+        whitespace into pieces of at most 64 KiB
+        (`segments::bounded_pieces`, `segments::PG_ROW_MAX_BYTES`; a
+        vector is at most about four times its text, so no row nears the
+        limit), each with its identifier parts, a stored stemmed vector
+        over both (GIN) and a `pg_trgm` GIN index over the folded text.
+        Every word of the entry is in exactly one row of its class; a
+        phrase that crosses a piece boundary inside one class's text of a
+        segment is not found as a phrase (its words still are). The rows
+        are the tenant's (owner `''`), replaced whole when the entry is
+        written and deleted with it (a foreign key with
+        `ON DELETE CASCADE`); hosted posture as `history_index_words`
+        (forced tenant floor, request privileges SELECT, INSERT and
+        DELETE, the owner policy of `conversations`). The session index's
+        lookup rule and ranking read only these rows: a substring is
+        `LIKE` over a row's folded text, a word or phrase
+        `phraseto_tsquery` under `ah_history_stem`, and the classes
+        holding a word `bit_or` over the matching rows' classes, so
+        PostgreSQL answers as the SQLite segments do. Its substrings are
+        now matched against the indexed text (secrets blanked) rather than
+        the row's body, as on SQLite.
+      - `conversations.search_vector` and `words_vector` are generated
+        again over the first 64 Ki characters of the title and of the
+        body, so no write fails. The conversation model's search ORs
+        `search_vector` with `pg_trgm` `LIKE` over the whole folded title
+        and body, so it still finds every word; the session index no
+        longer reads either vector. Both stay because an earlier release
+        reads them (docs/Database-Migrations.md rule 8), as does
+        `parts_vector`, now written over at most the first 64 KiB of the
+        parts. An entry written before the migration has no
+        `index_updated_at`: the backlog treats it as stale and the
+        catch-up rewrites it with its rows.
+      - **NUL characters.** PostgreSQL's `text` cannot hold U+0000, and a
+        transcript of this host carries one (the re-run's next failure:
+        "invalid byte sequence for encoding UTF8: 0x00"). The searchable
+        text columns (`conversations.title`, `body` and `url`, the segment
+        rows' `body` and `parts`) are written with each NUL made a space
+        (`pg_store::pg_text`); the conversation and the record keep the
+        exact text in their `bytea` columns, and no word is lost (a NUL is
+        not part of a word to either tokenizer).
+      - **Costs, measured on FSA13's store (219 entries, 2026-11-26).** The
+        segment rows' text duplicates `conversations.body` (the SQLite
+        store keeps the text once, in the payload): with their vectors and
+        indexes they are 2.06 MB a session with `full-trigrams` (the
+        `pg_trgm` index on the rows is built whatever the features). A
+        substring query is narrowed by `pg_trgm` and each candidate row
+        re-checked by folding its whole text again, so a common substring
+        costs seconds (median 1.4 to 4.8 s per query class with
+        `full-trigrams`, against 0.005 to 0.38 s with `identifier-parts`
+        only). Storing the folded text instead of the text, and not
+        keeping it in `conversations.body` too, are open items; the fleet
+        hub runs SQLite.
+      - **The bounded lookup on PostgreSQL (2026-11-26; see "The latency
+        target").** A search's candidates
+        (`pg_session_index::recent_candidates`) are read in two steps.
+        First each query word's segment rows are read up to 8,192
+        (`PG_RARE_WORD_ROWS`; its index narrows them and the read stops
+        there). When a word has fewer, its entries are all of them, and the
+        candidates are looked for among the rarest such word's entries
+        only, read by id, each other word an `EXISTS` over the entry's
+        segment rows. When every word has more, one statement reads the
+        tenant's entries in recency order (`idx_conversations_index_recency`,
+        migration `20261126001200_history_index_recency`, a non-unique index
+        on `conversations`, which rule 8 admits) with an `EXISTS` per word
+        and a `LIMIT` of the cap and one, which common words reach soon. A
+        single statement left to the planner was tried first and walked the
+        entries in recency order even for a rare word, checking every
+        entry's vectors (p95 up to 9.8 s at 10,000 invented sessions). No
+        candidate past the cap and one is returned, and the classes are
+        read for the capped ones only (`class_masks` over their ids), as
+        before. A substring's candidate rows are still re-checked by folding
+        their whole text (`ah_history_fold(body)`), but only the rows the
+        plan visits. Removing the re-fold needs the folded text stored (a
+        stored generated column with its own `pg_trgm` index); the existing
+        expression index can only be dropped by a flatten
+        (docs/Database-Migrations.md rule 8), so until one both trigram
+        indexes would be kept and written. That is left open, with the
+        duplicated text. **Not met on PostgreSQL at 10,000 sessions**
+        (measured 2026-11-26, invented sessions of about 4 KB, load average
+        20 to 55): p95 per query class 0.2 ms to 4.6 s with option (a) and
+        0.3 ms to 8.2 s with option (b), medians 0.04 to 10 ms and 0.2 ms to
+        3.7 s; at 1,000 sessions every class is under 0.2 s. Recorded, with
+        the table and the options, in
+        `issues/2026-11-26-the-postgresql-session-index-misses-the-latency-target-at-10000-sessions.org`.
+      - A PostgreSQL append still rewrites the whole entry, its rows
+        included (as it rewrote the row and its generated vectors before);
+        only the SQLite store appends segments incrementally.
+      - `tests/sds3_session_index_features.rs`
+        (`an_entry_past_the_tsvector_limit_is_indexed_and_found_whole`)
+        writes an entry of 200,000 distinct words (about 3 MB) and a full
+        URL list on both stores and finds its first, middle and last word
+        and a URL alike.
+    - **The latency target (Proposed, 2026-11-26).** p95 under 300 ms for
+      one search as the REST route makes it at its default limit (80 hits
+      ranked, the details of 20 read) on the fleet hub (SQLite) at fleet
+      size, 34,000 sessions. It covers the search after its catch-up
+      (`catch_up` before a search is not counted): the candidate lookup
+      (the lookup rule's reads of the index), the ranking of at most 2,000
+      candidates, and reading the 20 shown entries. **Met at fleet size on
+      SQLite in every query class but two: option (b)'s `prefixes` (p95
+      372 ms, the default's one known gap, operator 2026-11-29) and option
+      (a)'s `id-substring:whole-part` (303 ms), at 34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
+      bounded lookup on PostgreSQL" above).** Measured 2026-11-26; the host
+      was loaded throughout, so every number is pessimistic:
+      - Before, on FSA13's store (173 entries), option (b): median 0.7 to
+        3.1 s and p95 2.9 to 6.9 s per query class, worst 7.8 s. A profile
+        of the old search (`perf`, option (b) built and queried):
+        normalizing and matching the candidates' transcripts
+        (`collapse_whitespace`, lowercasing, substring tests) about 30 % of
+        all cycles, SQLCipher page decryption of the candidates' payloads
+        (HMAC-SHA512, AES) about 13 %, JSON parsing about 7 %, zstd about
+        4 %; the index's own lookups a few per cent.
+      - After, on the same store (219 entries by then), option (b), a
+        search as the route makes it: median 0.09 to 0.17 s and p95 0.14
+        to 0.28 s per query class; a query with no candidates 4 ms. What is
+        left is mostly reading the shown entries: SQLCipher page decryption
+        about a fifth of the cycles, zstd and JSON parsing about a quarter.
+      - Growth before the bounded lookup (invented corpora, `--synthetic`,
+        sessions of about 380 KB, option (b)): from 100 to 300 sessions the
+        median grew 1.3 to 2.3 times by query class, about 0.2 to 0.6 ms
+        per session, mostly the candidate lookup and the class lookups (each
+        matching segment row joined to `history_segments` for its record).
+      - **The bounded candidate lookup (2026-11-26; closes the open item
+        this bullet recorded).** On SQLite (`history::fts_lookup`), first,
+        each query word's FTS5 rows are read once, as row ids only (one
+        `group_concat` per table: the word table's rows of its word
+        alternatives, and with `full-trigrams` the full-trigram table's
+        segments and its identifier phrase's word rows); the phrase's word
+        rows likewise. Nothing is joined per row: the word rows' row ids
+        also tell their classes (`rowid % 4`), so the ranking's evidence is
+        read from them in memory, and the class lookups' second pass over
+        the index is gone. Second, unless the smallest word is rare (no
+        more segments than a page of 1,024), the tenant's indexed coding
+        entries are read in recency order, a page at a time, from
+        `idx_chat_sessions_coding_recency` (a partial index on
+        `chat_sessions` holding every column that read needs, created when
+        the store opens), with their segment ids (one read per page, keyed
+        by record id). A record is a candidate when every word's rows hold
+        one of its segments, and the read stops at 2,001 candidates (the
+        cap and one, which says the result was truncated). When the
+        candidates are sparse (at the density seen so far the walk would
+        read more records than the smallest word has segments,
+        `WALK_COST_RATIO`), or the smallest word is rare, the smallest
+        word's records are found from its segments instead (by id when they
+        are no more than a page, otherwise by going on with the walk over
+        the index alone, keeping only them). A search's `candidates` count
+        is at most 2,001; `truncated`, the hits and their ranks are
+        unchanged.
+      - No segment format change: the FTS5 row ids stay `seg * 4 + class`,
+        so no store rebuilds its segment tables (the upgrade window of
+        `issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`
+        is not opened). The record is not put in the FTS5 rowid: the
+        per-row join that would remove is gone anyway, and the change would
+        rebuild every store. What still grows with the store: each word's
+        FTS5 rows are read whole (a word held by every session reads a few
+        rows per session, decoded by FTS5 in C), a substring's trigram
+        posting lists are read whole by FTS5's phrase match, and when the
+        walk switches, each of the smallest word's segments is mapped to
+        its record. Three reads of listed ids were served by an index on
+        the tenant instead of by the key, scanning the tenant's rows once
+        per list (0.5 to 2.5 s a list at 34,000 sessions on a plain SQLite
+        copy of the schema, about 130 µs a record in the walk): the shown
+        hits' details (`entry_rows`), the candidate rows, and the walk's
+        segment read. They now look each id up by its key (`+org_id`, or no
+        tenant term where the record id determines it).
+      - **At fleet size**, measured with
+        `index_features_measure --synthetic SESSIONS,8,1500` (sessions of
+        about 4 KB, eight turns, so a store of 34,000 fits this host's
+        disk; options (a) and (b); a search as the route makes it, three
+        repeats; p95 and, in brackets, median per query class, in ms):
+
+        ```text
+        | query class | before 1k (b) | before 10k (b) | 1k (a) | 1k (b) | 10k (a) | 10k (b) | 34k (a) | 34k (b) |
+        | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+        | `words` | 116 (33) | 7575 (47) | 12 (0.69) | 13 (1.2) | 30 (0.63) | 54 (4.3) | 71 (1.1) | 111 (44) |
+        | `phrases` | 79 (16) | 1407 (105) | 3.3 (0.90) | 3.8 (1.5) | 11 (3.3) | 74 (21) | 87 (28) | 162 (73) |
+        | `prefixes` | 105 (54) | 7940 (2815) | 1.9 (0.88) | 10 (4.6) | 54 (5.8) | 250 (71) | 95 (29) | 372 (110) |
+        | `identifier-parts` | 111 (52) | 8530 (732) | 7.8 (2.2) | 7.1 (2.2) | 222 (23) | 155 (43) | 185 (36) | 224 (45) |
+        | `id-substring:whole-part` | 68 (43) | 10161 (958) | 6.1 (1.2) | 5.5 (1.7) | 101 (11) | 291 (42) | 303 (24) | 296 (48) |
+        | `id-substring:mid-word` | 5.6 (3.6) | 6776 (600) | 0.11 (0.04) | 1.5 (0.94) | 0.10 (0.04) | 464 (28) | 0.21 (0.13) | 270 (27) |
+        | `path-substrings` | 205 (129) | 14082 (9264) | 0.64 (0.44) | 52 (25) | 3.8 (2.1) | 150 (117) | 16 (13) | 127 (121) |
+        | `typos` | 3.6 (2.0) | 46 (17) | 0.13 (0.09) | 0.48 (0.29) | 0.10 (0.07) | 0.77 (0.48) | 0.18 (0.10) | 0.78 (0.53) |
+        ```
+
+        Release build; load average 16 to 22 from other work on the host,
+        with this work's own test suites running beside the runs. "Before"
+        is the lookup this replaces; its 34,000 run was not made (at 10,000
+        a run already took over half an hour). From 10,000 to 34,000
+        sessions (3.4 times the store) option (b)'s p95 grew at most 2.2
+        times (`phrases`), most classes 1.0 to 1.5 times, against 13 to
+        1,200 times from 1,000 to 10,000 before; option (a)'s grew up to 8
+        times in `phrases` (11 to 87 ms) and 3 times in
+        `id-substring:whole-part`, from low values, and its medians stay
+        under 40 ms. Option (b)'s `id-substring:mid-word` measured 464 ms at
+        10,000 and 270 ms at 34,000, so one run's p95 varies about that much
+        under this load. What is left over 300 ms is a substring held by a
+        few per cent of the sessions: the walk does not reach the cap in a
+        few pages, mapping the smallest word's segments to their records
+        reads a table page per segment (the switch rule,
+        `fts_lookup::WALK_COST_RATIO`, was chosen among ratios 1, 2 and 8 by
+        this measurement: worst p95 372, 888 and 662 ms), and FTS5 reads the
+        substring's trigram posting lists whole (about 20 to 100 ms at
+        34,000 sessions). The store is 641 MB with option (b), 130 MB with
+        (a). The runs read and wrote invented sessions only and were
+        deleted after.
+
+    - **Opening the store at start (measured 2026-11-26, release build,
+      gpu-server-002).** A server opens the session index in the
+      background and a search waits for an open already running for at
+      most `OPEN_GRACE`, then answers "still opening" (`503`). A restart
+      over a host-size store (2.4 GB, 2,451 sessions) opens the chat store
+      and `history.sqlite` in 21 to 34 ms. The first open of a fresh store,
+      which creates the segment and FTS5 tables, takes 0.2 to 0.45 s, more
+      in a debug build or on a loaded host, so the grace is a bounded 2 s
+      (it was 300 ms). The first open of a store written in an earlier
+      segment format rebuilds every record's segments before it serves:
+      325 s for this host's store, so searches answered "still opening"
+      for that long after an upgrade, about an hour at the hub's size
+      (`issues/2026-11-26-the-session-index-is-unavailable-while-an-upgrade-rebuilds-its-segments.org`).
+      Since 2026-11-27 an upgrade from the previous format serves at once
+      (next item); a store of an older format, or one whose index features
+      change, is still rebuilt before it serves.
+    - **A segment-format upgrade keeps search available (operator
+      decision, 2026-11-26, Zahary Karadjov, relayed by fsa-mgr; options 1
+      and 2 of that issue combined).** Each record carries the segment
+      format version it was indexed with. When a store opens over records
+      of the previous format, it serves at once: the previous format's
+      segment tables and their query path stay in place, and the records
+      are rebuilt into the current format one at a time in the background,
+      in bounded, resumable transactions. While the rebuild runs, a search
+      queries the current tables for the records already rebuilt and the
+      previous tables for the rest, merges the two candidate sets and ranks
+      the union once. Results stay complete, and an upgrade never makes a
+      search answer "still opening". The previous tables are dropped only
+      once every record is rebuilt.
+      - **Ranking across the two formats.** Each format's lookup yields
+        candidates with that format's evidence (tier, text classes, recency).
+        The previous format's evidence is mapped onto the current ranking's
+        inputs where they exist, and missing inputs take the neutral value;
+        the union is then ranked by the current ranker. A record found in
+        both sets during its own rebuild counts once, with its current-format
+        evidence. Scores may differ slightly from the current format's
+        during the window, which is accepted; the set of records found does
+        not.
+      - **Disk cost.** Both indexes are present at once during the rebuild:
+        at most the previous format's tables plus the current format's, so
+        up to about twice the index size until the old tables are dropped
+        (for this host's store, its 2.3 GB index temporarily up to about
+        4.6 GB).
+      - **Lifetime of the previous format's path.** The previous format's
+        query path is kept for one format change only. It is removed in the
+        first release that no longer reads the previous format, so at most
+        two formats are ever served.
+      - **Test.** A store written in the previous format is searched before,
+        during (rebuild paused part-way) and after a forced rebuild, and each
+        search finds the same records.
+      - **As built (2026-11-27, SQLite; `history::fts_segment_upgrade`).**
+        Format 2 and format 3 differ in the word table only: format 2 kept
+        one `history_words` row per segment (rowid `seg`, the segment's whole
+        text), format 3 one row per text class (rowid `seg * 4 + class`).
+        `history_segments`, the full-trigram table and the vocabulary are the
+        same in both, so the upgrade keeps them and rebuilds the word rows
+        alone.
+        - _Per-record version._ `history_segments` carries a `format` column,
+          written by every index write; a store from before it gains the
+          column with the store's recorded format as its default (no row is
+          rewritten). A record's segments are all in one format. The
+          store-level marker is the `history_meta` key
+          `segment-index-upgrade` (`from=2`), present while the previous
+          tables are.
+        - _Open._ A store recording format 2 with the features wanted is not
+          rebuilt before it serves: one transaction renames the format-2 word
+          table `history_words_v2`, creates an empty format-3 one, adds the
+          column (2 for every existing row) and a partial index of the
+          format-2 segments, and records format 3 and the marker. A store of
+          an older format, or with other features wanted, is still rebuilt
+          whole as before (the feature-change rebuild is unchanged).
+        - _Background rebuild._ The server starts it after its background
+          open (`ah-rest-server` `start_segment_upgrade`); the store's
+          `finish_segment_upgrade` rebuilds at most 64 records, or about
+          4 MiB of payload, per transaction, with SQLite's writer left free
+          between them: each record's format-3 word rows are written from its
+          payload and its segments marked format 3. The work left is the set
+          of format-2 segments itself, so a stopped rebuild resumes with the
+          next batch in any process. When none is left, `history_words_v2`,
+          the partial index and the marker are dropped in one transaction.
+          The CLI does not run the rebuild; its searches read both formats
+          until a server finishes it.
+        - _Writes during the window._ A write that removes some of a format-2
+          record's segments (a live append rewrites the header) or adds to
+          it rebuilds the record first, so no record is split; one that
+          removes every segment (a replace, a delete) removes the full-trigram
+          rows only. The format-2 rows of a rebuilt or removed record stay in
+          `history_words_v2` until it is dropped, and every read ignores
+          them: format-2 evidence counts only for a segment whose `format` is 2.
+        - _Search and the evidence mapping._ The session index, the
+          chat-history search over records and the adapter conversations'
+          narrowing each read, in one read transaction (one snapshot, so a
+          batch that commits between two reads cannot hide a record from
+          both), the current word table for format-3 segments and
+          `history_words_v2`, through the same lookup code with format 2's
+          row-to-segment mapping, for format-2 segments. The full-trigram
+          rows serve both. The format-2 query path that ranked from the
+          transcripts was removed when format 3 replaced it, so "kept" here
+          means the same statements over the renamed table, not that path.
+          Format-2 rows carry no text class: a word they hold maps to the
+          observed class (the middle of the ranking's inputs: below authored
+          and created text, above the URL list), and so does the whole
+          query's phrase; tier and recency are read as for any record. The
+          union is ranked by the current ranker. A record is in one format at
+          a time, so it is counted once, with its current evidence once it is
+          rebuilt. Excerpts and hit details decode the payload and read
+          either format.
+        - _Disk cost._ Only the word table is doubled during the window (the
+          full-trigram table and the vocabulary are shared), so the peak is
+          the previous word table plus the current one beside the shared
+          tables, below the decision's bound of twice the index. Measured on
+          the test's synthetic store (24 short sessions and 3 conversations,
+          its page statistics): the word tables went from 24 KiB to 40 KiB at the peak,
+          the whole index 1.19 to 1.36 times its size in the current format
+          across the four feature sets, and back after the drop; a store that
+          small is page-granular, so the ratio is the measurement's, not a
+          prediction. Scaled by the sizes measured at 34,000 sessions (the
+          word table 130 MB of a 641 MB index with option (b)), the window
+          adds about a fifth of the index with `full-trigrams`, and up to the
+          whole index with words alone.
+        - _PostgreSQL._ PostgreSQL has no segment format: its index layout
+          changes by schema migration, an entry records the features it was
+          indexed with, and an entry indexed before a layout change is in the
+          backlog and rebuilt by the ordinary catch-up (as migration
+          `20261126001000_history_index_segments` did). Until the catch-up
+          reaches it, such an entry is not found by the session index. No
+          two-layout serving is built there; a PostgreSQL layout change that
+          must keep search complete needs its own decision.
+        - _Test._ `ah-local-db` `sds3_segment_format_upgrade` (four feature
+          sets) and `ah-rest-server`'s
+          `a_segment_format_upgrade_never_makes_the_index_still_opening`.
+
   - **Own sources are derived from the records in `history.sqlite` too.**
     Keeping a conversation row in `conversations` for every coding entry
     would re-index the whole entry (up to 16 MiB, through both FTS5
@@ -1796,6 +2790,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     sources, and the migration copies only those there (own sources arrive
     as records). This replaces the earlier note that each write keeps the
     conversation in step.
+
 - **The cutover (SDS3 step 3, 2026-11-18).** `history::open_history_backend`
   is the one place a server, the daemon or the CLI picks the store: over a
   SQLite file the `history.sqlite` beside it, under the key derived from the
@@ -2361,24 +3356,25 @@ Constraints this places on SDS3 and later work:
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
-`session_events`, `task_launch_params` and `channel_messages` hold transcripts,
-prompts and messages in plaintext. `daemon.sqlite` is encrypted the same way
+`daemon.sqlite` holds transcripts, prompts and messages in plaintext (the
+tables are listed in [Known Defects](#known-defects), item 5). It is encrypted the same way
 with a separate **daemon key**. The daemon key is always available to the
 daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
 [Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md).
 
-Built on Linux (2026-11-17); keyed at daemon start since 2026-11-19, switched off in production (below):
+Built on Linux (2026-11-17); keyed at daemon start since 2026-11-19; switched on in Linux release builds since 2026-11-30, off in macOS and Windows release builds until their suites pass (below):
 
 - `Database::open_sqlite_path_keyed` opens a database under a SQLCipher key.
   Every connection of every pool the open builds (the read-only currency
   probe, the migration pool, the runtime pool and the read pool) is keyed
   before it runs anything else, with statement logging off. A new file is
-  created encrypted. A file that is still plaintext (its header is the plain
-  SQLite magic, `sqlite_file_is_plaintext`) is converted once with
-  `sqlcipher_export`, under the migration lock, before it is migrated, and
-  only when no other process has it open (decision 3b, below); otherwise the
-  open fails with `Error::DatabaseInUse` and the file is unchanged.
+  created encrypted. **Amended 2026-12-01 (SDS-AREQ14):** a file that is
+  still plaintext (its header is the plain SQLite magic,
+  `sqlite_file_is_plaintext`) is never converted by an open: a keyed open of
+  one fails with `Error::PlaintextNotConverted`, naming the file, before
+  anything touches it. It is converted only by the gated step
+  ([Converting an existing database](#converting-an-existing-database-is-a-gated-step-sds-areq14-sds-areq15)).
 - **The daemon key does not trip the SDS2 isolation rule (amendment,
   2026-11-17).** `daemon.sqlite` is keyed with
   `sqlcipher::key_daemon_connection`, which keys and proves the key like
@@ -2410,19 +3406,26 @@ harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
 `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
 a test run without injected keys never reaches the OS store.
 
-**Keying at daemon start (SDS3 step 4, 2026-11-19; built, switched off in
-production).**
+**Keying at daemon start (SDS3 step 4, 2026-11-19; on in release builds on
+Linux since 2026-11-30, Windows since 2026-12-01 and macOS since
+2026-12-06).**
 
 - **The switch.** `ah_local_db::daemon_db_key::keying_enabled` returns
-  false in every release build. A debug build reads the test hook
-  `AH_TEST_DAEMON_DB_KEYING=1`, which follows `TestKeyCustody`: it is read
-  only under `debug_assertions`, and a shipped install cannot set it. There
-  is no configuration key, so no configuration scope can reach an
-  encryption toggle. Turning keying on in production is a code change in
-  that function. It waits until every open item under "Openers outside the
-  daemon" below is decided and its openers are migrated (manager decision,
-  2026-11-19). The items are decided (operator, 2026-11-24); the steps to
-  the switch are in [Plan: switching keying on in release builds](#plan-switching-keying-on-in-release-builds).
+  true in a release build on Linux, Windows and macOS and false in a release
+  build on any other platform (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a
+  compile-time constant; plan step 6: Linux 2026-11-30, Windows 2026-12-01,
+  macOS 2026-12-06). A release build follows the platform alone; the
+  test hook neither turns it on nor off. A debug build ignores the platform
+  and reads only the test hook `AH_TEST_DAEMON_DB_KEYING=1`, which follows
+  `TestKeyCustody`: it is read only under `debug_assertions`, and a shipped
+  install cannot set it. So every test runs unkeyed unless it asks, and one
+  that asks injects its keys and never reaches the OS keystore (decision
+  3a). There is no configuration key, so no configuration scope can reach
+  an encryption toggle; switching a platform on is a code change to that
+  constant. The switch waited until every open item under "Openers outside
+  the daemon" below was decided and its openers migrated (manager decision,
+  2026-11-19); the items were decided by the operator on 2026-11-24, and
+  the steps are in [Plan: switching keying on in release builds](#plan-switching-keying-on-in-release-builds).
 - **At start.** Before anything else in the daemon opens the file
   (`daemon::runtime::key_daemon_database`, right after the foreign-database
   helpers are installed), the daemon loads the key
@@ -2430,7 +3433,14 @@ production).**
   through `Database::open_daemon_database`. A new or encrypted file is opened
   keyed. If the key cannot be loaded, the start fails only when the file is
   already encrypted; otherwise it stays plaintext and the daemon logs why.
-- **Converting only an unused file (decision 3b).** `encrypt_sqlite_in_place`
+  **Amended 2026-12-01 (SDS-AREQ14):** an existing plaintext file is opened
+  without the key and stays plaintext, on every platform
+  (`DaemonDatabaseKeying::LeftPlaintext`); the daemon does not load the key
+  for it, and logs that the file is converted only by
+  `ah server encrypt-database`.
+- **Converting only an unused file (decision 3b).** Since 2026-12-01 this
+  is a property of the gated step, not of the daemon's start (SDS-AREQ14);
+  the start-time behaviour described here is retired. `encrypt_sqlite_in_place`
   converts a plaintext file only after it holds SQLite's exclusive lock:
   `locking_mode = EXCLUSIVE` set before the first read, then
   `BEGIN EXCLUSIVE`. It waits at most one second (`EXCLUSIVITY_WAIT`) for
@@ -2491,22 +3501,37 @@ production).**
   connections keeps. Another process could then delete `-wal` and `-shm`
   under those connections (stale reads, short reads, a
   corrupted file; `ah-local-db` `tests/in_process_open_keeps_sqlite_locks.rs`).
-- **Tests.** In `ah-local-db`, `tests/sds3_daemon_db_keying.rs`:
-  - a file held by another process (this test binary started again) is left
-    plaintext and served, then converted at the next open;
-  - the converted file and the replaced inode hold no plaintext;
+- **Tests** (amended 2026-12-01 for SDS-AREQ14). In `ah-local-db`,
+  `tests/sds3_daemon_db_keying.rs`:
+  - the daemon's start-time open leaves an existing plaintext file
+    plaintext and serves it, at every start, and an explicitly keyed open
+    refuses it and leaves it byte-identical; a new file is created
+    encrypted (`a_daemon_start_never_converts_an_existing_plaintext_database`);
   - an opener without the key is refused and the file is byte-identical
     afterwards;
   - an installed key keys every open of that file only;
   - a child handed the key opens the file, and one without it cannot;
   - the switch is off in release builds.
 
+  `tests/sds30_gated_conversion.rs` measures the gated step: each refusal
+  (no escrow, an escrow inside the directory or linked into it, an escrow
+  with another key, an existing backup path, a file another process holds
+  open, a file already encrypted) leaves the database byte-identical and no
+  backup; a conversion writes a plaintext backup that passes
+  `integrity_check` with every row, then an encrypted file with no plaintext
+  that opens under the key, and reports every phase in order; and the
+  replaced inode holds no plaintext.
+
   In `ah-cli`, `tests/sds3_daemon_db_keying.rs` drives `ah server start`
-  three times. A held file is left plaintext and the daemon still serves;
-  the next start encrypts it, with no opener in the daemon refused; a third
-  start serves the keyed file. The file then reads back under the daemon key
-  through the test helper (`tests/common/history_db.rs`, whose `ATTACH` of
-  `daemon.sqlite` is now keyed when the file is).
+  twice on a plaintext file, which stays plaintext and is served with no
+  opener refused; `ah server encrypt-database` refuses without
+  `--server-is-stopped` and with an escrow inside the database's directory,
+  then converts it with a verified backup; and the next start serves the
+  keyed file with no opener refused. The file then reads back under the
+  daemon key through the test helper (`tests/common/history_db.rs`, whose
+  `ATTACH` of `daemon.sqlite` is now keyed when the file is). The fleet
+  hub's start with `--db-path` leaves a plaintext file plaintext and creates
+  a new one encrypted.
 
 **Openers outside the daemon (inventory, 2026-11-19; the open items are
 decided in [Who loads the daemon key](#who-loads-the-daemon-key)).** About 75
@@ -2518,33 +3543,33 @@ production sites open `daemon.sqlite`. Each route is one of:
 - _API_: reach the database through a daemon REST or control-socket endpoint;
 - _open item_: needs a decision first (numbered below).
 
-| Site                                                                                                                                                                                                                                     | Process                                                                     | Purpose                                                      | Route                                                                 |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------- |
-| `daemon/runtime.rs` (`HubDatabase::open`: resource reconciler, salvage, stale-session pass, cloud VM launcher, lease reconciler, presence, operations outbox, crash recovery, command dispatch, pre-warm, safety import)                 | daemon                                                                      | resource, lease, session and operation tables                | in-daemon (done)                                                      |
-| `ah-rest-server` `DefaultServerDependencies::build`                                                                                                                                                                                      | daemon                                                                      | the REST server's pool, every table                          | in-daemon (done)                                                      |
-| `NotificationStore::open_at_url` (REST server, `queue_writer`)                                                                                                                                                                           | daemon                                                                      | notification routes, inbox, agent queues                     | in-daemon via the connect hook (done)                                 |
-| `daemon/account_limits_import`, `_scheduler`, `_sync`                                                                                                                                                                                    | daemon                                                                      | account limit store                                          | in-daemon (done)                                                      |
-| `sandbox_jobs` (starting points, cloud VM backend), `access_point::open_fleet_database`, the leak sweeper's branch ledger                                                                                                                | daemon                                                                      | starting points, leases, fleet tables, intents               | in-daemon (done)                                                      |
-| `resume_machinery` ZFS resume, `ah-snapshot-service` take/delete (from `auto_snapshot`)                                                                                                                                                  | daemon                                                                      | `resource_intents`                                           | in-daemon (done)                                                      |
-| `ah vm starting-point` (`AH_STARTING_POINT_DB_URL`)                                                                                                                                                                                      | daemon child                                                                | starting-point artifacts                                     | handed (done)                                                         |
-| `ah browser internal-run` and the other daemon-hosted `ah browser` helpers (captcha grants, handoff store, site-pack approvals)                                                                                                          | daemon child                                                                | captcha, handoffs, approvals                                 | handed (done)                                                         |
-| `ah branch create --branch-id` (reservation ledger), `ah sandbox` jobs (`--notification-drain-database`, branch intents)                                                                                                                 | daemon child                                                                | obligations, intents, queue drain                            | handed (to wire)                                                      |
-| `ah agent record` started by the REST executor (`AH_DAEMON_DB_PATH`): live anti-halting, injection claimer                                                                                                                               | daemon child                                                                | queue writes, peek/claim                                     | handed (to wire) or API (`queue_write`); see 2, 14                    |
-| `workspace_enrollment::local_enrollment`, `workspace_db_layer::from_local_database`                                                                                                                                                      | every `ah` process, at configuration load                                   | workspace catalog, configuration fragments                   | open item 1                                                           |
-| `RunSessions::open` and `with_database_path`, `session_priority`, `detach` registration                                                                                                                                                  | CLI launchers, detached child, `ah agent record` adopting, `ah agent start` | registering and settling sessions; creates the file          | open item 2                                                           |
-| `ah agent start`: `LaunchAccountAffinity`, `limit_rollover`, `prompt_assembly` (virtual files, snapshot), `sub_session_reporting`, monitor bootstrap check, ACP workspace record, `supervisor_notify`, in-process proxy limits           | agent launch process                                                        | account selection, limits, prompt snapshot, parentage, queue | open item 2                                                           |
-| `ah credentials status` / `--history` offline store, `hub_view`; `queue_forwarder` direct write; notification hook and `ah agent monitor` file fallback; `session_report::database_holds_session`                                        | CLI, recorder, hooks                                                        | reads and writes when no daemon answers                      | open item 3                                                           |
-| `secret_source_consent`, `rest_branch_cmd::resolve_branch_hook`, `config --explain-security`                                                                                                                                             | `ah agent start`, direct launchers, CLI                                     | `hook_consent` read and write                                | open item 4                                                           |
-| `ah branch resources/rm/list/show/delete/exec/enter`, `ah agent branch`, `ah agent workspace` (`open_branch_intent_db`, `recorded_branch_workspace`)                                                                                     | CLI                                                                         | intent ledger, branch workspaces                             | open item 5                                                           |
-| `ah workspace` (migrate, enroll, show, and removing an enrollment), `ah extras options`, `ah credentials verify/refresh-usage`, `ah accounts rotate`, `ah review` limits, `ah session cost`, `ah task` (`open_task_tracking_db_manager`) | CLI                                                                         | many; some create the file                                   | open item 6 (API: account limits, extras defaults, workspaces, tasks) |
-| `llm-api-proxy` `DaemonDatabaseSink`, `SessionAccountLedger`                                                                                                                                                                             | capture wrapper, `/prepare-session` server                                  | limit observations, account switch and park                  | open item 7                                                           |
-| `ah agent fs snapshot` (`ah-snapshot-service`)                                                                                                                                                                                           | agent hooks, possibly sandboxed                                             | `resource_intents`                                           | open item 8                                                           |
-| `ah agent notification-hook`, `ah agent monitor` (`--database`)                                                                                                                                                                          | in the agent's sandbox                                                      | queue drain, presence                                        | open item 9                                                           |
-| `daemon/isolated.rs::live_sessions`                                                                                                                                                                                                      | `ah daemon activate-installed-version`                                      | another isolated daemon's sessions                           | open item 10                                                          |
-| fleet-hub NixOS backup (`sqlite3 … VACUUM INTO`)                                                                                                                                                                                         | systemd unit                                                                | backup                                                       | open item 11                                                          |
-| standalone `ah-rest-server --database <file>`                                                                                                                                                                                            | standalone server                                                           | its own SQLite file                                          | open item 12                                                          |
-| `ah-tui` lineage (`session_events` by native id)                                                                                                                                                                                         | `ah session` views, replay                                                  | read                                                         | open item 13                                                          |
-| recorder injection claimer (`agent_injection::open_store`)                                                                                                                                                                               | `ah agent record`                                                           | queue peek and claim                                         | open item 14                                                          |
+| Site                                                                                                                                                                                                                                         | Process                                                                     | Purpose                                                      | Route                                                                 |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `daemon/runtime.rs` (`HubDatabase::open`: resource reconciler, salvage, stale-session pass, cloud VM launcher, lease reconciler, presence, operations outbox, crash recovery, command dispatch, pre-warm, safety import)                     | daemon                                                                      | resource, lease, session and operation tables                | in-daemon (done)                                                      |
+| `ah-rest-server` `DefaultServerDependencies::build`                                                                                                                                                                                          | daemon                                                                      | the REST server's pool, every table                          | in-daemon (done)                                                      |
+| `NotificationStore::open_at_url` (REST server, `queue_writer`)                                                                                                                                                                               | daemon                                                                      | notification routes, inbox, agent queues                     | in-daemon via the connect hook (done)                                 |
+| `daemon/account_limits_import`, `_scheduler`, `_sync`                                                                                                                                                                                        | daemon                                                                      | account limit store                                          | in-daemon (done)                                                      |
+| `sandbox_jobs` (starting points, cloud VM backend), `access_point::open_fleet_database`, the leak sweeper's branch ledger                                                                                                                    | daemon                                                                      | starting points, leases, fleet tables, intents               | in-daemon (done)                                                      |
+| `resume_machinery` ZFS resume, `ah-snapshot-service` take/delete (from `auto_snapshot`)                                                                                                                                                      | daemon                                                                      | `resource_intents`                                           | in-daemon (done)                                                      |
+| `ah vm starting-point` (`AH_STARTING_POINT_DB_URL`)                                                                                                                                                                                          | daemon child                                                                | starting-point artifacts                                     | handed (done)                                                         |
+| `ah browser internal-run` and the other daemon-hosted `ah browser` helpers (captcha grants, handoff store, site-pack approvals)                                                                                                              | daemon child                                                                | captcha, handoffs, approvals                                 | handed (done)                                                         |
+| `ah branch create --branch-id` (reservation ledger), `ah sandbox` jobs (`--notification-drain-database`, branch intents)                                                                                                                     | daemon child                                                                | obligations, intents, queue drain                            | handed (to wire)                                                      |
+| `ah agent record` started by the REST executor (`AH_DAEMON_DB_PATH`): live anti-halting, injection claimer                                                                                                                                   | daemon child                                                                | queue writes, peek/claim                                     | handed (to wire) or API (`queue_write`); see 2, 14                    |
+| `workspace_enrollment::local_enrollment`, `workspace_db_layer::from_local_database`                                                                                                                                                          | every `ah` process, at configuration load                                   | workspace catalog, configuration fragments                   | open item 1                                                           |
+| `RunSessions::open` and `with_database_path`, `session_priority`, `detach` registration                                                                                                                                                      | CLI launchers, detached child, `ah agent record` adopting, `ah agent start` | registering and settling sessions; creates the file          | open item 2                                                           |
+| `ah agent start`: `LaunchAccountAffinity`, `limit_rollover`, `prompt_assembly` (virtual files, snapshot), `sub_session_reporting`, monitor bootstrap check, ACP workspace record, `supervisor_notify`, in-process proxy limits               | agent launch process                                                        | account selection, limits, prompt snapshot, parentage, queue | open item 2                                                           |
+| `ah credentials status` / `--history` offline store, `hub_view`; `queue_forwarder` direct write; notification hook and `ah agent notifications` file fallback; `session_report::database_holds_session`                                      | CLI, recorder, hooks                                                        | reads and writes when no daemon answers                      | open item 3                                                           |
+| `secret_source_consent`, `rest_branch_cmd::resolve_branch_hook`, `config --explain-security`                                                                                                                                                 | `ah agent start`, direct launchers, CLI                                     | `hook_consent` read and write                                | open item 4                                                           |
+| `ah branch resources/rm/list/show/delete/exec/enter`, `ah agent branch`, `ah agent workspace` (`open_branch_intent_db`, `recorded_branch_workspace`)                                                                                         | CLI                                                                         | intent ledger, branch workspaces                             | open item 5                                                           |
+| `ah workspace` (migrate, enroll, show, and removing an enrollment), `ah extensions options`, `ah credentials verify/refresh-usage`, `ah accounts rotate`, `ah review` limits, `ah session cost`, `ah task` (`open_task_tracking_db_manager`) | CLI                                                                         | many; some create the file                                   | open item 6 (API: account limits, extras defaults, workspaces, tasks) |
+| `llm-api-proxy` `DaemonDatabaseSink`, `SessionAccountLedger`                                                                                                                                                                                 | capture wrapper, `/prepare-session` server                                  | limit observations, account switch and park                  | open item 7                                                           |
+| `ah agent fs snapshot` (`ah-snapshot-service`)                                                                                                                                                                                               | agent hooks, possibly sandboxed                                             | `resource_intents`                                           | open item 8                                                           |
+| `ah agent notification-hook`, `ah agent notifications` (`--database`)                                                                                                                                                                        | in the agent's sandbox                                                      | queue drain, presence                                        | open item 9                                                           |
+| `daemon/isolated.rs::live_sessions`                                                                                                                                                                                                          | `ah daemon activate-installed-version`                                      | another isolated daemon's sessions                           | open item 10                                                          |
+| fleet-hub NixOS backup (`sqlite3 … VACUUM INTO`)                                                                                                                                                                                             | systemd unit                                                                | backup                                                       | open item 11                                                          |
+| standalone `ah-rest-server --database <file>`                                                                                                                                                                                                | standalone server                                                           | its own SQLite file                                          | open item 12                                                          |
+| `ah-tui` lineage (`session_events` by native id)                                                                                                                                                                                             | `ah session` views, replay                                                  | read                                                         | open item 13                                                          |
+| recorder injection claimer (`agent_injection::open_store`)                                                                                                                                                                                   | `ah agent record`                                                           | queue peek and claim                                         | open item 14                                                          |
 
 The open items, each with its options:
 
@@ -2640,10 +3665,24 @@ file can load the key as the daemon does.
   does not reach the OS keystore. A process that knows it runs in an
   agent's sandbox does not call the loader at all, so it never raises a
   keystore prompt; it uses the daemon's endpoints.
-- **Only the daemon converts.** Converting a plaintext file stays the
-  daemon's step at start, under the exclusive lock (decision 3b). Another
-  process that loads the key opens an encrypted file keyed, or a plaintext
-  one unkeyed, and never converts.
+- **No opener converts** (amended 2026-12-01, SDS-AREQ14; this said "Only
+  the daemon converts", at its start). Converting a plaintext file is the
+  gated step ([Converting an existing database](#converting-an-existing-database-is-a-gated-step-sds-areq14-sds-areq15)).
+  A process that loads the key, the daemon included, opens an encrypted file
+  keyed, or a plaintext one unkeyed, and never converts.
+- **A hub also holds the history vault's keys** (HSS-AREQ10). A hub that
+  indexes synced chats loads its daemon key and history key as any host
+  does, and also unlocks the history vault to open the bundles it is sent
+  ([Hub-Synced-Session-Search.md → "The ingestion route"](Hub-Synced-Session-Search.md#the-ingestion-route)),
+  so it holds the vault's identity keys and can read every synced chat. It
+  refuses a bundle of another vault, and every bundle while its vault is
+  locked, writing nothing. The chats it stores are plaintext to it,
+  protected at rest only by its disk encryption (LUKS2 under HA). Its
+  database keys, like every database key, need an escrow outside their
+  database's directory before any at-rest conversion
+  ([SDS-AREQ15](#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+  _Approved 2026-12-08 by ZK (does the hub join the history vault as a
+  device)._
 
 **Built on Linux (2026-11-24, plan steps 1 and 2; amendments of this
 section).** Implementation made five choices the decision left open; each is
@@ -2672,8 +3711,8 @@ part of the rule:
   (`daemon_db_key::install_daemon_database_key_loader`; every `ah` process
   does at start) may create the key where the policy keeps it, as the daemon
   would. A program without it (the standalone `llm-api-proxy`), or a load
-  that fails, creates the file plaintext, logs why, and the daemon converts
-  it at its next start.
+  that fails, creates the file plaintext and logs why; the file then stays
+  plaintext until the gated step converts it (SDS-AREQ14).
 - **The storage policy is the host's.** The daemon key's loader applies
   `[history] key-storage` from the host's own layers (system, user,
   environment; `ah_cli::config::load_host_config`), in the daemon and in
@@ -2687,9 +3726,9 @@ part of the rule:
   load; a failed load is remembered for the process, so an opener that opens
   the file many times asks the keystore once.
 - **A loaded or installed key never converts.** An open that finds the file
-  plaintext opens it without the key, even when the process holds one; only
-  the daemon's start-time open, which passes the key explicitly
-  (`Database::open_daemon_database`), converts.
+  plaintext opens it without the key, even when the process holds one. Since
+  2026-12-01 the daemon's start-time open does not convert either
+  (SDS-AREQ14).
 
 **The sandbox marker.** A process knows it runs in an agent's sandbox from
 `AH_AGENT_SANDBOX=1` (`ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV`).
@@ -2700,13 +3739,148 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS and Windows launchers do not set it yet
-(Outstanding Tasks of SDS3).
+storage is out of reach. macOS sets it as Linux does (below, 2026-12-01);
+Windows is below.
+
+**Built on macOS (2026-12-01, SDS3 macOS driver, m3).** Every macOS sandbox
+launch path sets the marker after the caller's environment, at the step that
+starts the workload, so no caller can drop it: `ah_macos_launcher`'s
+`stand_in_command` (the `sandbox-exec` child that `ah agent start` and `ah
+sandbox`'s approach 2 run) sets it on the command over the inherited
+environment; `launch_in_sandbox` (the in-place `exec`) passes this process's
+environment without any earlier value and with the marker last, through
+`execve`; and the root snapshots daemon's sandbox launch
+(`handle_launch_agentharborfs_sandbox`, approach 1) adds it last to the
+request's environment, which is the workload's whole environment after the
+daemon clears its own. All three use
+`ah_domain_types::agent_harbor_state::mark_agent_sandbox_env` or the same
+constant. The daemon's elevated-command path (`handle_run_elevated`, the sudo
+broker) is not a sandbox and does not set it. Tests: `ah-macos-launcher`
+`tests/sandbox_marker.rs` (both paths, over an inherited `0` and a cleared
+environment); `ah-fs-snapshots-daemon`
+`the_sandboxed_workload_is_marked_over_the_requests_environment`; `ah-cli`
+`macos_sandbox_agent_harbor_state`
+`every_macos_launch_path_marks_its_workload_as_sandboxed` (`ah claude` and
+`ah sandbox`, both network postures, over a caller's `0`; `--no-sandbox` is
+the control).
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
 could read it whenever the key is kept in a file. It is now in
 `SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Built on Windows (2026-11-27, SDS3 Windows driver, eli-pc).** The Windows
+launcher never set the marker: `ah-sandbox-windows`'s two production launch
+paths (`ah_sandbox_windows::run_in_job_object_with_dlls`, used by `ah agent
+start`'s sandboxed launch, and `run_in_job_object_with_dlls_and_winfsp_overlay`
+/ `_and_safety_net`, used by `ah sandbox`) build the child's environment from
+a plain `Vec<(String, String)>` the caller assembles, with no allowlisting
+step comparable to Linux's setup helper. Both call sites now push
+`AH_AGENT_SANDBOX=1` last, after every other variable the surrounding code
+sets, so neither an inherited value nor an earlier push in the same function
+can remove it (`crates/ah-cli/src/agent/start.rs`, `crates/ah-cli/src/sandbox.rs`).
+`ah-sandbox-windows`'s own `SandboxSession::env_vars()` (a separate,
+currently-unused-by-production helper exercised only by
+`ah-sandbox-windows-e2e-tests`) does not set it; a caller of that path must
+push it itself the same way, since nothing below it does.
+
+**The Windows Credential Manager's reach was measured (found by the
+measurement, not fixed; recorded as an issue).** Unlike the Linux sandbox,
+which denies a sandboxed process's filesystem reads of files outside the
+pre-approved set, the Windows sandbox is a Job Object plus (optionally) DLL
+interpose hooking: the sandboxed child runs under the SAME Windows user
+token as the launcher (no AppContainer SID, no integrity-level drop, no
+restricted token). `ah-sandbox-windows` does implement an AppContainer
+profile path (`appcontainer.rs`, `launch_process_appcontainer`), which would
+carry a distinct, lower-privilege token, but nothing in `ah-cli` or
+`ah-server` calls it: both production launch paths above go through the
+plain Job Object path. The DLL interpose shim hooks only the filesystem,
+network and process-creation APIs it needs for policy enforcement
+(`crates/ah-sandbox-interpose-shim/src/hooks_fs.rs`, `hooks_net.rs`,
+`hooks_proc.rs`); it hooks nothing in `advapi32.dll`'s credential API
+(`CredReadW`, `CredWriteW`, `CredEnumerateW`). A process with the launcher's
+own token can therefore call `CredReadW` directly, with no interception
+possible through either boundary, and read back any credential the user's
+logon session holds — including a daemon key kept in the Windows Credential
+Manager by `[history] key-storage`, regardless of `AH_AGENT_SANDBOX`, which
+only this crate's own code consults. Unlike `daemon-db.key` on Linux, a
+Credential Manager entry is not a path the Windows sandbox's drive
+substitution or WinFsp overlay can hide, because it is reached through an rpc
+to a system service, not through the file system at all: the fix Linux used
+(`SENSITIVE_STATE_FILE_NAMES`) has no Windows equivalent today. This was
+measured by static review of the launch paths and the shim's hook set, not by
+writing or reading a real Credential Manager entry (this host's standing
+rule against touching the real Credential Manager). No code change follows
+from this measurement alone, since it is a platform capability gap, not a
+local bug: recorded as
+`issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`
+for the operator's decision on switching keying on in release builds for
+Windows (the plan step 9 openers list, read-side).
+
+#### ECHD-AREQ1: Windows release keying is on; the Credential Manager reach stays open
+
+**Outcome.** `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for Windows release
+builds, alongside Linux, since 2026-12-01 (plan step 6,
+`cfg!(any(target_os = "linux", target_os = "windows"))`;
+`ah-local-db` `sds3_daemon_db_keying`
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
+
+**Rationale.** Keying protects `daemon.sqlite` at rest. The Credential
+Manager reach gap above is a read-time gap (a sandboxed process with the
+launcher's own token can call `CredReadW` directly and read back any
+credential the logon session holds, including a daemon key kept there), not
+an at-rest one: it does not get worse by turning keying on, and it is not
+made better by leaving every Windows `daemon.sqlite` plaintext indefinitely.
+Closing it (an AppContainer or restricted-token launch; see the issue below)
+is separate, still-open work.
+
+**Observation.** This decision does not close the gap above; the issue it is
+recorded in stays open. It also converts nothing at start. Since SDS30
+(`89fd6433c2`), a release daemon's start opens an existing plaintext
+`daemon.sqlite` as it is and logs why (`Database::open_daemon_database`,
+`DaemonDatabaseKeying::LeftPlaintext`; SDS-AREQ14), on Windows as on Linux;
+only a new `daemon.sqlite` is created keyed. An existing plaintext file is
+converted only by the gated, operator-run `ah server encrypt-database` (an
+escrow check outside the directory, backup verification, a progress log):
+the gate a prior incident showed was needed, when the hub's unguarded
+conversion at start took it down for 53 minutes with no rollback. This
+Windows switch was built and tested on eli-pc (`sds3-win-keying`,
+2026-12-01) and landed on `agents` after SDS30's gate, on 2026-12-06.
+
+_Approved 2026-12-01 by ZK (switch Windows release keying on now; the
+Credential Manager reach stays open)._
+
+**The macOS Keychain was in a workload's reach (measured, fixed); macOS
+release keying is on (2026-12-06, SDS3 macOS driver, m3).** On macOS the
+daemon key is an item of the file-based login Keychain
+(`apple-native-keyring-store`), and a workload can run `security` or `ah`
+itself, which the item's access list trusts, so the profile's file rules
+are what keep it out of reach. The operator-approved measurement
+(2026-12-01, a throw-away `-dev` Keychain beside the login Keychain, deleted
+afterwards; the login Keychain and the real `agent-harbor.*` items untouched)
+found that an `ah agent start` workload with the network allowed read the
+item and could open the Keychain file, and with the network denied could
+still open the file; `ah sandbox` reached neither. `configure_macos_launcher`,
+the base of both profiles, now denies reading `~/Library/Keychains` of the
+account and of `HOME`, and after that change no cell reads the item or opens
+the file (SDS-AREQ16 in [Sensitive Data Sources](Sensitive-Data-Sources.md),
+which holds the measurement, the tests and the helpers a workload loses).
+With the key out of reach, the macOS sandbox marker set (above) and SDS3's
+suites passing on macOS, `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for macOS
+release builds too (plan step 6, `cfg!(any(target_os = "linux", target_os =
+"windows", target_os = "macos"))`). As on Linux and Windows, it converts
+nothing at start: an existing plaintext `daemon.sqlite` stays plaintext until
+the gated `ah server encrypt-database` converts it (SDS-AREQ14), and only a
+new file is created keyed. Built on m3 (Darwin 25.5 arm64): the
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`
+assertion was extended for macOS first (red against the unmodified
+constant), then the constant changed (green); `ah-local-db`'s SDS3 suites
+(`sds3_daemon_db_keying`, `sds3_segment_format_upgrade`, `sds3_migration`,
+`sds3_daemon_encrypt`, `sds3_daemon_keyed_open` and the rest) 73/73, `ah-cli`'s
+(`sds3_daemon_db_keying`, `sds3_sandboxed_daemon_routes`,
+`sds3_foreign_helper`, `sds3_session_writer_helper`,
+`session_search_server`) 28/28 with 1 skipped, and `ah-foreign-helper`
+`helper_fail_closed` 2/2.
 
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
@@ -2797,6 +3971,27 @@ made these choices; each is part of the rule:
   removes a copy that differs. The hub's snapshot unit runs it with the hub's
   `AH_HOME`, `HOME` and `AH_DAEMON_DB_PATH`, which select the same key storage
   as the hub's.
+- **The history backup command** (operator decision 2026-11-26).
+  `ah server backup-history-database`, with `--db-path` (the
+  `history.sqlite`), `--key-file` (its `chat-history.master.key`) and
+  `--output` (a new file), copies a hub's `history.sqlite` online, for
+  staging a release on a copy of production's
+  history. It reads the master key from the named file as it is (no OS store,
+  no provisioning, no change to the file) and derives the history key from it
+  as every opener does (HKDF of the master key alone, no input from
+  `daemon.sqlite`). It opens the file read-only on one connection keyed before
+  anything else runs on it, with statement logging off, proves the key opens
+  it, and runs `VACUUM INTO` there: one read transaction's snapshot, which in
+  WAL mode neither blocks the hub's writers nor is blocked by them. SQLCipher
+  writes the copy under the main database's key. The command refuses a
+  plaintext source and an existing output, and keeps the copy only if its
+  header is encrypted and it opens under the history key with the source's
+  schema; otherwise it removes it. The copy is made owner-only. Neither key is
+  printed or logged. It uses `VACUUM INTO` rather than the SQLite online
+  backup API between two keyed connections, as `backup-database` does: the
+  backup API copies pages as they are and needs the two files' cipher
+  settings and key material to match, while `VACUUM INTO` writes the copy
+  through the source connection's own codec and needs no second connection.
 - **Item 11: the access point keys first.** `ah server start` with an access
   point (`--fleet-listen`, or the ACP loop) runs the daemon's start-time keying
   before anything in it opens the file, and the unified server's own keying
@@ -2820,28 +4015,172 @@ the real sandbox, makes these processes sandboxed: the daemon's route needs a
 network uplink the suites' static sandbox lacks, and the real sandbox's marking
 is measured in `sandbox_repository_boundary.rs`.
 
+**Built on Linux (2026-11-26, plan step 5).** One run with keying on, against
+one `daemon.sqlite`, found no opener refused; no opener had to change. `ah-cli`
+`tests/sds3_keying_end_to_end.rs`
+`the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file`,
+with the debug test hook on and keys injected:
+
+1. `ah server encrypt-database` (the gated step; since 2026-12-01 no start
+   converts a file, SDS-AREQ14) encrypts a plaintext file a previous build
+   left, and `ah server start` serves on it.
+2. A direct `ah claude --non-interactive` launch (the stand-in agent through
+   `AH_CLAUDE_BINARY`), in the real Linux sandbox, loads the key itself,
+   registers its session in the file, serves its agent's monitor endpoint
+   from it and settles the session there.
+3. In that sandbox the agent is marked (`AH_AGENT_SANDBOX=1`), reads neither
+   key file nor the database, and has no key in its environment. Its
+   `ah agent notifications` streams a queued event through the launch's monitor
+   endpoint. Its `ah agent notification-hook`, which has neither an endpoint
+   nor a daemon route there, does nothing.
+4. Then the same two commands run through the daemon's session-queue route,
+   with a session token the daemon minted. They run as marked processes with
+   an empty injected keys directory. The hook drains its session's queue and
+   the monitor streams it.
+5. With the daemon stopped, `ah credentials status --json` (offline) loads the
+   key itself and reads a window from the file.
+
+The processes outside the sandbox each log their own key load. No sandboxed or
+marked process loads the key. The file keeps no plaintext header and no
+plaintext row. The run made two choices that are part of the rule:
+
+- **The daemon route serves only a recorded session.** The session-queue
+  route admits a live direct session's token (AQ6), but answers only for a
+  session recorded in `sessions`. A direct launch's session is recorded by the
+  launch, so its own direct session qualifies.
+- **A sandboxed direct launch has no daemon route today.** Its agent gets
+  a session token only through AQ6's browser session, which is refused for
+  every direct launch because the launch registers its session first
+  (`issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org`).
+  Its hooks use the launch's endpoints. The run plays the launcher's part of
+  AQ6 itself for the daemon-route half. `ah agent fs snapshot` is not run (no
+  ZFS dataset); its daemon route is the step 3 cell.
+
 The open items under this decision:
 
-| Item                                      | Route                                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1. Configuration-time opens               | Load the key. Inside a sandbox the local layer is skipped as when the file is absent.                                                                                                                                                                                                                           |
-| 2. Direct launches and the launch process | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 3. Offline fallbacks                      | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 4. Interactive consent writes             | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 5. The CLI's local branch ledger          | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 6. Commands that work with no daemon      | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 7. `llm-api-proxy`                        | Load the key (it runs outside the sandbox).                                                                                                                                                                                                                                                                     |
-| 8. Snapshots from agent hooks             | Outside a sandbox, load the key. Inside one, a daemon endpoint allocates and closes the snapshot's intent (option a).                                                                                                                                                                                           |
-| 9. Readers in the agent's sandbox         | A daemon endpoint for the queue drain and presence (option b); the file fallback inside the sandbox is removed.                                                                                                                                                                                                 |
-| 10. An isolated daemon's sessions         | Load that daemon's key (its own key file on Linux).                                                                                                                                                                                                                                                             |
-| 11. The fleet-hub backup                  | The unit runs an `ah` command that loads the key and writes the copy with `VACUUM INTO` on a keyed connection, so the backup is encrypted under the same key; `sqlite3` alone cannot read the file. The access point's `open_fleet_database` moves after the daemon's start-time keying, so conversion can run. |
-| 12. The standalone `ah-rest-server`       | Its opens of `daemon.sqlite` (the resource-intent ledger) load the key. Its own `--database` file is not `daemon.sqlite` and stays unkeyed (option a), as today.                                                                                                                                                |
-| 13. TUI session lineage                   | Load the key.                                                                                                                                                                                                                                                                                                   |
-| 14. The recorder's injection claimer      | Load the key (the recorder runs outside the sandbox).                                                                                                                                                                                                                                                           |
+| Item                                      | Route                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Configuration-time opens               | Load the key. Inside a sandbox the local layer is skipped as when the file is absent.                                                                                                                                                                                                                                                              |
+| 2. Direct launches and the launch process | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 3. Offline fallbacks                      | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 4. Interactive consent writes             | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 5. The CLI's local branch ledger          | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 6. Commands that work with no daemon      | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 7. `llm-api-proxy`                        | Load the key (it runs outside the sandbox).                                                                                                                                                                                                                                                                                                        |
+| 8. Snapshots from agent hooks             | Outside a sandbox, load the key. Inside one, a daemon endpoint allocates and closes the snapshot's intent (option a).                                                                                                                                                                                                                              |
+| 9. Readers in the agent's sandbox         | A daemon endpoint for the queue drain and presence (option b); the file fallback inside the sandbox is removed.                                                                                                                                                                                                                                    |
+| 10. An isolated daemon's sessions         | Load that daemon's key (its own key file on Linux).                                                                                                                                                                                                                                                                                                |
+| 11. The fleet-hub backup                  | The unit runs an `ah` command that loads the key and writes the copy with `VACUUM INTO` on a keyed connection, so the backup is encrypted under the same key; `sqlite3` alone cannot read the file. The access point's `open_fleet_database` moves after the daemon's start-time keying (since 2026-12-01 that keying never converts, SDS-AREQ14). |
+| 12. The standalone `ah-rest-server`       | Its opens of `daemon.sqlite` (the resource-intent ledger) load the key. Its own `--database` file is not `daemon.sqlite` and stays unkeyed (option a), as today.                                                                                                                                                                                   |
+| 13. TUI session lineage                   | Load the key.                                                                                                                                                                                                                                                                                                                                      |
+| 14. The recorder's injection claimer      | Load the key (the recorder runs outside the sandbox).                                                                                                                                                                                                                                                                                              |
 
 The "handed (to wire)" rows above (`ah branch create --branch-id`, the
 `ah sandbox` jobs, the executor's `ah agent record`) load the key themselves
 too, unless they run in a sandbox, where items 8 and 9 apply.
+
+#### Converting an existing database is a gated step (SDS-AREQ14, SDS-AREQ15)
+
+Operator decisions of 2026-12-01 (relayed by agent-upgrades and fsa-mgr).
+From pin 25.3 a Linux release daemon converted a plaintext `daemon.sqlite` at
+its first start. On the fleet hub that converted 42 GB with no switch, no
+backup and no key escrow, took the hub down for 53 minutes, and left no way
+back. The conversion is therefore taken out of the start and made a step an
+operator runs.
+
+- **No implicit conversion (SDS-AREQ14).** `Database::open_daemon_database`
+  and `Database::open_sqlite_path_keyed` never convert. A new file is created
+  encrypted while keying is on; an encrypted file is opened keyed; an
+  existing plaintext file is opened plaintext by the daemon
+  (`DaemonDatabaseKeying::LeftPlaintext`) and refused by an explicitly keyed
+  open (`Error::PlaintextNotConverted`). This holds on every platform and in
+  every build: the keying switch (`keying_enabled`) decides only how new
+  files are created.
+- **The step: `ah server encrypt-database --db-path <daemon.sqlite> --backup
+<new path> --key-escrow <file>`.** It is run by an operator, in a planned
+  window, with the daemon stopped. Nothing runs it automatically. It
+  1. checks the escrow (below), before it loads or writes anything;
+  2. loads the daemon key through the daemon's loader
+     (`daemon_database_key_loader`, `[history] key-storage`) and checks that the
+     escrow holds the same key;
+  3. takes SQLite's exclusive lock on the database (decision 3b's check: a
+     running daemon, recorder or viewer makes it refuse, and the file is
+     unchanged);
+  4. holding the lock, writes the backup with `VACUUM INTO` to the new path
+     (refused if the path exists), syncs it, and verifies it:
+     `PRAGMA integrity_check` answers `ok` and every table has the row count
+     of the source;
+  5. exports the database into the keyed copy (`sqlcipher_export`), checks
+     every table's row count in the copy against the source, and only then
+     renames the copy into place and overwrites the replaced inode, as
+     decision 3b describes.
+
+  It reports each phase as it starts and ends, with the bytes written and the
+  time taken, and the size of the file being written every 30 seconds while
+  a phase runs (`ConversionProgress`). A refusal or failure at any step
+  before the rename leaves the database byte-identical. The backup is a
+  plaintext copy of a plaintext database; the operator keeps it as
+  privately as the database itself and deletes it once the converted
+  database has served.
+
+- **Key escrow (SDS-AREQ15).** `--key-escrow` names a file holding the
+  daemon key (32 raw bytes or 64 hexadecimal characters, the format of
+  `daemon-db.key`). The step refuses when the file is missing or unreadable,
+  when its resolved path lies inside the resolved directory of the
+  database (where the database's own key file lives), or when it holds a
+  different key. The escrow is read only: the step never writes,
+  creates or changes it, so a read-only secret mount (agenix's
+  `/run/agenix/…`) serves. For the fleet hub, infra escrows `daemon-db.key`
+  as an agenix secret encrypted to the host's and the devops keys, and the
+  hub module installs the key from that secret (agent-upgrades' deploy
+  lane).
+- **Workstation escrow: export, then declare (SDS-AREQ15, operator decision
+  2026-12-01).** A workstation's key lives in the OS keystore (or its
+  `daemon-db.key`), and its escrow is an agenix secret in the infra
+  repository, encrypted to the host's and the devops keys; it is never kept
+  in dotfiles.
+  - `ah server export-key --db-path <daemon.sqlite> --age <recipient>
+[--age <recipient>…] --out <file>` loads the daemon key as the daemon
+    does and writes it age-encrypted (<https://age-encryption.org/v1>) to
+    the recipients, X25519 (`age1…`) or SSH (`ssh-ed25519 …`, `ssh-rsa …`,
+    the keys agenix encrypts to), as the 32 raw bytes a `daemon-db.key`
+    holds, so the secret agenix installs is a key file. It writes
+    `<file>.fingerprint` beside it: `ah-daemon-key-v1:` and the hexadecimal
+    SHA-256 of the label `AH/daemon-db/escrow-fingerprint/v1` followed by
+    the key. The fingerprint names the key without revealing it (the key is
+    256 random bits). Neither file may exist. The key itself is never
+    printed or written in the clear.
+  - The operator commits both files to infra (the agenix secret and its
+    `secrets.nix` entry) and pushes them.
+  - `ah server encrypt-database … --key-escrow-declared <file>` (instead of
+    `--key-escrow`) accepts that secret without decrypting it. It refuses
+    unless the file lies outside the database's directory (resolved), is an
+    age file (its first line is `age-encryption.org/v1`), its
+    `<file>.fingerprint` is the fingerprint of the key the conversion uses,
+    and both files are tracked, unmodified, and in a commit that a
+    remote-tracking branch of their git checkout contains (committed and
+    published). The fingerprint is the export's claim about the
+    ciphertext, which the workstation cannot check; both are written by
+    the one export, and the commit is the review point.
+  - `ConversionRequest::key_escrow` is a `KeyEscrow`: `File` (the escrowed
+    key, compared) or `Declared` (the export, checked as above).
+- **Dropping the blind-index tables follows the same rule (SDS-AREQ14,
+  SDS30; operator decision 2026-12-01, relayed by fsa-mgr).** No code
+  creates, writes or reads `chat_blind_index`, `chat_fts_snapshots` or
+  `history_blind_index` any more. Opening `daemon.sqlite` drops them only
+  when they are small: their pages total under 64 MiB, measured with
+  SQLite's `dbstat` (<https://www.sqlite.org/dbstat.html>), reading each
+  table's pages only until the total passes the threshold, so the measure
+  itself is bounded. A drop walks every page of a table, so a larger set
+  would stretch the start. Larger ones are left in place, and the start
+  logs once (at INFO, not as an error) the command that drops them,
+  `ah server maintenance drop-legacy-history --db-path <daemon.sqlite>`, and
+  that their size is at least the threshold. An operator runs it in a
+  planned window, with the server stopped and a backup taken; for the fleet
+  hub that is agent-upgrades, after SDS30 lands.
+- **Library form.** The step is `ah_local_db::daemon_db_conversion::convert_database`
+  (`ConversionRequest`: database, backup, escrow, key, progress sink); the
+  command is a thin wrapper, so a hub module or a test drives the same code.
 
 #### Plan: switching keying on in release builds
 
@@ -2864,10 +4203,22 @@ true in release builds only after these steps, each with its tests:
    (item 11). Built on Linux, 2026-11-25 (above).
 5. An end-to-end run with keying on: daemon, a direct `ah <agent>` launch,
    an offline CLI command and a sandboxed agent's hooks, against one keyed
-   file, with no opener refused.
-6. The switch: `keying_enabled` returns true in release builds on Linux.
-   macOS and Windows follow when SDS3's suites pass there (Outstanding
-   Tasks), each a separate change. The test hook stays for debug builds.
+   file, with no opener refused. Built on Linux, 2026-11-26 (above): no
+   opener refused.
+6. The switch: `keying_enabled` returns true in release builds on Linux,
+   Windows and macOS. The test hook stays for debug builds.
+   Built on Linux, 2026-11-30, Windows, 2026-12-01, and macOS, 2026-12-06
+   (after SDS3's suites passed there and the Keychain was put out of a
+   workload's reach, SDS-AREQ16):
+   `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is `cfg!(any(target_os = "linux",
+target_os = "windows", target_os = "macos"))`, tested by `ah-local-db`
+   `sds3_daemon_db_keying`
+   (`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
+   Until 2026-12-01 the first start of a release daemon after the update
+   converted a plaintext `daemon.sqlite` that no other process held open; the
+   fleet hub's start under pin 25.3 converted 42 GB that way. Since then a
+   start never converts (SDS-AREQ14): new files are created encrypted, and an
+   existing plaintext file is converted only by the gated step.
 
 ### ☐ Key storage: remaining work (SDS3)
 
@@ -2983,9 +4334,12 @@ something this needs, the section says so.
 **Visibility.**
 
 - **A member's chats** are visible to that member only. That covers
-  backfilled chats, `ah ask` consultations, the adapter sources'
-  conversations, and their sync state. Other members of the same
-  organization, its owners included, do not see them.
+  backfilled chats, `ah ask` consultations run outside a recorded session,
+  the adapter sources' conversations, and their sync state. Other members
+  of the same organization, its owners included, do not see them. A
+  consultation run inside a recorded session is part of that session's
+  recording ([§5.2](#52-coupling-with-in_agent_shell---private-and-ahr-recordings))
+  and is visible as the coding session is.
 - **Coding sessions** are the tenant's recorded sessions (the FSA5 session
   index). They are listed to the caller exactly as
   `GET /api/v1/search/sessions` lists them: the caller's tenant, and the
@@ -3220,12 +4574,54 @@ searched with FTS5. Its PostgreSQL counterpart, built after SDS3:
   structured listing, search and facets, counts and sizes) from the
   `record` column, newest first, at most `MAX_SCAN` records a read. A chat
   is written as the member's row, replaced whole by the next write of the
-  same id. The backfill's sync state machine, bundle import and export and
-  `ChatSessionStore::sync_state` are not served there and answer
-  `InvalidArgument`: the backfill does not run on a multi-tenant server
-  ("Sync state" below), and a move imports the sync state with the rows.
-  So `GET /api/v1/chat-history/status` lists no backfill cursor on
-  PostgreSQL until a move writes them.
+  same id. On a multi-tenant server, the backfill's sync state machine,
+  bundle import and export and `ChatSessionStore::sync_state` are not
+  served and answer `InvalidArgument`: the backfill does not run on a
+  multi-tenant server ("Sync state" below), and a move imports the sync
+  state with the rows. So there `GET /api/v1/chat-history/status` lists no
+  backfill cursor until a move writes them.
+- **A single-owner hub on PostgreSQL serves them** (HSS6; session-search-mgr,
+  2026-12-06; follows from the operator decisions HSS-AREQ1 (OSS hub first)
+  and the fleet hub HA move to PostgreSQL (FHA); fsa-mgr and hub-ha may
+  object). On a single-owner hub PostgreSQL replaces SQLite, so refusing
+  import there would remove session import from the HA hub. On a hub in
+  the single-owner PostgreSQL mode (`ServerConfig::with_single_owner_postgres`,
+  which sets `DeploymentMode::SingleUser`; the store reads it from its
+  database handle, `Database::is_single_owner_postgres`, so nothing else
+  is threaded to it) the content store serves bundle import
+  (`import_target`, `upsert_imported_session`, `bundle_session_ids`) and
+  the sync state (`sync_state`, `apply_envelope_page`, `store_sync_read`),
+  with the same results as the SQLite store: the same cases run against
+  both stores, and their hits and order agree. Every statement still names
+  the tenant and the owner and runs in a transaction signed for both, as
+  FSA12 requires. On any other PostgreSQL database (a multi-tenant server,
+  `DeploymentMode::MultiTenant`) they keep answering `InvalidArgument`, for
+  the reason above.
+  - **How.** The sync state's statements are the SQLite store's own
+    (`chat_history::sync`, `status`), made portable: numbered placeholders,
+    and every `ON CONFLICT` target led by `org_id, owner_user_id`, the
+    PostgreSQL keys. The chat records are the member's `conversations`
+    rows, so a chat write on such a hub resolves its stored session by the
+    account rule of
+    [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §6.4 and
+    keeps its account row, label and sync row, as `upsert_session` does on
+    SQLite. A listing envelope is kept as an unsealed `AHZ1` frame, since
+    nothing is sealed on PostgreSQL ("At rest" below). Each operation holds
+    a transaction-scoped advisory lock of the member, the counterpart of
+    SQLite's `BEGIN IMMEDIATE`, so a listing page and a read of one member
+    never interleave. The open-time duplicate merge and seeding do not run
+    there: every write keeps its session's sync row, and a chat stored
+    without one is linked by its next listing and read.
+  - **At rest.** On such a hub the rows are not page-encrypted the way
+    `history.sqlite` is. The protection at rest is the encrypted volume
+    (LUKS2) under the data directory, the WAL and the backup staging, plus
+    pgBackRest's encrypted backups, with no database-level encryption: the
+    operator's choice for the fleet hub's HA setup
+    ([Durable-Execution-State-and-HA.md §10, FHA-AREQ6](./Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)).
+  - **Not decided here.** This single-owner path does not decide how a
+    multi-tenant server stores a tenant's history. That direction stays one
+    PostgreSQL database per tenant (above, and
+    [Hosted-Tenant-Isolation.md](./Hosted-Tenant-Isolation.md#-planned-one-postgresql-database-per-tenant)).
 - **`history_sync_cursors`** has the two leading columns and is the
   member's: its owner is never `''` and its owner policy is the strict
   one, because no coding session has a sync cursor
@@ -3285,6 +4681,13 @@ imported by a member. Under FSA12:
   member's browser profiles (§6). There a tenant data move writes the
   tables, and the status route and the sources route read them, once the
   content routes are served.
+- On a single-owner hub on PostgreSQL the store reads and writes these
+  tables as it does on SQLite, scoped to the hub's one organization and
+  member ("A single-owner hub on PostgreSQL serves them" above; HSS6;
+  session-search-mgr, 2026-12-06; follows from the operator decisions
+  HSS-AREQ1 (OSS hub first) and the fleet hub HA move to PostgreSQL (FHA);
+  fsa-mgr and hub-ha may object). The multi-tenant refusal above is
+  unchanged.
 - `chat_fts_snapshots` gets no PostgreSQL version, because SDS3 removes it.
   SDS3 also moves the SDS9 adapter tables (`history_conversations`,
   `history_blind_index`) and the SDS8 `history_sync_cursors` into
@@ -3716,6 +5119,21 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   revoked-source rejection needs identity-key rotation, which is part of the
   same issue.
 
+  **The hub is a device of the vault** (HSS-AREQ10). A hub that indexes
+  synced chats holds the vault's identity keys, as every enrolled device
+  does, and unlocks the vault to open each bundle it is sent, so it can read
+  every chat synced to it
+  ([Hub-Synced-Session-Search.md → "What the hub can and cannot see"](Hub-Synced-Session-Search.md#what-the-hub-can-and-cannot-see)).
+  It refuses a bundle of another vault, and every bundle while its vault is
+  locked or absent, and then writes nothing. It stores the chats in
+  plaintext to itself, protected at rest only by its disk encryption (LUKS2
+  under HA; on a SQLite hub also the page encryption of `history.sqlite`,
+  under a history key the hub loads itself). A database key needs an escrow
+  outside its directory before any at-rest conversion
+  ([SDS-AREQ15](#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+  _Approved 2026-12-08 by ZK (does the hub join the history vault as a
+  device)._
+
 - **What is exported.** Human chat sessions (`origin_kind = human`,
   `session_kind = chat`): the conversations a backfill captures, and any
   other human chat in the same table. `ah ask` consultations made by an agent
@@ -3803,6 +5221,13 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      conversation means the same provider, account key and conversation id
      (bare for Gemini), whatever the profile, since two accounts' sessions
      of one conversation id are two conversations.
+     - An entry of origin `agent_ask` (a chat Agent Harbor's browser
+       automation created) is accepted too, when it carries a provider
+       conversation id and no `ahrPath`. Export selects human chats only;
+       the hub sync and the creation-time send write such entries
+       ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
+       _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may
+       object)._
 
   The first failure is reported and nothing is written. Then each entry is
   matched to a stored session as the upsert matches it (an alias resolved,
@@ -3830,7 +5255,10 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
 
   Inserted and updated entries are written through the same upsert as a
   backfill, which re-seals them under this device's history key and
-  re-indexes them. A skipped entry is not written at all: its sealed blobs,
+  re-indexes them. The upsert decides each entry again by the rules above
+  inside its own write transaction, so a session that a backfill or
+  another import changed after the plan is never replaced by an entry the
+  plan judged newer; such an entry is reported with its new decision. A skipped entry is not written at all: its sealed blobs,
   index rows and `last_synced_at` stay as they were, so importing the same
   bundle again leaves the store byte-identical. `--dry-run` reports the
   decisions and writes nothing. A write that fails part-way leaves the

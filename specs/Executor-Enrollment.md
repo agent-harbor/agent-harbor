@@ -586,6 +586,34 @@ unreachable, permission denied — is recorded on the enrollment row and surface
 by `ah login status`, but it **never** fails the user's actual command. Local
 work does not depend on the fleet being reachable.
 
+**A device whose enrollment is held elsewhere** (2026-12-01, OBS-M16). The hub
+answers a mint with `409 enrollment_already_active`, naming the executor, for
+as long as another valid identity of this `(user, device_id)` exists (API.md
+§ `POST /api/v1/executors/self-enroll`, "Idempotency"): another daemon on this
+host holds it (a second daemon with its own state directory derives the same
+`device_id`, §2.4.3), or this daemon lost its identity files. No retry changes
+that answer, so the daemon treats it like the policy denial of §2.4.5:
+
+- the re-mint episode ends instead of retrying under the backoff;
+- the row records the refusal, naming the holding executor and the remedy (stop
+  the other daemon, or have an org owner revoke that executor);
+- a hold is kept beside the row (`$STATE/<name>/held.json`), and reconciliation
+  passes do not mint for that row while it stands. `ah login` (which rewrites
+  the session store; a token refresh that rewrites it counts too), a daemon
+  start, or an hour without either re-arms it, and the next pass asks once. The
+  hour lets a device recover on its own once the presence reaper retires the
+  old identity. `ah enroll` installs an operator row from its own capability
+  and does not self-enroll, so no hold applies to it.
+
+Before this, the refusal was transient: the pool retried it at the 60 s cap and
+the declared loop up to every 30 minutes, for as long as the process lived
+(1,358 such requests in 3 h on the fleet hub; one daemon at attempt 5,677).
+Recovering a device that lost its identity without an owner's revoke needs the
+hub to accept a replacing enrollment, which is the hub's half of the issue of
+2026-11-18. Whether a second daemon with a non-default state directory should
+run the fleet enrollment pool at all is not decided here; it is recorded in
+that issue.
+
 #### 2.4.3 Device identity
 
 `device_id` must be stable across reboots and daemon restarts, must not collide
@@ -935,7 +963,12 @@ platform-provisioned host, and only the platform makes an executor one:
      can promote itself into hosted placement.
    - **D5. A session instance ends.** A `session_instance` lease gets a hard
      deadline: its start plus the maximum session lifetime, **24 hours** by
-     default and overridable by the operator. A session-scoped SVID's
+     default and overridable by the operator, or, when the launch's substrate
+     admits less, its start plus that (an AWS instance on a contract session:
+     `limits.max_deadline`, 4 hours by default;
+     [Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline),
+     added 2026-12-04). The launch decides it once, before the lease and the
+     token, and reports it in its response (`session_deadline_unix`). A session-scoped SVID's
      `not_after` is that deadline, or the configured SVID lifetime when that
      is earlier (an SVID has no lifetime of its own by default since
      2026-11-10; [Identity-Lifetimes.md](Identity-Lifetimes.md)), and no
@@ -1010,9 +1043,10 @@ platform-provisioned host, and only the platform makes an executor one:
      deadline (D5): the maximum session lifetime is the server's
      `max_session_lifetime_secs` (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS
      fleet-hub module's `maxSessionLifetime`), 24 hours by default and at most
-     366 days (a larger setting is capped); the cloud
+     366 days (a larger setting is capped), clamped to what the launch's
+     substrate admits (D5); the cloud
      launcher records it on the `session_instance` lease (`expires_at`), the
-     token and the issuance carry it, and the reaper ends the lease and
+     token and the issuance carry it, the launch response reports it, and the reaper ends the lease and
      revokes the session's SVIDs past it
      ([Durable-Execution-State-and-HA.md §3](Durable-Execution-State-and-HA.md#3-the-reconciler--reaper)).
      The lease's `session_id` now names the session the VM runs (it held the
@@ -1032,7 +1066,7 @@ platform-provisioned host, and only the platform makes an executor one:
          `guest_protocol_mismatch`), and the **session bundle**: the
          credentials the host redeemed over its own connection (the
          task-scoped SDK token among them), the recording-upload token and the
-         Extras bundle. Never the SVID, its key or the executor credential
+         Extensions bundle. Never the SVID, its key or the executor credential
          key.
        - **The guest runner** (`ah server guest-runner`, hidden):
          `install-bundle` writes the bundle to the guest's tmpfs
@@ -2663,7 +2697,7 @@ that executor. A host that is not a vault device advertises nothing.
 | `crypto`     | `tpm2`                 | —                                                                                                                                                                                                                   | TPM2 sealing available.                                                                                                                                                                                                                                                                                                                    |
 | `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
 | `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]`, `interpreters: ["node", "python", "bash", "sh"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations, and `interpreters` lists the script interpreters on the `PATH` its executions run with (`[operations] execution-path`, else its own) — a script is placed only where its pinned interpreter is (Graph-Workflows GW4). |
-| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it.                                                                                                                                                                       |
+| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it. From 1.1.0 it also redeems a `ResumeAgent`'s `credential_reference` (FM23 step 5); the hub sends credentials only to `^1.1`.                                          |
 | `sessions`   | `prompt_snapshot`      | —                                                                                                                                                                                                                   | Delivers `ExecuteAgent`'s and `ResumeAgent`'s `prompt_snapshot` (§6.3) to the agent; added like `sessions.resume`. Required to place a session whose prompt the server assembles.                                                                                                                                                          |
 | `os`         | `*`                    | `family, version, kernel`                                                                                                                                                                                           | Always emitted (one per executor).                                                                                                                                                                                                                                                                                                         |
 
@@ -3159,6 +3193,26 @@ materialization, a snapshot deletion and a fork discard are not idempotent
 non-idempotent commands and the executor runs them behind its command journal
 (§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
 a redelivered append does not append twice.
+
+**An interrupted command.** A verb behind the journal found `started` after a
+crash is never run again; the executor resolves it before it answers any
+delivery of the command, from what it wrote into the journal entry when it
+marked the entry `started`, under the same lock as the effect:
+
+| Op                                | Recorded in the journal at `started`                                                | Resolution                                                                                                                                                                                                |
+| --------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `write`, `remove`                 | the file's BLAKE3 and length, or `absent`                                           | the file still has the recorded pre-state: not applied. It has what the command produces (the bytes; for an append, the recorded length plus the bytes, ending in them; for a removal, `absent`): applied |
+| `append_milestone_entry`          | the milestone file's BLAKE3 and length                                              | as an append                                                                                                                                                                                              |
+| `snapshot_create`                 | nothing: the snapshot's metadata carries the command id                             | a snapshot of the session that carries the command id: applied, with its metadata. None: not applied                                                                                                      |
+| `snapshot_materialize`            | nothing: the view or fork is built under a staging name and renamed into place last | the view or fork at its final path: applied. Otherwise the staging directory, and a branch registered for it, are removed: not applied                                                                    |
+| `snapshot_delete`, `fork_discard` | nothing                                                                             | run again: what is already gone is success                                                                                                                                                                |
+
+Applied is `succeeded` with the verb's result. Not applied is `failed` with
+the retryable class `not_applied`, which the server retries like a command that
+never started (§6.5). Anything else, such as a file that matches neither
+state, is `outcome_unknown`, and the REST route answers
+`409 {"code": "outcome_unknown", "commandId": …}`, never `executor_unavailable`:
+the caller reads the state before it sends a new request.
 
 `list_hashed`, `remove` and the reads and writes are what the server moves a
 hosted task's state between two executors with

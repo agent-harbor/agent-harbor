@@ -23,7 +23,7 @@ What happens to the captured speech is specified in [Voice Transcription](Voice-
 calls in [Voice Channel](Voice-Channel.md).
 
 _This spec was split out of [Voice Channel](Voice-Channel.md) on 2026-11-21, approved 2026-11-21
-by Zahary Karadjov. The sections moved here verbatim keep their anchors and their approvals._
+by ZK. The sections moved here verbatim keep their anchors and their approvals._
 
 ## Goals
 
@@ -39,6 +39,11 @@ by Zahary Karadjov. The sections moved here verbatim keep their anchors and thei
   [Voice Dictation Intents](Voice-Dictation-Intents.md).
 - Calls: see [Voice Channel](Voice-Channel.md). This spec defines only the open-microphone mode a
   call uses.
+- Voice input in the TUI session viewer, and voice over ssh or tmux, for now: a TUI or `ah task`
+  reached on another host over ssh and tmux has no path to the microphone of the user's device.
+  Voice input runs on the device where the microphone is
+  ([the issue](../issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org)).
+  _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Activation Modes
 
@@ -63,15 +68,28 @@ Outside a call, always-on mode forwards audio only when the wake phrase — the 
 followed by the optional `leader_suffix` ([Desktop Global Audio Entry](#desktop-global-audio-entry))
 — is accepted. The phrase is activation metadata and is stripped before delivery.
 
-Always-on listening does not start a call: a call starts only from a call request or an urgent
-call ([Voice Channel](Voice-Channel.md)). What an accepted utterance starts depends on what the
-user is looking at:
+An accepted Manager wake does not start a call. A call starts from a call request, an urgent call
+([Voice Channel](Voice-Channel.md)), or a voice app whose mode is `call`, once its trigger is
+verified ([Voice Apps](Voice-Apps.md)). Always-on input is **ambient**
+([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)), so what an
+accepted Manager wake starts depends first on whether the user is present at the device that
+heard it ([Voice Apps → The desktop's always-on Manager wake](Voice-Apps.md#the-desktops-always-on-manager-wake)):
 
-- When the focused window shows an Agent Harbor session waiting for input, the utterance is
-  feedback to that session ([Voice Dictation Intents → Intents](Voice-Dictation-Intents.md#intents),
-  `feedback`).
-- Otherwise it is a request to the Manager Agent, whose intent is parsed
-  ([Voice Dictation Intents → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing)).
+- **The user is present at that device:** Notification Routing's presence tracker counts the user
+  at the screen there ([Notification Routing → Whereabouts](Notification-Routing.md#whereabouts)),
+  within its input window (60 s by default). The utterance then depends on what the user is looking at:
+  - When the focused window shows an Agent Harbor session waiting for input, the utterance is
+    feedback to that session ([Voice Dictation Intents → Intents](Voice-Dictation-Intents.md#intents),
+    `feedback`).
+  - Otherwise it is a request to the Manager Agent, whose intent is parsed
+    ([Voice Dictation Intents → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing)).
+- **Otherwise** (no input within that window, the OS session locked, or the user at the screen on
+  another device), it becomes a proposal card that does nothing until the user taps it
+  ([Voice Apps → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation)).
+  The spoken "OK" of the read-back never stands in for presence.
+
+_Amended for voice apps (D4, D6, D10), approved 2026-11-27 and 2026-11-29 by ZK
+(voice-apps questions 2, 3 and 5; relayed by voice-mgr)._
 
 Either way it is read back before it is sent ([Voice Read-Back](Voice-Read-Back.md)). During a
 call, follow-up utterances need no wake phrase. Every origin uses the same ASR/TTS backends and
@@ -96,6 +114,13 @@ Both surfaces must reuse the `ah task --voice-input` /
 normalization, ASR, domain correction, intent parsing, and Manager Agent routing.
 Tier-1 may capture audio and show state, but it must not carry a divergent ASR
 implementation or a separate intent parser.
+
+Microphone capture is one interface, defined once in the `ah-voice` crate
+([Voice Backend System → Crate Architecture](Voice-Backend-System.md#crate-architecture)),
+and every surface that captures the microphone implements it: the desktop
+hold-to-talk, the Electron app and the WebUI. A surface supplies its platform's
+audio source; the capture path behind it is built once, not per surface.
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 Linux implementation details and measurements are tracked in
 [Linux-Desktop-Audio-Entry.md](../docs/research/Linux-Desktop-Audio-Entry.md). In
@@ -137,31 +162,30 @@ large rolling buffers resident when always-on is disabled.
 
 <a id="manager-name-and-voice-enrollment"></a>
 
-## Manager Name, Wake Detection and Voice Enrollment (☐ planned, approved 2026-11-03 by Zahary Karadjov)
+## Manager Name, Wake Detection and Voice Enrollment (☐ planned, approved 2026-11-03 by ZK)
 
 <!-- cspell:words sherpa gigaspeech TitaNet onset mishearings Wiggles Vega Onyx Bonny Rackham Galleon Kiki Zuzu Bowser Euler Altair Rigel Polaris Kraken Hermes Jarvis Siri Alexa -->
 
-_Status:_ ☐ planned, not implemented. The operator, Zahary Karadjov, approved
+_Status:_ ☐ planned, not implemented. The operator, ZK, approved
 this section on 2026-11-03 with the answers recorded under
 [Decisions](#manager-name-decisions) (drafted for VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 Three subsections were written on 2026-11-04 to carry out those answers and
-are the implementing agent's wording, approved 2026-11-15 by Zahary Karadjov:
+are the implementing agent's wording, approved 2026-11-15 by ZK:
 [Before a name is chosen](#before-a-name-is-chosen) (MN-Q10),
 [The suggestion pool](#the-suggestion-pool) (the suggestion-pool answer and
 MN-Q3) and
 [How the listener learns every name](#how-the-listener-learns-every-name)
 (MN-Q8). The questions they could not settle (MN-Q14 to MN-Q17) were decided
-2026-11-04 by Zahary Karadjov and are recorded under
+2026-11-04 by ZK and are recorded under
 [Decisions](#manager-name-decisions) with the others; the text those answers
 settle is marked as decided where it stands. MN-Q18, decided 2026-11-03 and
-2026-11-06 by Zahary Karadjov, settles how onboarding asks for the name (a
+2026-11-06 by ZK, settles how onboarding asks for the name (a
 Category and a Name dropdown with a default selection the user confirms); with
 it, the admitted names by category and the names kept out were written into
 [The suggestion pool](#the-suggestion-pool). It replaced the 2026-11-04
 wording of a grid of names grouped by style with nothing preselected. Its
-default selection, Classical and stars → Vega, was confirmed 2026-11-12 by
-Zahary Karadjov
+default selection, Classical and stars → Vega, was confirmed 2026-11-12 by ZK
 ([User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions)).
 Each rule cites what the prototype in `PoC/voice-mode/wake-and-voice-id/`
 measured (`name-selection.md`, `README.md` and its reports, October and
@@ -193,10 +217,9 @@ the suffix.
 
 ### Before a name is chosen
 
-_Written 2026-11-04 to carry out MN-Q10; approved 2026-11-15 by Zahary Karadjov. The
+_Written 2026-11-04 to carry out MN-Q10; approved 2026-11-15 by ZK. The
 first and last items below (the `NoManagerName` reason and the tray item,
-and onboarding without a person to answer) were decided 2026-11-04 by Zahary
-Karadjov (MN-Q14, MN-Q15)._
+and onboarding without a person to answer) were decided 2026-11-04 by ZK (MN-Q14, MN-Q15)._
 
 Nothing supplies a name in place of the user's choice. Until
 `voice.desktop.leader` resolves to a name for a workspace
@@ -246,8 +269,14 @@ recordings).
    the name starts. Only an utterance the spotter accepts is transcribed; the
    resident budget is in
    [Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword).
-2. **Onset rule.** A spotter hit MUST count only when the name starts within
-   0.5 s of the VAD speech onset of its segment. On the synthetic set this
+2. **Onset rule.** For a Manager name and every other `leader` trigger, a
+   spotter hit MUST count only when the name starts within
+   `[voice.desktop] onset_window_ms` (500 ms by default) of the VAD speech onset
+   of its segment. A voice app's `phrase` trigger has no onset
+   rule; its verifier decides instead
+   ([Voice Apps → The verifier](Voice-Apps.md#the-verifier); amended
+   2026-11-27, approved by ZK, voice-apps question 2, D1;
+   relayed by voice-mgr). On the synthetic set this
    removed every mid-sentence hit ("the harbor", "Honestly, harbor seals":
    24/32 to 0/32) and kept every name-first utterance (the gap was 0.32 s at
    most).
@@ -304,14 +333,14 @@ with the keyword spotter of stage 1.
 
 ### The suggestion pool
 
-_The bar and the re-ranking duty were approved 2026-11-03 by Zahary Karadjov
+_The bar and the re-ranking duty were approved 2026-11-03 by ZK
 (MN-Q3, and the operator's answer that onboarding offers a large set of
 names). The description of the method below was written 2026-11-04 and was
-approved 2026-11-15 by Zahary Karadjov. Which names are suggested now and what must happen
+approved 2026-11-15 by ZK. Which names are suggested now and what must happen
 before onboarding ships, and the treatment of a name the user types, were
-decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16). The table of admitted
+decided 2026-11-04 by ZK (MN-Q17, MN-Q16). The table of admitted
 names by category and the list of names kept out were added with MN-Q18,
-decided 2026-11-06 by Zahary Karadjov. The Harby entry among the names kept
+decided 2026-11-06 by ZK. The Harby entry among the names kept
 out records the ranking the operator asked for on 2026-11-12, measured
 against the approved bar._
 
@@ -403,8 +432,7 @@ again without new evidence:
 - **Failed in a later run:** Lyra passed its first run (21/24, 16/16) and
   failed its second (12/24, 13/16, heard as "Lara"). A name measured more than
   once must meet the bar in every run.
-- **Failed the 2026-11-12 run** (MN-Q19, decided 2026-11-12 by Zahary
-  Karadjov): Hermes, Onyx and Marbles were admitted on their first runs
+- **Failed the 2026-11-12 run** (MN-Q19, decided 2026-11-12 by ZK): Hermes, Onyx and Marbles were admitted on their first runs
   (Hermes and Onyx 21/24, 16/16; Marbles 19/24, 15/16) and fell below the bar
   when the 2026-11-12 run ranked the whole pool on synthetic clips: Hermes
   16/24 detected and 13/16 heard ("hernes", "holmes"), Onyx 18/24 detected,
@@ -430,8 +458,8 @@ again without new evidence:
 
 Seventeen names are more than the handful first recommended, but they are
 not yet the large set the operator asked for: they give 2 to 7 names per
-category. The pool grows by further ranking runs, each of which needs the
-operator's approval of its disk use on the measuring host; the next runs are
+category. The pool grows by further ranking runs, each of which follows the
+project's measurement policy for disk use on the measuring host; the next runs are
 listed in `name-selection.md` → "Growing the pool". The prototype's
 `check_name_pool.py` checks that the table above and that file's admitted pool
 list the same names, categories and measurements.
@@ -439,9 +467,8 @@ list the same names, categories and measurements.
 <a id="the-pool-before-onboarding-ships"></a>
 
 **What is suggested now, and what must happen before onboarding ships**
-(MN-Q17, decided 2026-11-04 by Zahary Karadjov). Onboarding suggests all 17
-admitted names (20 when MN-Q17 was decided; MN-Q19, decided 2026-11-12 by
-Zahary Karadjov, removed Hermes, Onyx and Marbles). The operator chose this
+(MN-Q17, decided 2026-11-04 by ZK). Onboarding suggests all 17
+admitted names (20 when MN-Q17 was decided; MN-Q19, decided 2026-11-12 by ZK, removed Hermes, Onyx and Marbles). The operator chose this
 knowingly, with two gaps in the current measurements:
 
 - Ten of the 17 names lack the real-recording check: Electra, Draco, Apollo,
@@ -472,8 +499,7 @@ which rule the name fails, in their words ("it sounds like an ordinary word",
 "it is close to Onyx, your other Manager"). A name that fails a rule is
 accepted after that warning if the user keeps it (MN-Q4). A typed name gets
 the vetting-rule warning and the say-it check only: it is not ranked on
-synthetic voices as pool names are (MN-Q16, decided 2026-11-04 by Zahary
-Karadjov).
+synthetic voices as pool names are (MN-Q16, decided 2026-11-04 by ZK).
 
 <a id="the-say-it-check"></a>
 
@@ -483,9 +509,9 @@ The user says `{name}, <short request>` five times (MN-Q5). Each take is run
 through the same stages 1 to 3 as live detection. The result reports, per take,
 whether the spotter caught the name under the onset rule and what the
 recogniser heard instead of it (for example "hardware"). Nothing is played
-aloud. The check passes when at least 4 of the 5 takes pass; "Harbor" on the
-developer's voice (5 of 11 caught, about 40% misheard) is the measured case it
-must reject.
+aloud. The check passes when at least 4 of the 5 takes pass. A name with a measured
+high miss rate on the enrolling user's voice must be rejected; the test case is
+the "Harbor" recordings (5 of 11 caught, about 40% misheard).
 
 The check is the only test of vetting rule 6. Its takes also supply the user's
 own mishearings of the name for the
@@ -511,9 +537,13 @@ On the developer's recordings it separated the speaker from every synthetic
 impostor (lowest score for the speaker 0.43, highest for an impostor 0.18).
 
 Enrollment is optional. Without it, always-on mode acts on any voice that says
-the name. Verifying that the speaker is the one enrolled user is not the
-"speaker identification" that [Voice Channel → Non-Goals](Voice-Channel.md#non-goals) excludes: only one user is
-ever enrolled and nobody is told apart from anyone else (MN-Q12).
+the name. Enrollment may hold several profiles: the user's own, and the members of the
+user's household whom the user enrolls
+([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)). Stage 4 for a
+Manager wake verifies the user's own profile, as before. Telling household
+members apart is used only to gate voice apps, never to authenticate (MN-Q12,
+amended 2026-11-27, approved by ZK, voice-apps question 2, D5;
+relayed by voice-mgr).
 
 - **Threshold.** The threshold is calibrated from the user's own takes (the
   say-it check's takes and the enrollment passages), not fixed (MN-Q6): the
@@ -542,7 +572,7 @@ rule 5. Two workspaces may not share a name (MN-Q8).
 
 #### How the listener learns every name
 
-_Written 2026-11-04 to carry out MN-Q8; approved 2026-11-15 by Zahary Karadjov._
+_Written 2026-11-04 to carry out MN-Q8; approved 2026-11-15 by ZK._
 
 - **A workspace's name** is `voice.desktop.leader` resolved for that
   workspace: the configuration layers, with the repo and repo-user scopes of
@@ -631,9 +661,9 @@ as above. The voice profile is a sealed vault object, not a configuration value.
 
 ### Decisions
 
-MN-Q1 to MN-Q13 were approved 2026-11-03 by Zahary Karadjov. MN-Q14 to
+MN-Q1 to MN-Q13 were approved 2026-11-03 by ZK. MN-Q14 to
 MN-Q17, raised on 2026-11-04 while carrying those out, were decided 2026-11-04
-by Zahary Karadjov.
+by ZK.
 
 - **MN-Q1:** the wake phrase is `{name}, …`, as the prototypes measured it.
   `leader_suffix` is empty by default.
@@ -674,7 +704,7 @@ by Zahary Karadjov.
   onboarding ships, the pool is grown and re-ranked with real recordings
   ([What is suggested now](#the-pool-before-onboarding-ships)). This no longer
   blocks VMP-M9.
-- **MN-Q19** (decided 2026-11-12 by Zahary Karadjov): Hermes, Onyx and
+- **MN-Q19** (decided 2026-11-12 by ZK): Hermes, Onyx and
   Marbles, which fell below the bar in the 2026-11-12 run, leave the pool now.
   A name must meet the bar every time it is measured, as with Lyra. The pool
   goes to 17 names; the three are listed with the names kept out in
@@ -700,8 +730,12 @@ hold_to_talk_shortcut = "Super+Alt+Space"
 # leader = "Vega"   # example only; there is no default
 leader_suffix = ""             # optional word required after the name
 max_capture_secs = 120
+onset_window_ms = 500          # a leader name must start this soon after the VAD speech onset
 save_audio = true
 ```
+
+_`onset_window_ms`, and the presence window as Notification Routing's option: approved 2026-11-30
+by ZK (specs-are-general audit)._
 
 Always-on listening is the resident-mode key `background.always-on-voice`
 ([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword)).

@@ -2330,7 +2330,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         // endpoint hangs rather than failing fast it is documented elsewhere
         // in this package as costing ~120 s per launch (see
         // `src/agent_launcher.rs`, `tests/egress_request_domain_e2e.rs`,
-        // `tests/extras_live_launch.rs`). Every other long-form Claude test
+        // `tests/extensions_live_launch.rs`). Every other long-form Claude test
         // here already sets the kill switch, including the sibling resume
         // matrix (`tests/resume_from_ahr_matrix.rs`); the record matrix was
         // the one that did not. Ignored by the other agents' binaries, so it
@@ -2662,7 +2662,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             non_interactive: true,
         },
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -2677,7 +2677,9 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

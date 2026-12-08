@@ -3,6 +3,8 @@
 
 use super::*;
 #[cfg(target_os = "linux")]
+use crate::agent::necessary_services::assemble_base_egress_allowlist;
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 use clap::Parser;
 use std::collections::HashMap;
@@ -407,6 +409,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
     assert_eq!(
         egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
         AgentSoftware::AntiGravity
+    );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/mcode acp")),
+        AgentSoftware::MinimaxCode
     );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
@@ -1241,6 +1247,66 @@ fn a_launch_ends_with_the_agents_status_even_when_its_workspace_stays() {
     .expect("write test log");
 }
 
+/// An operator-exported credential of the launched agent's own role reaches
+/// the Linux local sandbox, while an unrelated one does not. The allowlist the
+/// sandbox rebuilds the environment from holds no credential, so the agent's
+/// credential must arrive as a command entry, which the adapter's credential
+/// step (`apply_credential_role_to_command`) writes. Before, it wrote nothing
+/// for an operator's own credential, so a default (`local`) launch of
+/// `ah claude` with an exported `ANTHROPIC_API_KEY` ran Claude Code with no
+/// credential ("Not logged in"), which every REST task naming no sandbox does
+/// since SBP-M3 decision B (`specs/Credentials-Management.md` § "Credential
+/// Precedence for Proxied Agent Sessions", item 2).
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn an_operators_exported_credential_of_the_agents_role_reaches_the_sandbox() {
+    let parent = vec![
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-the-operators-own".to_string(),
+        ),
+        ("OPENAI_API_KEY".to_string(), "an-unrelated-key".to_string()),
+    ];
+    let exported =
+        |name: &str| parent.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+    for credential in [
+        ah_agents::llm_credentials::AgentCredential::Inherit,
+        ah_agents::llm_credentials::AgentCredential::Placeholder("ah-proxy-managed".to_string()),
+    ] {
+        let mut command = std::process::Command::new("claude");
+        ah_agents::llm_credentials::apply_credential_role_to_command(
+            &mut command,
+            ah_agents::llm_credentials::CLAUDE_API_KEY_ROLE,
+            &credential,
+            &exported,
+        );
+        let command_entries: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let environment: BTreeMap<_, _> =
+            build_sandbox_process_environment(parent.clone(), command_entries)
+                .into_iter()
+                .collect();
+        assert_eq!(
+            environment.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-the-operators-own"),
+            "{credential:?}: the agent's own credential must reach the sandbox"
+        );
+        assert!(
+            !environment.contains_key("OPENAI_API_KEY"),
+            "{credential:?}: another agent's credential stays out"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[serial_test::parallel(env)]
@@ -1995,6 +2061,16 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     assert!(direct_acp_structured_prompt_enabled(false, false));
 }
 
+/// Whether `config`'s system prompt carries the sub-session reporting
+/// fragment. Every launch has a system prompt now (the base prompt,
+/// ANC-AREQ4), so "not a sub-session" is the fragment's absence.
+fn carries_reporting_fragment(config: &AgentLaunchConfig) -> bool {
+    config
+        .system_prompt
+        .as_ref()
+        .is_some_and(|system| system.text.contains("Your final report is your deliverable"))
+}
+
 /// An empty start's role prompt is resolved for its **first follow-up**,
 /// and is stated on that turn only.
 ///
@@ -2047,11 +2123,20 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     args.prompt = Some("work".to_string());
     assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
 
-    // And no `--role` resolves to nothing, which keeps every existing
-    // launch unchanged.
+    // And no `--role` resolves to the base prompt alone (ANC-AREQ4), on the
+    // same route.
     args.prompt = None;
     args.role = None;
-    assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+    let base = args
+        .role_preamble_for_first_follow_up()
+        .expect("resolves")
+        .expect("a launch without --role is delivered the base prompt");
+    assert!(
+        base.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && !base.contains("Adversarial Code Reviewer"),
+        "the base prompt and no role prompt: {}",
+        &base[..base.len().min(120)]
+    );
 
     // Once, not on every turn.
     let mut pending = Some("ROLE PROMPT".to_string());
@@ -2890,7 +2975,7 @@ async fn parse_acp_agent_cmd_flag() {
 /// and the main inference request.
 #[tokio::test]
 #[serial_test::serial(env)]
-async fn direct_grok_launcher_prepares_no_memory_headless_command() {
+async fn direct_grok_launcher_prepares_headless_command_without_mode_forced_settings() {
     let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
 
@@ -2934,17 +3019,33 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
     let args: Vec<String> =
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
+    // Grok has no system-prompt channel Agent Harbor delivers on, so the
+    // base prompt every launch receives (ANC-AREQ4) rides in front of the
+    // task in the headless prompt.
+    let prompt = args
+        .windows(2)
+        .find(|pair| pair[0] == "-p")
+        .map(|pair| pair[1].as_str())
+        .unwrap_or_else(|| {
+            panic!("direct Grok launcher must pass the prompt in headless mode: {args:?}")
+        });
     assert!(
-        args.windows(2).any(|pair| pair == ["-p", "hello"]),
-        "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && prompt.ends_with("\n\nhello"),
+        "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
+         {args:?}"
+    );
+    // The launch mode never changes a setting's value (Session-Settings.md
+    // § Delivery of session settings): memory and subagents follow
+    // `agent-config.auto-memory` and `subagent-delegation` alone, and this
+    // launch sets neither, so Grok keeps its own defaults.
+    assert!(
+        !args.iter().any(|arg| arg == "--no-memory"),
+        "a headless launch forces no memory setting: {args:?}"
     );
     assert!(
-        args.iter().any(|arg| arg == "--no-memory"),
-        "direct Grok launcher must disable Grok memory before MITM wrapping: {args:?}"
-    );
-    assert!(
-        args.iter().any(|arg| arg == "--no-subagents"),
-        "direct Grok launcher should keep deterministic headless execution: {args:?}"
+        !args.iter().any(|arg| arg == "--no-subagents"),
+        "a headless launch forces no subagent setting: {args:?}"
     );
 }
 
@@ -3004,7 +3105,24 @@ async fn sub_session_reporting_launch_contract() {
             system.text.matches("Your final report is your deliverable").count(),
             1
         );
-        assert_eq!(config.prompt.as_deref(), Some("do the task"));
+        // Claude Code carries the system text on its own channel; Codex has
+        // none Agent Harbor delivers on, so the base prompt every launch
+        // receives (ANC-AREQ4) rides in front of the task.
+        let prompt = config.prompt.as_deref().expect("the task");
+        match software {
+            AgentSoftware::Claude => assert_eq!(prompt, "do the task"),
+            _ => {
+                assert!(
+                    prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+                        && prompt.ends_with("\n\ndo the task"),
+                    "{software:?}: the base prompt, then the task: {prompt}"
+                );
+                assert_eq!(
+                    prompt.matches("Your final report is your deliverable").count(),
+                    0
+                );
+            }
+        }
         let env: BTreeMap<_, _> = config.env_vars.iter().cloned().collect();
         let artifacts = PathBuf::from(&env["AH_SESSION_ARTIFACTS_DIR"]);
         let report = PathBuf::from(&env["AH_SESSION_REPORT_FILE"]);
@@ -3030,7 +3148,7 @@ async fn sub_session_reporting_launch_contract() {
                 "/tmp",
                 "--clearenv",
             ]);
-            for path in &args.mount_rw {
+            for path in &args.sandbox_rw_paths() {
                 command.arg("--bind").arg(path).arg(path);
             }
             for (key, value) in sandbox_env {
@@ -3078,7 +3196,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            fork.system_prompt.is_none(),
+            !carries_reporting_fragment(&fork),
             "fork must inherit its prompt unchanged"
         );
         assert!(crate::sub_session_reporting::artifacts_dir(&fork).is_none());
@@ -3179,7 +3297,7 @@ async fn sub_session_reporting_launch_contract() {
         )
         .await
         .unwrap();
-    assert!(config.system_prompt.is_none());
+    assert!(!carries_reporting_fragment(&config));
     assert!(crate::sub_session_reporting::artifacts_dir(&config).is_none());
     {
         let _context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -3242,7 +3360,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            config.system_prompt.is_none(),
+            !carries_reporting_fragment(&config),
             "recording a top-level launch cannot make it its own child"
         );
     }
@@ -7113,6 +7231,71 @@ async fn agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring() {
     );
 }
 
+/// `ah agent start --agent acp --acp-agent-cmd "agy acp" --account <agy
+/// account>` (the agy Manager's launch, with `manager.account`) selects the
+/// account of the bridged agent, agy, and projects its login into the ACP
+/// agent's isolated home where agy reads it: both token files, owner-only,
+/// with agy kept off the OS keyring, as a native `ah agy --account` does.
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn an_acp_launch_of_agy_projects_its_account_into_the_isolated_home() {
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let _env = crate::test_env::EnvSnapshot::take();
+    let log = create_test_log("agy-acp-account-projection");
+    let _failure_log = FailureLog(log.clone());
+    let stored = agy_fixture_token("fixture-agy-access", "2098-01-01T00:00:00Z");
+    let fx = AgyAccountLaunchFixture::new(&stored).await;
+    let _bridge = EnvVarGuard::remove("AH_ACP_AGENT_CMD");
+    let args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--acp-agent-cmd",
+        "/opt/agy/bin/agy acp",
+        "--account",
+        "work",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    assert_eq!(args.credential_agent(), AgentSoftware::AntiGravity);
+    let resolved = ResolvedCredentials::Account(Box::new(fx.account.clone()));
+    let (config, projected) = args
+        .build_agent_config_projecting(AgentSoftware::Acp, &resolved)
+        .await
+        .expect("the agy account is projected for the ACP launch");
+    assert_eq!(projected.as_deref(), Some("work"));
+    let home = config.home_dir.clone();
+    append_test_log(&log, &format!("managed home: {}", home.display()));
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/antigravity-cli/antigravity-oauth-token")),
+        stored,
+        "agy's CLI stack reads its login here"
+    );
+    assert_eq!(
+        read_json_fixture(&home.join(".gemini/jetski-standalone-oauth-token")),
+        stored,
+        "agy's login stack reads its login here"
+    );
+    assert!(
+        !home.join(".credentials/acp.json").exists(),
+        "the generic fallback path is never read by agy"
+    );
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&home) {
+        assert!(
+            marker.exists(),
+            "{} keeps agy off the OS keyring",
+            marker.display()
+        );
+    }
+}
+
 /// A token agy rotated during a session is re-imported at the next launch
 /// whichever of its two stacks wrote it, and is then projected into both.
 #[tokio::test]
@@ -8271,10 +8454,10 @@ async fn test_mcp_config_tilde_expansion() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8284,6 +8467,7 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8300,15 +8484,16 @@ async fn test_mcp_config_tilde_expansion() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: false,
-        sandbox_type: "local".to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::disabled(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -8321,8 +8506,6 @@ async fn test_mcp_config_tilde_expansion() {
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
@@ -8334,11 +8517,13 @@ async fn test_mcp_config_tilde_expansion() {
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8354,6 +8539,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8370,7 +8556,6 @@ async fn test_mcp_config_tilde_expansion() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
     };
 
@@ -8427,10 +8612,10 @@ async fn test_mcp_config_absolute_path() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8440,6 +8625,7 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8456,15 +8642,16 @@ async fn test_mcp_config_absolute_path() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: false,
-        sandbox_type: "local".to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::disabled(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -8477,8 +8664,6 @@ async fn test_mcp_config_absolute_path() {
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: Some(config_path),
@@ -8490,11 +8675,13 @@ async fn test_mcp_config_absolute_path() {
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8510,6 +8697,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8526,7 +8714,6 @@ async fn test_mcp_config_absolute_path() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
     };
 
@@ -8783,7 +8970,7 @@ fn test_allow_vms_cli_parsing() {
         "--non-interactive",
     ]);
 
-    assert_eq!(wrapper.args.allow_vms, Some(false));
+    assert_eq!(wrapper.args.sandbox_overrides.allow_vms, Some(false));
 }
 
 /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
@@ -9098,12 +9285,12 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
     );
 }
 
-/// The command supervisor's pid a launch is named on macOS
-/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
-/// installs its stop-signal handling and scrubbed before the agent starts: an
-/// agent, its tools, or an `ah` launch the agent makes that inherited it would
-/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
-/// Through the production scrub, with the value the supervisor exports.
+/// The record of the command supervisor's tree-wide stops a launch is named
+/// on macOS (`ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`) is read
+/// when the launch installs its stop-signal handling and scrubbed before the
+/// agent starts: a stop recorded for the launch is not the agent's, and the
+/// agent's own launches run under no such supervisor. Through the production
+/// scrub, with a value the supervisor exports.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -9111,46 +9298,49 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
 #[cfg(unix)]
 #[test]
 #[serial_test::serial(env)]
-fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+fn test_the_tree_stop_record_is_scrubbed_before_the_agent_starts() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let _env = crate::test_env::EnvSnapshot::take();
-    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    let _record = EnvVarGuard::set(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, RECORD);
     assert_eq!(
-        ah_proc_contain::walk::tree_signal_sender(),
-        Some(4242),
-        "vacuity: the launch reads the supervisor it runs under"
+        ah_proc_contain::tree_stops::tree_stop_record().as_deref(),
+        Some(std::path::Path::new(RECORD)),
+        "vacuity: the launch reads the record of the supervisor it runs under"
     );
     scrub_internal_env_vars();
     assert_eq!(
-        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        std::env::var_os(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV),
         None,
-        "the supervisor's pid does not reach the agent"
+        "the record's name does not reach the agent"
     );
     assert_eq!(
-        launch_tree_signal_sender(),
-        Some(4242),
+        launch_tree_stop_record(),
+        Some(std::path::Path::new(RECORD)),
         "the launch still knows it after the scrub: its stand-in and its wait read it then"
     );
 }
 
-/// The supervisor a launch runs under is named to the request-capture
-/// wrapper it starts, which forwards stops to the agent and must tell the
-/// supervisor's tree-wide stop apart too; never to the agent itself, whose
-/// own launches run under no such supervisor; and to nothing when the launch
-/// runs under none.
+/// The record of the supervisor a launch runs under is named to the
+/// request-capture wrapper it starts, which forwards stops to the agent and
+/// must tell the supervisor's tree-wide stop apart too; never to the agent
+/// itself, whose own launches run under no such supervisor; and to nothing
+/// when the launch runs under none.
 ///
 /// @tag unit
 /// @spec specs/LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs
 #[cfg(unix)]
 #[test]
-fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
+fn test_the_tree_stop_record_is_named_to_the_capture_wrapper_only() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let named = |command: &std::process::Command| {
         command
             .get_envs()
             .find(|(key, _)| {
-                *key == std::ffi::OsStr::new(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV)
+                *key == std::ffi::OsStr::new(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV)
             })
             .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
     };
+    let record = Some(std::path::Path::new(RECORD));
     let mut wrapper = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     wrapper.args([
         "raw-tls-mitm-launch",
@@ -9158,21 +9348,21 @@ fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
         "--",
         "claude",
     ]);
-    name_tree_signal_sender_to_capture_wrapper(&mut wrapper, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut wrapper, record);
     assert_eq!(
         named(&wrapper).as_deref(),
-        Some("4242"),
+        Some(RECORD),
         "the wrapper is named it"
     );
 
     let mut agent = std::process::Command::new("claude");
     agent.args(["--print", "hi"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut agent, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut agent, record);
     assert_eq!(named(&agent), None, "the agent is not");
 
     let mut unsupervised = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     unsupervised.args(["raw-tls-mitm-launch", "--", "claude"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut unsupervised, None);
+    name_tree_stop_record_to_capture_wrapper(&mut unsupervised, None);
     assert_eq!(
         named(&unsupervised),
         None,
@@ -12198,6 +12388,15 @@ fn locally_supported_vm_orchestrator_reaches_the_legacy_starting_point_resolver(
     }
 }
 
+/// Give `args` the spec the built-in `profile` resolves to (against no
+/// configuration layers), as `AgentStartArgs::run` does before anything else.
+pub(super) fn set_test_sandbox(args: &mut AgentStartArgs, profile: &str) {
+    args.resolved_sandbox = None;
+    args.sandbox_selection = crate::sandbox_selection::SandboxSelectionArgs::of_profile(profile);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    args.resolve_sandbox(&[]).expect("a built-in profile resolves");
+}
+
 /// Build a minimal `AgentStartArgs` for orchestrator-selection tests.
 ///
 /// We need a fully-populated value because `AgentStartArgs` has dozens of
@@ -12209,11 +12408,11 @@ fn vm_orch_test_args(
     vm_orchestrator: &str,
     vm_guest_os: &str,
 ) -> AgentStartArgs {
-    AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+    let mut args = AgentStartArgs {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -12223,6 +12422,7 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -12239,15 +12439,16 @@ fn vm_orch_test_args(
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: sandbox_type != "local",
-        sandbox_type: sandbox_type.to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: Default::default(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -12260,8 +12461,6 @@ fn vm_orch_test_args(
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: None,
@@ -12273,11 +12472,13 @@ fn vm_orch_test_args(
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),
+        aws_doctor: Default::default(),
         vm_name: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -12293,6 +12494,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -12309,9 +12511,18 @@ fn vm_orch_test_args(
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
-    }
+    };
+    // `local` here is the old "no sandbox" default of these fixtures.
+    set_test_sandbox(
+        &mut args,
+        if sandbox_type == "local" {
+            "disabled"
+        } else {
+            sandbox_type
+        },
+    );
+    args
 }
 
 // -----------------------------------------------------------------------
@@ -12475,12 +12686,13 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     let base = spawn_create_task_probe_server(hits.clone()).await;
     let mut cases = Vec::new();
     for sandbox_type in ["local", "vm", "devcontainer"] {
-        let mut args = vm_orch_test_args(sandbox_type, "auto", "auto");
-        args.sandbox = true;
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // An explicit selection of each kind is a request about the server.
+        set_test_sandbox(&mut args, sandbox_type);
         cases.push(args);
     }
     let mut network = vm_orch_test_args("local", "auto", "auto");
-    network.allow_network = Some(false);
+    network.sandbox_overrides.allow_network = Some(false);
     cases.push(network);
     let mut seccomp = vm_orch_test_args("local", "auto", "auto");
     seccomp.seccomp = Some(true);
@@ -12497,7 +12709,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     read_only.read_only_workspace = true;
     cases.push(read_only);
     let mut static_mode = vm_orch_test_args("local", "auto", "auto");
-    static_mode.sandbox_mode = crate::sandbox::SandboxModeArg::Static;
+    static_mode.sandbox_overrides.mode = Some(crate::sandbox::SandboxModeArg::Static);
     cases.push(static_mode);
 
     let mut rejected = 0;
@@ -12505,7 +12717,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
         let result = args.dispatch_direct_remote(&base).await;
         append_test_log(
             &log,
-            &format!("sandbox={} result={result:?}", args.sandbox_type),
+            &format!("sandbox={} result={result:?}", args.sandbox_profile_name()),
         );
         if let Err(error) = result {
             let message = error.to_string();
@@ -12522,6 +12734,152 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
         "no task may be created after dropping isolation policy"
     );
     assert_eq!(rejected, 10);
+}
+
+/// The Direct API request carries the launch's Extension selection.
+#[test]
+#[serial_test::parallel(env)]
+fn direct_remote_task_request_carries_the_extension_selection() {
+    // Department SaaS Connectors M8 (platform TPWI rule 11, decision 13): the
+    // Direct API request delivers the launch's selection as its `extensions`; one
+    // with no selection sends none, as before.
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.prompt = Some("do the thing".to_string());
+    assert_eq!(
+        args.build_direct_remote_task_request().unwrap().extensions,
+        None
+    );
+
+    args.with_extras = vec![
+        "repo-stats@1.2.0:window=30d".to_string(),
+        "figma".to_string(),
+    ];
+    args.without_extras = vec!["spec-review".to_string()];
+    args.role_with_extras = vec!["reviewer:gamma:depth=2".to_string()];
+    args.role_without_extras = vec!["reviewer:delta".to_string()];
+    let extras = args
+        .build_direct_remote_task_request()
+        .unwrap()
+        .extensions
+        .expect("the selection is delivered");
+    let mut pinned =
+        ah_rest_api_contract::ExtensionsWithEntry::from("repo-stats@1.2.0".to_string());
+    pinned.options = Some([("window".to_string(), "30d".to_string())].into_iter().collect());
+    let mut gamma = ah_rest_api_contract::ExtensionsWithEntry::name("gamma");
+    gamma.options = Some([("depth".to_string(), "2".to_string())].into_iter().collect());
+    assert_eq!(
+        extras,
+        ah_rest_api_contract::ExtensionsRequest {
+            with: vec![
+                pinned,
+                ah_rest_api_contract::ExtensionsWithEntry::name("figma")
+            ],
+            without: vec!["spec-review".to_string()],
+            roles: [(
+                "reviewer".to_string(),
+                ah_rest_api_contract::RoleExtensionsRequest {
+                    with: vec![gamma],
+                    without: vec!["delta".to_string()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+    );
+}
+
+/// A selector that cannot be put into the request refuses the launch before
+/// anything reaches the server, naming it, rather than being dropped.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn direct_remote_refuses_an_undeliverable_selection_before_task_creation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+    for (with, role_with) in [
+        (vec!["repo-stats:no-equals-sign".to_string()], Vec::new()),
+        (Vec::new(), vec!["no-role-separator".to_string()]),
+    ] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = with;
+        args.role_with_extras = role_with;
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("an undeliverable selection is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot be delivered") && message.contains("not started without it"),
+            "{message}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
+}
+
+/// Decision 18 (D2): a session under a third-party grant is not handed off to
+/// a remote REST target. Under `AH_THIRD_PARTY_GRANT` a Direct API start is
+/// refused before the server is contacted, naming the grant and the rule,
+/// whether or not it names `--executor`: platform TPWI rule 11 lists
+/// `ah agent start --executor` among the hand-offs that refuse. The negative
+/// control: with no grant, both starts are sent.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn direct_remote_under_a_third_party_grant_is_refused_with_or_without_an_executor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+
+    for executor in [None, Some("exec-1")] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = vec!["repo-stats".to_string()];
+        args.executor = executor.map(str::to_string);
+
+        // SAFETY: env access is serialized by `serial(env)` and the lock.
+        unsafe {
+            std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+        }
+        let before = hits.load(Ordering::SeqCst);
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("a remote REST target is refused under the grant");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("third-party grant") && message.contains("decision 18"),
+            "executor {executor:?}: {message}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "executor {executor:?}: nothing reaches the server"
+        );
+
+        // Negative control: the same start with no grant is sent.
+        // SAFETY: still serialized.
+        unsafe {
+            std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        }
+        args.dispatch_direct_remote(&base).await.unwrap_or_else(|error| {
+            panic!("executor {executor:?}: sent without a grant: {error:#}")
+        });
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 1,
+            "executor {executor:?}: the request is sent without a grant"
+        );
+    }
 }
 
 /// Omitting this field lets the remote executor default to in-place writes
@@ -12548,6 +12906,63 @@ fn direct_remote_preserves_working_copy_isolation() {
     }
 }
 
+/// FM23: `--label k=v` is carried on the task request of a server launch, and
+/// a launch on this machine refuses it instead of dropping it.
+#[test]
+#[serial_test::parallel(env)]
+fn launch_labels_ride_the_direct_remote_request_and_local_launches_refuse_them() {
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.labels = vec![
+        "ah.conversation=conv-9".to_string(),
+        "campaign=fm23".to_string(),
+    ];
+    args.server = Some("http://127.0.0.1:1".to_string());
+    let request = args.build_direct_remote_task_request().unwrap();
+    assert_eq!(
+        request.labels.get("ah.conversation").map(String::as_str),
+        Some("conv-9")
+    );
+    assert_eq!(
+        request.labels.get("campaign").map(String::as_str),
+        Some("fm23")
+    );
+
+    args.labels = vec!["no-equals".to_string()];
+    let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+    assert!(error.contains("k=v"), "{error}");
+    for bad in [
+        "=v",
+        "a b=c",
+        "ah.manager.role=x",
+        "ah.workspace.id=1",
+        "AH.Launch.slot=1",
+        "agentHarbor.budget=1",
+    ] {
+        args.labels = vec![bad.to_string()];
+        let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.split('=').next().unwrap()) || error.contains("k=v"),
+            "{bad}: {error}"
+        );
+    }
+    args.labels = vec!["a=1".to_string(), "a=2".to_string()];
+    assert!(
+        args.build_direct_remote_task_request().is_err(),
+        "conflicting duplicate"
+    );
+
+    // No server named: nothing could carry the label.
+    args.labels = vec!["a=b".to_string()];
+    args.server = None;
+    if args.direct_remote_base_url().is_none() {
+        let error = args.validate_args().unwrap_err().to_string();
+        assert!(
+            error.contains("--label") && error.contains("server"),
+            "{error}"
+        );
+    }
+}
+
 // -----------------------------------------------------------------------
 // Execution-target guard
 //
@@ -12562,7 +12977,7 @@ fn direct_remote_preserves_working_copy_isolation() {
 // -----------------------------------------------------------------------
 
 /// Build args with explicit control over the two flags that select the
-/// execution target (`vm_orch_test_args` ties `sandbox` to `sandbox_type`).
+/// execution target (`vm_orch_test_args` takes `local` as "no sandbox").
 fn execution_target_args(
     sandbox: bool,
     sandbox_type: &str,
@@ -12570,7 +12985,7 @@ fn execution_target_args(
     vm_guest_os: &str,
 ) -> AgentStartArgs {
     let mut args = vm_orch_test_args(sandbox_type, vm_orchestrator, vm_guest_os);
-    args.sandbox = sandbox;
+    set_test_sandbox(&mut args, if sandbox { sandbox_type } else { "disabled" });
     args
 }
 
@@ -12629,10 +13044,10 @@ fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("the host-local sandbox (--sandbox-type local)"),
+        message.contains("the host-local sandbox (--sandbox-profile local)"),
         "{message}"
     );
-    assert!(message.contains("--sandbox-type vm"), "{message}");
+    assert!(message.contains("--sandbox-profile vm"), "{message}");
 
     append_test_log(&log, "local target refused the VM selectors");
 }
@@ -12656,7 +13071,7 @@ fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("Enable the sandbox and pass --sandbox-type vm"),
+        message.contains("Enable the sandbox and pass --sandbox-profile vm"),
         "{message}"
     );
 
@@ -12678,10 +13093,10 @@ fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
     let message = format!("{error:#}");
     assert!(message.contains("--vm-orchestrator qemu"), "{message}");
     assert!(
-        message.contains("a devcontainer executor (--sandbox-type devcontainer)"),
+        message.contains("a devcontainer executor (--sandbox-profile devcontainer)"),
         "{message}"
     );
-    assert!(message.contains("--sandbox-type vm"), "{message}");
+    assert!(message.contains("--sandbox-profile vm"), "{message}");
 
     append_test_log(&log, "devcontainer target refused the VM-only selector");
 }
@@ -12732,7 +13147,7 @@ fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("--sandbox-type vm (or --sandbox-type devcontainer)"),
+        message.contains("--sandbox-profile vm (or --sandbox-profile devcontainer)"),
         "{message}"
     );
 
@@ -12797,27 +13212,27 @@ fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
 
 #[test]
 #[serial_test::parallel(env)]
-fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
+fn non_local_sandbox_type_with_no_sandbox_is_refused_before_launch() {
     let log = create_test_log("non-local-sandbox-type-without-sandbox-refused");
     let _failure_log = FailureLog(log.clone());
 
-    let args = execution_target_args(false, "vm", "auto", "auto");
-    assert_eq!(args.execution_target(), ExecutionTarget::Host);
-
-    let error = args
-        .validate_args()
-        .expect_err("--sandbox-type vm without --sandbox must be refused");
+    // `--sandbox-type vm` now selects the `vm` profile by itself (it no longer
+    // needs `--sandbox`), so the contradiction that remains is selecting it
+    // beside `--no-sandbox`: refused, not run on the host.
+    let mut args = capture_test_args("claude", &["--sandbox-type", "vm", "--no-sandbox"]);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    let error = args.resolve_sandbox(&[]).expect_err("two selections must be refused");
     let message = format!("{error:#}");
-    assert!(
-        message.contains("--sandbox-type vm selects a non-local execution target"),
-        "{message}"
-    );
-    assert!(
-        message.contains("the agent would run directly on the host"),
-        "{message}"
-    );
+    assert!(message.contains("sandbox_keys_conflict"), "{message}");
+    assert!(message.contains("--no-sandbox"), "{message}");
 
-    append_test_log(&log, "unsandboxed non-local sandbox type refused");
+    // Alone, it selects the VM target.
+    let mut args = capture_test_args("claude", &["--sandbox-type", "vm"]);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    args.resolve_sandbox(&[]).expect("resolves");
+    assert_eq!(args.execution_target(), ExecutionTarget::Vm);
+
+    append_test_log(&log, "a non-local sandbox type beside --no-sandbox refused");
 }
 
 #[tokio::test]
@@ -14187,7 +14602,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     );
 }
 
-/// Agent notification channel M9: the first-response `ah agent monitor`
+/// Agent notification channel M9: the first-response `ah agent notifications`
 /// bootstrap is resolved only for a session whose traffic passes an LLM API
 /// proxy and whose agent's background stream-watching tool the capability
 /// record verifies for the version it reports. Nothing else is probed: an
@@ -14266,7 +14681,9 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
-            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+            && spec
+                .command
+                .starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent notifications"),
         "{}",
         spec.command
     );
@@ -14304,7 +14721,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),
-        VersionProbeBehaviour::Reports("2.1.313"),
+        VersionProbeBehaviour::Reports("2.1.333"),
         VersionProbeBehaviour::Fails,
     ] {
         let agent = VersionProbeAgent::new(behaviour);
@@ -15751,6 +16168,120 @@ fn sandboxed_sessions_reach_only_the_session_listener_with_their_token() {
     assert_eq!(
         sandbox_daemon_session_access(Some("  "), Some(listener), true),
         SandboxDaemonSessionAccess::default()
+    );
+}
+
+/// Necessary services (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7):
+/// every capture route upstream and custom backend on the host's loopback is
+/// rewritten to the slirp host address and its port named, exactly those
+/// ports; a remote route, a route after the wrapper's `--` (the agent's own
+/// arguments) and every other argument are left alone, and without an
+/// uplink nothing is rewritten or opened.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn capture_route_upstreams_on_the_host_loopback_cross_the_sandbox_at_their_ports() {
+    let slirp = sandbox_core::SLIRP_HOST_ADDR;
+    let launch = || -> Vec<String> {
+        [
+            "/bin/llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--route",
+            "api.anthropic.com=http://127.0.0.1:41001",
+            "--route",
+            "127.0.0.1=http://127.0.0.1:41001",
+            "--route",
+            "api.openai.com=http://localhost:41002/v1,backend=http://127.0.0.1:41003",
+            "--route",
+            "chatgpt.com=https://chatgpt.com",
+            "--route",
+            "blackholed.example=http://127.0.0.1:9",
+            "--",
+            "/bin/agent",
+            "--route",
+            "api.example=http://127.0.0.1:41999",
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+
+    let mut args = launch();
+    let ports = sandbox_capture_route_access(&mut args, true);
+    assert_eq!(ports, vec![41001, 41002, 41003, 9]);
+    let expected: Vec<String> = [
+        "/bin/llm-api-proxy".to_string(),
+        "raw-tls-mitm-launch".to_string(),
+        "--out-dir".to_string(),
+        "/tmp/capture".to_string(),
+        "--route".to_string(),
+        format!("api.anthropic.com=http://{slirp}:41001"),
+        "--route".to_string(),
+        // The source host is the agent's side and stays loopback.
+        format!("127.0.0.1=http://{slirp}:41001"),
+        "--route".to_string(),
+        format!("api.openai.com=http://{slirp}:41002/v1,backend=http://{slirp}:41003"),
+        "--route".to_string(),
+        "chatgpt.com=https://chatgpt.com".to_string(),
+        "--route".to_string(),
+        format!("blackholed.example=http://{slirp}:9"),
+        "--".to_string(),
+        "/bin/agent".to_string(),
+        "--route".to_string(),
+        "api.example=http://127.0.0.1:41999".to_string(),
+    ]
+    .to_vec();
+    assert_eq!(args, expected);
+
+    let mut without_uplink = launch();
+    assert!(sandbox_capture_route_access(&mut without_uplink, false).is_empty());
+    assert_eq!(without_uplink, launch());
+
+    let mut not_wrapped: Vec<String> = [
+        "/bin/agent",
+        "--route",
+        "api.example=http://127.0.0.1:41999",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    assert!(sandbox_capture_route_access(&mut not_wrapped, true).is_empty());
+    assert_eq!(not_wrapped[2], "api.example=http://127.0.0.1:41999");
+}
+
+/// Necessary services (§7): the session's REST server is its session
+/// listener as the sandbox reaches it. A launch's `AH_SDK_BASE_URL` on the
+/// host's loopback (the main REST port) is replaced by it; one naming
+/// another server is left alone; with no reachable listener there is none.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn the_sdk_base_url_of_a_sandboxed_session_is_its_session_listener() {
+    let listener = format!("http://{}:41733/api/v1", sandbox_core::SLIRP_HOST_ADDR);
+    for main_port in [
+        "http://127.0.0.1:3001/api/v1",
+        "http://localhost:3001/api/v1",
+        "http://[::1]:3001/api/v1",
+    ] {
+        assert_eq!(
+            sandbox_sdk_base_url(Some(main_port), Some(&listener)).as_deref(),
+            Some(listener.as_str()),
+            "{main_port}"
+        );
+    }
+    assert_eq!(
+        sandbox_sdk_base_url(None, Some(&listener)).as_deref(),
+        Some(listener.as_str())
+    );
+    assert_eq!(
+        sandbox_sdk_base_url(Some("https://hub.example.test/api/v1"), Some(&listener)),
+        None,
+        "a remote server is not this host's REST server"
+    );
+    assert_eq!(
+        sandbox_sdk_base_url(Some("http://127.0.0.1:3001/api/v1"), None),
+        None,
+        "the main port is never the way in"
     );
 }
 
@@ -17876,23 +18407,33 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
         args: AgentStartArgs,
     }
 
-    let default = Wrapper::parse_from(["cmd", "--agent", "claude"]);
+    let mut default = Wrapper::parse_from(["cmd", "--agent", "claude"]).args;
+    assert_eq!(default.sandbox_overrides.mode, None, "no flag, no override");
+    set_test_sandbox(&mut default, "local");
     assert_eq!(
-        default.args.sandbox_mode,
+        default.sandbox_mode(),
         crate::sandbox::SandboxModeArg::Dynamic,
         "`ah agent start` must still build the dynamic posture when nothing asks for another, \
          or every existing sandboxed launch changes behaviour"
     );
     assert_ne!(
-        ah_config_types::sandbox::SandboxMode::from(default.args.sandbox_mode),
+        ah_config_types::sandbox::SandboxMode::from(default.sandbox_mode()),
         ah_config_types::sandbox::SandboxMode::Static,
         "the posture the default converts to must not be the sealed one: \
          `create_sandbox_from_args_with_cgroup_root` takes `static_mode` from this conversion"
     );
 
-    let chosen = Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]);
+    // `--sandbox-mode` (the REST server's spelling) is `--mode`.
+    let mut chosen =
+        Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]).args;
     assert_eq!(
-        chosen.args.sandbox_mode,
+        chosen.sandbox_overrides.mode,
+        Some(crate::sandbox::SandboxModeArg::Static)
+    );
+    chosen.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    chosen.resolve_sandbox(&[]).expect("resolves");
+    assert_eq!(
+        chosen.sandbox_mode(),
         crate::sandbox::SandboxModeArg::Static,
         "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
          reachable by name"
@@ -18494,35 +19035,121 @@ fn test_session_supervision_cursor_cli_keeps_its_exported_key_at_a_custom_endpoi
 }
 
 /// `--acp-stdio` hands an ACP agent's stdio to the launch's caller: it is
-/// refused without an ACP agent to hand over, with a prompt (the caller
-/// sends its own), and where the caller's pipes cannot reach (a server, a
+/// refused without an ACP agent to hand over, with a prompt or a model (the
+/// caller sends its own prompts and chooses its own models), and where the caller's pipes cannot reach (a server, a
 /// devcontainer or VM).
 #[test]
 fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
     let cmd = Some("claude-code-acp");
     assert!(
-        acp_stdio_launch_check(false, false, AgentSoftware::Codex, None, true, true, true).is_ok()
+        acp_stdio_launch_check(
+            false,
+            false,
+            AgentSoftware::Codex,
+            None,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_ok()
     );
     assert!(
-        acp_stdio_launch_check(true, false, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+        acp_stdio_launch_check(
+            true,
+            false,
+            AgentSoftware::Acp,
+            cmd,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_ok()
     );
     // The long-lived ACP host's launch (feed role host) needs it.
     assert!(
-        acp_stdio_launch_check(true, true, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+        acp_stdio_launch_check(
+            true,
+            true,
+            AgentSoftware::Acp,
+            cmd,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_ok()
     );
-    let error = acp_stdio_launch_check(false, true, AgentSoftware::Acp, cmd, false, false, false)
-        .expect_err("role host without --acp-stdio");
+    let error = acp_stdio_launch_check(
+        false,
+        true,
+        AgentSoftware::Acp,
+        cmd,
+        false,
+        false,
+        false,
+        false,
+    )
+    .expect_err("role host without --acp-stdio");
     assert!(error.to_string().contains("--acp-stdio"), "{error}");
-    for (agent, acp_cmd, prompt, server, container) in [
-        (AgentSoftware::Claude, cmd, false, false, false),
-        (AgentSoftware::Acp, None, false, false, false),
-        (AgentSoftware::Acp, cmd, true, false, false),
-        (AgentSoftware::Acp, cmd, false, true, false),
-        (AgentSoftware::Acp, cmd, false, false, true),
+    for (agent, acp_cmd, prompt, model, server, container) in [
+        (AgentSoftware::Claude, cmd, false, false, false, false),
+        (AgentSoftware::Acp, None, false, false, false, false),
+        (AgentSoftware::Acp, cmd, true, false, false, false),
+        (AgentSoftware::Acp, cmd, false, true, false, false),
+        (AgentSoftware::Acp, cmd, false, false, true, false),
+        (AgentSoftware::Acp, cmd, false, false, false, true),
     ] {
-        let error = acp_stdio_launch_check(true, false, agent, acp_cmd, prompt, server, container)
-            .expect_err("refused");
+        let error = acp_stdio_launch_check(
+            true, false, agent, acp_cmd, prompt, model, server, container,
+        )
+        .expect_err("refused");
         assert!(error.to_string().contains("--acp-stdio"), "{error}");
+    }
+    // A model is dropped by the bridge, so it is refused by name, not
+    // silently ignored.
+    let error = acp_stdio_launch_check(
+        true,
+        false,
+        AgentSoftware::Acp,
+        cmd,
+        false,
+        true,
+        false,
+        false,
+    )
+    .expect_err("--model refused");
+    assert!(error.to_string().contains("--model"), "{error}");
+}
+
+/// The armed broker's preambles go in front of the launch's prompt, the
+/// domain one first; under `--acp-stdio` they do not, since that launch has
+/// no prompt of its own and the bridge refuses one (review finding on
+/// Inbox-Prioritization M15: the skip had no test).
+#[cfg(unix)]
+#[test]
+fn broker_preambles_lead_the_prompt_but_not_under_acp_stdio() {
+    let sudo = || Some("SUDO-PREAMBLE".to_string());
+    let domain = || Some("DOMAIN-PREAMBLE".to_string());
+
+    let mut prompt = Some("the task".to_string());
+    apply_broker_preambles(&mut prompt, sudo(), domain(), false);
+    assert_eq!(
+        prompt.as_deref(),
+        Some("DOMAIN-PREAMBLE\nSUDO-PREAMBLE\nthe task")
+    );
+
+    // No prompt of its own: the preamble becomes the prompt.
+    let mut prompt = None;
+    apply_broker_preambles(&mut prompt, sudo(), None, false);
+    assert_eq!(prompt.as_deref(), Some("SUDO-PREAMBLE"));
+
+    // Under `--acp-stdio` nothing is added, with or without a prompt.
+    for start in [None, Some(String::new())] {
+        let mut prompt = start.clone();
+        apply_broker_preambles(&mut prompt, sudo(), domain(), true);
+        assert_eq!(prompt, start, "no prompt is made for an --acp-stdio launch");
     }
 }
 
@@ -18548,7 +19175,10 @@ fn blacklist_and_mount_ro_reach_the_launch_or_are_refused() {
             "/srv/root/own-report",
         ],
     );
-    assert_eq!(args.blacklist, vec![PathBuf::from("/srv/root")]);
+    assert_eq!(
+        args.sandbox_overrides.blacklist,
+        vec![PathBuf::from("/srv/root")]
+    );
     assert_eq!(args.mount_ro, vec![PathBuf::from("/srv/root/own-trace")]);
 
     let problem = |linux: bool, mode, blacklist: &[&str], mount_ro: &[&str]| {
@@ -18621,4 +19251,672 @@ fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro
         data,
         "no --mount-ro, as before"
     );
+}
+
+/// `ah agent start` hands the proxy the re-arm bounds the session's
+/// repository configures (`[notifications] monitor-rearm-min-interval` and
+/// `monitor-rearm-max`, `specs/Configuration.md` § "`[notifications]`
+/// Section"), resolved through the real configuration loader from real
+/// files: the defaults when no layer sets them, a repository's values over
+/// the user's, and the defaults when the key holds `ah task`'s scalar toggle
+/// instead of the table (also over a lower layer's table) or the
+/// configuration does not load at all. A malformed value follows the `slow-threshold` rule
+/// (operator ruling 2026-11-29): it is reported against the layer that set
+/// it rather than silently replaced, so the launch is refused with an error
+/// naming the key and that layer, and a typo never restores the default
+/// while the file says otherwise — also when a higher layer overrides it, and
+/// when the value's type is one the schema rejects (which drops the layer).
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
+    use ah_domain_types::monitor_bootstrap::MonitorRearmBounds;
+    let _env = crate::test_env::EnvSnapshot::take();
+    let ah_home = tempfile::TempDir::new().expect("ah home");
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::env::set_var("AH_HOME", ah_home.path());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("AH_NOTIFICATIONS") {
+            std::env::remove_var(key);
+        }
+    }
+    let repo_config = repo.path().join(".agents").join("config.toml");
+    std::fs::create_dir_all(repo_config.parent().expect("parent")).expect("mkdir");
+    let repo_root = repo.path().to_str().expect("utf-8 path");
+    let bounds_for = |user: &str, repository: &str| {
+        std::fs::write(ah_home.path().join("config.toml"), user).expect("user config");
+        std::fs::write(&repo_config, repository).expect("repo config");
+        configured_monitor_rearm_bounds(Some(repo_root))
+    };
+    let refusal_for = |user: &str, repository: &str| match bounds_for(user, repository) {
+        Ok(bounds) => panic!("a malformed value must refuse the launch, got {bounds:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    assert_eq!(
+        bounds_for("", "").expect("no layer sets them"),
+        MonitorRearmBounds::default()
+    );
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 9\nmonitor-rearm-min-interval = \"1h\"\n",
+            "[notifications]\nmonitor-rearm-max = 3\nmonitor-rearm-min-interval = \"90s\"\n",
+        )
+        .expect("valid values"),
+        MonitorRearmBounds {
+            min_interval_secs: 90,
+            max: 3
+        },
+        "the repository's values win over the user's"
+    );
+    assert_eq!(
+        bounds_for(
+            "",
+            "[notifications]\nmonitor-rearm-max = \"0\"\nmonitor-rearm-min-interval = 0\n"
+        )
+        .expect("zero is honoured"),
+        MonitorRearmBounds {
+            min_interval_secs: 0,
+            max: 0
+        },
+        "a maximum of 0 turns re-arm off, and an interval of 0 leaves the other bounds"
+    );
+
+    let interval = refusal_for(
+        "",
+        "[notifications]\nmonitor-rearm-max = 0\nmonitor-rearm-min-interval = \"5 min\"\n",
+    );
+    assert!(
+        interval.contains("[notifications] monitor-rearm-min-interval")
+            && interval.contains("the repo configuration layer")
+            && interval.contains("5 min"),
+        "the refusal names the key, the layer that set it and the value: {interval}"
+    );
+    let max = refusal_for("[notifications]\nmonitor-rearm-max = \"-1\"\n", "");
+    assert!(
+        max.contains("[notifications] monitor-rearm-max")
+            && max.contains("the user configuration layer"),
+        "the refusal names the key and the layer that set it: {max}"
+    );
+    let overridden = refusal_for(
+        "[notifications]\nmonitor-rearm-max = \"many\"\n",
+        "[notifications]\nmonitor-rearm-max = 4\n",
+    );
+    assert!(
+        overridden.contains("the user configuration layer"),
+        "a malformed value is reported even where a higher layer overrides it: {overridden}"
+    );
+    // A value of a type the schema rejects drops its whole layer in
+    // config-core, so it never reaches the provenance; it is still refused.
+    for (repository, key) in [
+        (
+            "[notifications]\nmonitor-rearm-max = -3\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-max = true\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-min-interval = 1.5\n",
+            "[notifications] monitor-rearm-min-interval",
+        ),
+    ] {
+        let refusal = refusal_for("", repository);
+        assert!(
+            refusal.contains(key) && refusal.contains("the repo configuration layer"),
+            "a value the schema rejects is refused naming the key and the layer: {refusal}"
+        );
+    }
+
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 5\n",
+            "notifications = true\n"
+        )
+        .expect("the toggle is not the table"),
+        MonitorRearmBounds::default(),
+        "ah task's scalar toggle, winning over the user's table, is not the [notifications] table"
+    );
+    assert_eq!(
+        bounds_for("", "notifications = \"no\"\n").expect("not a malformed re-arm value"),
+        MonitorRearmBounds::default(),
+        "a configuration that does not load (the string toggle fails ah-cli's typed \
+         configuration) keeps the defaults rather than refusing the launch"
+    );
+}
+
+/// What the REST server's automatic per-event snapshots do once an ACP launch
+/// has recorded its workspace, read back by a restarted server
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"; issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+/// The server snapshots only a session it created itself from a request, and
+/// only when the record says `on`; every launch that records its own
+/// workspace snapshots through its own hook.
+///
+/// - A REST session the server created from a request naming a provider
+///   (recorded `on`), whose agent the executor launches with
+///   `--continuous-snapshots off`, keeps the server's per-event snapshots
+///   after the agent has recorded its AgentHarborFS workspace, both in the
+///   server that created it and in a fresh store (a restarted server, nothing
+///   cached).
+/// - A direct ACP launch in place that opted in (`--fs-snapshots zfs`, recorded
+///   `on`) takes none from the server.
+/// - A direct `auto` ACP launch that resolved to ZFS records `zfs` and `off`,
+///   and takes none.
+///
+/// Real `RunSessions` writes into a real SQLite database, which the REST
+/// server's own `DatabaseSessionStore` created the REST session in and reads
+/// back. Nothing is mocked.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off() {
+    use ah_rest_server::models::SessionStore as _;
+    let _env = crate::test_env::EnvSnapshot::take();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    assert_eq!(
+        crate::continuous_snapshots::configured_fs_snapshots(),
+        None,
+        "this test assumes no configured fs-snapshots selector in the unit-test process"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.sqlite");
+
+    async fn server_store(path: &Path) -> ah_rest_server::models::DatabaseSessionStore {
+        let db = ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .unwrap();
+        ah_rest_server::models::DatabaseSessionStore::new(std::sync::Arc::new(db))
+    }
+    async fn server_snapshots(
+        store: &ah_rest_server::models::DatabaseSessionStore,
+        session_id: &str,
+    ) -> (
+        ah_rest_api_contract::WorkspaceInfo,
+        Option<ah_fs_snapshots::SnapshotProviderKind>,
+    ) {
+        let internal = store
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .expect("the server reads the session");
+        let provider = ah_rest_server::auto_snapshot::session_snapshot_provider(
+            &internal.session,
+            internal.creator(),
+        );
+        (internal.session.workspace, provider)
+    }
+
+    // A REST session the server creates from a request naming
+    // `agentharborfs`: recorded `on`, created from a request.
+    let request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "a REST session",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [serde_json::to_value(ah_domain_types::AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Acp,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            })
+            .unwrap()],
+            "output": serde_json::to_value(ah_rest_api_contract::OutputConfig::default()).unwrap(),
+            "working_copy_mode": "agentharborfs",
+            "workspace_path": "/w/repo",
+        }))
+        .expect("a task request");
+    let server = server_store(&path).await;
+    let rest_id = server
+        .create_session(&request)
+        .await
+        .expect("the server creates the session")
+        .pop()
+        .expect("a session id");
+    let (_, before) = server_snapshots(&server, &rest_id).await;
+    assert_eq!(
+        before,
+        Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+        "vacuity: before its agent records anything the server snapshots the session"
+    );
+    let executor_launch = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "acp",
+        "--fs-snapshots",
+        "agentharborfs",
+        "--continuous-snapshots",
+        "off",
+    ])
+    .args;
+    let handed = PreparedWorkspace {
+        exec_path: PathBuf::from("/run/user/1000/agentharborfs-d2d91b8d/branches/b1"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs,
+        cleanup_token: "agentharborfs:fuse:b1:/run/user/1000/agentharborfs-d2d91b8d".to_string(),
+    };
+    let record = executor_launch.acp_workspace_record(&handed);
+    assert_eq!(record.continuous_snapshots, None, "{record:?}");
+    let runs = crate::run_sessions::RunSessions::with_database_path(&path, &rest_id)
+        .await
+        .expect("a session database");
+    runs.record_workspace(&record).await;
+    let restarted = server_store(&path).await;
+    for (when, store) in [
+        ("the server that created it", &server),
+        ("a restarted server", &restarted),
+    ] {
+        let (workspace, provider) = server_snapshots(store, &rest_id).await;
+        if std::ptr::eq(store, &restarted) {
+            assert_eq!(
+                workspace.mount_path,
+                handed.exec_path.to_string_lossy(),
+                "{when}: the agent's record is what is read: {workspace:?}"
+            );
+        }
+        assert!(
+            workspace.continuous_snapshots_on(),
+            "{when}: the server's opt-in survives the agent's record: {workspace:?}"
+        );
+        assert_eq!(
+            provider,
+            Some(ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs),
+            "{when}: the server keeps snapshotting the REST session: {workspace:?}"
+        );
+    }
+
+    // Direct ACP launches: a launcher registered the row and the launch
+    // recorded its own workspace.
+    let in_place = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::InPlace,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:inplace:/w/repo".to_string(),
+    };
+    let zfs = PreparedWorkspace {
+        exec_path: PathBuf::from("/w/repo"),
+        working_copy: WorkingCopyMode::CowOverlay,
+        provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+        cleanup_token: "zfs:branch:pool/w-ah_branch_x".to_string(),
+    };
+    for (direct_id, flags, handed, provider, opt_in) in [
+        (
+            "acp-record-direct-in-place-on",
+            &["--working-copy", "in-place", "--fs-snapshots", "zfs"][..],
+            &in_place,
+            "in_place",
+            ah_rest_api_contract::ContinuousSnapshots::On,
+        ),
+        (
+            "acp-record-direct-auto",
+            &["--fs-snapshots", "auto"][..],
+            &zfs,
+            "zfs",
+            ah_rest_api_contract::ContinuousSnapshots::Off,
+        ),
+    ] {
+        let runs = crate::run_sessions::RunSessions::with_database_path(&path, direct_id)
+            .await
+            .expect("a session database");
+        runs.register_run("direct launch", dir.path(), AgentSoftware::Acp, &[]).await;
+        let mut argv = vec!["cmd", "--agent", "acp"];
+        argv.extend(flags);
+        let direct_launch = Wrapper::parse_from(argv).args;
+        runs.record_workspace(&direct_launch.acp_workspace_record(handed)).await;
+        let (workspace, server_provider) =
+            server_snapshots(&server_store(&path).await, direct_id).await;
+        assert_eq!(
+            workspace.snapshot_provider, provider,
+            "{direct_id}: {workspace:?}"
+        );
+        assert_eq!(
+            workspace.continuous_snapshots,
+            Some(opt_in),
+            "{direct_id}: the launch's own decision: {workspace:?}"
+        );
+        assert_eq!(
+            server_provider, None,
+            "{direct_id}: the server takes no per-event snapshots of a launch's session"
+        );
+    }
+}
+
+/// A seeded launch (`ah session new --seed-from`, `crate::session_seed`)
+/// composes its role and task into its first turn, as a fresh launch does,
+/// although it resumes a session file: the seed carries only the parent's
+/// history. A plain continuation over the same file (no seed directory)
+/// keeps its prompt as given, because its restored session already holds
+/// its first turn. Codex has no system-prompt channel, so the role rides
+/// the first turn, which makes the composition visible in the prompt.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn test_a_seeded_launch_composes_its_role_and_task_first_turn() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let work = tempfile::tempdir().unwrap();
+    let cwd = dunce::canonicalize(work.path()).unwrap();
+    let seed_dir = cwd.join(".ah-seed-test");
+    let rollout = seed_dir
+        .join("sessions/2026/11/29")
+        .join("rollout-2026-11-29T00-00-00-0199f1c2-0000-7000-8000-000000000002.jsonl");
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    std::fs::write(&rollout, b"{}\n").unwrap();
+    let parse = || {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            "host",
+            "--role",
+            "reviewer",
+            "--prompt",
+            "SEED-TASK",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--resume-session-file",
+            rollout.to_str().unwrap(),
+        ])
+        .args
+    };
+
+    let mut seeded = parse();
+    seeded.seed_dir = Some(seed_dir.clone());
+    let expected = seeded
+        .resolve_prompt_snapshot()
+        .unwrap()
+        .expect("the reviewer role resolves")
+        .compose_first_turn_for(AgentSoftware::Codex, "SEED-TASK")
+        .unwrap();
+    assert_ne!(expected, "SEED-TASK", "the role rides Codex's first turn");
+    let config = seeded
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(expected.as_str()));
+    assert!(config.prompt.as_deref().unwrap().contains("Adversarial Code Reviewer"));
+    assert!(
+        config.resumed_session_file.is_some(),
+        "the seed is still carried"
+    );
+
+    // Negative control: a continuation over the same file is unchanged.
+    let continuation = parse();
+    let config = continuation
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some("SEED-TASK"));
+}
+
+/// Operator ruling 2026-12-07: a sandboxed host-home launch takes `--account`
+/// and projects the account as an unsandboxed one does. Claude's accounts
+/// reach Claude Code in the environment (Agent Harbor reads the projected
+/// file before the sandbox starts); a Codex login is read from its projection
+/// home, which is the one directory of the projection root the sandbox
+/// exposes, writable. The launcher releases the home when the agent exits.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_projects_its_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-account");
+    let fixture = Hl5Fixture::new().await;
+    let before = fixture.host_agent_state();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let sandboxed = |agent: AgentSoftware, account: &str| {
+        let mut args = Wrapper::parse_from([
+            "cmd".to_string(),
+            "--agent".to_string(),
+            agent.cli_arg().to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            fixture.work.path().to_string_lossy().into_owned(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--non-interactive".to_string(),
+            "--account".to_string(),
+            account.to_string(),
+        ])
+        .args;
+        set_test_sandbox(&mut args, "local");
+        assert!(args.sandboxed());
+        args
+    };
+    for (agent, account, carrier, value) in [
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-setup",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            HL5_CLAUDE_SETUP_TOKEN,
+        ),
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-oauth",
+            "ANTHROPIC_AUTH_TOKEN",
+            HL5_CLAUDE_OAUTH_TOKEN,
+        ),
+    ] {
+        let args = sandboxed(agent, account);
+        let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: projected in the sandbox: {error:#}"));
+        let cmd = ah_agents::agent_by_name(agent.cli_arg())
+            .expect("adapter")
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: launch prepares: {error}"));
+        assert_eq!(
+            hl5_effective_env(&cmd, carrier).as_deref(),
+            Some(value),
+            "{account}"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(fixture.projection_homes().is_empty(), "{account}: released");
+    }
+
+    let args = sandboxed(AgentSoftware::Codex, "hl5-codex-chatgpt");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let config = args
+        .build_agent_config(AgentSoftware::Codex, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("codex: projected in the sandbox: {error:#}"));
+    let homes = fixture.projection_homes();
+    assert_eq!(homes.len(), 1, "one projection home: {homes:?}");
+    let codex_home = config
+        .env_vars
+        .iter()
+        .find(|(key, _)| key == "CODEX_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .expect("CODEX_HOME names the projection");
+    assert!(
+        codex_home.starts_with(&homes[0]),
+        "{codex_home:?} in {homes:?}"
+    );
+    let exposure = host_home_projection::sandbox_projection_exposure()
+        .expect("a sandboxed launch holding a projection exposes it");
+    assert_eq!(exposure.hidden_root, fixture.projection_root());
+    assert_eq!(
+        exposure
+            .writable_homes
+            .iter()
+            .map(|h| h.canonicalize().unwrap())
+            .collect::<Vec<_>>(),
+        vec![homes[0].canonicalize().unwrap()],
+        "only this launch's home is exposed"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert!(fixture.projection_homes().is_empty(), "codex: released");
+    assert!(host_home_projection::sandbox_projection_exposure().is_none());
+    assert!(
+        hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+        "the caller's native agent paths changed"
+    );
+}
+
+/// Without `--account`, a sandboxed host-home launch chooses among the
+/// agent's stored accounts by the policy, as an unsandboxed one does
+/// (operator ruling 2026-12-07), instead of keeping the agent's own login.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_chooses_a_stored_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-choice");
+    let fixture = Hl5Fixture::with_accounts(
+        hl5_accounts()
+            .into_iter()
+            .filter(|(name, _, _)| *name == "hl5-claude-oauth")
+            .collect(),
+        &[],
+    )
+    .await;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "claude",
+        "--home-isolation",
+        "host",
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        fixture.work.path().to_str().expect("utf-8"),
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    set_test_sandbox(&mut args, "local");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("the sandboxed launch chooses a stored account, not the agent's own login");
+    };
+    assert_eq!(chosen.name, "hl5-claude-oauth");
+    let config = args
+        .build_agent_config(AgentSoftware::Claude, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("the chosen account is projected: {error:#}"));
+    let cmd = ah_agents::agent_by_name("claude")
+        .expect("adapter")
+        .prepare_launch(config)
+        .await
+        .expect("launch prepares");
+    assert_eq!(
+        hl5_effective_env(&cmd, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+        Some(HL5_CLAUDE_OAUTH_TOKEN)
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+}
+
+/// The seeded Manager launch chooses its one account before S starts, by the
+/// policy a host-home launch of Claude Code uses (operator ruling
+/// 2026-12-07): a setup token or a claude.ai login alike; without a stored
+/// Claude account it pins none.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_chooses_one_account_it_can_carry() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-account");
+    let only = |name: &'static str| {
+        hl5_accounts()
+            .into_iter()
+            .filter(move |(account, _, _)| *account == name)
+            .collect()
+    };
+    {
+        for name in ["hl5-claude-setup", "hl5-claude-oauth"] {
+            let fixture = Hl5Fixture::with_accounts(only(name), &[]).await;
+            assert_eq!(
+                choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+                SeededLaunchAccount::Chosen(name.into())
+            );
+        }
+    }
+    {
+        let fixture = Hl5Fixture::with_accounts(only("hl5-codex-chatgpt"), &[]).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::NoStoredAccount
+        );
+    }
+}
+
+/// Every agent gets a managed home of its own: no two agents share
+/// `$AH_HOME/agents/<name>`, and none lands in a catch-all directory. Amp and
+/// Qwen Code once shared `agents/unknown`, so one agent's delivered
+/// configuration and login landed in the other's home
+/// (`issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org`;
+/// `specs/Shared-Agent-Configuration/README.md` § "Delivery", rule 2).
+#[test]
+fn every_agent_has_a_distinct_managed_home() {
+    let root = std::path::Path::new("/ah-home");
+    let mut seen = std::collections::HashMap::new();
+    for agent in AgentSoftware::all() {
+        let home = AgentStartArgs::managed_agent_home_path(root, *agent);
+        assert_eq!(
+            home.parent(),
+            Some(root.join("agents").as_path()),
+            "{agent:?}: {home:?}"
+        );
+        assert_ne!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some("unknown"),
+            "{agent:?} has no home of its own"
+        );
+        if let Some(other) = seen.insert(home.clone(), *agent) {
+            panic!(
+                "{agent:?} and {other:?} share the managed home {}",
+                home.display()
+            );
+        }
+    }
+    // The homes already on disk keep their names.
+    for (agent, name) in [
+        (AgentSoftware::Claude, "claude"),
+        (AgentSoftware::CursorCli, "cursor-cli"),
+        (AgentSoftware::AntiGravity, "agy"),
+        (AgentSoftware::MinimaxCode, "minimax-code"),
+        (AgentSoftware::Amp, "amp"),
+        (AgentSoftware::Qwen, "qwen"),
+    ] {
+        assert_eq!(AgentStartArgs::managed_agent_home_name(agent), name);
+    }
+    assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
 }

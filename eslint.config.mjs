@@ -16,6 +16,13 @@ export default defineConfig(
     // repo ROOT by accident in 779fb0c1b and are machine-generated, so they
     // are neither ours to lint nor part of any tsconfig project.
     'extract_files.js',
+    // Site-pack scripts (`[[site_packs.scripts]]` of an Extension,
+    // specs/Extensions.md "The [[site_packs]] piece") are not modules: the
+    // browser host runs each as the body of an async function, so they use
+    // top-level `await` and `return`, which no ESLint source type accepts
+    // together. They are exercised by the site-pack e2e tests
+    // (crates/ah-cli/tests/browser_bundled_site_packs.rs).
+    'ah-lib/extensions/*/scripts/**',
     'languageServer.js',
     'main.js',
     'paths.js',
@@ -113,6 +120,11 @@ export default defineConfig(
             // promotion-monitor) are plain ESM loaded by a worker with no build
             // step, so no tsconfig includes them: same parse error, same remedy.
             'js-libs/plugin-host/plugins/*/*.mjs',
+            // Recorded agent hook registrations: the capture plugins OpenCode
+            // and Amp loaded (from their own config dirs, with no build step)
+            // while their native hook payloads were recorded. They belong to
+            // no tsconfig: same parse error, same remedy.
+            'crates/ah-agents/tests/fixtures/agent-hooks/*/*/registration.plugin.ts',
           ],
         },
       },

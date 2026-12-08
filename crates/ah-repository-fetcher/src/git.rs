@@ -314,6 +314,10 @@ pub struct GitRunner {
     /// The most bytes a process may print on stdout (and on stderr)
     /// ([`Self::with_output_limit`]).
     output_limit: Option<usize>,
+    /// The isolated home of an anonymous runner made by
+    /// [`Self::anonymous_in`], shared by its clones and removed when the last
+    /// of them drops.
+    _home_guard: Option<Arc<tempfile::TempDir>>,
 }
 
 /// Why a Git process failed.
@@ -325,6 +329,11 @@ pub enum GitFailureKind {
     Exited,
     /// It outlived the runner's limit and was killed with its group.
     TimedOut,
+    /// It printed more than the runner's output limit
+    /// ([`GitRunner::with_output_limit`]) and was ended there. A consumer
+    /// that bounds a diff tells this from a failed read (VCS activity
+    /// metrics count such a commit without lines, `diff_too_large`).
+    OutputTooLarge,
 }
 
 /// A failed Git process, with Git's own reason. Its message is the one the
@@ -338,13 +347,19 @@ pub struct GitFailure {
     pub kind: GitFailureKind,
     /// Git's stderr (trimmed), or the spawn or timeout reason.
     pub reason: String,
+    /// The process's exit code, for [`GitFailureKind::Exited`]: a command
+    /// that answers a question with its exit status (`merge-base
+    /// --is-ancestor` exits 1 for "no") is told from one that failed.
+    pub exit_code: Option<i32>,
 }
 
 impl GitFailure {
     fn describe(&self) -> String {
         match self.kind {
             GitFailureKind::Spawn => format!("cannot run git: {}", self.reason),
-            GitFailureKind::Exited => format!("git {} failed: {}", self.command, self.reason),
+            GitFailureKind::Exited | GitFailureKind::OutputTooLarge => {
+                format!("git {} failed: {}", self.command, self.reason)
+            }
             GitFailureKind::TimedOut => format!("git {} {}", self.command, self.reason),
         }
     }
@@ -365,6 +380,7 @@ impl GitRunner {
             termination_grace: None,
             extra_config: Vec::new(),
             output_limit: None,
+            _home_guard: None,
         }
     }
 
@@ -404,6 +420,25 @@ impl GitRunner {
                 Ok((Self::anonymous(program, home.path()), Some(home)))
             }
         }
+    }
+
+    /// A runner with no ambient credentials ([`RepositoryUrlPolicy::NetworkOnly`])
+    /// whose processes see a fresh, private, empty directory under
+    /// `scratch_root` as their home, as [`Self::for_policy`] makes it, but
+    /// owned by the runner: it lives while the runner or any clone of it
+    /// does, and is removed when the last one drops. The repository state
+    /// fetcher's multi-tenant reads and writes of a mirror use it, so each
+    /// operation's Git processes share one home that outlives none of them.
+    pub fn anonymous_in(program: impl Into<PathBuf>, scratch_root: &Path) -> anyhow::Result<Self> {
+        let (runner, home) = Self::for_policy(
+            program.into(),
+            RepositoryUrlPolicy::NetworkOnly,
+            scratch_root,
+        )?;
+        Ok(Self {
+            _home_guard: home.map(Arc::new),
+            ..runner
+        })
     }
 
     /// The same runner, treating `environment` as the environment of its
@@ -630,6 +665,7 @@ impl GitRunner {
                                 "did not finish within {}s and was killed",
                                 limit.as_secs_f64()
                             ),
+                            exit_code: None,
                         }
                         .into());
                     }
@@ -638,8 +674,9 @@ impl GitRunner {
                     )) => {
                         return Err(GitFailure {
                             command: shown(),
-                            kind: GitFailureKind::Exited,
+                            kind: GitFailureKind::OutputTooLarge,
                             reason: format!("printed more than {bytes} bytes and was ended"),
+                            exit_code: None,
                         }
                         .into());
                     }
@@ -648,6 +685,7 @@ impl GitRunner {
                             command: shown(),
                             kind: GitFailureKind::Spawn,
                             reason: error.to_string(),
+                            exit_code: None,
                         }
                         .into());
                     }
@@ -661,6 +699,7 @@ impl GitRunner {
                 command: shown(),
                 kind: GitFailureKind::Exited,
                 reason: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                exit_code: output.status.code(),
             }
             .into()),
         }
@@ -808,12 +847,14 @@ pub fn run_git<S: AsRef<str>>(mut command: Command, args: &[S]) -> anyhow::Resul
         command: shown(),
         kind: GitFailureKind::Spawn,
         reason: error.to_string(),
+        exit_code: None,
     })?;
     if !output.status.success() {
         return Err(GitFailure {
             command: shown(),
             kind: GitFailureKind::Exited,
             reason: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            exit_code: output.status.code(),
         }
         .into());
     }

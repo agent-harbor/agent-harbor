@@ -14,7 +14,7 @@
       "kind": "operator",
       "action": "operator.away_work",
       "pool": "any",
-      "summary": "Use the hours you're away by asking the manager to plan for them (about 125 session-hours a night)",
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 135 session-hours a night)",
       "runs_inline": true,
       "href": "/"
     },

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah agent monitor` — the agent notification channel's stream reader
+//! `ah agent notifications` — the agent notification channel's stream reader
 //! (`specs/Agent-Notification-Channel.md` § "The command",
 //! `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M2).
 //!
@@ -203,18 +203,29 @@ impl MonitorFixture {
             // The monitor falls back to this when `--session` is absent; no
             // test should pass by accident because the harness leaked one in.
             .env_remove("AH_SESSION_ID")
+            // An inherited `RUST_LOG` filter (a developer's `error`) would
+            // overrule `--log-level` and leave the log a test reads empty.
+            .env_remove("RUST_LOG")
             .arg("--config")
             .arg(&self.config)
             .stdin(Stdio::null());
         command
     }
 
-    /// Run `ah agent monitor` to completion, returning its output.
+    /// Run `ah agent notifications` to completion, returning its output.
     fn monitor(&self, org: &str, extra: &[&str]) -> std::process::Output {
+        self.run_as("notifications", org, extra)
+    }
+
+    /// Run the channel's reader under `name` (`notifications`, or its
+    /// `monitor` alias) to completion, returning its output.
+    fn run_as(&self, name: &str, org: &str, extra: &[&str]) -> std::process::Output {
         let mut command = self.command(org);
-        command.args(["agent", "monitor"]);
+        command.args(["agent", name]);
         command.args(extra);
-        command.reliable_output().expect("run ah agent monitor")
+        command
+            .reliable_output()
+            .unwrap_or_else(|error| panic!("run ah agent {name}: {error}"))
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -237,7 +248,7 @@ fn events(stdout: &[u8], log: &mut TestLog) -> Vec<serde_json::Value> {
         .map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|error| {
                 panic!(
-                    "every line of `ah agent monitor` stdout must be one complete event, \
+                    "every line of `ah agent notifications` stdout must be one complete event, \
                      but {line:?} did not parse: {error}"
                 )
             });
@@ -269,7 +280,7 @@ fn assert_success(output: &std::process::Output, log: &mut TestLog) {
     ));
     assert!(
         output.status.success(),
-        "`ah agent monitor` failed: {}",
+        "`ah agent notifications` failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -317,6 +328,33 @@ async fn test_monitor_emits_one_json_object_per_line() {
     }
 }
 
+/// `ah agent notifications` is the channel's name, and `ah agent monitor`
+/// stays an alias that produces the same stream (ANC-AREQ7).
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_notifications_and_its_monitor_alias_produce_the_same_stream() {
+    let mut fixture = MonitorFixture::new("notifications-and-monitor-alias").await;
+    fixture.record_session(ORG_A, "ses_alias", "completed").await;
+    for summary in ["first", "second"] {
+        fixture.append(ORG_A, "ses_alias", summary).await;
+    }
+
+    let renamed = fixture.run_as("notifications", ORG_A, &["--session", "ses_alias"]);
+    assert_success(&renamed, &mut fixture.log);
+    let alias = fixture.run_as("monitor", ORG_A, &["--session", "ses_alias"]);
+    assert_success(&alias, &mut fixture.log);
+
+    let renamed = events(&renamed.stdout, &mut fixture.log);
+    assert_eq!(summaries(&renamed), ["first", "second"]);
+    assert_eq!(
+        renamed,
+        events(&alias.stdout, &mut fixture.log),
+        "the alias streams exactly what the command does"
+    );
+}
+
 /// With logging at debug and a log dir configured, stdout contains only
 /// parseable events while the log file is non-empty. Pins the contract a
 /// stream reader depends on.
@@ -343,7 +381,7 @@ async fn test_monitor_writes_no_diagnostics_to_stdout() {
         "--session",
         "ses_quiet",
     ]);
-    let output = command.reliable_output().expect("run ah agent monitor");
+    let output = command.reliable_output().expect("run ah agent notifications");
     assert_success(&output, &mut fixture.log);
 
     // The assertion that matters: `events` requires every single line to be a
@@ -529,10 +567,10 @@ async fn test_monitor_exits_when_the_session_ends() {
     let stdout = std::fs::File::create(&stdout_path).expect("create stdout capture");
     let mut command = fixture.command(ORG_A);
     command
-        .args(["agent", "monitor", "--session", "ses_live"])
+        .args(["agent", "notifications", "--session", "ses_live"])
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::null());
-    let mut child = command.spawn().expect("spawn ah agent monitor");
+    let mut child = command.spawn().expect("spawn ah agent notifications");
 
     // Wait until the reader has actually attached and streamed, so the exit
     // below is attributable to the session ending rather than to a start-up
@@ -690,7 +728,7 @@ async fn test_monitor_refuses_a_session_id_from_another_organization() {
 
 /// A sub-session that has just confirmed a defect reaches its parent **before
 /// it finishes**, through the real `ah agent issue confirmed` binary and the
-/// real `ah agent monitor` stream.
+/// real `ah agent notifications` stream.
 ///
 /// This is the end-to-end layer for M6, and it is the only one that pins what
 /// a *call site* does. The crate-integration cells drive the publisher
@@ -750,10 +788,10 @@ async fn test_a_child_can_report_a_confirmation_mid_run() {
     let stdout = std::fs::File::create(&stdout_path).expect("create stdout capture");
     let mut monitor = fixture.command(ORG_A);
     monitor
-        .args(["agent", "monitor", "--session", "ses_parent"])
+        .args(["agent", "notifications", "--session", "ses_parent"])
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::null());
-    let mut monitor = monitor.spawn().expect("spawn ah agent monitor");
+    let mut monitor = monitor.spawn().expect("spawn ah agent notifications");
 
     // `ah agent issue confirmed`, run the way a sub-session runs it: inside the
     // supervisor's session, naming itself as the confirming session.
@@ -1018,7 +1056,7 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
             .env("HOME", &agent_home)
             .env("XDG_DATA_HOME", agent_home.join(".data"))
             .env("XDG_STATE_HOME", agent_home.join(".state"))
-            .args(["agent", "monitor"]);
+            .args(["agent", "notifications"]);
         command
     };
 
@@ -1026,7 +1064,7 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
     explicit
         .args(["--session", "ses_scrubbed", "--database"])
         .arg(&fixture.database);
-    let output = explicit.reliable_output().expect("run ah agent monitor --database");
+    let output = explicit.reliable_output().expect("run ah agent notifications --database");
     assert_success(&output, &mut fixture.log);
     let explicit_events = events(&output.stdout, &mut fixture.log);
     assert_eq!(explicit_events.len(), 1, "{explicit_events:?}");
@@ -1039,7 +1077,7 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
     bound
         .env(BOUND_SESSION_ENV, "ses_scrubbed")
         .env(BOUND_DATABASE_ENV, &fixture.database);
-    let output = bound.reliable_output().expect("run ah agent monitor with the bound pair");
+    let output = bound.reliable_output().expect("run ah agent notifications with the bound pair");
     assert_success(&output, &mut fixture.log);
     let bound_events = events(&output.stdout, &mut fixture.log);
     assert_eq!(bound_events.len(), 1, "{bound_events:?}");
@@ -1073,10 +1111,10 @@ async fn test_only_a_sessions_own_monitor_records_its_presence() {
         let mut command = fixture.command(ORG_A);
         command
             .env("AH_SESSION_ID", enclosing)
-            .args(["agent", "monitor", "--session", target])
+            .args(["agent", "notifications", "--session", target])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        command.spawn().expect("spawn ah agent monitor")
+        command.spawn().expect("spawn ah agent notifications")
     };
     let mut own = spawn(&fixture, "ses_own", "ses_own");
     let mut supervisor = spawn(&fixture, "ses_parent", "ses_child");
@@ -1130,7 +1168,7 @@ async fn test_only_a_sessions_own_monitor_records_its_presence() {
     );
 }
 
-/// Agent Notification Channel M5: the session's own `ah agent monitor` and the
+/// Agent Notification Channel M5: the session's own `ah agent notifications` and the
 /// Active Proxy note deliver into the same agent and never hand it one event
 /// twice. The note delivers what was queued before any monitor; the real
 /// monitor, started without `--since`, begins after those events; while it is
@@ -1170,6 +1208,7 @@ async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice()
     let note_ids = |injector: Arc<NoteInjector>| {
         let body = body.clone();
         async move {
+            let ledger = injector.spec().ledger.clone().expect("a ledger");
             let noted = note_complete_body(
                 injector,
                 NoteWire::AnthropicMessages,
@@ -1179,10 +1218,25 @@ async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice()
             .await?;
             let message: serde_json::Value = serde_json::from_slice(&noted).ok()?;
             let note = message["content"][1]["text"].as_str()?.to_string();
+            // The note's elements carry no event id (ANC-AREQ5): its audit
+            // record names the events it delivered.
+            let record = std::fs::read_to_string(&ledger)
+                .expect("ledger")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .rfind(|record| record["kind"] == "notification_note")
+                .expect("a note record");
+            assert_eq!(
+                record["note_text"],
+                note.as_str(),
+                "the record is this note's"
+            );
             Some(
-                note.lines()
-                    .filter_map(|line| line.strip_prefix("[event "))
-                    .filter_map(|rest| rest.split(']').next()?.parse::<u64>().ok())
+                record["notification_ids"]
+                    .as_array()
+                    .expect("notification ids")
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
                     .collect::<Vec<_>>(),
             )
         }
@@ -1195,10 +1249,10 @@ async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice()
     let mut command = fixture.command(ORG_A);
     command
         .env("AH_SESSION_ID", "ses_own")
-        .args(["agent", "monitor", "--session", "ses_own"])
+        .args(["agent", "notifications", "--session", "ses_own"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut monitor = command.spawn().expect("spawn ah agent monitor");
+    let mut monitor = command.spawn().expect("spawn ah agent notifications");
     let presence = ah_notification_routing::MonitorPresence::new(fixture.store.pool().clone());
     let started = Instant::now();
     while !presence.attached(ORG_A, "ses_own", chrono::Utc::now()).await.unwrap_or(false) {

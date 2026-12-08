@@ -121,6 +121,7 @@ export function acceptHistory(body: unknown): BalanceHistory | null {
     running: Number(s['running'] ?? NaN),
     ready: Number(s['ready'] ?? NaN),
     waiting_on_operator: Number(s['waiting_on_operator'] ?? NaN),
+    spare_compute: Number(s['spare_compute'] ?? NaN),
   }));
   const waste = Array.isArray(body['waste'])
     ? (body['waste'] as unknown[]).filter(isObject).map(w => ({
@@ -179,6 +180,8 @@ export function waitingFromInbox(items: readonly InboxItem[]): WaitingNow {
   const sessions = new Set<string>();
   let oldest: number | null = null;
   for (const item of items) {
+    // An item no session raised (a rough note) is no session waiting for input.
+    if (!item.session) continue;
     sessions.add(item.session.id);
     const t = Date.parse(item.enteredAt);
     if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;

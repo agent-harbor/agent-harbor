@@ -1,3 +1,5 @@
+<!-- cspell:words Starlark mcp_elicitations agentskills -->
+
 # Codex CLI Integration Notes
 
 ## Overview
@@ -53,7 +55,7 @@ codex "fix lint errors"
 - Set model via config: `model = "gpt-5"` in `~/.codex/config.toml`
 - Or via CLI: `codex --model gpt-5`
 - Config overrides: `codex --config key=value` (TOML value syntax)
-- Profiles: define `[profiles.<name>]` in config and run with `codex --profile <name>`
+- Profiles are files: `codex --profile <name>` layers `$CODEX_HOME/<name>.config.toml` over `config.toml`. Since 0.134, `[profiles.<name>]` tables and the `profile = "<name>"` key are no longer read (the local `codex --help` names this `CONFIG_PROFILE_V2`). Source: <https://learn.chatgpt.com/docs/config-file/config-advanced>, checked 2026-12-04
 
 ### Concrete examples
 
@@ -114,7 +116,16 @@ All three carry the user's trust with them (`ah_agents::codex_hook_trust`): each
 (the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)
 is re-keyed onto the same file in the relocated home, its recorded hash
 unchanged, and handed to Codex in the session-flags layer, merged into the
-launch's one `-c hooks={…}` override. Nothing is written, and only a hook
+launch's one `-c hooks={…}` override. Codex bridged through `codex-acp` (an
+ACP client's agent, on a held login or in an isolated session home) gets the
+same entries in the bridge's `CODEX_CONFIG` JSON object instead, under
+`hooks.state`, because the bridge starts `codex app-server` without passing
+on any `-c` and sends that object as the `config` of every thread, which
+Codex applies in the same layer; an object the launch already passes is
+kept and its entries win (decision Q127 of
+[Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md#decisions);
+`@agentclientprotocol/codex-acp` 1.0 and later, not the deprecated
+`@zed-industries/codex-acp`). Nothing is written, and only a hook
 whose identity is exactly the one the user trusted runs; a new or changed
 hook, and every hook a repository ships, still needs review. A host-home
 launch on the caller's own `CODEX_HOME` needs no carry. Agent Harbor's own
@@ -153,6 +164,49 @@ The `notify` hook is invoked on `agent-turn-complete` events, making it suitable
 ### Limitations
 
 The current event coverage is **(today) only** `agent-turn-complete`, not "after every tool call" or "after every file modification." This is best treated as **per turn** (agent step/turn) rather than per low-level action.
+
+### Hook configuration surface (current docs)
+
+Source: <https://learn.chatgpt.com/docs/hooks>, checked 2026-12-04.
+
+- **Locations:** `/etc/codex/hooks.json`, `$CODEX_HOME/hooks.json`, `.codex/hooks.json` (trusted projects only), `[hooks]` in any `config.toml` layer, plugins, `requirements.toml` (admin), and `-c hooks={…}`.
+- **Events:** `PreToolUse`, `PermissionRequest`, `PostToolUse`, `PreCompact`, `PostCompact`, `UserPromptSubmit`, `SubagentStart`, `SubagentStop`, `Stop`, `PreModelRequest`, `PostModelRequest`, `Interrupt`, `SessionStart`, `SessionEnd`.
+- **Shape:** the Claude Code shape (event → `{matcher, hooks:[…]}`). Only `command` and `mcp_tool` handlers run; `prompt` and `agent` handlers are parsed and skipped. Exit code 2 blocks the events that can block; `PreToolUse` cannot answer `ask`.
+- **Trust:** every non-managed hook must be trusted by hash (`/hooks` in the TUI, or `--dangerously-bypass-hook-trust`), as described above.
+- **Switches:** `features.hooks` (`codex_hooks` is the deprecated name) and `allow_managed_hooks_only`. The legacy `notify = [argv]` below still works.
+
+## Configuration concepts
+
+Source pages under <https://learn.chatgpt.com/docs/> (`developers.openai.com/codex/*` redirects there with 308), checked 2026-12-04. Shared Agent Configuration ([Shared-Agent-Configuration/README.md](../Shared-Agent-Configuration/README.md)) translates its neutral values into these surfaces.
+
+### Custom prompts (deprecated)
+
+`~/.codex/prompts/*.md`, top level only, no project scope. Frontmatter `description`, `argument-hint`; placeholders `$1`–`$9`, `$ARGUMENTS`, named `$UPPER` (passed as `KEY=value`) and `$$`. Invoked as `/prompts:<name>`. The docs mark the feature deprecated in favour of skills. Source: <https://learn.chatgpt.com/docs/custom-prompts>.
+
+### Instruction files
+
+Global `$CODEX_HOME/AGENTS.override.md`, else `$CODEX_HOME/AGENTS.md` (the first non-empty one). Project: from the project root (`project_root_markers`, default the git root) down to the cwd, at most one file per directory: `AGENTS.override.md`, then `AGENTS.md`, then `project_doc_fallback_filenames`. `project_doc_max_bytes` caps the combined size (default 32 KiB). `model_instructions_file` replaces these instructions; `developer_instructions` adds to them (Agent Harbor's system-prompt delivery uses `-c developer_instructions=…`). Source: <https://learn.chatgpt.com/docs/agent-configuration/agents-md>.
+
+### Custom agents (subagents)
+
+TOML, one agent per file, in `~/.codex/agents/` and `.codex/agents/`. Required: `name`, `description`, `developer_instructions`. Optional: `model`, `model_reasoning_effort`, `model_reasoning_summary`, `model_verbosity`, `features.*=false`, `skills.*`. A custom agent cannot override `sandbox_mode`, `approval_policy`, `model_provider` or `mcp_servers`. A custom agent named like a built-in (`default`, `worker`, `explorer`) replaces it. `[agents]` holds `enabled`, `default_subagent_model`, `default_subagent_reasoning_effort` and `max_concurrent_threads_per_session`. Source: <https://learn.chatgpt.com/docs/agent-configuration/subagents>.
+
+### Command rules (Starlark)
+
+`~/.codex/rules/*.rules` and `.codex/rules/` (trusted projects only) hold Starlark `prefix_rule(pattern, decision = "allow" | "prompt" | "forbidden", justification, match, not_match)` calls. They are command policy, not instructions. Source: <https://learn.chatgpt.com/docs/agent-configuration/rules>.
+
+### Approval policy, sandbox and permission profiles
+
+- `approval_policy` takes `on-request`, `never`, or `{ granular = { sandbox_approval, rules, mcp_elicitations, request_permissions, skill_approval } }`. `untrusted` is unsupported and `on-failure` is deprecated; the local `codex -a` offers only `on-request` and `never`. `approvals_reviewer = "auto_review"` (or `--approve-for-me`) lets a reviewer model answer.
+- `sandbox_mode`: `read-only`, `workspace-write`, `danger-full-access`, with `sandbox_workspace_write.{network_access, writable_roots, …}`.
+- **Permission profiles** replace the pair: `default_permissions = ":read-only" | ":workspace" | ":danger-full-access"` or a named `[permissions.<name>]` (`extends`, `filesystem`, `network.*`). Do not combine a permission profile with `sandbox_mode`.
+- Agent Harbor's unrestricted launch passes `--dangerously-bypass-approvals-and-sandbox`; its restricted launch passes `--sandbox workspace-write` and, for the TUI only, `--ask-for-approval on-request` (`codex exec` forces `never`).
+
+Source: <https://learn.chatgpt.com/docs/config-file/config-reference>.
+
+### Settings layers
+
+`$CODEX_HOME/config.toml` (default `~/.codex/config.toml`); `.codex/config.toml` in a project applies only when the project is trusted (`projects.<path>.trust_level`) and cannot set the provider, `notify`, profiles or `otel`; `requirements.toml` is the admin layer. `-c key=value` overrides any key for one run; `--enable`/`--disable` toggle features. Source: <https://learn.chatgpt.com/docs/config-file/config-reference>.
 
 ## How to skip the initial onboarding screens on first launch of the agent?
 
@@ -334,9 +388,9 @@ Codex is an MCP client and can be configured to connect to MCP servers via `~/.c
 
 ### Global vs project-scoped
 
-- MCP servers are configured in the **global Codex config** (`~/.codex/config.toml` / `$CODEX_HOME/config.toml`)
-- Codex does have a concept of per-project trust configuration (e.g., `[projects."..."] trust_level = ...`), but MCP server declarations themselves are under `[mcp_servers.*]` in the main config
-- Agent Harbor isolates MCP configuration by setting `CODEX_CONFIG_DIR` to an agent-specific directory
+- MCP servers are `[mcp_servers.<id>]` tables in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`); `codex mcp` manages them.
+- A project's `.codex/config.toml` may declare them too, but Codex reads that layer only for a trusted project (`[projects."<path>"] trust_level = "trusted"`). Source: <https://learn.chatgpt.com/docs/config-file/config-reference>, checked 2026-12-04.
+- Agent Harbor isolates MCP configuration by writing it into the session's `CODEX_HOME`; Codex has no `CODEX_CONFIG_DIR` variable.
 
 ### Configuration format
 
@@ -505,9 +559,21 @@ Measured 2026-10-26.
 
 ### Skill Files
 
-Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.
+Codex reads `SKILL.md` directories (frontmatter `name` and `description`, required; optional `agents/openai.yaml` with `interface.*`, `policy.allow_implicit_invocation` and `dependencies.tools`). Documented locations (<https://learn.chatgpt.com/docs/build-skills>, checked 2026-12-04):
 
-Agent Harbor's `supports_skills()` returns `true` for Codex. When `--use-desktop-skill` is set, the desktop automation skill is written to `.codex/skills/desktop-automation/SKILL.md`.
+| Scope  | Location                                                             |
+| ------ | -------------------------------------------------------------------- |
+| Repo   | `.agents/skills/` in the cwd and every parent up to the project root |
+| User   | `$HOME/.agents/skills/`                                              |
+| Admin  | `/etc/codex/skills/`                                                 |
+| System | bundled with Codex                                                   |
+
+Codex also still reads `$CODEX_HOME/skills/` as a **deprecated user location kept for backward compatibility**, and a trusted project's `.codex/skills/` (both measured in the Codex source, `codex-rs/ext/skills/src/host_roots.rs`, on 2026-12-04; neither is in the docs). Skills are invoked with `$skill-name` or `/skills`; `[[skills.config]]` (`path` or `name`, `enabled = false`) and `skills.bundled.enabled` disable them.
+
+Agent Harbor delivery:
+
+- `supports_skills()` returns `true`. The launcher writes each skill (including `--use-desktop-skill`'s `desktop-automation`) to `$CODEX_HOME/skills/<name>/SKILL.md` in the `CODEX_HOME` the session runs with. That home is session-owned in every launch that relocates it, which `$HOME/.agents/skills` is not on a host-home launch, so the deprecated location is the session-private one. If Codex drops it, the launcher must move to `$HOME/.agents/skills` for session homes and report the skill unsupported on host-home launches.
+- The Extensions translator materializes a Codex skill under `.agents/skills/<name>/SKILL.md` relative to its root: the documented repo location when the root is the workspace, and the documented user location when the root is a delivery home.
 
 ## Known issues and quirks
 

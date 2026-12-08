@@ -164,12 +164,23 @@ and role".
 - **AUTH-42** Primary "Accept invitation" (busy "Accepting…"); secondary
   links "Sign in to accept" and, when the server asks, "Create an account to
   accept", stacked and centred, 14 px, ≥ 4.5:1.
-- **AUTH-43** Invalid link (no token): an error message saying the link is
-  incomplete and what to do; the Accept button hidden, not merely disabled.
+- **AUTH-43** Invalid link (no token, or a token the server does not know,
+  404, as a mistyped or revoked invitation's is): an error message saying the
+  link is incomplete or no longer valid and to ask the organization admin for a
+  new one; the Accept button hidden, not merely disabled.
 - **AUTH-44** Expired (410): error message with the server's reason ("ask the
   organization admin to send a new one"); no Accept button.
 - **AUTH-45** Success: success message and redirect; if the redirect is
   delayed, a "Go to dashboard" link.
+- **AUTH-46** Signed in as another account: when the signed-in account's
+  email is not the invited email, the card says so and names both
+  ("This invitation is for `alice@example.com`; you are signed in as
+  `bob@example.com`"), and its primary action is "Sign in as
+  `alice@example.com`", which signs out and returns to this invitation with
+  its token. When the server refuses an acceptance because of the account,
+  the card shows this state, not a generic error.
+- **AUTH-47** Already accepted (`status` `accepted`): a message saying the
+  invitation has been used, with a "Sign in" link; no Accept button.
 
 ### 2.6 Email verification (`Pages/Auth/VerifyEmail`)
 
@@ -217,10 +228,15 @@ Spec: [Platform-Commercial → feature slots](../../../platform/specs/Platform-C
 
 `Platform/Auth/LoginPage`, `SignupPage`, `ResetPasswordPage`,
 `VerifyEmailPage`, `InviteAcceptPage` and `Platform/Onboarding/OnboardingWizard`
-live in the platform repository and follow
-[Platform-Design-Brief.md](../Platform-Design-Brief.md). They are captured
-beside the OSS pages so the reviewer can flag divergence, but findings on
-them go to the platform owner.
+are stories in the platform repository and follow
+[Platform-Design-Brief.md](../Platform-Design-Brief.md). They render the OSS
+routes themselves (`routes/auth/*`, `routes/onboarding`: the same
+`AuthFormPageView`, `VerifyEmailPageView`, `InviteAcceptPageView` and
+`OnboardingPageView` as the `Pages/Auth/*` and `Pages/Onboarding` stories,
+with the platform's view models when the submodule is present), so they are
+a second set of stories of the same pages, not a separate implementation;
+the platform owner is to remove them in favour of the `Pages/*` stories
+(2026-11-26 audit). Until then findings on them go to the platform owner.
 
 - **AUTH-70** The hosted login, signup and reset pages match AUTH-1 to AUTH-3
   (WSIGN-AREQ2 says `LoginPage` "can adopt `SignInShell`"); a reviewer notes
@@ -313,37 +329,37 @@ the `phone-width` story); themes dark and light.
 
 ### `states-auth`
 
-| Story id                                        | Sizes           | Notes                   |
-| ----------------------------------------------- | --------------- | ----------------------- |
-| `sign-in-password--default`                     | 900, 1280, 1920 |                         |
-| `sign-in-password--busy`                        | 1280            |                         |
-| `sign-in-password--wrong-password`              | 1280            |                         |
-| `sign-in-password--throttled`                   | 1280            |                         |
-| `sign-in-password--throttled-long`              | 1280            |                         |
-| `sign-in-password--no-password-set`             | 1280            | longest state (AUTH-82) |
-| `sign-in-password--unreachable`                 | 1280            |                         |
-| `sign-in-password--plain-http-warning`          | 1280            |                         |
-| `sign-in-password--passkey-only-notice`         | 1280            |                         |
-| `sign-in-password--both-factors-passkey-prompt` | 1280            |                         |
-| `sign-in-password--phone-width`                 | as authored     |                         |
-| `sign-in-password--passkey-page`                | 1280            |                         |
-| `sign-in-password--passkey-page-both-factors`   | 1280            |                         |
-| `sign-in-password--passkey-insecure-origin`     | 1280            |                         |
-| `pages-auth-deviceverification--default`        | 900, 1280       |                         |
-| `pages-auth-deviceverification--approved`       | 1280            | needs play (below)      |
-| `pages-auth-deviceverification--expired`        | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`     | 1280            |                         |
-| `pages-auth-inviteaccept--loading`              | 1280            |                         |
-| `pages-auth-inviteaccept--expired-invitation`   | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--invalid-link`         | 1280            |                         |
-| `pages-auth-verifyemail--loading`               | 1280            |                         |
-| `pages-auth-verifyemail--success`               | 1280            |                         |
-| `pages-auth-verifyemail--error`                 | 1280            |                         |
-| `pages-auth-verifyemail--missing-token`         | 1280            |                         |
-| `platform-upgradecta--default`                  | 1280, 1920      |                         |
-| `platform-upgradecta--auth`                     | 1280            |                         |
-| `platform-platformonly--local-fallback`         | 1280            |                         |
-| `platform-platformonly--platform-enabled`       | 1280            |                         |
+| Story id                                      | Sizes           | Notes                   |
+| --------------------------------------------- | --------------- | ----------------------- |
+| `pages-sign-in--password`                     | 900, 1280, 1920 |                         |
+| `pages-sign-in--password-busy`                | 1280            |                         |
+| `pages-sign-in--password-wrong`               | 1280            |                         |
+| `pages-sign-in--password-throttled`           | 1280            |                         |
+| `pages-sign-in--password-throttled-long`      | 1280            |                         |
+| `pages-sign-in--password-not-set`             | 1280            | longest state (AUTH-82) |
+| `pages-sign-in--password-unreachable`         | 1280            |                         |
+| `pages-sign-in--password-insecure-origin`     | 1280            |                         |
+| `pages-sign-in--passkey-only-notice`          | 1280            |                         |
+| `pages-sign-in--password-then-passkey-prompt` | 1280            |                         |
+| `pages-sign-in--password-phone-width`         | as authored     |                         |
+| `pages-sign-in--passkey`                      | 1280            |                         |
+| `pages-sign-in--passkey-both-factors`         | 1280            |                         |
+| `pages-sign-in--passkey-insecure-origin`      | 1280            |                         |
+| `pages-auth-deviceverification--default`      | 900, 1280       |                         |
+| `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
+| `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            |                         |
+| `pages-auth-inviteaccept--loading`            | 1280            |                         |
+| `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
+| `pages-auth-verifyemail--loading`             | 1280            |                         |
+| `pages-auth-verifyemail--success`             | 1280            |                         |
+| `pages-auth-verifyemail--error`               | 1280            |                         |
+| `pages-auth-verifyemail--missing-token`       | 1280            |                         |
+| `platform-upgradecta--default`                | 1280, 1920      |                         |
+| `platform-upgradecta--auth`                   | 1280            |                         |
+| `platform-platformonly--local-fallback`       | 1280            |                         |
+| `platform-platformonly--platform-enabled`     | 1280            |                         |
 
 Story defects to fix before the baseline (the capture-tooling agent):
 
@@ -361,7 +377,7 @@ Story defects to fix before the baseline (the capture-tooling agent):
 
 ### `secondary-pages`
 
-`sign-in-password--default`, `pages-auth-deviceverification--default`,
+`pages-sign-in--password`, `pages-auth-deviceverification--default`,
 `pages-auth-inviteaccept--valid-invitation`, `pages-auth-verifyemail--success`,
 `platform-upgradecta--default` at 1280 and 1600, both themes, beside the
 other secondary briefs' representatives.

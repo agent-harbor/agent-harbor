@@ -69,3 +69,38 @@
     accepted runs: =utterance.reply_text=, =utterance.note=, =expected=,
     =utterance.from_true_end= (=brain_first_note=, =note_injected=,
     =note_audible=, =talker_response_done=).
+
+* Related
+
+  Added 2026-11-30 (the record had no Related section):
+  =specs/Voice-Channel.md= § Live Responder Prompt Contract (delegation
+  contract), § Manager Thinking Assistant Contract;
+  =PoC/voice-mode/findings-spec-proposals.md= SP3, SP4; VUC-C3 in
+  =milestones/2026-11-21-Voice-Use-Cases.milestones.org= (the delegation
+  contract enforced by the conductor).
+
+* Update, 2026-11-30: a short holding reply does not bound delivery
+
+  Added by the spec-review campaign (batch d041); the text above is
+  unchanged.
+
+  - The operator's answer to SP4 (decided 2026-11-17: "(b) holding replies
+    are limited to one short sentence, so the finding follows quickly
+    without cutting anything") is applied in =specs/Voice-Channel.md=,
+    § "Manager Thinking Assistant Contract": "It must not wait long behind a
+    reply that only holds the turn: a holding reply is limited to one short
+    sentence, so the finding follows it quickly and nothing is cut off". The
+    spec names no bound on the time from a finding's arrival to its being
+    heard, and no rule for a talker that holds an inserted note back.
+  - Measured after that decision: the cloud brain run of 2026-11-18
+    (=milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org=, VMP-M11,
+    "The cloud brain run (2026-11-18): measured"): "In repos r2 the note was
+    injected at 5.74 s and Gemini spoke it at 24.64 s, about 19 s later; in
+    every other run within 1-2 s of injection." The holding reply was one
+    short sentence, so the delay is the talker's, which the one-sentence rule
+    cannot reach.
+  - The benchmark harness already measures the time to the finding being
+    audible (=specs/Voice-Backend-System.md= § Benchmark Harness); what is
+    missing is a bound on it and what the conductor does when a talker
+    exceeds it. That is a product choice, put to the operator (campaign
+    question file of batch d041, Q1); no spec text was changed.

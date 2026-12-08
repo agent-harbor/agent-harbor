@@ -538,6 +538,18 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
+- [ ] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
+  "From inside a sandbox", the egress proxy's local-address refusal): the
+  egress proxy admits a loopback, private, link-local or own-interface
+  address only for an operator-written entry (no =source=) whose =site= is
+  the request's host itself; a domain entry's subdomains and an entry a site
+  pack wrote never reach such an address. Today =decideEgress= in
+  =electron-app/src/main/browser-automation/egress-proxy.ts= admits every
+  host an =agent= or =read-only= entry covers. Verification: with an
+  operator entry =corp.example= and a pack-written entry =supplier.example=,
+  =a.corp.example= and =supplier.example= resolving at first to a private
+  address are refused (=NETWORK_REFUSED=), while =corp.example= on a private
+  address is reached; the rebinding case stays refused.
 
 *** Verification
 - test_name: e2e_login_handoff_via_cdp_screencast
@@ -3334,3 +3346,70 @@ the deliverables.
   passed 6 of 6 runs.
   =test_ni_od6_a_deleted_session_is_not_searched_nor_indexed_again= has its
   own issue (2026-11-21).
+
+** AQ12: Captcha caps per organization and per user on the server's ledger
+:PROPERTIES:
+:status: planned
+:depends_on: AQ6 AQ11
+:complexity: medium
+:END:
+
+Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
+§ "Solving a captcha" step 5 and specs/Configuration.md § =[captcha-solver]=.
+Operator decision of 2026-11-30: an organization and a user can each set a
+monthly cap, both enforced on the server in one transactional ledger, so a
+solve is reserved only when it fits both. Operator decisions of 2026-12-03:
+the organization may also cap each member (=monthly-cap-per-user-minor=),
+the lower of that and the user's own cap applying; and the overcharge rule
+(a reported cost above =max-cost-per-solve-minor= suspends the provider for
+the organization until an administrator re-enables it) is approved.
+
+Today the cap is one daemon's: =SpendLedger= in
+=crates/ah-cli/src/browser_captcha.rs= is a file beside the daemon's
+database (=browser-captcha-spend.json=), so an organization's provider used
+by N daemons can spend N times the organization's cap, and =settle= records
+a cost above the reservation without any further effect.
+
+*** Deliverables
+- [ ] A server ledger: rows per organization, provider, currency and month,
+  and per user within them, with the spend and the attempts; reservation and
+  settlement are each one database transaction (SQLite and PostgreSQL), in
+  the server that holds the session's grant (=reserve_captcha_cover=,
+  =crates/ah-rest-server/src/handlers/session_capabilities.rs=), so the
+  grant check and the reservation can be one call. A settlement names
+  its reservation and is applied once: a settlement sent again changes
+  nothing (=SpendLedger::settle= today applies a second call again).
+- [ ] The caps: the organization's =monthly-cap-minor= and its per-member
+  =monthly-cap-per-user-minor= read from the org configuration's layer and
+  the user's own =monthly-cap-minor= from the requesting user's layer, the
+  user's cap being the lower of the user's own and the per-member cap;
+  carried with the reservation as the server resolves them, never as the
+  session states them; a cap in another layer (and a per-member cap outside
+  the org layer) ignored and reported; =max-cost-per-solve-minor= validated
+  against the smallest cap.
+- [ ] =ah browser internal-run= reserves and settles through the server; it
+  refuses with =cap_unavailable= when the server cannot be reached; the
+  local =SpendLedger= file is removed. The refusal audit names the cap it
+  would pass.
+- [ ] Approved 2026-12-03: a reported cost above
+  =max-cost-per-solve-minor= is counted, audited as =captcha_overcharged=,
+  and suspends the provider for the organization (=provider_suspended=)
+  until an administrator re-enables it; the re-enable route and its CLI
+  are specified in Browser-Command.md before they are built.
+
+*** Verification
+- test_name: captcha_reservation_fits_both_the_organization_and_the_user_cap
+  description: Two users of one organization, on two daemons against one server, reserve concurrently; a solve that would pass the user's cap or the organization's cap is refused with cap_reached naming that cap; the sums never pass either cap.
+  status: pending
+- test_name: captcha_reservation_applies_the_lower_of_the_member_and_the_user_cap
+  description: An organization sets monthly-cap-per-user-minor below one user's own monthly-cap-minor and above another's; each user's solves stop at the lower of the two, and a per-member cap in a user layer is ignored and reported.
+  status: pending
+- test_name: captcha_settlement_sent_twice_is_applied_once
+  description: A daemon settles a reservation with a cost below the reservation, then sends the same settlement again; the organization's and the user's recorded spend equal one settlement, not two.
+  status: pending
+- test_name: captcha_reservation_refuses_when_the_server_is_unreachable
+  description: With the server stopped, a solve is refused with cap_unavailable and the provider is not called.
+  status: pending
+- test_name: captcha_overcharge_suspends_the_provider_for_the_month
+  description: A fake provider reports a cost above max-cost-per-solve-minor; the cost is counted, captcha_overcharged is audited, and the next solve goes to the person with provider_suspended until re-enabled.
+  status: pending

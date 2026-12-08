@@ -190,6 +190,8 @@ fn session_record(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -364,6 +366,10 @@ pub async fn launch_continuation(
         // Filled in at dispatch from the source's snapshot, which
         // `place_session` records for the continuation.
         prompt_snapshot: None,
+        // Minted at dispatch for the continuation of a Manager session and
+        // never stored with the placement (FM23 step 5).
+        credential_env: Vec::new(),
+        credential_reference: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
@@ -376,7 +382,7 @@ pub async fn launch_continuation(
             team,
             executor_id: executor_id.clone(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -691,6 +697,9 @@ pub async fn resume_native_session(
         // A native session the hub never recorded has no snapshot: the agent's
         // own resume runs with what its store kept.
         prompt_snapshot: None,
+        // A native session is no Manager session of the hub: no credential.
+        credential_env: Vec::new(),
+        credential_reference: None,
     });
     let job = crate::hosted_placement::place_session(
         &state,
@@ -703,7 +712,7 @@ pub async fn resume_native_session(
             team: team.clone(),
             executor_id: executor_id.clone(),
             request: execute,
-            extras_request: None,
+            extensions_request: None,
             workspace_uid: None,
         },
     )
@@ -836,7 +845,8 @@ fn continuation_session(
     let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
-        extras_request: None,
+        created_from_request: true,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
@@ -867,6 +877,9 @@ fn continuation_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                transport: None,
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: cwd.unwrap_or(".").to_string(),
@@ -899,12 +912,14 @@ fn continuation_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         },
         logs: Vec::new(),
@@ -915,6 +930,7 @@ fn continuation_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     }
 }
 

@@ -299,6 +299,11 @@
       file: crates/ah-local-db/tests/import.rs
       description: Importing the same source twice changes nothing the second time; key conflicts keep the target row and are counted
       status: pending
+    - test_name: import_leaves_no_row_whose_parent_did_not_land
+      file: crates/ah-local-db/tests/import.rs
+      description: A source whose =sessions= rows violate a target constraint imports no =sessions= row and none of the rows of the tables that reference =sessions=; each of those rows is counted as failed with the missing-parent reason, and the tables that do not depend on =sessions= still land
+      negative_control: The same source with valid =sessions= rows imports every dependent row
+      status: pending
     - test_name: lineage_reset_quarantines_whole_original_and_imports
       file: crates/ah-local-db/tests/lineage_reset.rs
       description: Opening a =retired= store whose newest rows are only in its =-wal= resets it: the quarantine holds main file, =-wal= and =-shm= byte-identical, the new store is current and stamped at the same path, the =-wal=-only rows are imported, the notification-routing rows are imported on that crate's first open, and a second open does not reset again
@@ -572,3 +577,30 @@
       file: none (git check)
       description: =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= prints 0, at the branch's final SHA
       status: passed for the merge-back at =9b54315e6= (2026-10-27: after =6a55d9e50= was pushed, =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= printed 0; on the same merge made first on =2931cb693= (redone onto =f4dc230c5= when =agents= moved, with the same empty change) the =ah-core= =devshell::tests= 6/6, =ah-cli= =task::tests::test_devshell_= 3/3 and =rustdesk_provider::tests= 34/34 pass, =bwrap= 0.11.1 is on the dev shell PATH, and prek passes on the eight commits' files), to be re-run if the stabilising session confirms a later final SHA; passed for the first merge (2026-10-26: after the merge was pushed, =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= printed 0. Also run on the merged tree: =server::session_identity= 24/24 and =exec_policy= 13/13 including =test_removal_policy_table=; =test-agents-branch-ci-contract=, =test-cargo-registry-failure-artifact-contract= and =test-cargo-registry-fod-contract= pass; clippy =-D warnings= clean on =ah-cli= and =ah-command-trace-server=.)
+
+** DBISO-M12: Hosted PostgreSQL corpus and rollback test
+   :PROPERTIES:
+   :status: planned
+   :depends_on: DBISO-M8
+   :complexity: large
+   :END:
+
+*** Goal
+    [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Hosted rollback]] (operator decision 2026-12-04, open question 3): the previous three server releases run against a hosted database the candidate migrated. Today PostgreSQL migrations have only the policy suite against an ephemeral PostgreSQL and the rule-3 allow-list; nothing restores a populated hosted database or starts an older server against it, so a data step or an allowed-statement rewrite that the previous release misreads reaches production unseen.
+
+*** Deliverables
+    - [ ] A hosted seeding workload that populates a PostgreSQL database through the server's own API with synthetic data, one =pg_dump= snapshot per supported schema era, the content check, storage in =agent-harbor-db-fixtures= and pins in =fixtures.lock.toml=.
+    - [ ] A read-and-write smoke suite each server release carries, runnable against a given database URL.
+    - [ ] The hosted rollback test in the =dev= gate: restore, migrate with the candidate, start each of the newest three server releases (from the Attic cache) and run its smoke suite; fail closed as § Fails closed says.
+
+*** Verification
+    - test_name: hosted_rollback_previous_server_releases_use_migrated_database
+      file: tests/db-fixtures/tests/hosted_rollback.rs
+      description: For every pinned hosted snapshot, the candidate migrates the restored database and each of the newest three server releases starts against it and passes its read-and-write smoke suite
+      falsifying_mutation: Add a PostgreSQL data step that rewrites the encoding of an existing status column; the previous release's smoke suite fails and the test fails
+      vacuity_guard: Asserts at least one snapshot and three releases were exercised
+      status: pending
+    - test_name: hosted_rollback_fails_closed
+      file: tests/db-fixtures/tests/fail_closed.rs
+      description: A missing or changed hosted snapshot, or a rollback release that cannot be substituted, fails the job naming what is missing
+      status: pending

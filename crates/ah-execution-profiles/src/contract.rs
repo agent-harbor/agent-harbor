@@ -599,10 +599,12 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             priority: None,
+            origin_front_end: None,
             sub_session_supervisor: None,
             execution_profile: None,
             allowed_tools: None,
             sandbox_ro_paths: Vec::new(),
+            completion_criteria: None,
         }
     }
 

@@ -215,15 +215,7 @@ pub fn write_owner_marker_for_process(run_dir: &Path, pid: u32) -> Result<()> {
 /// already gone.
 #[must_use]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    system.process(Pid::from_u32(pid)).map(|process| process.start_time())
+    ah_proc_contain::identity::start_time(pid)
 }
 
 /// Write the owner marker for an arbitrary process. Exposed so a test can build
@@ -267,20 +259,12 @@ pub fn remove_owner_marker(run_dir: &Path) {
 /// tree a run builds (`ah review` → `node` loop → `ah review cleanup`), and stops
 /// at a process that has none.
 fn is_an_ancestor_of_this_process(pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    let mut current = Pid::from_u32(std::process::id());
+    let mut current = std::process::id();
     for _ in 0..64 {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[current]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        let Some(parent) = system.process(current).and_then(sysinfo::Process::parent) else {
+        let Some(parent) = ah_proc_contain::identity::parent_pid(current) else {
             return false;
         };
-        if parent.as_u32() == pid {
+        if parent == pid {
             return true;
         }
         if parent == current {
@@ -306,8 +290,6 @@ fn is_an_ancestor_of_this_process(pid: u32) -> bool {
 /// unreclaimable. See `test_the_orphan_guard_refuses_a_recycled_pid`.
 #[must_use]
 pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
     let path = owner_marker_path(run_dir);
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return false;
@@ -325,18 +307,11 @@ pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
         return false;
     }
     let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
-    let pid = Pid::from_u32(pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let Some(process) = system.process(pid) else {
+    let Some(process) = ah_proc_contain::identity::probe(pid) else {
         return false;
     };
     match recorded_start_time {
-        Some(recorded) => process.start_time() == recorded,
+        Some(recorded) => process.start_time == recorded,
         None => true,
     }
 }
@@ -681,15 +656,12 @@ pub fn runner_unit_name(session_id: &str) -> String {
 /// runner's parent is the manager, not the viewer or the pane.
 #[must_use]
 pub fn user_service_manager_available() -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
+    #[cfg(unix)]
+    {
+        ah_proc_contain::runner_env::user_manager_reachable()
     }
-    std::process::Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    #[cfg(not(unix))]
+    false
 }
 
 /// [`hand_off_to_a_detached_child`] for a run parented by the user's service
@@ -777,6 +749,10 @@ pub async fn launch_detached_run_in_user_unit(
     command
         .args(["--user", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
+        // The runner's cgroup subtree is its own: it creates the session
+        // cgroup its agent runs in (specs/Agent-Session-Supervision.md §5;
+        // `ah_proc_contain::linux::delegation`).
+        .arg("--property=Delegate=yes")
         .arg(format!("--working-directory={}", working_dir.display()))
         .arg(format!(
             "--property=StandardOutput=append:{}",
@@ -1057,6 +1033,10 @@ pub struct DetachableWork {
     /// checkout
     /// (issue `2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session`, fixed in `842444bfe7`).
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside the
+    /// `--branch` provider on the session row ([`LaunchSession::continuous_snapshots`]).
+    /// `None` for a command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// Where the agent's own final message is in the detached log, for a
     /// direct agent launch whose output has a readable one; `None` for every
     /// other command. See [`FinalMessageFormat`].
@@ -1078,6 +1058,14 @@ pub struct DetachableWork {
     /// registers. `None` for a command that takes no `--auto-answer`, or a
     /// launch that grants nothing.
     pub manager: Option<ah_rest_api_contract::ManagerRequest>,
+    /// Fields the command adds to its `--json` payload beside the detach
+    /// coordinates, in the one JSON object a detached launch prints
+    /// ([`crate::common_agent_flags::detach_coordinates_json`]). Empty for
+    /// every command but a seeded `ah session new --seed-from`, which adds
+    /// `seededFrom` and `coverage`
+    /// ([`crate::session_seed::SeedPlan::launch_json_fields`];
+    /// `specs/Persistent-Agents.md` § Seeding a session).
+    pub payload_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -1220,6 +1208,11 @@ pub struct LaunchSession {
     pub agent: Option<AgentSoftware>,
     /// The `--branch` the work runs in, when it names one.
     pub branch: Option<String>,
+    /// The launch's opt-in to continuous snapshots, recorded beside a
+    /// `--branch` launch's provider (`continuousSnapshots`;
+    /// `specs/CLI/README.md` § "Session Workspace Recording"). `None` for a
+    /// command that makes no such decision.
+    pub continuous_snapshots: Option<ah_rest_api_contract::ContinuousSnapshots>,
     /// The resolved priority the session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
@@ -1244,6 +1237,7 @@ impl DetachableWork {
             repo_root: self.repo_root.clone(),
             agent: self.agent,
             branch: self.branch.clone(),
+            continuous_snapshots: self.continuous_snapshots,
             priority: self.priority.unwrap_or_default(),
             description: self.description.clone(),
             name: self.name.clone(),
@@ -1393,9 +1387,11 @@ async fn register_launch_session_with(
                 workspace_provider: branch_workspace
                     .as_ref()
                     .map(|branch| branch.provider.as_str()),
+                continuous_snapshots: launch.continuous_snapshots,
                 agent: launch.agent,
                 workers: &[],
                 priority: launch.priority,
+                origin_front_end: crate::origin_front_end::from_environment(),
                 description: launch.description.as_deref(),
                 name: launch.name.as_ref(),
                 manager: launch.manager.as_ref(),
@@ -1811,7 +1807,10 @@ async fn hand_off_with(
                 // for its declaration. The diagnostic line is not repeated
                 // here: it is not part of the advertised interface, and its log
                 // is an artifact of `ah session report <id>`.
-                println!("{}", detach_coordinates_json(&session_id));
+                println!(
+                    "{}",
+                    detach_coordinates_json(&session_id, &work.payload_fields)
+                );
             } else {
                 println!("{}", detach_coordinates(&session_id));
                 println!("{}", launch.diagnostic_line());
@@ -1963,7 +1962,7 @@ fn launch_prompt(unit: &str, summary: &str) -> String {
 /// things (`specs/CLI/session.md` § `ah session report`): a stored report that
 /// answers from the moment the run starts, one `session.finished`, and a
 /// terminal session row. A foreground launch's caller holds the terminal, but
-/// that caller may itself be an agent waiting on `ah agent monitor`, and the
+/// that caller may itself be an agent waiting on `ah agent notifications`, and the
 /// report is the one place the outcome is kept after the terminal is gone.
 pub struct LaunchSettlement {
     session_id: String,
@@ -3747,22 +3746,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_a_run_s_own_descendants_may_release_it() {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
         let dir = tempfile::TempDir::new().expect("tempdir");
         let run_dir = dir.path();
-        let this = Pid::from_u32(std::process::id());
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[this]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        let parent = system
-            .process(this)
-            .and_then(sysinfo::Process::parent)
-            .expect("the process table names this process's parent")
-            .as_u32();
+        let parent = ah_proc_contain::identity::parent_pid(std::process::id())
+            .expect("this process has a parent");
         for (who, pid) in [("this process", std::process::id()), ("its parent", parent)] {
             write_owner_marker_for(run_dir, pid, process_start_time(pid)).expect("write");
             assert!(
@@ -3842,9 +3829,11 @@ mod tests {
                 prompt: "a launch told to stop".to_string(),
                 workspace_path: directory.path(),
                 workspace_provider: None,
+                continuous_snapshots: None,
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
                 description: None,
                 name: None,
                 manager: None,
@@ -4579,11 +4568,13 @@ mod tests {
                 agent: None,
                 json: false,
                 branch: None,
+                continuous_snapshots: None,
                 final_message: None,
                 priority: None,
                 description: None,
                 name: None,
                 manager: None,
+                payload_fields: serde_json::Map::new(),
             };
             let mut slot_seen = false;
             // The body stands where a recorded launch's recorder runs: it

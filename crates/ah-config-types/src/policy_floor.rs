@@ -330,6 +330,13 @@ pub enum FloorRefusalKind {
     /// risks the account it is sent for, and under a grant that account is not
     /// the invoking user's to risk, so the opt-in is refused whoever asks.
     ThirdPartyCloakingForbidden,
+    /// SAC-M1: a security-critical `agent-config` value (an allow rule, a
+    /// looser approval mode, an environment variable, an MCP server's command
+    /// or URL, a shell-expanding command template) from a repository or
+    /// workspace layer, or from the invoking user's own input, under a grant.
+    /// Consent cannot admit it (`specs/Shared-Agent-Configuration/README.md`
+    /// § Security).
+    ThirdPartyRepoAgentConfigForbidden,
 }
 
 impl FloorRefusalKind {
@@ -349,6 +356,7 @@ impl FloorRefusalKind {
         Self::ThirdPartySingleUidLaunchForbidden,
         Self::ThirdPartyNativeCredentialProjectionForbidden,
         Self::ThirdPartyCloakingForbidden,
+        Self::ThirdPartyRepoAgentConfigForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -375,6 +383,7 @@ impl FloorRefusalKind {
                 "third_party_native_credential_projection_forbidden"
             }
             Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
+            Self::ThirdPartyRepoAgentConfigForbidden => "third_party_repo_agent_config_forbidden",
         }
     }
 }
@@ -567,10 +576,82 @@ macro_rules! security_critical_keys {
     };
 }
 
-/// The one accepted sandbox profile for a third-party grant: **named and
-/// versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile, and
-/// neither is `…_v2`.
+/// The one accepted sandbox profile for a third-party grant's **session**: **named
+/// and versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile,
+/// and neither is `…_v2`, which is the profile of an approved connector call's
+/// confinement only ([`THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`]) and which no
+/// configuration selects.
 pub const THIRD_PARTY_SANDBOX_PROFILE: &str = "third_party_native_minimal_v1";
+
+/// The sandbox profile of the confinement of an approved department SaaS connector call
+/// of a third-party-grant session that binds a connector credential:
+/// `third_party_native_minimal_v2`, `_v1` plus the connector broker service's listener
+/// (TPWI § "The concrete third-party floor", Sandbox item, as amended by Department SaaS
+/// Connectors M8; `specs/Sandbox-Profiles.md` § "Named, versioned confinement
+/// profiles").
+///
+/// Not a configuration value: [`SecurityCriticalKey::SandboxProfile`]'s pin stays
+/// [`THIRD_PARTY_SANDBOX_PROFILE`], so a configured `_v2` is refused for a session.
+/// [`third_party_confinement_profile_floor`] is where this floor admits it, for the one
+/// confinement it belongs to. Byte-identical to
+/// `ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME`; a test holds the two equal.
+pub const THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE: &str = "third_party_native_minimal_v2";
+
+/// Whose confinement a third-party-grant sandbox-profile check is about.
+///
+/// Mirrors `ah_sandbox::grant_router::ConfinementSubject`, which this crate cannot
+/// name in its public API without depending on `ah-sandbox`; a test sweeps both and
+/// holds their answers equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThirdPartyConfinement {
+    /// The third-party-grant session itself: agent, tools, connector MCP servers.
+    Session,
+    /// The confinement of one approved department SaaS connector call of such a session.
+    ApprovedConnectorCall {
+        /// The number of entries in the session's frozen binding list (TPWI rule 5).
+        frozen_binding_count: usize,
+    },
+}
+
+impl ThirdPartyConfinement {
+    /// The one sandbox profile the floor accepts for this confinement: `_v2` for an
+    /// approved call of a session whose frozen binding list is not empty, `_v1` for
+    /// everything else, the session itself included.
+    pub const fn required_sandbox_profile(self) -> &'static str {
+        match self {
+            Self::ApprovedConnectorCall {
+                frozen_binding_count,
+            } if frozen_binding_count > 0 => THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            Self::Session | Self::ApprovedConnectorCall { .. } => THIRD_PARTY_SANDBOX_PROFILE,
+        }
+    }
+}
+
+/// The third-party floor's sandbox-profile pin, per confinement.
+///
+/// The [`GrantFloor::Pin`] shape applied to [`ThirdPartyConfinement::required_sandbox_profile`]:
+/// an absent request takes the required profile, a byte-equal one stands, and any other
+/// spelling is refused with [`FloorRefusalKind::ThirdPartySandboxProfileRequired`]. So
+/// `_v2` is accepted only for an approved connector call's confinement, refused for a
+/// session, and `_v1` is refused for an approved call that needs `_v2` (such a call is
+/// never run under `_v1`: TPWI rule 7).
+pub fn third_party_confinement_profile_floor(
+    confinement: ThirdPartyConfinement,
+    requested: Option<&str>,
+) -> Result<&'static str, FloorRefusal> {
+    let required = confinement.required_sandbox_profile();
+    match requested {
+        None => Ok(required),
+        Some(requested) if requested == required => Ok(required),
+        Some(requested) => Err(FloorRefusal {
+            kind: FloorRefusalKind::ThirdPartySandboxProfileRequired,
+            key: SecurityCriticalKey::SandboxProfile,
+            requested: format!("`{requested}`"),
+            scope: None,
+            required: Some(format!("`{required}`")),
+        }),
+    }
+}
 
 /// The one accepted monitoring profile for a third-party grant.
 pub const THIRD_PARTY_MONITORING_PROFILE: &str = "third_party_no_store";
@@ -1166,6 +1247,32 @@ security_critical_keys! {
         // value, not the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-endpoint` (`specs/Semantic-Index.md`
+    /// SI-AREQ6): the embeddings endpoint that receives the repository's
+    /// document text. Honoured only from trusted scopes, so a cloned
+    /// repository cannot send its documents, or the key below, to a server
+    /// of its choosing.
+    SemanticIndexEmbeddingEndpoint => "semantic-index.embedding-endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a
+        // trusted scope named one; with none, there is no endpoint.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-env`: the environment variable
+    /// whose value is sent to the endpoint as its bearer token. Trusted
+    /// scopes only, the rule of the `[telemetry.otel]` credential
+    /// references: a repository must not choose which of the user's
+    /// variables is sent.
+    SemanticIndexEmbeddingApiKeyEnv => "semantic-index.embedding-api-key-env",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[semantic-index] embedding-api-key-file`: the file whose content is
+    /// the bearer token. Trusted scopes only, as `embedding-api-key-env`.
+    SemanticIndexEmbeddingApiKeyFile => "semantic-index.embedding-api-key-file",
+        Monotonicity::TrustedScopesOnly,
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[credentials.account-limits.fallback-exercise] device-class`
     /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
     /// exercise"; milestone AL23): whether this device is a development
@@ -1579,6 +1686,171 @@ security_critical_keys! {
         // absent floor: the built-in default (90d) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] enabled` (`specs/Configuration.md`
+    /// § "`[vcs-activity-metrics]` Section", VAM-M1): whether the daemon
+    /// counts every author's commits and lines from the fetcher's mirrors.
+    /// `host` scope (`specs/VCS-Activity-Metrics.md` § "Configuration"): the
+    /// daemon computes one set of counts for the whole host, so a repository
+    /// must neither switch counting on (it reads private repositories and
+    /// named people) nor off. Read by the daemon only from the system,
+    /// managed and user files (`crate::host_section`).
+    VcsActivityMetricsEnabled => "vcs-activity-metrics.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (off) stands.
+        AbsentFloor::LowerScopeStands,
+        // The counts are the user's own; a third-party grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] include-repos`: the repositories counted. A
+    /// repository must not widen it.
+    VcsActivityMetricsIncludeRepos => "vcs-activity-metrics.include-repos",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (every repository) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] exclude-repos`: the repositories never
+    /// counted. A repository must not empty the user's exclusions.
+    VcsActivityMetricsExcludeRepos => "vcs-activity-metrics.exclude-repos",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] max-commits-per-pass`: the most commits one
+    /// pass reads. A repository must not raise the load a pass puts on the
+    /// machine.
+    VcsActivityMetricsMaxCommitsPerPass => "vcs-activity-metrics.max-commits-per-pass",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (2000) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] min-pass-interval`: the least time between
+    /// passes. A repository must not make passes run at the floor.
+    VcsActivityMetricsMinPassInterval => "vcs-activity-metrics.min-pass-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (5m) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] export` (VAM-M2): the surfaces the series
+    /// leave the machine through. A repository must neither send the host's
+    /// per-author counts out (they name private repositories and people)
+    /// nor stop the user's export.
+    VcsActivityMetricsExport => "vcs-activity-metrics.export",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] refresh-interval`: how often the exported
+    /// series are recorded again. A repository must not make the exporter
+    /// re-send every series at the floor, nor let them go stale.
+    VcsActivityMetricsRefreshInterval => "vcs-activity-metrics.refresh-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (60s) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] max-series`: the series bound. A repository
+    /// must not raise what the user's Prometheus receives.
+    VcsActivityMetricsMaxSeries => "vcs-activity-metrics.max-series",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (20000) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] unresolved-authors`: whether an unknown
+    /// author leaves as an email. A repository must not turn the user's
+    /// `other` or `drop` back into emails.
+    VcsActivityMetricsUnresolvedAuthors => "vcs-activity-metrics.unresolved-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (email) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] include-authors`: the author labels exported.
+    /// A repository must not widen it.
+    VcsActivityMetricsIncludeAuthors => "vcs-activity-metrics.include-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (every author) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] exclude-authors`: the author labels never
+    /// exported. A repository must not empty the user's exclusions.
+    VcsActivityMetricsExcludeAuthors => "vcs-activity-metrics.exclude-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics.authors.<key>]` (VAM-M3): the author
+    /// registry's configuration source, which wins every conflict with the
+    /// registry's other sources. The author key is a template (`*`):
+    /// [`classify_key`] maps every `vcs-activity-metrics.authors.<key>` path
+    /// (and its fields) onto this key. A repository must neither claim
+    /// another person's email or signing key for an author of its choosing
+    /// nor take the user's own features away.
+    VcsActivityMetricsAuthors => "vcs-activity-metrics.authors.*",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no configured author) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import` (VAM-M4): whether the daemon
+    /// asks GitHub and GitLab for the accounts, public signing keys and the
+    /// user's own verified emails of the authors it counts. It is the one
+    /// VCS activity component that calls a network API, so a repository
+    /// must neither switch it on (it sends the forge the commit ids it asks
+    /// about) nor off.
+    VcsActivityMetricsForgeImport => "vcs-activity-metrics.forge-import",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (off) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-max-requests`: the most requests
+    /// one import run sends each forge. A repository must not raise it.
+    VcsActivityMetricsForgeImportMaxRequests => "vcs-activity-metrics.forge-import-max-requests",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (100) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-api-url`: where the
+    /// GitHub import sends its requests, and with them the GitHub token. A
+    /// repository must not redirect them.
+    VcsActivityMetricsForgeImportGithubApiUrl => "vcs-activity-metrics.forge-import-github-api-url",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (https://api.github.com) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-token-env`: the
+    /// environment variable holding the GitHub import's token (a reference,
+    /// never the token). A repository must not choose which of the daemon's
+    /// variables is sent to a forge.
+    VcsActivityMetricsForgeImportGithubTokenEnv => "vcs-activity-metrics.forge-import-github-token-env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-github-token-file`: the file
+    /// holding the GitHub import's token. A repository must not choose which
+    /// file of the user's is sent to a forge.
+    VcsActivityMetricsForgeImportGithubTokenFile => "vcs-activity-metrics.forge-import-github-token-file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-api-url`: where the
+    /// GitLab import sends its requests, and with them the GitLab token.
+    VcsActivityMetricsForgeImportGitlabApiUrl => "vcs-activity-metrics.forge-import-gitlab-api-url",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (https://gitlab.com/api/v4) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-token-env`: the
+    /// environment variable holding the GitLab import's token.
+    VcsActivityMetricsForgeImportGitlabTokenEnv => "vcs-activity-metrics.forge-import-gitlab-token-env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] forge-import-gitlab-token-file`: the file
+    /// holding the GitLab import's token.
+    VcsActivityMetricsForgeImportGitlabTokenFile => "vcs-activity-metrics.forge-import-gitlab-token-file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no token) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
     /// session popup, INT-AREQ4's one named exception): whether a
     /// `session/<id>/popup/<popup>` link from the operating system's URL
@@ -1591,6 +1863,157 @@ security_critical_keys! {
         // trusted value a lower scope's request stands.
         AbsentFloor::LowerScopeStands,
         // Opening a popup is the user's own UI; a grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[[agent-config.hooks]]` (SAC-M1;
+    /// `specs/Shared-Agent-Configuration/Hooks.md`): commands a launched
+    /// agent runs on its lifecycle events — arbitrary code, as
+    /// `branch.post-create` is. The merge (concatenation by layer) and the
+    /// per-entry consent for a repository or workspace layer's entries are
+    /// `crate::agent_config::resolve`'s; the floor contributes the grant rule,
+    /// which the launch gate applies to the merged array.
+    AgentConfigHooks => "agent-config.hooks",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly { refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden };
+    /// `agent-config.permissions.allow` (`Permissions.md` § Merge and trust):
+    /// rules that let the agent act without asking. Each rule a repository
+    /// or workspace layer adds needs consent (`crate::agent_config`).
+    AgentConfigPermissionsAllow => "agent-config.permissions.allow",
+        Monotonicity::Unordered,
+        // absent floor: no allow rule is the default and nothing is clamped to.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.permissions.ask`: a union over every layer; any layer
+    /// may add a rule.
+    AgentConfigPermissionsAsk => "agent-config.permissions.ask",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.deny`: a union over every layer.
+    AgentConfigPermissionsDeny => "agent-config.permissions.deny",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.approval-mode`, loosest first. A
+    /// repository or workspace layer may choose a stricter mode freely; a
+    /// looser one needs consent (`crate::agent_config`), and under a grant is
+    /// refused.
+    AgentConfigPermissionsApprovalMode => "agent-config.permissions.approval-mode",
+        Monotonicity::Ladder(&["never-ask", "auto", "accept-edits", "plan", "ask"]),
+        // absent floor: absent is the launcher's own choice, not a rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.strict`: a repository or workspace layer may
+    /// turn it on, not off.
+    AgentConfigPermissionsStrict => "agent-config.permissions.strict",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default `false` is the weaker value and stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.env` (`Session-Settings.md` § Session environment): a
+    /// table of variables, each of which can redirect the agent's API
+    /// endpoint or preload code. Each variable a repository or workspace
+    /// layer sets needs consent.
+    AgentConfigEnv => "agent-config.env",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over variables.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.command`: a program the agent starts.
+    AgentConfigMcpServerCommand => "agent-config.mcp-servers.*.command",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.url`: an endpoint the agent reaches.
+    AgentConfigMcpServerUrl => "agent-config.mcp-servers.*.url",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over URLs.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.commands.<name>.prompt`: security-critical when the
+    /// template runs a shell command (`!{…}`). The key is classified whole,
+    /// so a repository layer cannot pin any command template; the consent
+    /// gate asks only about templates that use `!{…}`.
+    AgentConfigCommandShellTemplate => "agent-config.commands.*.prompt",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over templates.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.agent-sandbox` (SAC-M11;
+    /// `specs/Shared-Agent-Configuration/Agent-Sandbox.md`): the agent's own
+    /// sandbox for its shell tool. Monotonic per field — the merge (a
+    /// stricter value from any layer, a looser one from a repository or
+    /// workspace layer only with consent, keyed `agent-config.agent-sandbox.<field>`)
+    /// is `crate::agent_config::resolve`'s, which compares each field with
+    /// the value in effect or the strictest value; the floor contributes the
+    /// grant rule.
+    AgentConfigAgentSandbox => "agent-config.agent-sandbox",
+        Monotonicity::Unordered,
+        // absent floor: absent is the launcher's own choice, not a rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.lsp.servers.<name>` (SAC-M11;
+    /// `specs/Shared-Agent-Configuration/LSP.md`): a language server is a
+    /// command the agent runs. Each definition a repository or workspace
+    /// layer makes needs consent, with its canonical JSON as the text.
+    AgentConfigLspServers => "agent-config.lsp.servers.*",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.shell` (SAC-M11; `Session-Settings.md` § Tools and
+    /// shell): the program the agent's shell tool runs.
+    AgentConfigShell => "agent-config.shell",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over programs.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.tool-environment` (SAC-M11): what the agent's tool
+    /// subprocesses inherit of its environment, credentials included.
+    AgentConfigToolEnvironment => "agent-config.tool-environment",
+        Monotonicity::Unordered,
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.additional-directories` (SAC-M11): directories outside
+    /// the workspace the agent may read and edit. Each path a repository or
+    /// workspace layer adds needs consent.
+    AgentConfigAdditionalDirectories => "agent-config.additional-directories",
+        Monotonicity::Unordered,
+        // absent floor: no directory is the default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.dangerous-command-guard` (SAC-M11): extra confirmation
+    /// before destructive shell commands. A repository or workspace layer may
+    /// turn it on; `false` from one needs consent.
+    AgentConfigDangerousCommandGuard => "agent-config.dangerous-command-guard",
+        Monotonicity::BoolSafe(true),
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
 }
 
@@ -1697,6 +2120,71 @@ pub fn passkey_unattended_key(dotted: &str) -> Option<SecurityCriticalKey> {
         .strip_prefix("credentials.passkey-unattended.")
         .filter(|provider| !provider.is_empty() && !provider.contains('.'))
         .map(|_| SecurityCriticalKey::CredentialsPasskeyUnattended)
+}
+
+/// The templated VCS activity author key a concrete dotted path names
+/// (`vcs-activity-metrics.authors.zahary`,
+/// `vcs-activity-metrics.authors.zahary.emails`), if any. The author key is
+/// the segment after the table; it is not empty (author keys may hold a
+/// `.`, so every path under the table is the one key).
+pub fn vcs_activity_authors_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    dotted
+        .strip_prefix("vcs-activity-metrics.authors.")
+        .filter(|rest| !rest.is_empty())
+        .map(|_| SecurityCriticalKey::VcsActivityMetricsAuthors)
+}
+
+/// The templated `agent-config` key a concrete dotted path names
+/// (`agent-config.mcp-servers.issues.command`,
+/// `agent-config.commands.git:summary.prompt`), if any. The item name is the
+/// one segment between the table and the field; it is not empty and holds no
+/// `.` (item names never do: `crate::agent_config::validate`).
+pub fn agent_config_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    const FIELDS: &[(&str, &str, SecurityCriticalKey)] = &[
+        (
+            "agent-config.mcp-servers.",
+            ".command",
+            SecurityCriticalKey::AgentConfigMcpServerCommand,
+        ),
+        (
+            "agent-config.mcp-servers.",
+            ".url",
+            SecurityCriticalKey::AgentConfigMcpServerUrl,
+        ),
+        (
+            "agent-config.commands.",
+            ".prompt",
+            SecurityCriticalKey::AgentConfigCommandShellTemplate,
+        ),
+    ];
+    FIELDS
+        .iter()
+        .find_map(|(prefix, suffix, key)| {
+            dotted
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .filter(|name| !name.is_empty() && !name.contains('.'))
+                .map(|_| *key)
+        })
+        .or_else(|| agent_config_table_key(dotted))
+}
+
+/// The SAC-M11 tables whose every field is the one security-critical key of
+/// the table: `agent-config.agent-sandbox.<field>`,
+/// `agent-config.tool-environment.<field>`, and a language server
+/// `agent-config.lsp.servers.<name>` with any of its fields.
+fn agent_config_table_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    if let Some(field) = dotted.strip_prefix("agent-config.agent-sandbox.") {
+        return (!field.is_empty() && !field.contains('.'))
+            .then_some(SecurityCriticalKey::AgentConfigAgentSandbox);
+    }
+    if let Some(field) = dotted.strip_prefix("agent-config.tool-environment.") {
+        return (!field.is_empty() && !field.contains('.'))
+            .then_some(SecurityCriticalKey::AgentConfigToolEnvironment);
+    }
+    let rest = dotted.strip_prefix("agent-config.lsp.servers.")?;
+    let name = rest.split('.').next().unwrap_or_default();
+    (!name.is_empty()).then_some(SecurityCriticalKey::AgentConfigLspServers)
 }
 
 /// Scope tags of the **repository and workspace** configuration layers: the
@@ -1874,6 +2362,8 @@ pub fn classify_key(dotted: &str) -> KeyClass {
         .or_else(|| data_source_key(dotted))
         .or_else(|| account_policy_key(dotted))
         .or_else(|| passkey_unattended_key(dotted))
+        .or_else(|| vcs_activity_authors_key(dotted))
+        .or_else(|| agent_config_key(dotted))
     {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
@@ -3030,7 +3520,17 @@ mod tests {
         // and 14 repository-fetcher keys (the whole `[repository-fetcher]`
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
         // detector keys (the whole `[badges]` section — badge M6, D7) and 1
-        // intents key (`intents.from-links.session-popup` — Intents D3).
+        // intents key (`intents.from-links.session-popup` — Intents D3) and
+        // 20 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
+        // VAM-M1 and VAM-M2 read, VAM-M3's templated `authors.*`, and
+        // VAM-M4's eight forge import keys) and 3 semantic index keys (the
+        // embeddings endpoint and its two key references — Semantic-Index
+        // SI-AREQ6, SIE3) and 10 agent-config keys (hooks; permissions
+        // allow, ask, deny, approval-mode and strict; env; an MCP server's
+        // command and url; a command's template — Shared Agent Configuration
+        // SAC-M1) and 6 more (the agent's own sandbox, language servers,
+        // shell, tool environment, additional directories and the
+        // dangerous-command guard — SAC-M11).
         assert_eq!(
             10 + 3
                 + 5
@@ -3056,10 +3556,14 @@ mod tests {
                 + 2
                 + 14
                 + 2
-                + 1,
-            113
+                + 1
+                + 20
+                + 3
+                + 10
+                + 6,
+            152
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 113);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 152);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3144,7 +3648,10 @@ mod tests {
             // 4. case variants.
             "Third_Party_Native_Minimal_V1",
             "THIRD_PARTY_NATIVE_MINIMAL_V1",
-            // 5. the version dimension a versioned name adds.
+            // 5. the version dimension a versioned name adds. `_v2` stays refused
+            //    here after M8: this key is the SESSION's configured profile, and no
+            //    configuration selects `_v2`; the approved-call confinement is
+            //    `third_party_confinement_profile_floor`'s, tested below.
             "third_party_native_minimal_v2",
             "third_party_native_minimal_v10",
             // and the generic profiles the deliverable names explicitly.
@@ -3679,6 +4186,20 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // SIE3: the endpoint and its key references have no value to
+            // clamp to; with no trusted value there is none.
+            (
+                K::SemanticIndexEmbeddingEndpoint,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::SemanticIndexEmbeddingApiKeyFile,
+                AbsentFloor::LowerScopeStands,
+            ),
             // AL23: `production` is the default and the safe rung; the ratio
             // has no value to clamp to.
             (
@@ -3855,9 +4376,121 @@ mod tests {
                 K::BadgesMergeDetectorLookback,
                 AbsentFloor::LowerScopeStands,
             ),
+            // VAM-M1: as the fetcher's keys.
+            (K::VcsActivityMetricsEnabled, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsIncludeRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsExcludeRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMaxCommitsPerPass,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMinPassInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::VcsActivityMetricsExport, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsRefreshInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMaxSeries,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsUnresolvedAuthors,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsIncludeAuthors,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsExcludeAuthors,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::VcsActivityMetricsAuthors, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsForgeImport,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportMaxRequests,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubApiUrl,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubTokenEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGithubTokenFile,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabApiUrl,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabTokenEnv,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsForgeImportGitlabTokenFile,
+                AbsentFloor::LowerScopeStands,
+            ),
             // Intents D3: the default `open` is the weaker rung.
             (
                 K::IntentsFromLinksSessionPopup,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // SAC-M1: the agent-config keys are consent-gated by the
+            // section's own resolver; the floor clamps nothing on its own.
+            (K::AgentConfigHooks, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsAllow,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigPermissionsAsk, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigPermissionsDeny, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsApprovalMode,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AgentConfigPermissionsStrict,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigEnv, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigMcpServerCommand,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigMcpServerUrl, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigCommandShellTemplate,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // SAC-M11: gated by the section's own resolver, like SAC-M1's.
+            (K::AgentConfigAgentSandbox, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigLspServers, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigShell, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigToolEnvironment, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigAdditionalDirectories,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AgentConfigDangerousCommandGuard,
                 AbsentFloor::LowerScopeStands,
             ),
         ];
@@ -4369,9 +5002,10 @@ mod tests {
         // Independently transcribed: the ledger names one id normatively, M17
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
-        // credential projection, and ACS-M2 adds the cloaking opt-in.
-        assert_eq!(1 + 9 + 3 + 1, 14);
-        assert_eq!(FloorRefusalKind::ALL.len(), 14);
+        // credential projection, and ACS-M2 adds the cloaking opt-in, and
+        // SAC-M1 the repository's security-critical agent-config values.
+        assert_eq!(1 + 9 + 3 + 1 + 1, 15);
+        assert_eq!(FloorRefusalKind::ALL.len(), 15);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
@@ -5541,6 +6175,169 @@ tags = ["oss"]
             started.elapsed() < std::time::Duration::from_secs(5),
             "intersection must not be quadratic: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Department SaaS Connectors M8 (TPWI floor, Sandbox item; Sandbox-Profiles.md,
+    /// the M8 note): the floor accepts `third_party_native_minimal_v2` only for the
+    /// confinement of an approved connector call that binds a connector credential, and
+    /// keeps `_v1` for the session (and for an approved call that binds nothing). Each
+    /// confinement's own profile is its positive control; the other is refused, naming
+    /// the profile the confinement requires.
+    #[test]
+    fn t_the_floor_accepts_v2_only_for_an_approved_credential_binding_call() {
+        let session = ThirdPartyConfinement::Session;
+        let call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 1,
+        };
+        let unbound_call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 0,
+        };
+        for (confinement, required, other) in [
+            (
+                session,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                unbound_call,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                call,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+                THIRD_PARTY_SANDBOX_PROFILE,
+            ),
+        ] {
+            assert_eq!(confinement.required_sandbox_profile(), required);
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, Some(required)),
+                Ok(required),
+                "{confinement:?}"
+            );
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, None),
+                Ok(required),
+                "{confinement:?}: an absent request takes the pin"
+            );
+            for bad in [
+                other,
+                "local",
+                "disabled",
+                "",
+                "third_party_native_minimal_v3",
+                "Third_Party_Native_Minimal_V2",
+            ] {
+                let refusal = third_party_confinement_profile_floor(confinement, Some(bad))
+                    .expect_err("a different profile must be refused");
+                assert_eq!(
+                    refusal.kind,
+                    FloorRefusalKind::ThirdPartySandboxProfileRequired,
+                    "{confinement:?} {bad:?}"
+                );
+                assert_eq!(refusal.required, Some(format!("`{required}`")));
+            }
+        }
+        // `_v1` itself is unchanged by M8.
+        assert_eq!(THIRD_PARTY_SANDBOX_PROFILE, "third_party_native_minimal_v1");
+        assert_eq!(
+            THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            "third_party_native_minimal_v2"
+        );
+    }
+
+    /// The configured `sandbox.profile` key is the session's and keeps refusing `_v2`
+    /// under a grant, whatever scope asks for it: configuration never selects `_v2`.
+    #[test]
+    fn t_a_configured_v2_is_refused_for_the_session_at_every_scope() {
+        for scope in [configured("system"), untrusted("repo"), user_input("flag")] {
+            let outcome = evaluate_key(
+                &KeyRequest::single(
+                    SecurityCriticalKey::SandboxProfile,
+                    scope.clone(),
+                    SecurityValue::text(THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE),
+                ),
+                SessionPolicy::THIRD_PARTY,
+            );
+            let refusal = outcome.refusal().unwrap_or_else(|| panic!("{scope:?}: must refuse"));
+            assert_eq!(
+                refusal.kind,
+                FloorRefusalKind::ThirdPartySandboxProfileRequired
+            );
+            assert_eq!(outcome.effective, None);
+        }
+    }
+
+    /// SAC-M1: a concrete `agent-config` path classifies by its templated
+    /// key, and nothing else under the section does by accident.
+    #[test]
+    fn t_agent_config_paths_classify_by_their_field() {
+        for (path, key) in [
+            (
+                "agent-config.mcp-servers.issues.command",
+                SecurityCriticalKey::AgentConfigMcpServerCommand,
+            ),
+            (
+                "agent-config.mcp-servers.issues.url",
+                SecurityCriticalKey::AgentConfigMcpServerUrl,
+            ),
+            (
+                "agent-config.commands.git:summary.prompt",
+                SecurityCriticalKey::AgentConfigCommandShellTemplate,
+            ),
+            ("agent-config.hooks", SecurityCriticalKey::AgentConfigHooks),
+            (
+                "agent-config.permissions.allow",
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+            ),
+            ("agent-config.env", SecurityCriticalKey::AgentConfigEnv),
+        ] {
+            assert_eq!(
+                classify_key(path),
+                KeyClass::SecurityCritical(key),
+                "{path}"
+            );
+        }
+        for ordinary in [
+            "agent-config.mcp-servers.issues.args",
+            "agent-config.mcp-servers..command",
+            "agent-config.mcp-servers.a.b.command",
+            "agent-config.commands.review.description",
+            "agent-config.commands.review.prompt-file",
+            "agent-config.effort",
+            "agent-config.skills.x.path",
+        ] {
+            assert_eq!(
+                classify_key(ordinary),
+                KeyClass::OrdinaryPreference,
+                "{ordinary}"
+            );
+        }
+        // Under a grant the floor refuses an untrusted hook and an
+        // invoking-user allow rule, and admits a configured one.
+        let refused = |key, scope| {
+            apply_policy_floor(
+                &[KeyRequest::single(key, scope, SecurityValue::text("x"))],
+                SessionPolicy::THIRD_PARTY,
+            )
+            .first_refusal()
+            .map(|refusal| refusal.kind)
+        };
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigHooks, untrusted("repo")),
+            Some(FloorRefusalKind::ThirdPartyRepoHookForbidden)
+        );
+        assert_eq!(
+            refused(
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+                user_input("command-line")
+            ),
+            Some(FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden)
+        );
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigEnv, configured("user")),
+            None
         );
     }
 }

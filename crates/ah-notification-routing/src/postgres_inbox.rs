@@ -158,9 +158,11 @@ pub(crate) async fn list_notifications(
         next += 1;
         format!("${current}")
     };
-    let mut sql = String::from(
+    let (recipient_op, recipient_id) = crate::store::recipient_id_match(recipient, filters);
+    let mut sql = format!(
         "SELECT * FROM notifications \
-         WHERE org_id = $1 AND recipient_kind = $2 AND recipient_id = $3",
+         WHERE org_id = $1 AND recipient_kind = $2 AND recipient_id {}",
+        recipient_op.replace("{}", "$3")
     );
     if filters.since.is_some() {
         sql.push_str(&format!(" AND created_at >= {}", placeholder()));
@@ -216,7 +218,7 @@ pub(crate) async fn list_notifications(
     let mut query = sqlx::query(&sql)
         .bind(org_id)
         .bind(recipient.kind_str().to_string())
-        .bind(recipient.id_str());
+        .bind(recipient_id);
     if let Some(since) = filters.since {
         query = query.bind(since.to_rfc3339());
     }
@@ -571,6 +573,27 @@ pub(crate) async fn expirable_notifications(
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
+}
+
+/// The distinct `recipient_id`s of `org_id`'s session notifications of
+/// `kind` created at or after `since`
+/// (`NotificationStore::digest_references_since`).
+pub(crate) async fn session_recipient_ids_since(
+    pool: &PgPool,
+    org_id: &str,
+    kind: &str,
+    since: DateTime<Utc>,
+) -> Result<Vec<String>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT recipient_id FROM notifications \
+         WHERE org_id = $1 AND recipient_kind = 'session' AND kind = $2 \
+           AND created_at >= $3",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(since.to_rfc3339())
+    .fetch_all(pool)
+    .await?)
 }
 
 /// A cheap reachability probe for `WebUiInboxSink::is_available`.

@@ -177,7 +177,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -192,7 +192,9 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -801,9 +803,11 @@ async fn test_session_inspection_rejects_agent_forgery() -> anyhow::Result<()> {
     let diff = client.diff_session_file(session, "evidence", None).await?;
     assert!(diff.diff.contains("+cannot be hidden"));
     assert!(!diff.diff.contains("later replacement"));
-    let end_ref = format!(
-        "refs/ah/session-git/{}/end",
-        ah_local_db::session_git_state::ref_key(&std::fs::canonicalize(&workspace)?, session)
+    let end_ref = ah_local_db::session_git_state::endpoint_ref(
+        &std::fs::canonicalize(&workspace)?,
+        session,
+        std::path::Path::new(forged["repositories"][0]["path"].as_str().unwrap_or_default()),
+        "end",
     );
     let start: &str = forged["repositories"][0]["start"].as_str().unwrap();
     run_git(&workspace, &["update-ref", &end_ref, start])?;
@@ -821,6 +825,174 @@ async fn test_session_inspection_rejects_agent_forgery() -> anyhow::Result<()> {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body.contains("inspection"));
     }
+    server.stop().await;
+    Ok(())
+}
+
+/// Clickable-Identifiers.md § WebUI: "if it is an unmodified file, its content is
+/// fetched and shown read-only"; § Transport: `/files/content/*path` resolves against
+/// the executor's workspace. A file the session did not change opens by path, with
+/// the `unchanged` status, while a link out of the workspace, a `..` path and a
+/// missing file are still refused
+/// (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
+#[tokio::test]
+async fn test_git_worktree_session_file_serves_unchanged_file() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let mut log = TestLog::new("git-worktree-unchanged-file");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let outside_secret = temp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "outside secret must not be exposed\n")?;
+    fs::write(workspace.join("tracked.txt"), "base\n")?;
+    // A committed symlink that leaves the workspace: unchanged by the session,
+    // so only the containment check stands between a click and its target.
+    symlink(&outside_secret, workspace.join("link-out.txt"))?;
+    run_git(&workspace, &["init", "-q"])?;
+    run_git(&workspace, &["config", "user.email", "test@example.com"])?;
+    run_git(&workspace, &["config", "user.name", "Test User"])?;
+    run_git(&workspace, &["add", "tracked.txt", "link-out.txt"])?;
+    run_git(&workspace, &["commit", "-qm", "base"])?;
+
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "git worktree unchanged file regression",
+        ))
+        .await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+    log.record(format!(
+        "session {} workspace {}",
+        session_id,
+        workspace.display()
+    ));
+
+    let metadata = client.get_session_file_metadata(&session_id, "tracked.txt", None).await?;
+    assert_eq!(metadata.status, "unchanged");
+    assert_eq!(metadata.size_bytes, Some(5));
+    assert_eq!(metadata.lines_added, 0);
+    assert_eq!(metadata.lines_removed, 0);
+
+    let content = client
+        .read_session_file_with_range(&session_id, "tracked.txt", None, None)
+        .await?;
+    assert_eq!(content.status, StatusCode::OK);
+    assert_eq!(content.bytes.as_slice(), b"base\n");
+
+    let http = reqwest::Client::new();
+    let link = http
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/link-out.txt",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(
+        link.status(),
+        StatusCode::BAD_REQUEST,
+        "a symlink out of the workspace is refused"
+    );
+    let body = link.bytes().await?;
+    assert!(
+        !body.windows(b"outside secret".len()).any(|window| window == b"outside secret"),
+        "the refusal must not carry bytes of the symlink's target"
+    );
+
+    let dotdot = raw_http_get_status(
+        &server.base_url,
+        &session_content_path(&session_id, "%2e%2e/outside-secret.txt"),
+    )
+    .await?;
+    assert_eq!(dotdot, StatusCode::BAD_REQUEST, "a `..` path is refused");
+
+    let missing = http
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/missing.txt",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
+/// The snapshot branch of the same rule: a file unchanged between the base and the
+/// viewed snapshot is served from that snapshot, never from the live workspace.
+#[tokio::test]
+async fn test_snapshot_session_file_serves_unchanged_file() -> anyhow::Result<()> {
+    let mut log = TestLog::new("snapshot-unchanged-file");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("stable.txt"), "stable\n")?;
+
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "snapshot unchanged file regression",
+        ))
+        .await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+    let base = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(session_id.clone()),
+            branch_id: None,
+            name: Some("unchanged-base".to_string()),
+        })
+        .await?;
+    let branch = client
+        .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
+            from_snapshot: base.id.clone(),
+            name: Some("unchanged-head".to_string()),
+            session_id: Some(session_id.clone()),
+        })
+        .await?;
+    fs::write(workspace.join("changed.txt"), "changed\n")?;
+    let head = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(session_id.clone()),
+            branch_id: Some(branch.id.clone()),
+            name: Some("unchanged-head-snapshot".to_string()),
+        })
+        .await?;
+    fs::write(
+        workspace.join("stable.txt"),
+        "LIVE WORKSPACE MUST NOT LEAK\n",
+    )?;
+    log.record(format!(
+        "session {} base {} head {}",
+        session_id, base.id, head.id
+    ));
+
+    let metadata = client.get_session_file_metadata(&session_id, "stable.txt", None).await?;
+    assert_eq!(metadata.status, "unchanged");
+    assert_eq!(metadata.size_bytes, Some(7));
+
+    let content = client
+        .read_session_file_with_range(&session_id, "stable.txt", None, None)
+        .await?;
+    assert_eq!(content.status, StatusCode::OK);
+    assert_eq!(content.bytes.as_slice(), b"stable\n");
+    assert_eq!(content.snapshot_id.as_deref(), Some(head.id.as_str()));
+
+    let missing = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/missing.txt",
+            server.base_url, session_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
     server.stop().await;
     Ok(())
 }

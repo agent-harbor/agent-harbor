@@ -610,12 +610,14 @@ impl DiscoverArgs {
             agent: None,
             json: self.json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
             description: None,
             name: None,
             manager: None,
+            payload_fields: serde_json::Map::new(),
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -735,6 +737,9 @@ impl DiscoverArgs {
             topic: self.topic,
             filename_template: self.filename_template,
             attach_bundle: self.attach_bundle,
+            // `ah research` does not take the global `--repo` yet; the bundle
+            // repository is discovered from the working directory.
+            repo: None,
         };
 
         ask_args.run(config).await

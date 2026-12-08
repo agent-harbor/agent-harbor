@@ -2,7 +2,7 @@
 
 # Agent Browser Profile Baseline
 
-This document records the known-good state of the Agent Browser Profiles on the maintainer's workstation as of the date below. It is the reference that the M0 milestone of [AH-Browser.milestones.org](../../milestones/Browser-Automation/AH-Browser.milestones.org) was established against, and the input to `just check-browser-profiles` until [`ah browser doctor`](../../specs/Browser-Automation/Browser-Command.md#ah-browser-doctor) lands in M2 and supersedes the cookie-heuristic check.
+This document records the known-good state of the Agent Browser Profiles on the maintainer's workstation as of the date below. It is the reference that the M0 milestone of [AH-Browser.milestones.org](../../milestones/Browser-Automation/AH-Browser.milestones.org) was established against, and the input to `just check-browser-profiles`.
 
 **Last verified:** 2026-06-01
 **Verified by:** Interactive login flow through `ah browser-profiles login --profile <P> --services <SVC>` plus visual confirmation of the signed-in landing page.
@@ -31,7 +31,7 @@ Nine profiles intended for production automation. Each is bound to one account (
 
 2. **ChatGPT first-login attempts** can return without setting the session cookie even though the OpenAI auth surface (`auth.openai.com`, `chatgpt.com`, `sentinel.openai.com`) is fully populated. A retry typically captures the session cleanly. Observed once with `chatgpt-blocksense`.
 
-Both are tracked as follow-ups: `ah browser doctor` (M2) will navigate to each service and verify signed-in state by DOM marker rather than relying on cookie heuristics, which fixes both gaps at once.
+Both are cookie-heuristic gaps of `ah browser-profiles show`. Whether a profile is signed in, and as which account, is decided by the provider's `verifyLogin` ([Agent-Browser-Profiles.md § The expected account](../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)); `ah browser doctor` checks that the profile and its browser work, not the login.
 
 ## Legacy / edge profiles
 
@@ -54,10 +54,10 @@ Grok is intentionally out of scope for the M5 usage-limit adapter prioritisation
 just check-browser-profiles
 ```
 
-This re-runs `ah browser-profiles show` for every profile listed by `ah browser-profiles list` and prints the per-service cookie status. Cross-reference the output against the "Active profiles" table above:
+This re-runs `ah browser-profiles show` for every profile listed by `ah browser-profiles list` and prints the per-service cookie status. Cookies show that a session exists, not which account it belongs to. Cross-reference the output against the "Active profiles" table above:
 
 - **All ✅ in this doc but the heuristic gap rows show ✗ in `show`**: expected — known limitation noted above.
-- **A row that should be ✅ but the heuristic says ✗ for everything**: cookies probably expired. Re-run `ah browser-profiles login --profile <P> --services <PRIMARY>` and re-verify.
+- **A row that should be ✅ but the heuristic says ✗ for everything**: cookies probably expired. Re-run `ah browser-profiles login --profile <P> --services <PRIMARY>`, then confirm the account as in step 5 of [Adding a new profile](#adding-a-new-profile): an SSO account picker can sign the profile in to another account, and the cookie status does not show it.
 - **A row that should be ✅ but the profile is missing from `list`**: someone removed it. Re-create with `ah browser-profiles create <NAME>` and log in.
 - **An unexpected profile in `list` that is not in this doc**: someone added it; either update this doc or delete the profile.
 
@@ -67,7 +67,8 @@ This re-runs `ah browser-profiles show` for every profile listed by `ah browser-
 2. `ah browser-profiles create <name>`.
 3. `ah browser-profiles login --profile <name> --services <primary-service>`. Complete the sign-in in the surfaced browser window.
 4. Verify cookies with `ah browser-profiles show <name>`. Heuristic gaps may apply (see above) — confirm visually in the surfaced window if the cookie check is ambiguous.
-5. Add a row to the "Active profiles" table and update **Last verified**. Commit.
+5. Confirm the account. `ah browser-profiles --json show <name>` lists, under `login_expectations`, the `username` the profile is bound to for the service: the account of its first verified login ([Agent-Browser-Profiles.md § The expected account](../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)). It must be the account the slug names. A profile bound to another account (an SSO picker that chose a personal account, say) is deleted and created again, never added to the rotation.
+6. Add a row to the "Active profiles" table and update **Last verified**. Commit.
 
 ### Re-verifying the full baseline
 
@@ -82,7 +83,7 @@ for p in claude-main claude-metacraft claude-agent-harbor \
 done
 ```
 
-Once `ah browser doctor` lands (M2), replace this loop with `for p in ...; do ah browser doctor --profile "$p" --json; done` and the heuristic gaps are no longer a concern.
+Then confirm each profile's account as in step 5 of [Adding a new profile](#adding-a-new-profile) before updating **Last verified**.
 
 ## Source files referenced
 

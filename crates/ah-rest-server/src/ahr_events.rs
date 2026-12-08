@@ -1185,6 +1185,59 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// A session's `events.ahr` opened for reading, with its length when it
+    /// was opened, `None` when it has none: what
+    /// [`Self::read_session_file`] reads, without reading it into memory
+    /// (HHP-M2 F10: the AHR download streams it).
+    ///
+    /// The cached writer is flushed and the file opened under the session's
+    /// events lock, so the length ends at a block boundary, as
+    /// [`Self::read_session_file`]'s copy does. The handle is opened before
+    /// the lock is released: a re-import that truncates the recording
+    /// afterwards removes `events.ahr` and writes a new file under the name
+    /// ([`Self::truncate_session`]), and the handle still reads the file it
+    /// opened, so a reader of the first `len` bytes gets exactly the flushed
+    /// prefix it measured. Blocking IO: call it off the async workers. The
+    /// tail hint beside the file (`events.ahr.tail`) is not part of it.
+    pub fn flushed_session_file(&self, session_id: &str) -> Result<Option<(std::fs::File, u64)>> {
+        anyhow::ensure!(
+            is_safe_session_id_component(session_id),
+            "refusing to read AHR events for unsafe session_id"
+        );
+        // As in `read_session_file`: a read never creates the session's
+        // directory, which locking would.
+        let has_writer =
+            self.writers.lock().is_ok_and(|writers| writers.map.contains_key(session_id));
+        if !has_writer && !events_ahr_path(&self.recordings_dir, session_id).exists() {
+            return Ok(None);
+        }
+        let _file_lock = self.lock_session_events(session_id)?;
+        if let Ok(writers) = self.writers.lock() {
+            if let Some(cached) = writers.map.get(session_id) {
+                if let Ok(mut writer) = cached.writer.lock() {
+                    writer.flush_current_block().with_context(|| {
+                        format!("flushing the AHR writer of session {session_id}")
+                    })?;
+                }
+            }
+        }
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let file = match std::fs::File::open(&events_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("opening {}", events_path.display()))
+                );
+            }
+        };
+        let len = file
+            .metadata()
+            .with_context(|| format!("reading the length of {}", events_path.display()))?
+            .len();
+        Ok(Some((file, len)))
+    }
+
     /// Empty a session's `events.ahr` so its recording can be uploaded again
     /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
     /// re-import truncates the recording).
@@ -1775,6 +1828,18 @@ pub fn visit_session_events(
     events_ahr_path: &Path,
     mut visit: impl FnMut(SessionEvent),
 ) -> Result<usize> {
+    visit_indexed_session_events(events_ahr_path, |_, event| visit(event))
+}
+
+/// [`visit_session_events`] with each record's `event_idx`, the number its
+/// writer gave it (HHP-M4: an uploaded event's id on its session's
+/// producer-numbered topic). The hub's own events mirrored into the
+/// recording carry the hub's count instead, which can repeat a producer
+/// number: a reader matches those to the session's stored rows.
+pub fn visit_indexed_session_events(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(u32, SessionEvent),
+) -> Result<usize> {
     if !events_ahr_path.exists() {
         debug!(
             path = %events_ahr_path.display(),
@@ -1814,20 +1879,26 @@ pub fn visit_session_events(
 }
 
 /// Decode the [`SessionEvent`] records among one block's events, in order,
-/// passing each to `visit`. A record that fails to deserialize is skipped
-/// with a warning. Returns how many were visited.
+/// passing each to `visit` with the record's `event_idx` (the number its
+/// writer gave it: an upload's producer sequence number, or the hub's own
+/// count for an event it appended; not unique across writers). A record
+/// that fails to deserialize is skipped with a warning. Returns how many
+/// were visited.
 fn visit_block_session_events(
     events_ahr_path: &Path,
     block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
-    visit: &mut impl FnMut(SessionEvent),
+    visit: &mut impl FnMut(u32, SessionEvent),
 ) -> usize {
     let mut count = 0;
     for ahr_event in block_events {
-        if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
+        if let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            payload, event_idx, ..
+        } = ahr_event
+        {
             match serde_json::from_slice::<SessionEvent>(&payload) {
                 Ok(event) => {
                     count += 1;
-                    visit(event);
+                    visit(event_idx, event);
                 }
                 Err(e) => {
                     warn!(
@@ -2008,7 +2079,7 @@ impl SessionEventsTail {
                 count = 0;
             }
             TailBlock::Block(block_events) => {
-                count += visit_block_session_events(&path, block_events, &mut |event| {
+                count += visit_block_session_events(&path, block_events, &mut |_, event| {
                     events.push(event)
                 });
             }
@@ -2489,7 +2560,10 @@ pub fn visit_block_summary_and_wait_events(
             first_ordinal.saturating_add(u64::try_from(agent_event_count).unwrap_or(u64::MAX));
         agent_event_count += 1;
         let summary = is_session_info_record(event_kind_tag, &payload);
-        if !summary && !is_wait_release_record(event_kind_tag, &payload) {
+        if !summary
+            && !is_wait_release_record(event_kind_tag, &payload)
+            && !is_turn_message_record(event_kind_tag, &payload)
+        {
             continue;
         }
         // A delivery's record carries the journal's reserved fields
@@ -2538,6 +2612,20 @@ fn is_wait_release_record(event_kind_tag: u8, payload: &[u8]) -> bool {
     }
     payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
         && payload_type(payload).as_deref() == Some(expected)
+}
+
+/// Whether an AHR record is a `thought` event: the agent's message, which
+/// an ended turn's wait carries as its last message (`crate::inbox::WaitFold`,
+/// `lastMessage`). Read by its tag and the payload's `type` alone, as
+/// [`is_wait_release_record`] reads its records; the fold leaves out the
+/// agent's thinking itself.
+fn is_turn_message_record(event_kind_tag: u8, payload: &[u8]) -> bool {
+    if event_kind_tag != EVENT_TAG_AGENT_MESSAGE {
+        return false;
+    }
+    payload.starts_with(br#"{"type":"thought","#)
+        || (payload.starts_with(format!(r#"{{"{DELIVERY_EVENT_INDEX_FIELD}""#).as_bytes())
+            && payload_type(payload).as_deref() == Some("thought"))
 }
 
 /// The top-level `type` of a JSON object payload, every other field skipped
@@ -2660,6 +2748,33 @@ pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
         return Ok(0);
     }
 
+    // From the block headers, decompressing only the first and last blocks
+    // (S3): a few hundred milliseconds where the full count below took a
+    // minute for a recording of a few GB, which a recorder's registration
+    // waits for at every daemon start. Exact: when the headers' figure cannot
+    // be shown to be the count, the full count gives it, as before.
+    let header_count = std::fs::metadata(events_ahr_path).and_then(|metadata| {
+        AhrReader::new(events_ahr_path)?.agent_event_count_from_headers(metadata.len())
+    });
+    let reason = match header_count {
+        Ok(Ok(count)) => {
+            trace!(
+                path = %events_ahr_path.display(),
+                agent_event_count = count,
+                "Counted agent events from the AHR block headers"
+            );
+            return Ok(count);
+        }
+        Ok(Err(fallback)) => fallback.label(),
+        Err(_) => "unreadable",
+    };
+    note_agent_event_count_fallback(reason);
+    debug!(
+        path = %events_ahr_path.display(),
+        reason,
+        "counting a recording's agent events in full: its block headers are not its count"
+    );
+
     let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
         format!(
             "Failed to open events AHR file at {}",
@@ -2683,6 +2798,31 @@ pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
     );
 
     Ok(count)
+}
+
+/// How many times [`count_agent_events`] counted a recording in full, by the
+/// reason its block headers were not the count
+/// ([`ah_recorder::reader::HeaderCountFallback::label`], or `unreadable`).
+static AGENT_EVENT_COUNT_FALLBACKS: std::sync::Mutex<Vec<(&str, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_agent_event_count_fallback(reason: &'static str) {
+    let mut fallbacks = AGENT_EVENT_COUNT_FALLBACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match fallbacks.iter_mut().find(|(known, _)| *known == reason) {
+        Some((_, count)) => *count += 1,
+        None => fallbacks.push((reason, 1)),
+    }
+}
+
+/// [`count_agent_events`]'s full counts so far, by reason, in the order the
+/// reasons were first seen.
+pub fn agent_event_count_fallbacks() -> Vec<(&'static str, u64)> {
+    AGENT_EVENT_COUNT_FALLBACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Build the path to a session's events AHR file.
@@ -2739,6 +2879,60 @@ pub fn is_safe_session_id_component(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// HHP-M2 F10: the AHR download's file handle covers what the writer had
+    /// buffered (it is flushed first), and still reads exactly that prefix
+    /// after a re-import truncates the recording, which removes the file and
+    /// writes a new one under its name.
+    #[test]
+    fn a_flushed_session_file_reads_its_prefix_after_a_truncation() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = super::AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let session = "f10-session";
+        assert!(
+            registry.flushed_session_file(session).expect("open").is_none(),
+            "no recording"
+        );
+        for index in 0..50_u32 {
+            registry
+                .write_event(
+                    session,
+                    &ah_rest_api_contract::SessionEvent::status(
+                        ah_rest_api_contract::SessionStatus::Running,
+                        1_000 + u64::from(index),
+                    ),
+                    index,
+                )
+                .expect("write event");
+        }
+        // Not flushed by the caller: the open flushes the buffered block.
+        let (mut file, len) =
+            registry.flushed_session_file(session).expect("open").expect("a recording");
+        let on_disk = std::fs::read(super::events_ahr_path(dir.path(), session)).expect("read");
+        assert_eq!(
+            len,
+            on_disk.len() as u64,
+            "the length is the flushed file's"
+        );
+        assert!(len > 0);
+        assert_eq!(
+            registry.read_session_file(session).expect("read").expect("bytes"),
+            on_disk,
+            "the same bytes read_session_file returns"
+        );
+
+        registry.truncate_session(session).expect("truncate");
+        let mut streamed = Vec::new();
+        (&mut file).take(len).read_to_end(&mut streamed).expect("read the handle");
+        assert_eq!(
+            streamed, on_disk,
+            "the handle still reads the prefix it measured"
+        );
+    }
 
     /// M16 review finding 8: a delivered `user_input` record is a release
     /// record whatever order its payload's keys come in. Without
@@ -3802,6 +3996,25 @@ mod tests {
         assert!(!is_safe_session_id_component("with\0null"));
     }
 
+    /// The recording-summary maintainer folds the agent's messages, which an
+    /// ended turn carries (`lastMessage`), as well as the records that
+    /// release a wait.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_thought_record_reaches_the_wait_fold() {
+        let thought = serde_json::to_vec(&SessionEvent::thought("Done.".into(), None, 0)).unwrap();
+        assert!(is_turn_message_record(EVENT_TAG_AGENT_MESSAGE, &thought));
+        let error = serde_json::to_vec(&SessionEvent::error("boom".into(), 0)).unwrap();
+        assert!(
+            !is_turn_message_record(EVENT_TAG_AGENT_MESSAGE, &error),
+            "an error is not a message"
+        );
+        assert!(
+            !is_turn_message_record(EVENT_TAG_SESSION_INFO, &thought),
+            "only an agent message's tag"
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_event_kind_tags() {
@@ -3823,5 +4036,49 @@ mod tests {
 
         let input = SessionEvent::user_input("hello".into(), "text", None, None, 0);
         assert_eq!(session_event_kind_tag(&input), EVENT_TAG_USER_MESSAGE);
+    }
+
+    /// A recording the registry wrote, over several blocks (S3): counted from
+    /// its block headers, with no full count, and the figure the full count
+    /// gives.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registry_written_recording_is_counted_from_its_block_headers() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let text = "x".repeat(1_000);
+        for batch in 0..6 {
+            let events: Vec<SessionEvent> = (0..500)
+                .map(|index| {
+                    SessionEvent::user_input(
+                        format!("{text} {batch} {index}"),
+                        "text",
+                        None,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            registry.append_events("counted", &events).expect("append").expect("written");
+        }
+        registry.flush_session("counted");
+        let path = events_ahr_path(tmp.path(), "counted");
+        let length = std::fs::metadata(&path).expect("recording").len();
+        let blocks = AhrReader::new(&path).expect("open").block_spans(length).expect("spans").len();
+        assert!(blocks > 2, "a recording of several blocks: {blocks}");
+        let before = agent_event_count_fallbacks();
+        let counted = count_agent_events(&path).expect("count");
+        assert_eq!(
+            agent_event_count_fallbacks(),
+            before,
+            "a registry's recording was counted in full"
+        );
+        let full = AhrReader::new(&path)
+            .expect("open")
+            .visit_agent_event_records(|_, _, _, _| Ok(()))
+            .expect("full count");
+        assert_eq!(counted, full);
+        assert_eq!(counted, 3_000);
     }
 }

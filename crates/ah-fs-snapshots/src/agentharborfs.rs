@@ -98,6 +98,10 @@ const META_MOUNT_ROOT: &str = "agentharborfs.mount.root";
 /// Metadata key for the workspace path inside the FUSE mount.
 #[allow(dead_code)] // Reserved for future use
 const META_WORKSPACE_PATH: &str = "agentharborfs.workspace.path";
+/// The daemon branch a snapshot of a plain directory was captured through
+/// (`AgentHarborFsProvider::capture_plain_directory`): it holds the
+/// snapshot as an explicit snapshot of a live branch, and is deleted with it.
+const META_CAPTURE_BRANCH: &str = "agentharborfs.capture.branch";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const ENV_INTERPOSE_PRELOADED: &str = "AGENTHARBORFS_INTERPOSE_PRELOADED";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -522,6 +526,41 @@ mod interpose_cleanup_token_tests {
         assert_eq!(fuse_branch_from_cleanup_token("ah_1234_5678_1"), None);
     }
 
+    /// With no FUSE mount containing the path and no ah-fs-snapshots daemon to
+    /// bring a host up, AgentHarborFS is unusable and scores 0, so
+    /// `--fs-snapshots auto` never selects it. It scored 5 before, which won
+    /// whenever every other provider scored 0 (a directory that is not a Git
+    /// repository), and the launch then failed instead of falling back.
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(agentharborfs_mount_env)]
+    #[test]
+    fn an_unstartable_host_scores_zero_so_auto_never_selects_it() {
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let socket_var = ah_fs_snapshots_daemon::client::DaemonClient::SOCKET_ENV_VAR;
+        let _restore = RestoreEnv(socket_var, std::env::var_os(socket_var));
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A daemon socket path that does not exist: nothing can bring a host up.
+        std::env::set_var(socket_var, dir.path().join("no-daemon.sock"));
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+
+        let caps = AgentHarborFsProvider::new().detect_capabilities(&workspace);
+        assert_eq!(caps.score, 0, "notes: {:?}", caps.notes);
+        assert!(
+            caps.notes.iter().any(|n| n.contains("daemon is not running")),
+            "the reason is reported: {:?}",
+            caps.notes
+        );
+    }
+
     /// The on-demand mount point is keyed per workspace (so distinct workspaces
     /// never collide on one mount) and stable for a given workspace (so repeated
     /// branch-creates reuse its host); an explicit override is honoured verbatim.
@@ -610,8 +649,14 @@ fn try_snapshot_via_interpose_env(
     let mut client = harness
         .connect()
         .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
+    // A process bound to the branch snapshots its own branch (no id: the
+    // daemon takes its binding). A host process taking a snapshot of a
+    // recorded interpose branch (`ah snapshot create --branch B`) is not
+    // bound, and with no id would capture the daemon's default branch, the
+    // baseline: it names the branch.
+    let named = (!inside_interpose_branch()).then(|| branch_id.clone()).flatten();
     let snapshot = client
-        .snapshot_create(label.map(|s| s.to_string()), None)
+        .snapshot_create(label.map(|s| s.to_string()), named)
         .map_err(|e| provider_error("AgentHarborFS snapshot_create via the interpose daemon", e))?;
 
     let mut meta = HashMap::new();
@@ -620,6 +665,7 @@ fn try_snapshot_via_interpose_env(
     }
     meta.insert(META_SOCKET_PATH.into(), socket_path.display().to_string());
     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+    meta.insert(META_WORKSPACE_PATH.into(), exec_path.display().to_string());
     if let Some(vfs_path) = compute_vfs_relative_path(exec_path) {
         meta.insert(META_EXPORT_SCOPE.into(), vfs_path);
     }
@@ -679,9 +725,13 @@ fn try_snapshot_via_fuse_env(
     };
 
     // Branch id is set by the outer sandbox launcher when it bound the
-    // session to a specific branch.  When absent, snapshot the default
-    // branch — same fallback the launcher uses.
-    let branch_id = std::env::var("AGENTHARBORFS_BRANCH_ID").ok();
+    // session to a specific branch. When absent, snapshot the branch whose
+    // directory holds the workspace (`<mount>/branches/<id>/…`, the path a
+    // snapshot of a recorded branch names), else the default branch — same
+    // fallback the launcher uses.
+    let branch_id = std::env::var("AGENTHARBORFS_BRANCH_ID")
+        .ok()
+        .or_else(|| enclosing_branch_of_workspace(&mount_root, exec_path));
 
     let snapshot = control
         .snapshot_create(label, branch_id.as_deref())
@@ -692,6 +742,7 @@ fn try_snapshot_via_fuse_env(
         meta.insert(META_BRANCH_ID.into(), b.into());
     }
     meta.insert(META_MOUNT_ROOT.into(), mount_root.display().to_string());
+    meta.insert(META_WORKSPACE_PATH.into(), exec_path.display().to_string());
     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
 
     Ok(Some(SnapshotRef {
@@ -742,6 +793,26 @@ fn interpose_preload_configured() -> bool {
 #[cfg(target_os = "linux")]
 fn interpose_preload_configured() -> bool {
     std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some() || std::env::var_os("LD_PRELOAD").is_some()
+}
+
+/// Whether this process runs bound to an AgentHarborFS interpose branch: the
+/// interpose shim is preloaded into it (named in `LD_PRELOAD` /
+/// `DYLD_INSERT_LIBRARIES`, as `ah branch exec` and `ah sandbox` start a bound
+/// process) and the branch it binds to is named
+/// (`AGENTHARBORFS_BRANCH_ID`). Its daemon connections are then bound to that
+/// branch's scope (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+/// § Bound control channels).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn inside_interpose_branch() -> bool {
+    let preload = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let shim_preloaded =
+        std::env::var(preload).is_ok_and(|value| value.contains("agentharborfs_interpose_shim"));
+    shim_preloaded
+        && std::env::var_os("AGENTHARBORFS_BRANCH_ID").is_some_and(|value| !value.is_empty())
 }
 
 // Phase 1 of Auto-Daemonization.md (Windows): make the per-user AgentHarborFS
@@ -960,15 +1031,10 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
         }
     }
 
-    // Own the overlay files as the workspace owner, not the daemon's euid —
-    // the daemon may run as root (mirrors `AgentHarborFsHarness::start`).
-    let (uid, gid) = {
-        use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(workspace_root) {
-            Ok(meta) => (meta.uid(), meta.gid()),
-            Err(_) => unsafe { (libc::geteuid(), libc::getegid()) },
-        }
-    };
+    // Own the overlay files as the caller (or, for a root caller, as the
+    // workspace owner), never as the daemon's euid: the daemon may run as root
+    // and refuses an identity the caller does not hold.
+    let (uid, gid) = daemon_mount_identity(workspace_root);
 
     let request = AgentHarborFsFuseMountRequest {
         mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
@@ -1087,6 +1153,51 @@ pub struct AgentHarborFsProvider {
 }
 
 impl AgentHarborFsProvider {
+    /// Capture the plain directory `dir` under the interpose or FUSE
+    /// transport (`specs/CLI/snapshot.md` § `ah snapshot create`:
+    /// `--workspace-path` names a directory; WA3b, a session subset's
+    /// baseline).
+    ///
+    /// An AgentHarborFS snapshot lives in a session, so one is started over
+    /// `dir` (a branch of it, holding exactly its content), the branch is
+    /// snapshotted, and the session is handed off as `ah branch create`
+    /// hands off a branch (it outlives this process). The capture
+    /// branch stays, recorded with the snapshot, and is deleted with it
+    /// (`delete_snapshot`): deleting it at once would make the snapshot an
+    /// orphan, which the daemon releases with its last dependent branch
+    /// (WA3b D1), while a baseline must outlive its instances. A later
+    /// process branches it through the socket the snapshot records.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn capture_plain_directory(&self, dir: &Path, label: Option<&str>) -> Result<SnapshotRef> {
+        let ws = self.prepare_writable_workspace(dir, WorkingCopyMode::CowOverlay)?;
+        let snapshot = match self.snapshot_now(&ws, label) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let _ = self.cleanup(&ws.cleanup_token);
+                return Err(error);
+            }
+        };
+        let branch_id = {
+            let state = self._state.lock().expect("AgentHarborFS provider state poisoned");
+            match state.sessions.get(&ws.cleanup_token) {
+                Some(MacOsSession::Interpose(session)) => session.branch_id.clone(),
+                Some(MacOsSession::Fuse(session)) => session.branch_id.clone(),
+                _ => {
+                    return Err(Error::provider(
+                        "the directory's capture session is neither an interpose nor a FUSE \
+                         session",
+                    ));
+                }
+            }
+        };
+        self.release_cleanup_ownership(&ws.cleanup_token)?;
+        let mut snapshot = snapshot;
+        snapshot.meta.insert(META_CAPTURE_BRANCH.into(), branch_id);
+        Ok(snapshot)
+    }
+}
+
+impl AgentHarborFsProvider {
     /// Create a new AgentHarborFsProvider with auto-detected mode.
     pub fn new() -> Self {
         Self::with_mode(AgentHarborFsMode::Auto)
@@ -1159,7 +1270,9 @@ impl AgentHarborFsProvider {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    if agentharborfs::modes::supports_fskit() {
+                    if macos_fskit::auto_mode(macos_fskit::unavailable_reason().as_deref())
+                        == AgentHarborFsMode::FSKit
+                    {
                         tracing::info!("FSKit available: auto-selecting FSKit mode");
                         AgentHarborFsMode::FSKit
                     } else {
@@ -1170,7 +1283,7 @@ impl AgentHarborFsProvider {
                         // downgrade). Emit a warn that names which condition
                         // failed (version gate vs extension-not-registered) and
                         // its remedy.
-                        let reason = agentharborfs::modes::fskit_unavailable_reason()
+                        let reason = macos_fskit::unavailable_reason()
                             .unwrap_or_else(|| "FSKit is unavailable on this host".to_string());
                         tracing::warn!(
                             requested_mode = "Auto",
@@ -1271,11 +1384,18 @@ impl AgentHarborFsProvider {
             );
             (existing_branch_id.to_string(), None)
         } else {
-            // Create a new snapshot of the current (default) branch state, then
-            // create a CoW branch from it. This gives the workspace write
-            // isolation: reads fall through to the lower layer while writes go
-            // to the branch overlay.
-            let snapshot = control.snapshot_create(None, None)?;
+            // Create a new snapshot of the current state of the branch the
+            // workspace is in (the default branch for a workspace outside
+            // every branch directory, the enclosing branch for one inside
+            // `branches/<id>/`), then create a CoW branch from it. This gives
+            // the workspace write isolation: reads fall through to the lower
+            // layer while writes go to the branch overlay.
+            let enclosing = (!on_demand)
+                .then(|| {
+                    enclosing_branch_of_workspace(&workspace.mount_root, &workspace.workspace_path)
+                })
+                .flatten();
+            let snapshot = control.snapshot_create(None, enclosing.as_deref())?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
             (branch.id, Some(snapshot.id))
@@ -1450,7 +1570,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 if !Self::experimental_flag_enabled() {
                     // On macOS with FSKit, don't suggest the experimental env var
                     #[cfg(target_os = "macos")]
-                    if !agentharborfs::modes::supports_fskit() {
+                    if !macos_fskit::supported() {
                         notes.push(
                             "AgentHarborFS provider is not available on this platform.".into(),
                         );
@@ -1501,10 +1621,18 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                         repo.display(),
                                         err
                                     ));
-                                    // Baseline experimental score, below Git
-                                    // (10), so `--fs-snapshots auto` does not
-                                    // pick a provider that cannot start a host.
-                                    score = 5;
+                                    // Unusable: nothing can bring a host up, so
+                                    // score 0, which `auto` never selects and an
+                                    // explicit request refuses with these notes
+                                    // (`provider_for_kind`). A non-zero "baseline"
+                                    // was selectable whenever every other provider
+                                    // scored 0 (a directory that is not a Git
+                                    // repository), and the launch then failed
+                                    // instead of falling back (FS-Snapshots-
+                                    // Overview.md § Provider Selection (Auto):
+                                    // "preferred when its host can be brought up
+                                    // for the path, and below Git otherwise").
+                                    score = 0;
                                 }
                             }
                         }
@@ -1561,10 +1689,10 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                      bundle that ships the host binary beside ah.exe, or build \
                                      it with: cargo build --release -p agentharborfs-winfsp-host"
                                 ));
-                                // Baseline experimental score, below Git (10),
-                                // so `--fs-snapshots auto` does not pick a
-                                // provider that cannot start its host.
-                                score = 5;
+                                // Unusable without its host helper: score 0,
+                                // which `auto` never selects (see the Linux
+                                // branch above for why not a non-zero baseline).
+                                score = 0;
                             }
                         }
                     }
@@ -1581,7 +1709,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // reporting the notes of every probed provider, and a
                         // detected-but-unusable FSKit is otherwise invisible.
                         #[cfg(target_os = "macos")]
-                        match agentharborfs::modes::fskit_unavailable_reason() {
+                        match macos_fskit::unavailable_reason() {
                             None => notes.push(
                                 "FSKit available on macOS 15.4+ (native Apple framework); \
                                  AgentHarborFS Auto selects FSKit"
@@ -1598,7 +1726,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     // it's production-ready and doesn't need the env var.
                     #[cfg(target_os = "macos")]
                     {
-                        if agentharborfs::modes::supports_fskit() {
+                        if macos_fskit::supported() {
                             notes.push(
                                 "FSKit available on macOS 15.4+ (native Apple framework)".into(),
                             );
@@ -1646,7 +1774,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
             // FSKit is production-ready and doesn't need the env var.
             #[cfg(target_os = "macos")]
             {
-                if agentharborfs::modes::supports_fskit() {
+                if macos_fskit::supported() {
                     tracing::info!("FSKit available on macOS 15.4+, bypassing experimental gate");
                 } else {
                     return Err(Error::provider(
@@ -2020,6 +2148,17 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     if let Some(snap) = try_snapshot_via_fuse_env(&ws.exec_path, label)? {
                         return Ok(snap);
                     }
+                    // A plain directory (`ah snapshot create --workspace-path
+                    // <dir>` with no session of this process behind it):
+                    // capture it through a session of its own.
+                    if ws.cleanup_token.is_empty()
+                        && matches!(
+                            self.effective_mode(),
+                            AgentHarborFsMode::Interpose | AgentHarborFsMode::Fuse
+                        )
+                    {
+                        return self.capture_plain_directory(&ws.exec_path, label);
+                    }
                     return Err(Error::provider(format!(
                         "Unknown AgentHarborFS workspace cleanup token: {}",
                         ws.cleanup_token
@@ -2066,6 +2205,13 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     meta.insert(
                         META_SOCKET_PATH.into(),
                         harness.socket_path().display().to_string(),
+                    );
+                    // The workspace the snapshot is of, which a later process
+                    // branches it at (`branch_from_snapshot` through the
+                    // recorded socket), as the env-bound path records it.
+                    meta.insert(
+                        META_WORKSPACE_PATH.into(),
+                        ws.exec_path.display().to_string(),
                     );
                     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
 
@@ -2343,6 +2489,71 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
         )))
     }
 
+    /// Delete one snapshot through the control endpoint it recorded
+    /// (`snapshot.delete`): the interpose daemon's socket, or the mount's
+    /// control file. A snapshot a live branch was made from is refused
+    /// (`EBUSY`) and stays; one the server no longer holds is already gone.
+    /// A snapshot with no durable endpoint (an FSKit session's) is refused
+    /// rather than guessed at.
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        if snap.provider != SnapshotProviderKind::AgentHarborFs {
+            return Err(Error::provider(format!(
+                "AgentHarborFS delete received a {:?} snapshot",
+                snap.provider
+            )));
+        }
+        let snapshot_id =
+            snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(socket_path) = snap.meta.get(META_SOCKET_PATH) {
+            runtime::snapshot_delete_at_socket(Path::new(socket_path), &snapshot_id).map_err(
+                |error| {
+                    provider_error(
+                        &format!("delete AgentHarborFS snapshot {snapshot_id} at {socket_path}"),
+                        error,
+                    )
+                },
+            )?;
+            // A plain directory's capture branch goes with its snapshot.
+            if let Some(branch) = snap.meta.get(META_CAPTURE_BRANCH) {
+                runtime::delete_interpose_branch(Path::new(socket_path), branch).map_err(
+                    |error| {
+                        provider_error(
+                            &format!("delete the capture branch {branch} at {socket_path}"),
+                            error,
+                        )
+                    },
+                )?;
+            }
+            // The last object of an interpose session ends it.
+            runtime::release_interpose_session_if_empty(Path::new(socket_path)).map_err(
+                |error| {
+                    provider_error(
+                        &format!("release the AgentHarborFS session at {socket_path}"),
+                        error,
+                    )
+                },
+            )?;
+            return Ok(());
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Some(mount_root) = snap.meta.get(META_MOUNT_ROOT) {
+            let control = fuse::ControlClient::new(
+                Path::new(mount_root).join(".agentharborfs").join("control"),
+            )?;
+            control.snapshot_delete(&snapshot_id)?;
+            // A plain directory's capture branch goes with its snapshot.
+            if let Some(branch) = snap.meta.get(META_CAPTURE_BRANCH) {
+                control.branch_delete(branch)?;
+            }
+            return Ok(());
+        }
+        Err(Error::provider(format!(
+            "AgentHarborFS snapshot {} has no recoverable control endpoint to delete it through",
+            snap.id
+        )))
+    }
+
     #[allow(clippy::needless_return)]
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2498,6 +2709,74 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
     ) -> Result<PreparedWorkspace> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            // A snapshot taken through a FUSE mount's control file by another
+            // process (`ah snapshot create`, an in-sandbox `ah agent fs
+            // snapshot`) names the mount, not a session of this process:
+            // branch it through that mount's control file.
+            if !snap.meta.contains_key(META_SESSION_TOKEN) {
+                if let Some(mount_root) = snap.meta.get(META_MOUNT_ROOT).map(PathBuf::from) {
+                    let requested_mode = match mode {
+                        WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                            WorkingCopyMode::CowOverlay
+                        }
+                        other => return Self::unsupported_mode(other),
+                    };
+                    let snapshot_id =
+                        snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+                    let workspace_path = snap
+                        .meta
+                        .get(META_WORKSPACE_PATH)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| mount_root.clone());
+                    let control = fuse::ControlClient::new(
+                        mount_root.join(".agentharborfs").join("control"),
+                    )?;
+                    return self.create_fuse_branch(
+                        &snapshot_id,
+                        requested_mode,
+                        control,
+                        workspace_path,
+                        mount_root,
+                    );
+                }
+            }
+            // An interpose snapshot names the daemon's socket. When no session
+            // of this process holds it (the process that captured it is gone:
+            // `ah snapshot create --branch B`, then `ah branch create
+            // --from-snapshot` in another process), branch it through that
+            // socket (`specs/CLI/snapshot.md` § `ah branch create`).
+            if let Some(socket) = snap.meta.get(META_SOCKET_PATH).map(PathBuf::from) {
+                let held_here = snap.meta.get(META_SESSION_TOKEN).is_some_and(|token| {
+                    self._state
+                        .lock()
+                        .map(|state| state.sessions.contains_key(token))
+                        .unwrap_or(false)
+                });
+                if !held_here {
+                    let requested_mode = match mode {
+                        WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                            WorkingCopyMode::CowOverlay
+                        }
+                        other => return Self::unsupported_mode(other),
+                    };
+                    let snapshot_id =
+                        snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+                    let workspace_path =
+                        snap.meta.get(META_WORKSPACE_PATH).map(PathBuf::from).ok_or_else(|| {
+                            Error::provider(format!(
+                                "AgentHarborFS interpose snapshot {} does not record the \
+                                 workspace it was taken of",
+                                snap.id
+                            ))
+                        })?;
+                    return self.branch_interpose_snapshot_at_socket(
+                        &socket,
+                        &snapshot_id,
+                        workspace_path,
+                        requested_mode,
+                    );
+                }
+            }
             let session_token = snap.meta.get(META_SESSION_TOKEN).ok_or_else(|| {
                 Error::provider("AgentHarborFS snapshot missing session metadata")
             })?;
@@ -3203,6 +3482,27 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
         }
     }
 
+    fn interpose_binding(&self, token: &str) -> Option<ah_fs_snapshots_traits::InterposeBinding> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let state = self._state.lock().ok()?;
+            match state.sessions.get(token)? {
+                MacOsSession::Interpose(session) => {
+                    Some(ah_fs_snapshots_traits::InterposeBinding {
+                        endpoint: session.harness.socket_path().to_path_buf(),
+                        branch_id: session.branch_id.clone(),
+                    })
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = token;
+            None
+        }
+    }
+
     fn release_cleanup_ownership(&self, token: &str) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -3225,8 +3525,15 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 // daemon branch alive for the token-based owner — exactly the
                 // FUSE handoff contract. Without this, `ah branch create
                 // --fs-snapshots agentharborfs-interpose` fails to hand off.
+                // The branch then belongs to its ledger obligation, not to this
+                // process (`specs/CLI/snapshot.md` § `ah branch exec`, "The
+                // binding belongs to the branch"): the supervisor session and
+                // the runtime directory holding the daemon's socket stay when
+                // this process exits, so a later `ah branch exec` binds to it
+                // and `ah branch delete` closes it.
                 Some(MacOsSession::Interpose(session)) => {
                     session.harness.release_supervisor_session_ownership();
+                    session.harness.keep_runtime_dir();
                     Ok(())
                 }
                 #[cfg(target_os = "macos")]
@@ -3456,6 +3763,56 @@ impl AgentHarborFsProvider {
         })
     }
 
+    /// Branch interpose snapshot `snapshot_id` through the daemon at `socket`,
+    /// for a process that holds no session of it. The new branch is held as
+    /// a session of this process until `ah branch create` hands it to its
+    /// ledger obligation, as [`Self::prepare_agentharborfs_workspace`] does;
+    /// its working copy is the source path (no process uses another).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn branch_interpose_snapshot_at_socket(
+        &self,
+        socket: &Path,
+        snapshot_id: &str,
+        workspace_path: PathBuf,
+        requested_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        let harness =
+            runtime::AgentHarborFsHarness::connect_to_socket(socket, &workspace_path, None)
+                .map_err(|e| provider_error("connect to the AgentHarborFS interpose daemon", e))?;
+        let mut client = harness
+            .connect()
+            .map_err(|e| provider_error("connect to the AgentHarborFS daemon control socket", e))?;
+        let branch = client
+            .branch_create(snapshot_id, Some(generate_unique_id()))
+            .map_err(|e| provider_error("AgentHarborFS branch_create", e))?;
+        let daemon_cleanup_token = branch.cleanup_token.ok_or_else(|| {
+            Error::provider("AgentHarborFS daemon did not return an interpose cleanup token")
+        })?;
+        let cleanup_token = interpose_cleanup_token_for_daemon_token(&daemon_cleanup_token);
+        let session = AgentHarborFsSession {
+            harness: harness.clone(),
+            supervisor_session: None,
+            cleanup_token: cleanup_token.clone(),
+            workspace_path: workspace_path.clone(),
+            source_repo: workspace_path.clone(),
+            branch_id: branch.id.clone(),
+            current_snapshot: Mutex::new(Some(snapshot_id.to_string())),
+            mode: requested_mode,
+            readonly_exports: Vec::new(),
+        };
+        self._state
+            .lock()
+            .expect("AgentHarborFS provider state poisoned")
+            .sessions
+            .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
+        Ok(PreparedWorkspace {
+            exec_path: workspace_path,
+            working_copy: requested_mode,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token,
+        })
+    }
+
     /// Common AgentHarborFS workspace preparation logic
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn prepare_agentharborfs_workspace(
@@ -3489,25 +3846,46 @@ impl AgentHarborFsProvider {
         // branch saw a stale upper-VFS entry for csources_v3/.git from
         // a prior run even though the host workspace was empty.
         let branch_name = generate_unique_id();
-        let mut branch_path_policy = self.path_policy.clone().unwrap_or_default();
-        if !branch_path_policy.workspace_roots.iter().any(|root| root == &workspace_path) {
-            branch_path_policy.workspace_roots.push(workspace_path.clone());
-        }
-        if let Some(exec_path) = &backstore_exec_path {
-            if !branch_path_policy.workspace_roots.iter().any(|root| root == exec_path) {
-                branch_path_policy.workspace_roots.push(exec_path.clone());
+        let branch = if inside_interpose_branch() {
+            // A process bound to an interpose branch (`ah branch exec B --
+            // ah branch create`, or a hosted interpose session) makes a child
+            // of its own branch, holding that branch's current state: it
+            // snapshots its own branch and branches the snapshot. The daemon
+            // confines its connection to that branch's scope, where a blank
+            // branch (which reads the baseline) and a path policy of its own
+            // are refused; the child inherits its parent's policy
+            // (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+            // § Bound control channels; `specs/CLI/snapshot.md`
+            // § `ah branch create`, "Parent").
+            let snapshot = client
+                .snapshot_create(None, None)
+                .map_err(|e| provider_error("snapshot the enclosing AgentHarborFS branch", e))?;
+            client
+                .branch_create(&snapshot.id, Some(branch_name.clone()))
+                .map_err(|e| provider_error("AgentHarborFS branch_create", e))?
+        } else {
+            let mut branch_path_policy = self.path_policy.clone().unwrap_or_default();
+            if !branch_path_policy.workspace_roots.iter().any(|root| root == &workspace_path) {
+                branch_path_policy.workspace_roots.push(workspace_path.clone());
             }
-        }
-        let branch_path_policy_json =
-            Some(serde_json::to_vec(&branch_path_policy).map_err(|e| {
-                Error::provider(format!("serialising AgentHarborFS path policy: {e}"))
-            })?);
-        let branch = client
-            .branch_create_blank_with_policy_json(
-                Some(branch_name.clone()),
-                branch_path_policy_json,
-            )
-            .map_err(|e| provider_error("AgentHarborFS branch_create_blank_with_policy_json", e))?;
+            if let Some(exec_path) = &backstore_exec_path {
+                if !branch_path_policy.workspace_roots.iter().any(|root| root == exec_path) {
+                    branch_path_policy.workspace_roots.push(exec_path.clone());
+                }
+            }
+            let branch_path_policy_json =
+                Some(serde_json::to_vec(&branch_path_policy).map_err(|e| {
+                    Error::provider(format!("serialising AgentHarborFS path policy: {e}"))
+                })?);
+            client
+                .branch_create_blank_with_policy_json(
+                    Some(branch_name.clone()),
+                    branch_path_policy_json,
+                )
+                .map_err(|e| {
+                    provider_error("AgentHarborFS branch_create_blank_with_policy_json", e)
+                })?
+        };
 
         // Note: Process binding should happen when the actual process is spawned,
         // not during workspace preparation. The interposition mechanism will
@@ -4700,16 +5078,13 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
     let relative_path = workspace_path
         .strip_prefix(&branches_prefix)
         .ok()
-        .and_then(|p| {
-            // p is `<old_branch_id>/subpath/...`, skip the branch ID component
+        .map(|p| {
+            // p is `<old_branch_id>/subpath/...`, skip the branch ID component.
+            // An empty remainder is the old branch's root, which re-parents
+            // to the new branch's root.
             let mut comps = p.components();
             comps.next(); // skip the old branch ID
-            let remainder = comps.as_path();
-            if remainder.as_os_str().is_empty() {
-                None
-            } else {
-                Some(remainder.to_path_buf())
-            }
+            comps.as_path().to_path_buf()
         })
         .or_else(|| {
             // Path is at the mount root level: relative to mount root
@@ -4732,6 +5107,23 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
         });
 
     mount_root.join("branches").join(branch_id).join(&relative_path)
+}
+
+/// The branch whose directory holds `workspace_path` in the mount at
+/// `mount_root` (`<mount>/branches/<id>/…`), or `None` for a workspace at the
+/// mount's root level or outside it.
+///
+/// A workspace inside a branch directory is that branch's working copy, so a
+/// new branch of it must be made from a snapshot of that branch, not of the
+/// mount's default branch (`specs/CLI/snapshot.md` § `ah branch create`,
+/// "Parent"; `specs/AgentHarborFS/Branch-Directory-Architecture.md`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn enclosing_branch_of_workspace(mount_root: &Path, workspace_path: &Path) -> Option<String> {
+    let inside = workspace_path.strip_prefix(mount_root.join("branches")).ok()?;
+    match inside.components().next()? {
+        std::path::Component::Normal(id) => Some(id.to_string_lossy().into_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -4782,6 +5174,7 @@ fn drive_relative_components(path: &Path) -> PathBuf {
 mod compute_branch_exec_path_tests {
     use super::{
         compute_branch_exec_path, compute_branch_root_exec_path, drive_relative_components,
+        enclosing_branch_of_workspace,
     };
     use std::path::{Path, PathBuf};
 
@@ -4820,6 +5213,44 @@ mod compute_branch_exec_path_tests {
             out,
             PathBuf::from("/tmp/agentharborfs-fuse/mount/branches/newbr/project")
         );
+    }
+
+    /// A workspace that is an existing branch's root (the provider path of
+    /// the enclosing branch a nested `ah branch create` snapshots) re-parents
+    /// to the new branch's root, not to `branches/<new>/branches/<old>`.
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn workspace_at_an_existing_branch_root() {
+        let mount = Path::new("/tmp/agentharborfs-fuse/mount");
+        let ws = Path::new("/tmp/agentharborfs-fuse/mount/branches/old");
+        let out = compute_branch_exec_path(mount, ws, "newbr");
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentharborfs-fuse/mount/branches/newbr")
+        );
+    }
+
+    /// The branch a workspace inside a mount's branch directory lives in;
+    /// none for a workspace at the mount root level or outside the mount.
+    #[test]
+    fn the_enclosing_branch_of_a_workspace_is_read_from_its_path() {
+        let mount = Path::new("/tmp/agentharborfs-fuse/mount");
+        for (ws, expected) in [
+            ("/tmp/agentharborfs-fuse/mount/branches/old", Some("old")),
+            (
+                "/tmp/agentharborfs-fuse/mount/branches/old/project/src",
+                Some("old"),
+            ),
+            ("/tmp/agentharborfs-fuse/mount/branches", None),
+            ("/tmp/agentharborfs-fuse/mount/project", None),
+            ("/elsewhere/project", None),
+        ] {
+            assert_eq!(
+                enclosing_branch_of_workspace(mount, Path::new(ws)).as_deref(),
+                expected,
+                "{ws}"
+            );
+        }
     }
 
     #[test]
@@ -5494,6 +5925,19 @@ mod fuse {
         /// (their snapshots are metadata-only). Only reachable on
         /// macOS/Linux — the Windows WinFsp path uses a different
         /// mechanism to report snapshot cost.
+        /// `snapshot.delete` through the mount's control file, returning the
+        /// bytes reclaimed; `EBUSY` while a live branch was made from it.
+        pub fn snapshot_delete(&self, snapshot_id: &str) -> Result<u64> {
+            let request = Request::snapshot_delete(snapshot_id.to_string());
+            match self.send_request(request)? {
+                Response::SnapshotDelete(resp) => Ok(resp.bytes_reclaimed),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_delete: {:?}",
+                    other
+                ))),
+            }
+        }
+
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         pub fn snapshot_info(&self, snapshot_id: &str) -> Result<(u64, u64)> {
             let request = Request::snapshot_info(snapshot_id.to_string());
@@ -6211,6 +6655,125 @@ mod fskit_control {
     }
 }
 
+/// The uid and gid this process names in an `ah-fs-snapshots-daemon` mount
+/// request (`MountAgentHarborFsFuse`, `MountAgentHarborFsInterpose[WithHints]`)
+/// for files rooted at `owner_dir`.
+///
+/// The daemon authorises a requested identity against the connection's peer
+/// credentials: a non-root peer may name only its own uid and a gid it holds
+/// (`specs/Sandboxing/Privileged-Daemon.md` § "Requested identities are
+/// authorised against the peer"). A root caller still names the directory's
+/// owner, so overlay files belong to the workspace owner rather than to root.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn daemon_mount_identity(owner_dir: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid/getegid have no preconditions and cannot fail.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let owner = std::fs::metadata(owner_dir).ok().map(|meta| (meta.uid(), meta.gid()));
+    select_daemon_mount_identity(euid, egid, owner, caller_holds_supplementary_group)
+}
+
+/// Pure decision behind [`daemon_mount_identity`], separated so the rule can
+/// be tested without a second user or group on the host.
+///
+/// * `euid == 0`: the directory owner (falling back to root's own identity
+///   when the directory cannot be read), as before the daemon checked it.
+/// * otherwise: the caller's own uid, and the directory's group when the
+///   caller holds it as its effective gid or (per `holds_supplementary`) as a
+///   supplementary group the daemon can verify; otherwise the effective gid.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn select_daemon_mount_identity(
+    euid: u32,
+    egid: u32,
+    owner: Option<(u32, u32)>,
+    holds_supplementary: impl Fn(u32) -> bool,
+) -> (u32, u32) {
+    if euid == 0 {
+        return owner.unwrap_or((euid, egid));
+    }
+    let gid = match owner {
+        Some((_, gid)) if gid == egid || holds_supplementary(gid) => gid,
+        _ => egid,
+    };
+    (euid, gid)
+}
+
+/// Whether this process holds `gid` as a supplementary group that the daemon
+/// can see. The Linux daemon reads the peer's supplementary groups with
+/// `SO_PEERGROUPS`, which reports the same set as `getgroups(2)`.
+#[cfg(target_os = "linux")]
+fn caller_holds_supplementary_group(gid: u32) -> bool {
+    // SAFETY: a zero-length call only returns the group count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `groups` has room for exactly `count` entries.
+    let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    filled > 0 && groups[..filled as usize].contains(&gid)
+}
+
+/// The macOS daemon sees only the peer's primary gid (`getpeereid(2)`), so no
+/// supplementary group is one it would accept.
+#[cfg(target_os = "macos")]
+fn caller_holds_supplementary_group(_gid: u32) -> bool {
+    false
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod daemon_mount_identity_tests {
+    use super::select_daemon_mount_identity;
+
+    fn holds_none(_gid: u32) -> bool {
+        false
+    }
+
+    #[test]
+    fn root_caller_names_the_directory_owner() {
+        assert_eq!(
+            select_daemon_mount_identity(0, 0, Some((1000, 100)), holds_none),
+            (1000, 100)
+        );
+        assert_eq!(select_daemon_mount_identity(0, 0, None, holds_none), (0, 0));
+    }
+
+    #[test]
+    fn non_root_caller_names_itself_not_a_foreign_owner() {
+        // A workspace owned by another user, or by root, must not make an
+        // unprivileged caller name that identity: the daemon would refuse it.
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, Some((1001, 1001)), holds_none),
+            (1000, 1000)
+        );
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, Some((0, 0)), holds_none),
+            (1000, 1000)
+        );
+    }
+
+    #[test]
+    fn non_root_caller_keeps_a_directory_group_it_holds() {
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, Some((1000, 1000)), holds_none),
+            (1000, 1000)
+        );
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, Some((1000, 2000)), |gid| gid == 2000),
+            (1000, 2000)
+        );
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, Some((1000, 2000)), holds_none),
+            (1000, 1000)
+        );
+        assert_eq!(
+            select_daemon_mount_identity(1000, 1000, None, holds_none),
+            (1000, 1000)
+        );
+    }
+}
+
 // FuseSession is used on both Linux and macOS when FUSE mode is active
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 struct FuseSession {
@@ -6233,6 +6796,97 @@ struct ReadonlyExport {
     cleanup_token: String,
 }
 
+/// Whether FSKit can serve AgentHarborFS on this macOS host, as every
+/// `auto` decision of this provider reads it.
+///
+/// Test seam (debug builds only): `AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE=<reason>`
+/// makes FSKit report unavailable with that reason, so the FSKit-to-interpose
+/// resolution of `auto` can be exercised on a host whose FSKit extension is
+/// enabled without changing the host (the extension is shared host state;
+/// WA3b `f1_macos_auto_without_fskit_resolves_interpose`). A release build
+/// never reads it.
+#[cfg(target_os = "macos")]
+mod macos_fskit {
+    use super::AgentHarborFsMode;
+
+    /// The seam's variable.
+    pub(super) const TEST_UNAVAILABLE_ENV: &str = "AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE";
+
+    fn test_reason() -> Option<String> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        std::env::var(TEST_UNAVAILABLE_ENV).ok().filter(|reason| !reason.is_empty())
+    }
+
+    /// `None` when FSKit is usable, else why not.
+    pub(super) fn unavailable_reason() -> Option<String> {
+        if let Some(reason) = test_reason() {
+            return Some(format!("{reason} ({TEST_UNAVAILABLE_ENV})"));
+        }
+        if agentharborfs::modes::supports_fskit() {
+            None
+        } else {
+            Some(
+                agentharborfs::modes::fskit_unavailable_reason()
+                    .unwrap_or_else(|| "FSKit is unavailable on this host".to_string()),
+            )
+        }
+    }
+
+    /// Whether FSKit is usable here.
+    pub(super) fn supported() -> bool {
+        unavailable_reason().is_none()
+    }
+
+    /// The transport `auto` resolves AgentHarborFS to on macOS: FSKit when it
+    /// is usable, else interpose (`specs/CLI/snapshot.md` § `ah branch
+    /// exec`, "the transport `auto` uses on macOS when FSKit is unavailable").
+    pub(super) fn auto_mode(fskit_unavailable: Option<&str>) -> AgentHarborFsMode {
+        match fskit_unavailable {
+            None => AgentHarborFsMode::FSKit,
+            Some(_) => AgentHarborFsMode::Interpose,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// WA3b F1: with FSKit reported unavailable, `auto` on macOS resolves
+        /// AgentHarborFS to the interpose transport; with FSKit usable, to
+        /// FSKit. The seam reports unavailable with its reason. (The
+        /// `ah branch create` half, which records an interpose binding, is
+        /// `f1_macos_auto_without_fskit_records_an_interpose_binding` in
+        /// `crates/ah-cli/tests/branch_exec_interpose.rs`.)
+        #[test]
+        fn f1_macos_auto_without_fskit_resolves_interpose() {
+            assert_eq!(
+                auto_mode(Some("not registered")),
+                AgentHarborFsMode::Interpose
+            );
+            assert_eq!(auto_mode(None), AgentHarborFsMode::FSKit);
+            // SAFETY: this test is the only one in the crate touching the
+            // seam variable, and it restores it.
+            unsafe { std::env::set_var(TEST_UNAVAILABLE_ENV, "seam") };
+            let reason = unavailable_reason();
+            unsafe { std::env::remove_var(TEST_UNAVAILABLE_ENV) };
+            assert!(
+                reason.as_deref().is_some_and(|r| r.starts_with("seam")),
+                "{reason:?}"
+            );
+        }
+    }
+}
+
+/// The interpose-branch operations of `ah branch exec` and `ah branch
+/// delete`, which reach a branch through the daemon endpoint its working-copy
+/// record names rather than through a session of this process.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use runtime::{
+    delete_interpose_branch, interpose_branch_is_served, release_interpose_session_if_empty,
+};
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runtime {
     use super::*;
@@ -6243,7 +6897,6 @@ mod runtime {
     };
     use anyhow::{Context, Result, anyhow};
     use fslock::LockFile;
-    use libc::{getegid, geteuid};
     use std::ffi::{CString, OsString};
     use std::path::{Path, PathBuf};
     use std::process::Child;
@@ -6305,8 +6958,18 @@ mod runtime {
             }
         }
 
+        fn socket(&self) -> PathBuf {
+            PathBuf::from(String::from_utf8_lossy(&self.identity.socket_path).into_owned())
+        }
+
+        /// Unmount the session this mount created, by its socket: the
+        /// supervisor serves any number of sessions, and every other one is
+        /// left running. A daemon that predates addressed requests answers
+        /// for its one session, which the identity check below still
+        /// distinguishes.
         fn unmount_if_current(&self) -> Result<()> {
-            let status = self.client.status_agentharborfs_interpose().map_err(|err| {
+            let socket = self.socket();
+            let status = self.client.status_agentharborfs_interpose_at(&socket).map_err(|err| {
                 anyhow!(
                     "failed to identify owned AgentHarborFS interpose supervisor session ({}): {err}",
                     self.identity.describe()
@@ -6330,7 +6993,7 @@ mod runtime {
             }
 
             self.client
-                .unmount_agentharborfs_interpose()
+                .unmount_agentharborfs_interpose_at(&socket)
                 .map_err(|err| {
                     anyhow!(
                         "failed to unmount owned AgentHarborFS interpose supervisor session ({}): {err}",
@@ -6630,17 +7293,10 @@ mod runtime {
                 })
             };
 
-            // Use the workspace directory's owner uid/gid, not the daemon's euid.
-            // When the daemon runs as root, geteuid() returns 0, but the
-            // workspace should be owned by the actual user for correct
-            // permission checks in the overlay VFS.
-            let (owner_uid, owner_gid) = {
-                use std::os::unix::fs::MetadataExt;
-                match std::fs::metadata(repo) {
-                    Ok(meta) => (meta.uid(), meta.gid()),
-                    Err(_) => unsafe { (geteuid(), getegid()) },
-                }
-            };
+            // Name the caller's identity (or, for a root caller, the
+            // workspace owner's), never the daemon's euid: the daemon may run
+            // as root, and it refuses an identity the caller does not hold.
+            let (owner_uid, owner_gid) = super::daemon_mount_identity(repo);
             let request = AgentHarborFsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
                 uid: owner_uid,
@@ -6907,6 +7563,18 @@ mod runtime {
             self.inner.lock_supervisor_mount().take();
         }
 
+        /// Keep the runtime directory this harness created for the daemon
+        /// (its socket lives there) when the harness is dropped: a branch
+        /// handed to its ledger obligation outlives this process, and the
+        /// supervisor reclaims the directory with the session.
+        pub fn keep_runtime_dir(&self) {
+            if let Ok(mut guard) = self.inner._temp_dir.lock() {
+                if let Some(dir) = guard.take() {
+                    let _ = dir.keep();
+                }
+            }
+        }
+
         /// Set the branch ID environment variable for interposition
         pub fn set_branch_id_env(&self, branch_id: &str) {
             std::env::set_var("AGENTHARBORFS_BRANCH_ID", branch_id);
@@ -7005,6 +7673,105 @@ mod runtime {
             .context("failed to connect to persisted AgentHarborFS control socket")?;
         let snapshots = client.snapshot_list().context("AgentHarborFS snapshot_list failed")?;
         Ok(snapshots.into_iter().map(|snapshot| snapshot.id).collect())
+    }
+
+    /// A control-plane client of the interpose daemon at `socket_path`.
+    fn control_client(socket_path: &Path) -> Result<AgentHarborFsClient> {
+        let client_config =
+            ClientConfig::builder("ah-fs-snapshots-provider", env!("CARGO_PKG_VERSION"))
+                .feature("control-plane-only")
+                .read_timeout(crate::mount_probe::control_rpc_timeout())
+                .write_timeout(crate::mount_probe::control_rpc_timeout())
+                .build()
+                .context("failed to construct AgentHarborFS client configuration")?;
+        AgentHarborFsClient::connect(socket_path, &client_config).with_context(|| {
+            format!(
+                "connect to AgentHarborFS daemon at {}",
+                socket_path.display()
+            )
+        })
+    }
+
+    /// Whether the interpose daemon at `socket_path` holds branch
+    /// `daemon_branch_id`: the check `ah branch exec` makes before it starts
+    /// a process bound to the branch, so a branch whose daemon is gone or
+    /// no longer holds it is refused, naming both, instead of binding to
+    /// nothing.
+    pub fn interpose_branch_is_served(socket_path: &Path, daemon_branch_id: &str) -> Result<bool> {
+        let mut client = control_client(socket_path)?;
+        let branches = client.branch_list().context("AgentHarborFS branch_list failed")?;
+        Ok(branches.iter().any(|branch| branch.id == daemon_branch_id))
+    }
+
+    /// `branch.delete` of interpose branch `daemon_branch_id` on the daemon
+    /// at `socket_path`, **without** force: the daemon refuses (`EBUSY`,
+    /// code 16, named in the error) while a live process is bound to it
+    /// (`specs/CLI/snapshot.md` § `delete`). `Ok(false)` when the daemon no
+    /// longer holds it, or the daemon itself is gone (its socket removed):
+    /// its interpose branches went with it.
+    pub fn delete_interpose_branch(socket_path: &Path, daemon_branch_id: &str) -> Result<bool> {
+        if !socket_path.exists() {
+            tracing::warn!(
+                socket = %socket_path.display(),
+                branch = daemon_branch_id,
+                "the AgentHarborFS daemon of an interpose branch is gone; the branch went with it"
+            );
+            return Ok(false);
+        }
+        let mut client = control_client(socket_path)?;
+        match client.branch_delete(daemon_branch_id, false) {
+            Ok(_) => Ok(true),
+            Err(error) if format!("{error:#}").contains("(code 2)") => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// End the supervisor session serving the interpose daemon at
+    /// `socket_path` when it holds nothing anyone can use any more: no
+    /// branch but the default one and no snapshot. Returns whether it was
+    /// ended. Called after `ah branch delete` and `ah snapshot delete` of
+    /// an interpose object: the daemon "stops when `ah branch delete`
+    /// reclaims the branch" (`specs/CLI/snapshot.md` § `ah branch exec`,
+    /// "The binding belongs to the branch"), and the supervisor reclaims the
+    /// session's runtime directory with it. A daemon that is gone has
+    /// nothing to end. A session that still holds a branch (a child of the
+    /// deleted one, D1) or a snapshot (which `ah branch create
+    /// --from-snapshot` may still branch) keeps running.
+    pub fn release_interpose_session_if_empty(socket_path: &Path) -> Result<bool> {
+        if !socket_path.exists() {
+            return Ok(false);
+        }
+        let mut client = control_client(socket_path)?;
+        let branches = client.branch_list()?;
+        if branches.iter().any(|branch| branch.id.bytes().any(|byte| byte != b'0')) {
+            return Ok(false);
+        }
+        if !client.snapshot_list()?.is_empty() {
+            return Ok(false);
+        }
+        drop(client);
+        // The object the caller deleted is gone either way; a session the
+        // supervisor cannot end is reported, and its runtime directory is
+        // what remains of it.
+        match DaemonClient::new().unmount_agentharborfs_interpose_at(socket_path) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                tracing::warn!(
+                    socket = %socket_path.display(),
+                    error = %err,
+                    "could not end the emptied AgentHarborFS interpose session"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// `snapshot.delete` of `snapshot_id` on the interpose daemon at
+    /// `socket_path`, returning the bytes reclaimed. The daemon refuses
+    /// (`EBUSY`, named in the error) while a live branch was made from the
+    /// snapshot.
+    pub fn snapshot_delete_at_socket(socket_path: &Path, snapshot_id: &str) -> Result<u64> {
+        control_client(socket_path)?.snapshot_delete(snapshot_id)
     }
 
     pub fn close_interpose_session_at_socket(

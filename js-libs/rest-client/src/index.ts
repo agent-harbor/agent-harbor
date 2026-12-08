@@ -81,15 +81,29 @@ export type {
   FleetShape,
   LeaderPreference,
   FleetConfig,
-  // Extras management types (EX5)
-  ExtraMcpServerInfo,
-  ExtraCredentialInfo,
-  ExtraInfo,
-  ExtrasListResponse,
-  AddExtraRequest,
-  ExtrasMutationResponse,
+  // Extensions management types (EX5)
+  ExtensionMcpServerInfo,
+  ExtensionCredentialInfo,
+  ExtensionInfo,
+  ExtensionsListResponse,
+  ExtensionListing,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
+  ExtensionPartType,
+  CapabilityAccessDocument,
+  ExtensionInstallPlanRequest,
+  ExtensionPartRequests,
+  ExtensionInstallPlanResponse,
+  ExtensionPartApproval,
+  ExtensionInstallRequest,
+  ExtensionPartState,
+  ExtensionInstallResponse,
+  ExtensionPartGrant,
+  ExtensionGrantsResponse,
+  ExtensionApprovalsRequest,
+  ExtensionRevokeRequest,
   // Marketplace catalog browse types (D10)
-  MarketplaceExtraSummary,
+  MarketplaceExtensionSummary,
   MarketplaceBrowseResponse,
   // Task types
   CreateTaskRequest,
@@ -146,7 +160,10 @@ export type {
   Session,
   SessionCacheWarmth,
   SessionPriority,
+  OriginFrontEnd,
   InboxItem,
+  InboxManagerDisposition,
+  ManagerDispositionKind,
   InboxItemKind,
   InboxBoostReason,
   InboxResponse,
@@ -161,6 +178,8 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionPreventedHaltsEvent,
+  SessionPreventedHaltLeafCount,
   StatusEvent,
   LogEvent,
   ProgressEvent,
@@ -194,6 +213,10 @@ export type {
   ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
+  PermissionOptionKind,
+  AgentPromptKind,
+  AgentPromptDanger,
+  AgentPromptAutoAnswer,
   AgentQuestionAnswer,
   OutputMetrics,
   PipelineStage,
@@ -233,6 +256,10 @@ export type {
   SourceCapture,
   DerivedMockup,
   FeedbackOption,
+  FeedbackQuestion,
+  FeedbackQuestionOption,
+  FeedbackRequires,
+  FeedbackAnswersResponse,
   FeedbackRequest,
   FeedbackResponse,
   FeedbackListResponse,
@@ -303,6 +330,7 @@ export type {
   OrgQuestionAutomationMode,
   SpendEnvelopeNode,
   OrgRoleNode,
+  RoleSpendNode,
   OrgPersonNode,
   EscalationChainProjection,
   OracleSessionStatus,
@@ -453,6 +481,7 @@ export type {
   FeedbackDeliveryFeedItem,
   FeedbackDeliveryFeed,
   FeedbackResponseItem,
+  FeedbackReframes,
   ExplorationState,
   ExploredAnswer,
   FeedbackExploration,
@@ -652,6 +681,9 @@ export type {
   AnalyticsCounter,
   AnalyticsSample,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
+  PreventedHaltLeafName,
+  PreventedHaltLeafGroup,
   TokenDirection,
   UserTokenTotal,
   ServedTokenFact,
@@ -839,20 +871,20 @@ export type {
   SessionAttachment,
   AttachmentRole,
   DowngradeParticipantRequest,
-  // EX13 — per-Extra options schema + editor surface
-  ExtraOptionType,
-  ExtraOptionSchema,
-  ExtraOptionsScope,
-  SetExtraOptionsRequest,
-  ExtraOptionsResponse,
-  ExtrasWithEntry,
-  ExtrasRequest,
+  // EX13 — per-Extension options schema + editor surface
+  ExtensionOptionType,
+  ExtensionOptionSchema,
+  ExtensionOptionsScope,
+  SetExtensionOptionsRequest,
+  ExtensionOptionsResponse,
+  ExtensionsWithEntry,
+  ExtensionsRequest,
   // EX16 — disabled-extra state & remediation
-  ExtraEnablementState,
-  ExtraEnablementEntry,
+  ExtensionEnablementState,
+  ExtensionEnablementEntry,
   // EX17 — per-scope default editors + general config reload
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   MarketplaceCatalogEntry,
   MarketplaceReloadDiff,
   MarketplaceReloadDisabled,
@@ -893,6 +925,15 @@ export type {
   SessionWatchCardFrame,
   SessionWatchDetailFrame,
   SessionWatchHandlers,
+  // Session lifecycle feed (specs/REST-Service/API.md § Session Lifecycle Feed)
+  SessionLifecycleKind,
+  SessionLifecycleEvent,
+  SessionLifecycleResyncReason,
+  SessionLifecycleResync,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleSubscription,
   // Context breakdown (specs/REST-Service/API.md § Context Breakdown)
   ContextBreakdown,
   ContextBreakdownWindow,
@@ -981,27 +1022,32 @@ export {
   isDisabledExtra,
   remediationMarkdown,
   buildDisabledCard,
-} from './extras-disabled-card.js';
-export type { ExtraStateBadge, DisabledExtraCard } from './extras-disabled-card.js';
+} from './extensions-disabled-card.js';
+export type { ExtensionStateBadge, DisabledExtensionCard } from './extensions-disabled-card.js';
 
 // EX13 — the schema-driven options form model (settings + launch dialogs)
 export {
   buildOptionsForm,
-  validateExtraOptions,
+  validateExtensionOptions,
   isOptionsValid,
   resolveEffectiveOptions,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 export type {
   OptionControlKind,
   OptionFormField,
   OptionValidationErrors,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 export { SESSION_PRIORITIES } from './types.js';
 export { LIVE_ISSUE_STATUSES, OUTSTANDING_AREQ_STATUSES } from './types.js';
 export { SESSION_WATCH_SNAPSHOT_EVENT, SESSION_WATCH_CHANGE_EVENT } from './types.js';
+export {
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+} from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
 export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
@@ -1012,6 +1058,15 @@ export type {
   FleetServersResponse,
   RequiredFeatureRequest,
   SessionOrigin,
+} from './types.js';
+
+// Session search (`GET /api/v1/search/sessions`, FSA5; the HSS4 search box)
+export type {
+  AgentHarborSessionSearchHit,
+  AgentNativeSessionSearchHit,
+  SessionSearchHit,
+  SessionSearchParams,
+  SessionSearchResponse,
 } from './types.js';
 
 // Re-export type guards for session events
@@ -1076,3 +1131,15 @@ export type {
   LlmTrafficUsage,
   TerminalAtMoment,
 } from './llm-traffic.js';
+
+// Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
+export type {
+  VoiceRing,
+  VoiceRingEvent,
+  VoiceRingKind,
+  VoiceRingOutcome,
+  VoiceRingRespondResult,
+  VoiceRingResponse,
+  VoiceSurface,
+} from './voice-rings.js';

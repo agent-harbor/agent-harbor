@@ -926,17 +926,18 @@ fn render_status_bar(
 ///
 /// - the shortcut widgets the view offers ([`SessionViewerViewModel::status_shortcuts`],
 ///   SVSB-AREQ14): the bell and `Next in inbox` while an inbox source is
-///   attached (LRK-AREQ7), New conversation, All shortcuts and, in a view
-///   with a leader, the leader caption (LRK-AREQ5, LRK-AREQ9), whose click
-///   enters leader mode;
+///   attached (LRK-AREQ7), New conversation, All shortcuts, the `tools`
+///   chips of the configured workspace tools (SVSB-AREQ13), whose click
+///   opens the tool, and, in a view with a leader, the leader caption
+///   (LRK-AREQ5, LRK-AREQ9), whose click enters leader mode;
 /// - the switch affordance where the view shows one;
 /// - the model, the halts, the changes segment when the session takes
 ///   snapshots (SVSB-AREQ1), the cost and spending-rate segments while a
 ///   usage source is attached (SVSB-AREQ6, SVSB-AREQ10), `N% ctx`, and the
 ///   contributed widgets the template names (SVSB-AREQ9), and the runway
 ///   while the hub serves the session's account one (SVSB-AREQ7). The
-///   shared and tools widgets are not built yet, so a template naming them
-///   shows nothing in their place.
+///   shared widget is not built yet, so a template naming it shows nothing
+///   in its place.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
@@ -952,7 +953,11 @@ fn native_status_row(
         view_model.footer_model.as_deref().and_then(|model| {
             StatusWidget::model(model, theme, SessionViewerMouseAction::OpenCostPopup)
         }),
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(
+            indicators,
+            theme,
+            Some(SessionViewerMouseAction::OpenHaltsPopup),
+        )),
         StatusWidget::changes(indicators, theme),
         view_model.footer_cost().map(|segment| {
             StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup)
@@ -995,6 +1000,7 @@ fn native_status_row(
             new: SessionViewerMouseAction::NewConversation,
             help: SessionViewerMouseAction::ShowAllShortcuts,
             leader: SessionViewerMouseAction::EnterLeader,
+            tool: SessionViewerMouseAction::OpenWorkspaceTool,
         },
     ));
     available.extend(contributed_status_widgets(
@@ -1003,10 +1009,17 @@ fn native_status_row(
         theme,
         SessionViewerMouseAction::ContributedWidget,
     ));
-    let layout = view_model.status_template().layout();
+    // A built-in indicator whose fact the session's agent already shows on
+    // its own screen, above this row, takes no space here, whatever the
+    // template names (SVSB-AREQ16; the record is the capability model's,
+    // ACM-AREQ2, never a case of this view's).
+    let available = available.into_iter().map(|widget| {
+        widget.filter(|widget| {
+            widget.name().is_some()
+                || !widget.kind().name().is_some_and(|name| view_model.agent_shows(name))
+        })
+    });
     StatusRow::from_template(gutter, template, available)
-        .with_drop_order(layout.drop_order().as_deref())
-        .with_tiers(layout.tiers.as_ref())
 }
 
 /// The leader-mode status row of the live recorder and of the `.ahr` replay
@@ -1120,7 +1133,7 @@ fn render_exit_confirmation_footer(
             + unicode_width::UnicodeWidthStr::width(prompt.as_str()),
     );
     let left: Vec<StatusWidget<()>> = [
-        Some(StatusWidget::halts(indicators, theme)),
+        Some(StatusWidget::halts(indicators, theme, None)),
         StatusWidget::changes(indicators, theme),
     ]
     .into_iter()

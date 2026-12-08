@@ -360,7 +360,7 @@ export const AnnotationTools: Component<{
               aria-pressed={tool() === entry.tool}
               onClick={() => props.annotation.vm.setTool(entry.tool)}
               data-testid={`${props.testIdPrefix ?? 'feedback-annotation-tool'}-${entry.tool}`}
-              class="segmented-item cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--brand-primary)]"
+              class="segmented-item cursor-pointer"
             >
               {entry.label}
             </button>

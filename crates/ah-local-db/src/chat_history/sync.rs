@@ -33,6 +33,7 @@
 //! SQLite database holds tenant zero's one member only, which
 //! [`EncryptedChatHistoryStore::for_scope`] enforces.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -731,51 +732,120 @@ impl Drop for ImmediateTx {
 /// (SDS3 cutover step 2; `crate::history::fts_sessions`), so a step reads and
 /// writes them on a second connection, in a transaction of that file
 /// ([`Self::Paged`]); there a removed or relabelled session's conversation is
-/// kept in step too, and the search tokens are `chat_session_tokens`.
+/// kept in step too, and its search index is the segment tables
+/// (`crate::history::fts_segments`).
+///
+/// A single-owner hub's PostgreSQL content store keeps them in the
+/// `conversations` relation of the same database as the sync state, as
+/// `record` frames rather than `chat_sessions` columns
+/// ([`Self::Content`]; `crate::history::pg_store`, HSS6): a step reaches
+/// them on the sync state's connection, through [`ContentRecords`]. Only the
+/// steps a single-owner hub serves (a listing page, a write's sync update)
+/// handle them; the open-time merge and seeding, which read `chat_sessions`,
+/// refuse them.
 pub(crate) enum RecordConn<'a> {
     SameAsState,
     Paged(&'a mut AnyConnection),
+    Content(&'a dyn ContentRecords),
 }
 
 impl RecordConn<'_> {
     /// The source-capture column of the records' table.
+    ///
+    /// [`Self::Content`] has no such table; the open-time steps that read
+    /// one refuse it before they ask ([`open_maintenance_in`]).
     pub(crate) fn source_column(&self) -> &'static str {
         match self {
             Self::SameAsState => SEALED_SOURCE_COLUMN,
-            Self::Paged(_) => PAGED_SOURCE_COLUMN,
+            Self::Paged(_) | Self::Content(_) => PAGED_SOURCE_COLUMN,
         }
     }
 }
 
-/// The records connection of `records`, else the state connection.
+/// The records of a store that keeps them as whole records rather than
+/// `chat_sessions` rows ([`RecordConn::Content`]), on the sync state's own
+/// connection: what a sync-state step reads of them and changes in them.
+#[async_trait::async_trait]
+pub(crate) trait ContentRecords: Send + Sync {
+    /// The stored `updated_at` of the session `session_id` (canonical, as a
+    /// `chat_sessions` row keeps it), or `None` when it is not stored.
+    async fn updated_at(
+        &self,
+        conn: &mut AnyConnection,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<String>>;
+
+    /// Rewrite the label of every session of the account, as
+    /// [`rewrite_account_labels`] does for a `chat_sessions` table.
+    async fn relabel(
+        &self,
+        conn: &mut AnyConnection,
+        provider: &str,
+        account_key: &str,
+        email: &str,
+    ) -> ChatHistoryResult<()>;
+}
+
+/// The refusal of a step that reads a `chat_sessions` table over
+/// [`RecordConn::Content`].
+fn content_records_refused() -> super::ChatHistoryError {
+    super::ChatHistoryError::InvalidArgument(
+        "the open-time merge and seeding read a chat_sessions table; the PostgreSQL content \
+         store keeps whole records and does not run them"
+            .to_string(),
+    )
+}
+
+/// The records connection of `records`, else the state connection. Over
+/// [`RecordConn::Content`], which has no `chat_sessions` table, the caller
+/// returns [`content_records_refused`].
 macro_rules! records_conn {
     ($records:expr, $state:expr) => {
         match $records {
             RecordConn::Paged(conn) => &mut **conn,
             RecordConn::SameAsState => &mut *$state,
+            RecordConn::Content(_) => return Err(content_records_refused()),
         }
     };
 }
 
-/// Remove a merged-away session's search tokens.
+/// A statement over the sync-state tables in the dialect of `conn` (HSS6).
+///
+/// The statements are written for SQLite: `?` placeholders, and `ON
+/// CONFLICT` targets naming SQLite's keys, which do not lead with the tenant
+/// and the member (changing a SQLite key is not backward compatible,
+/// `docs/Database-Migrations.md` rule 8). On PostgreSQL every key of these
+/// tables leads with `org_id, owner_user_id` (migration
+/// `20261117000100_chat_history_sync_state_tenancy`), so each target gains
+/// the two columns, and the placeholders are numbered
+/// ([`crate::dialect::to_pg_placeholders`]). Over SQLite the statement is
+/// unchanged. No statement of these tables has a `?` inside a literal.
+pub(crate) fn state_sql<'s>(conn: &mut AnyConnection, sql: &'s str) -> Cow<'s, str> {
+    if !crate::db_time::conn_is_postgres(conn) {
+        return Cow::Borrowed(sql);
+    }
+    Cow::Owned(
+        crate::dialect::to_pg_placeholders(sql)
+            .replace("ON CONFLICT(", "ON CONFLICT (")
+            .replace("ON CONFLICT (", "ON CONFLICT (org_id, owner_user_id, "),
+    )
+}
+
+/// Remove a merged-away session's search index entries: its FTS5 segments
+/// in `history.sqlite`. Records kept beside the sync state have no index
+/// (SDS30), so there is nothing to remove for them.
 async fn remove_record_extras(
     records: &mut RecordConn<'_>,
-    state: &mut AnyConnection,
     session_id: &str,
 ) -> ChatHistoryResult<()> {
-    match records {
-        RecordConn::SameAsState => {
-            sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
-                .bind(session_id)
-                .execute(&mut *state)
-                .await?;
-        }
-        RecordConn::Paged(conn) => {
-            sqlx::query("DELETE FROM chat_session_tokens WHERE session_id = ?")
-                .bind(session_id)
-                .execute(&mut **conn)
-                .await?;
-        }
+    if let RecordConn::Paged(conn) = records {
+        // Its segments, rendered from the payload still stored, before the
+        // record goes (`crate::history::fts_segments`).
+        let features = crate::history::fts_segments::stored_features(conn).await?;
+        Box::pin(crate::history::fts_segments::drop_record_segments(
+            conn, features, session_id,
+        ))
+        .await?;
     }
     Ok(())
 }
@@ -790,6 +860,9 @@ pub(crate) async fn rewrite_account_labels(
     account_key: &str,
     email: &str,
 ) -> ChatHistoryResult<()> {
+    if let RecordConn::Content(content) = records {
+        return content.relabel(state, provider, account_key, email).await;
+    }
     let conn = records_conn!(records, state);
     sqlx::query(
         "UPDATE chat_sessions SET account_email = ? WHERE provider = ? AND account_key = ?",
@@ -894,10 +967,11 @@ pub(crate) async fn sync_key_of_session(
     scope: &HistoryScope,
     session_id: &str,
 ) -> ChatHistoryResult<Option<(String, String, String)>> {
-    let row = sqlx::query(
+    let row = sqlx::query(&state_sql(
+        conn,
         "SELECT provider, account_key, provider_conversation_id FROM chat_sync_conversations \
          WHERE session_id = ? AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(session_id)
     .bind_scope(scope)
     .fetch_optional(&mut *conn)
@@ -973,7 +1047,7 @@ pub(super) async fn merge_set(
     let fill_ahr_path = set.iter().find_map(|l| l.ahr_path.clone());
 
     for loser in &set {
-        remove_record_extras(records, conn, &loser.session_id).await?;
+        remove_record_extras(records, &loser.session_id).await?;
         if let Some((provider, key, id)) =
             sync_key_of_session(conn, scope, &loser.session_id).await?
         {
@@ -1043,13 +1117,6 @@ pub(super) async fn merge_set(
     Ok((winner.session_id, set.len() as u64))
 }
 
-/// Delete every FTS snapshot: a sealed snapshot may name a merged-away id
-/// (spec §6.3). It is rebuilt by the next `save_fts_snapshot`.
-pub(super) async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryResult<()> {
-    sqlx::query("DELETE FROM chat_fts_snapshots").execute(&mut *conn).await?;
-    Ok(())
-}
-
 /// The open-time data steps: the duplicate merge, then the seeding, in one
 /// `BEGIN IMMEDIATE` transaction taken before the first read (spec §6.1).
 ///
@@ -1074,6 +1141,9 @@ pub(crate) async fn open_maintenance_in(
     scope: &HistoryScope,
     now: DateTime<Utc>,
 ) -> ChatHistoryResult<OpenMaintenanceReport> {
+    if matches!(records, RecordConn::Content(_)) {
+        return Err(content_records_refused());
+    }
     let mut report = OpenMaintenanceReport::default();
 
     // No release writes a merged-away id again (every write resolves an
@@ -1121,7 +1191,6 @@ pub(crate) async fn open_maintenance_in(
         }
     }
     if merged_any {
-        drop_fts_snapshots(conn).await?;
         tracing::info!(
             rows_removed = report.rows_removed(),
             "chat history: merged duplicate sessions of one conversation"
@@ -1212,6 +1281,7 @@ async fn seed_sync_rows(
             }
             unlinked
         }
+        RecordConn::Content(_) => return Err(content_records_refused()),
     };
     let mut seeded = 0u64;
     let mut without_key = 0u64;
@@ -1262,11 +1332,12 @@ async fn link_or_insert_seeded(
     session_id: &str,
     has_source: bool,
 ) -> ChatHistoryResult<bool> {
-    let existing = sqlx::query(
+    let existing = sqlx::query(&state_sql(
+        conn,
         "SELECT session_id FROM chat_sync_conversations \
          WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
@@ -1276,12 +1347,13 @@ async fn link_or_insert_seeded(
     let state = seeded_state(has_source).as_str();
     match existing {
         None => {
-            sqlx::query(
+            sqlx::query(&state_sql(
+                conn,
                 "INSERT INTO chat_sync_conversations \
                  (provider, account_key, provider_conversation_id, body_state, session_id, \
                  org_id, owner_user_id) \
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
+            ))
             .bind(provider)
             .bind(account_key)
             .bind(conversation_id)
@@ -1307,12 +1379,13 @@ async fn link_or_insert_seeded(
                     // Listed but never read: the session (imported, or left
                     // unlinked by a merge) is its body, compared again at
                     // the next listing.
-                    sqlx::query(
+                    sqlx::query(&state_sql(
+                        conn,
                         "UPDATE chat_sync_conversations SET session_id = ?, body_state = ?, \
                          fetched_remote_updated_at = NULL \
                          WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
                          AND org_id = ? AND owner_user_id = ?",
-                    )
+                    ))
                     .bind(session_id)
                     .bind(state)
                     .bind(provider)
@@ -1389,18 +1462,9 @@ pub(crate) async fn resolve_alias(
     if exists {
         return Ok(session_id.to_string());
     }
-    let alias = sqlx::query(
-        "SELECT session_id FROM chat_session_aliases WHERE old_session_id = ? \
-         AND org_id = ? AND owner_user_id = ?",
-    )
-    .bind(session_id)
-    .bind_scope(scope)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(match alias {
-        Some(row) => row.try_get("session_id")?,
-        None => session_id.to_string(),
-    })
+    Ok(alias_target_in(conn, scope, session_id)
+        .await?
+        .unwrap_or_else(|| session_id.to_string()))
 }
 
 /// What a write is about, for [`resolve_write_target`].
@@ -1584,12 +1648,13 @@ pub(crate) async fn update_sync_after_write(
                 }
             };
             if matches!(mode, SyncWriteMode::Import) {
-                sqlx::query(
+                sqlx::query(&state_sql(
+                    conn,
                     "UPDATE chat_sync_conversations SET fetched_remote_updated_at = NULL, \
                      body_state = CASE WHEN ? = 1 THEN 'fetched' ELSE 'stale' END \
                      WHERE session_id = ? AND provider = ? AND account_key = ? \
                      AND org_id = ? AND owner_user_id = ?",
-                )
+                ))
                 .bind(i64::from(has_source))
                 .bind(session_id)
                 .bind(provider)
@@ -1602,11 +1667,12 @@ pub(crate) async fn update_sync_after_write(
         }
         SyncWriteMode::Read(read) => {
             // The read's row links this session, and no other row does.
-            sqlx::query(
+            sqlx::query(&state_sql(
+                conn,
                 "UPDATE chat_sync_conversations SET session_id = NULL WHERE session_id = ? \
                  AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?) \
                  AND org_id = ? AND owner_user_id = ?",
-            )
+            ))
             .bind(session_id)
             .bind(&read.provider)
             .bind(&read.account_key)
@@ -1627,13 +1693,14 @@ pub(crate) async fn update_sync_after_write(
             } else {
                 SyncBodyState::Stale
             };
-            sqlx::query(
+            sqlx::query(&state_sql(
+                conn,
                 "UPDATE chat_sync_conversations SET session_id = ?, body_state = ?, \
                  fetched_remote_updated_at = ?, fetched_at = ?, fetched_turn_count = ?, \
                  attempts = 0, last_error_status = NULL, last_error_kind = NULL, next_attempt_at = NULL \
                  WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
                  AND org_id = ? AND owner_user_id = ?",
-            )
+            ))
             .bind(session_id)
             .bind(state.as_str())
             .bind(&read.pre_read_remote_updated_at)
@@ -1662,6 +1729,71 @@ pub(crate) async fn update_sync_after_write(
     }
 }
 
+/// What a backfill read of a stored session does without writing its body
+/// (spec §6.4, §6.6, §5.6.1), on the sync state `state`: `None` when the
+/// read writes the body, as any other write does.
+///
+/// - A page-scraped body never replaces one read through the endpoint
+///   (§6.6 of the domain spec), not even under `--force`: the session is
+///   kept, and a page-only read is still a failed attempt.
+/// - An unversioned refresh (§5.6.1) replaces the body only when its
+///   content changed; otherwise only `fetched_at` moves. That holds for a
+///   captured read too (Gemini's `hNvQHb`); only a read that would add a
+///   capture to a row without one is written.
+///
+/// `payload_hash` is the store's `content_hash` of the request's payload,
+/// compared with the stored session's.
+pub(crate) async fn read_without_write_in(
+    state: &mut AnyConnection,
+    scope: &HistoryScope,
+    mode: &SyncWriteMode<'_>,
+    existing: &ExistingSession,
+    req: &super::UpsertChatSessionRequest,
+    payload_hash: &[u8],
+) -> ChatHistoryResult<Option<SyncReadStored>> {
+    let SyncWriteMode::Read(read) = mode else {
+        return Ok(None);
+    };
+    if req.source.is_none() && existing.has_source {
+        if let Some(failure) = &read.page_only {
+            record_failure_in(
+                state,
+                scope,
+                &read.provider,
+                &read.account_key,
+                &read.conversation_id,
+                failure,
+                read.read_at,
+            )
+            .await?;
+        }
+        return Ok(Some(SyncReadStored::KeptCaptured {
+            session_id: existing.session_id.clone(),
+        }));
+    }
+    if read.pre_read_remote_updated_at.is_none()
+        && existing.content_hash == payload_hash
+        && (existing.has_source || req.source.is_none())
+    {
+        update_sync_after_write(
+            state,
+            scope,
+            mode,
+            &req.provider,
+            req.provider_conversation_id.as_deref().unwrap_or_default(),
+            &existing.session_id,
+            &read.account_key,
+            existing.has_source,
+            req.payload.turns.len(),
+        )
+        .await?;
+        return Ok(Some(SyncReadStored::Unchanged {
+            session_id: existing.session_id.clone(),
+        }));
+    }
+    Ok(None)
+}
+
 /// Make sure a sync row exists for the key (a read of a row the listing
 /// committed always finds one; this covers a row deleted since).
 async fn ensure_sync_row(
@@ -1671,12 +1803,13 @@ async fn ensure_sync_row(
     account_key: &str,
     conversation_id: &str,
 ) -> ChatHistoryResult<()> {
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, body_state, \
          org_id, owner_user_id) \
          VALUES (?, ?, ?, 'discovered', ?, ?) \
          ON CONFLICT(provider, account_key, provider_conversation_id) DO NOTHING",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
@@ -1703,11 +1836,12 @@ pub(super) async fn load_sync_row(
     account_key: &str,
     conversation_id: &str,
 ) -> ChatHistoryResult<Option<SyncRow>> {
-    let row = sqlx::query(
+    let row = sqlx::query(&state_sql(
+        conn,
         "SELECT remote_updated_at, remote_archived, body_state, fetched_remote_updated_at, session_id \
          FROM chat_sync_conversations WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
@@ -1737,11 +1871,12 @@ pub(crate) async fn record_failure_in(
     failure: &SyncReadFailure,
     now: DateTime<Utc>,
 ) -> ChatHistoryResult<()> {
-    let row = sqlx::query(
+    let row = sqlx::query(&state_sql(
+        conn,
         "SELECT attempts FROM chat_sync_conversations \
          WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(conversation_id)
@@ -1771,12 +1906,13 @@ pub(crate) async fn record_failure_in(
             state,
         )
     };
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "UPDATE chat_sync_conversations SET body_state = ?, attempts = ?, last_error_status = ?, \
          last_error_kind = ?, next_attempt_at = ? \
          WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(state.as_str())
     .bind(attempts)
     .bind(i64::from(failure.status))
@@ -1825,11 +1961,12 @@ pub(super) async fn record_account_sighting_in(
         )));
     }
     let at = canonical_now(now);
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "INSERT INTO chat_accounts (provider, account_key, provider_account_id, first_seen_at, \
          org_id, owner_user_id) \
          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(sighting.provider_account_id)
@@ -1840,20 +1977,22 @@ pub(super) async fn record_account_sighting_in(
     let Some(email) = normalized_email(sighting.email) else {
         return Ok(());
     };
-    let stored: Option<String> = sqlx::query(
+    let stored: Option<String> = sqlx::query(&state_sql(
+        conn,
         "SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind_scope(scope)
     .fetch_one(&mut *conn)
     .await?
     .try_get("email")?;
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "UPDATE chat_accounts SET email = ?, email_reported_at = ? \
          WHERE provider = ? AND account_key = ? AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(&email)
     .bind(&at)
     .bind(provider)
@@ -1890,11 +2029,12 @@ pub(crate) async fn ensure_account_row_in(
     let at = canonical_now(now);
     let label = normalized_email(label);
     let archived = is_archived_account_key(account_key);
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "INSERT INTO chat_accounts (provider, account_key, provider_account_id, email, first_seen_at, archived_at, \
          org_id, owner_user_id) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind(provider_account_id_of_key(account_key))
@@ -1904,10 +2044,11 @@ pub(crate) async fn ensure_account_row_in(
     .bind_scope(scope)
     .execute(&mut *conn)
     .await?;
-    Ok(sqlx::query(
+    Ok(sqlx::query(&state_sql(
+        conn,
         "SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ? \
          AND org_id = ? AND owner_user_id = ?",
-    )
+    ))
     .bind(provider)
     .bind(account_key)
     .bind_scope(scope)
@@ -1952,18 +2093,8 @@ impl EncryptedChatHistoryStore {
         &self,
         session_id: &str,
     ) -> ChatHistoryResult<Option<String>> {
-        let row = sqlx::query(
-            "SELECT session_id FROM chat_session_aliases WHERE old_session_id = ? \
-             AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(session_id)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(match row {
-            Some(row) => Some(row.try_get("session_id")?),
-            None => None,
-        })
+        let mut conn = self.pool.acquire().await?;
+        alias_target_in(&mut conn, &self.scope, session_id).await
     }
 
     pub(super) fn envelope_key(
@@ -2006,21 +2137,15 @@ impl EncryptedChatHistoryStore {
         account_key: &str,
         conversation_id: &str,
     ) -> ChatHistoryResult<Option<String>> {
-        let row = sqlx::query(
-            "SELECT encrypted_envelope_blob FROM chat_sync_conversations \
-             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
-             AND org_id = ? AND owner_user_id = ?",
+        let mut conn = self.pool.acquire().await?;
+        let Some(blob) = envelope_blob_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            conversation_id,
         )
-        .bind(provider)
-        .bind(account_key)
-        .bind(conversation_id)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(blob) = row
-            .map(|r| r.try_get::<Option<Vec<u8>>, _>("encrypted_envelope_blob"))
-            .transpose()?
-            .flatten()
+        .await?
         else {
             return Ok(None);
         };
@@ -2066,31 +2191,21 @@ impl EncryptedChatHistoryStore {
         account_key: &str,
         account_context: &str,
     ) -> ChatHistoryResult<Option<SyncAccountState>> {
-        let row = sqlx::query(&format!(
-            "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
-             WHERE provider = ? AND account_key = ? AND account_context = ? \
-             AND org_id = ? AND owner_user_id = ?"
-        ))
-        .bind(provider)
-        .bind(account_key)
-        .bind(account_context)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref().map(account_state_from_row).transpose()
+        let mut conn = self.pool.acquire().await?;
+        get_sync_account_state_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            account_context,
+        )
+        .await
     }
 
     /// Every account context's listing state.
     pub async fn list_sync_account_states(&self) -> ChatHistoryResult<Vec<SyncAccountState>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
-             WHERE org_id = ? AND owner_user_id = ? \
-             ORDER BY provider, account_key, account_context"
-        ))
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(account_state_from_row).collect()
+        let mut conn = self.pool.acquire().await?;
+        list_sync_account_states_in(&mut conn, &self.scope).await
     }
 
     /// A listing of the account context started (spec §4.2
@@ -2102,20 +2217,16 @@ impl EncryptedChatHistoryStore {
         account_context: &str,
         started_at: DateTime<Utc>,
     ) -> ChatHistoryResult<()> {
-        sqlx::query(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, \
-             last_listing_started_at, org_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
-             last_listing_started_at = excluded.last_listing_started_at",
+        let mut conn = self.pool.acquire().await?;
+        record_sync_listing_started_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            account_context,
+            started_at,
         )
-        .bind(provider)
-        .bind(account_key)
-        .bind(account_context)
-        .bind(canonical_now(started_at))
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 
     /// An order violation (spec §5.3): the early stop is not trusted until a
@@ -2126,19 +2237,15 @@ impl EncryptedChatHistoryStore {
         account_key: &str,
         account_context: &str,
     ) -> ChatHistoryResult<()> {
-        sqlx::query(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, listing_trusted, \
-             org_id, owner_user_id) \
-             VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
-             listing_trusted = 0",
+        let mut conn = self.pool.acquire().await?;
+        record_sync_listing_untrusted_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            account_context,
         )
-        .bind(provider)
-        .bind(account_key)
-        .bind(account_context)
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 
     /// A listing that ended cleanly moves the watermark (spec §5.2): `archived`
@@ -2151,25 +2258,17 @@ impl EncryptedChatHistoryStore {
         archived: bool,
         watermark: &str,
     ) -> ChatHistoryResult<()> {
-        let column = if archived {
-            "archived_watermark"
-        } else {
-            "watermark"
-        };
-        sqlx::query(&format!(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, {column}, \
-             org_id, owner_user_id) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
-             {column} = excluded.{column}"
-        ))
-        .bind(provider)
-        .bind(account_key)
-        .bind(account_context)
-        .bind(watermark)
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        record_sync_watermark_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            account_context,
+            archived,
+            watermark,
+        )
+        .await
     }
 
     /// Record a complete listing and mark what it did not name gone (spec §5.4).
@@ -2193,103 +2292,16 @@ impl EncryptedChatHistoryStore {
         profile_name: &str,
         options: &SyncQueueOptions,
     ) -> ChatHistoryResult<Vec<SyncQueueItem>> {
-        let listings = sqlx::query(
-            "SELECT provider_conversation_id, account_context FROM chat_sync_listings \
-             WHERE provider = ? AND account_key = ? AND profile_name = ? \
-             AND org_id = ? AND owner_user_id = ? \
-             ORDER BY provider_conversation_id, context_rank, account_context",
+        let mut conn = self.pool.acquire().await?;
+        sync_fetch_queue_in(
+            &mut conn,
+            &self.scope,
+            provider,
+            account_key,
+            profile_name,
+            options,
         )
-        .bind(provider)
-        .bind(account_key)
-        .bind(profile_name)
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut contexts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for row in &listings {
-            let id: String = row.try_get("provider_conversation_id")?;
-            let context: String = row.try_get("account_context")?;
-            contexts.entry(id).or_default().push(context);
-        }
-        let rows = sqlx::query(
-            "SELECT provider_conversation_id, remote_updated_at, body_state, session_id, \
-             next_attempt_at, fetched_at FROM chat_sync_conversations \
-             WHERE provider = ? AND account_key = ? AND gone_at IS NULL \
-             AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(provider)
-        .bind(account_key)
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let now = canonical_now(options.now);
-        let refresh_before = canonical_now(options.now - options.unversioned_refresh);
-        // (tier, sort key, item)
-        let mut tiers: Vec<(u8, String, bool, SyncQueueItem)> = Vec::new();
-        for row in &rows {
-            let id: String = row.try_get("provider_conversation_id")?;
-            let Some(item_contexts) = contexts.get(&id) else {
-                continue;
-            };
-            let state: String = row.try_get("body_state")?;
-            let Some(state) = SyncBodyState::parse(&state) else {
-                continue;
-            };
-            let remote: Option<String> = row.try_get("remote_updated_at")?;
-            let next_attempt: Option<String> = row.try_get("next_attempt_at")?;
-            let fetched_at: Option<String> = row.try_get("fetched_at")?;
-            let unversioned_due = remote.is_none()
-                && fetched_at.as_deref().is_some_and(|at| at < refresh_before.as_str());
-            let tier = match state {
-                SyncBodyState::Discovered => Some(1),
-                SyncBodyState::Stale => Some(2),
-                SyncBodyState::Fetched | SyncBodyState::Empty
-                    if options.force || unversioned_due =>
-                {
-                    Some(2)
-                }
-                SyncBodyState::Unreadable if options.retry_unreadable => Some(2),
-                SyncBodyState::Failed
-                    if next_attempt.as_deref().is_none_or(|at| at <= now.as_str()) =>
-                {
-                    Some(3)
-                }
-                _ => None,
-            };
-            let Some(tier) = tier else {
-                continue;
-            };
-            let (key, missing) = if tier == 3 {
-                (next_attempt.clone().unwrap_or_default(), false)
-            } else {
-                (remote.clone().unwrap_or_default(), remote.is_none())
-            };
-            tiers.push((
-                tier,
-                key,
-                missing,
-                SyncQueueItem {
-                    conversation_id: id.clone(),
-                    remote_updated_at: remote,
-                    body_state: state,
-                    session_id: row.try_get("session_id")?,
-                    contexts: item_contexts.clone(),
-                },
-            ));
-        }
-        tiers.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| {
-                    if a.0 == 3 {
-                        a.1.cmp(&b.1)
-                    } else {
-                        // Newest first, rows without a time last.
-                        a.2.cmp(&b.2).then(b.1.cmp(&a.1))
-                    }
-                })
-                .then(a.3.conversation_id.cmp(&b.3.conversation_id))
-        });
-        Ok(tiers.into_iter().map(|t| t.3).collect())
+        .await
     }
 
     /// Write a successful read: the session (through the same resolution as
@@ -2314,26 +2326,15 @@ impl EncryptedChatHistoryStore {
         read_at: DateTime<Utc>,
     ) -> ChatHistoryResult<()> {
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = async {
-            ensure_sync_row(tx.conn(), &self.scope, provider, account_key, conversation_id)
-                .await?;
-            sqlx::query(
-                "UPDATE chat_sync_conversations SET body_state = 'empty', fetched_remote_updated_at = ?, \
-                 fetched_at = ?, fetched_turn_count = 0, attempts = 0, last_error_status = NULL, \
-                 last_error_kind = NULL, next_attempt_at = NULL \
-                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
-                 AND org_id = ? AND owner_user_id = ?",
-            )
-            .bind(pre_read_remote_updated_at)
-            .bind(canonical_now(read_at))
-            .bind(provider)
-            .bind(account_key)
-            .bind(conversation_id)
-            .bind_scope(&self.scope)
-            .execute(&mut *tx.conn())
-            .await?;
-            Ok(())
-        }
+        let result = record_sync_empty_in(
+            tx.conn(),
+            &self.scope,
+            provider,
+            account_key,
+            conversation_id,
+            pre_read_remote_updated_at,
+            read_at,
+        )
         .await;
         tx.finish(result).await
     }
@@ -2368,23 +2369,8 @@ impl EncryptedChatHistoryStore {
         provider: &str,
         account_key: &str,
     ) -> ChatHistoryResult<super::BackfillSweepState> {
-        let row = sqlx::query(
-            "SELECT throttled_until, last_outcome, deferred_count FROM chat_sync_account_throttle \
-             WHERE provider = ? AND account_key = ? AND org_id = ? AND owner_user_id = ?",
-        )
-        .bind(provider)
-        .bind(account_key)
-        .bind_scope(&self.scope)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(super::BackfillSweepState::default());
-        };
-        Ok(super::BackfillSweepState {
-            throttled_until: row.try_get("throttled_until")?,
-            last_outcome: row.try_get("last_outcome")?,
-            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
-        })
+        let mut conn = self.pool.acquire().await?;
+        get_account_throttle_in(&mut conn, &self.scope, provider, account_key).await
     }
 
     /// Record an account's sweep outcome and throttle window.
@@ -2395,105 +2381,506 @@ impl EncryptedChatHistoryStore {
         state: &super::BackfillSweepState,
         now: DateTime<Utc>,
     ) -> ChatHistoryResult<()> {
-        sqlx::query(
-            "INSERT INTO chat_sync_account_throttle \
-             (provider, account_key, throttled_until, last_outcome, deferred_count, updated_at, \
-             org_id, owner_user_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO UPDATE SET \
-             throttled_until = excluded.throttled_until, last_outcome = excluded.last_outcome, \
-             deferred_count = excluded.deferred_count, updated_at = excluded.updated_at",
-        )
-        .bind(provider)
-        .bind(account_key)
-        .bind(&state.throttled_until)
-        .bind(&state.last_outcome)
-        .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
-        .bind(canonical_now(now))
-        .bind_scope(&self.scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        record_account_throttle_in(&mut conn, &self.scope, provider, account_key, state, now).await
     }
 
     /// The per-(provider, account, context) blocks of `ah chat-history
     /// status` (spec §7), computed from the store.
     pub async fn sync_status(&self) -> ChatHistoryResult<Vec<SyncStatusBlock>> {
-        let rows = sqlx::query(
-            "SELECT c.provider AS provider, c.account_key AS account_key, l.account_context AS account_context, \
-             c.provider_conversation_id AS conversation_id, c.body_state AS body_state, \
-             c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, a.email AS account_email \
-             FROM chat_sync_conversations c LEFT JOIN chat_sync_listings l \
-             ON l.provider = c.provider AND l.account_key = c.account_key \
-             AND l.provider_conversation_id = c.provider_conversation_id \
-             AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id \
-             LEFT JOIN chat_accounts a ON a.provider = c.provider AND a.account_key = c.account_key \
-             AND a.org_id = c.org_id AND a.owner_user_id = c.owner_user_id \
-             WHERE c.org_id = ? AND c.owner_user_id = ?",
-        )
-        .bind_scope(&self.scope)
-        .fetch_all(&self.pool)
-        .await?;
-        let accounts = self.list_sync_account_states().await?;
-        // Per (provider, account, context): the ids counted so far, and the block.
-        type BlockKey = (String, String, Option<String>);
-        let mut blocks: BTreeMap<BlockKey, (BTreeSet<String>, SyncStatusBlock)> = BTreeMap::new();
-        for row in &rows {
-            let provider: String = row.try_get("provider")?;
-            let account: String = row.try_get("account_key")?;
-            let context: Option<String> = row.try_get("account_context")?;
-            let id: String = row.try_get("conversation_id")?;
-            let state: String = row.try_get("body_state")?;
-            let gone: Option<String> = row.try_get("gone_at")?;
-            let next: Option<String> = row.try_get("next_attempt_at")?;
-            let label: Option<String> = row.try_get("account_email")?;
-            let key = (provider.clone(), account.clone(), context.clone());
-            let (seen, block) = blocks.entry(key).or_insert_with(|| {
-                let state_row = context.as_deref().and_then(|ctx| {
-                    accounts.iter().find(|a| {
-                        a.provider == provider
-                            && a.account_key == account
-                            && a.account_context == ctx
-                    })
-                });
-                (
-                    BTreeSet::new(),
-                    SyncStatusBlock {
-                        provider: provider.clone(),
-                        account: account.clone(),
-                        account_email: label.clone(),
-                        account_context: context.clone(),
-                        listed: 0,
-                        by_state: SyncBodyState::ALL
-                            .iter()
-                            .map(|s| (s.as_str().to_string(), 0))
-                            .collect(),
-                        gone: 0,
-                        last_complete_listing_at: state_row
-                            .and_then(|s| s.last_listing_completed_at.clone()),
-                        listing_trusted: state_row.map(|s| s.listing_trusted),
-                        next_attempt_at: None,
-                    },
-                )
+        let mut conn = self.pool.acquire().await?;
+        sync_status_in(&mut conn, &self.scope).await
+    }
+}
+
+// ===========================================================================
+// The sync state's statements, on the connection of either backend
+// ===========================================================================
+//
+// Each operation of the sync state is one function over a connection (an
+// open transaction where it writes more than one statement), so the SDS8
+// store, the SDS3 store and a single-owner hub's PostgreSQL content store run
+// the same code (`specs/Encrypted-Chat-History-Database.md`, "A single-owner
+// hub on PostgreSQL serves them"). Every statement goes through
+// [`state_sql`].
+
+/// The session `session_id`'s alias names, if it is a merged-away id.
+pub(crate) async fn alias_target_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    session_id: &str,
+) -> ChatHistoryResult<Option<String>> {
+    let row = sqlx::query(&state_sql(
+        conn,
+        "SELECT session_id FROM chat_session_aliases WHERE old_session_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(session_id)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        Some(row) => Some(row.try_get("session_id")?),
+        None => None,
+    })
+}
+
+/// The stored envelope of a sync row, sealed or framed as its store keeps
+/// it (`None` for a row no listing has named yet).
+pub(crate) async fn envelope_blob_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    conversation_id: &str,
+) -> ChatHistoryResult<Option<Vec<u8>>> {
+    let row = sqlx::query(&state_sql(
+        conn,
+        "SELECT encrypted_envelope_blob FROM chat_sync_conversations \
+         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(conversation_id)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row
+        .map(|r| r.try_get::<Option<Vec<u8>>, _>("encrypted_envelope_blob"))
+        .transpose()?
+        .flatten())
+}
+
+/// A listed conversation's `{ title, model }` as the `AHZ1` frame a store
+/// without keys keeps (a single-owner hub on PostgreSQL, where nothing is
+/// sealed: the spec's "At rest").
+pub(crate) fn frame_envelope(item: &EnvelopeInput) -> ChatHistoryResult<Vec<u8>> {
+    let plain = serde_json::to_vec(&SealedEnvelope {
+        title: item.title.clone(),
+        model: item.model.clone(),
+    })?;
+    Ok(super::compress_framed(&plain)?.0)
+}
+
+/// The title of an envelope [`frame_envelope`] framed.
+pub(crate) fn framed_envelope_title(blob: &[u8]) -> ChatHistoryResult<Option<String>> {
+    let envelope: SealedEnvelope = serde_json::from_slice(&super::decompress_framed(blob)?)?;
+    Ok(envelope.title)
+}
+
+pub(crate) async fn get_sync_account_state_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    account_context: &str,
+) -> ChatHistoryResult<Option<SyncAccountState>> {
+    let row = sqlx::query(&state_sql(
+        conn,
+        &format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
+             WHERE provider = ? AND account_key = ? AND account_context = ? \
+             AND org_id = ? AND owner_user_id = ?"
+        ),
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(account_context)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(account_state_from_row).transpose()
+}
+
+pub(crate) async fn list_sync_account_states_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<SyncAccountState>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        &format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM chat_sync_accounts \
+             WHERE org_id = ? AND owner_user_id = ? \
+             ORDER BY provider, account_key, account_context"
+        ),
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut states =
+        rows.iter().map(account_state_from_row).collect::<ChatHistoryResult<Vec<_>>>()?;
+    // In byte order on both backends (PostgreSQL's `ORDER BY` follows the
+    // database's collation).
+    states.sort_by(|a, b| {
+        (&a.provider, &a.account_key, &a.account_context).cmp(&(
+            &b.provider,
+            &b.account_key,
+            &b.account_context,
+        ))
+    });
+    Ok(states)
+}
+
+pub(crate) async fn record_sync_listing_started_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    account_context: &str,
+    started_at: DateTime<Utc>,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&state_sql(
+        conn,
+        "INSERT INTO chat_sync_accounts (provider, account_key, account_context, \
+         last_listing_started_at, org_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
+         last_listing_started_at = excluded.last_listing_started_at",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(account_context)
+    .bind(canonical_now(started_at))
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_sync_listing_untrusted_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    account_context: &str,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&state_sql(
+        conn,
+        "INSERT INTO chat_sync_accounts (provider, account_key, account_context, listing_trusted, \
+         org_id, owner_user_id) \
+         VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
+         listing_trusted = 0",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(account_context)
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn record_sync_watermark_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    account_context: &str,
+    archived: bool,
+    watermark: &str,
+) -> ChatHistoryResult<()> {
+    let column = if archived {
+        "archived_watermark"
+    } else {
+        "watermark"
+    };
+    sqlx::query(&state_sql(
+        conn,
+        &format!(
+            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, {column}, \
+             org_id, owner_user_id) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
+             {column} = excluded.{column}"
+        ),
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(account_context)
+    .bind(watermark)
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn sync_fetch_queue_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    profile_name: &str,
+    options: &SyncQueueOptions,
+) -> ChatHistoryResult<Vec<SyncQueueItem>> {
+    let listings = sqlx::query(&state_sql(
+        conn,
+        "SELECT provider_conversation_id, account_context, context_rank FROM chat_sync_listings \
+         WHERE provider = ? AND account_key = ? AND profile_name = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(profile_name)
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Ordered here, not by the statement: PostgreSQL orders text by the
+    // database's collation, SQLite by its bytes, and the contexts must come
+    // in the same order from both.
+    let mut listed: Vec<(String, i64, String)> = Vec::with_capacity(listings.len());
+    for row in &listings {
+        listed.push((
+            row.try_get("provider_conversation_id")?,
+            row.try_get("context_rank")?,
+            row.try_get("account_context")?,
+        ));
+    }
+    listed.sort();
+    let mut contexts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, _, context) in listed {
+        contexts.entry(id).or_default().push(context);
+    }
+    let rows = sqlx::query(&state_sql(
+        conn,
+        "SELECT provider_conversation_id, remote_updated_at, body_state, session_id, \
+         next_attempt_at, fetched_at FROM chat_sync_conversations \
+         WHERE provider = ? AND account_key = ? AND gone_at IS NULL \
+         AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let now = canonical_now(options.now);
+    let refresh_before = canonical_now(options.now - options.unversioned_refresh);
+    // (tier, sort key, item)
+    let mut tiers: Vec<(u8, String, bool, SyncQueueItem)> = Vec::new();
+    for row in &rows {
+        let id: String = row.try_get("provider_conversation_id")?;
+        let Some(item_contexts) = contexts.get(&id) else {
+            continue;
+        };
+        let state: String = row.try_get("body_state")?;
+        let Some(state) = SyncBodyState::parse(&state) else {
+            continue;
+        };
+        let remote: Option<String> = row.try_get("remote_updated_at")?;
+        let next_attempt: Option<String> = row.try_get("next_attempt_at")?;
+        let fetched_at: Option<String> = row.try_get("fetched_at")?;
+        let unversioned_due = remote.is_none()
+            && fetched_at.as_deref().is_some_and(|at| at < refresh_before.as_str());
+        let tier = match state {
+            SyncBodyState::Discovered => Some(1),
+            SyncBodyState::Stale => Some(2),
+            SyncBodyState::Fetched | SyncBodyState::Empty if options.force || unversioned_due => {
+                Some(2)
+            }
+            SyncBodyState::Unreadable if options.retry_unreadable => Some(2),
+            SyncBodyState::Failed
+                if next_attempt.as_deref().is_none_or(|at| at <= now.as_str()) =>
+            {
+                Some(3)
+            }
+            _ => None,
+        };
+        let Some(tier) = tier else {
+            continue;
+        };
+        let (key, missing) = if tier == 3 {
+            (next_attempt.clone().unwrap_or_default(), false)
+        } else {
+            (remote.clone().unwrap_or_default(), remote.is_none())
+        };
+        tiers.push((
+            tier,
+            key,
+            missing,
+            SyncQueueItem {
+                conversation_id: id.clone(),
+                remote_updated_at: remote,
+                body_state: state,
+                session_id: row.try_get("session_id")?,
+                contexts: item_contexts.clone(),
+            },
+        ));
+    }
+    tiers.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                if a.0 == 3 {
+                    a.1.cmp(&b.1)
+                } else {
+                    // Newest first, rows without a time last.
+                    a.2.cmp(&b.2).then(b.1.cmp(&a.1))
+                }
+            })
+            .then(a.3.conversation_id.cmp(&b.3.conversation_id))
+    });
+    Ok(tiers.into_iter().map(|t| t.3).collect())
+}
+
+pub(crate) async fn record_sync_empty_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    conversation_id: &str,
+    pre_read_remote_updated_at: Option<&str>,
+    read_at: DateTime<Utc>,
+) -> ChatHistoryResult<()> {
+    ensure_sync_row(conn, scope, provider, account_key, conversation_id).await?;
+    sqlx::query(&state_sql(
+        conn,
+        "UPDATE chat_sync_conversations SET body_state = 'empty', fetched_remote_updated_at = ?, \
+         fetched_at = ?, fetched_turn_count = 0, attempts = 0, last_error_status = NULL, \
+         last_error_kind = NULL, next_attempt_at = NULL \
+         WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
+         AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(pre_read_remote_updated_at)
+    .bind(canonical_now(read_at))
+    .bind(provider)
+    .bind(account_key)
+    .bind(conversation_id)
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn get_account_throttle_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+) -> ChatHistoryResult<super::BackfillSweepState> {
+    let row = sqlx::query(&state_sql(
+        conn,
+        "SELECT throttled_until, last_outcome, deferred_count FROM chat_sync_account_throttle \
+         WHERE provider = ? AND account_key = ? AND org_id = ? AND owner_user_id = ?",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind_scope(scope)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(super::BackfillSweepState::default());
+    };
+    Ok(super::BackfillSweepState {
+        throttled_until: row.try_get("throttled_until")?,
+        last_outcome: row.try_get("last_outcome")?,
+        deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+    })
+}
+
+pub(crate) async fn record_account_throttle_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    provider: &str,
+    account_key: &str,
+    state: &super::BackfillSweepState,
+    now: DateTime<Utc>,
+) -> ChatHistoryResult<()> {
+    sqlx::query(&state_sql(
+        conn,
+        "INSERT INTO chat_sync_account_throttle \
+         (provider, account_key, throttled_until, last_outcome, deferred_count, updated_at, \
+         org_id, owner_user_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO UPDATE SET \
+         throttled_until = excluded.throttled_until, last_outcome = excluded.last_outcome, \
+         deferred_count = excluded.deferred_count, updated_at = excluded.updated_at",
+    ))
+    .bind(provider)
+    .bind(account_key)
+    .bind(&state.throttled_until)
+    .bind(&state.last_outcome)
+    .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+    .bind(canonical_now(now))
+    .bind_scope(scope)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn sync_status_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<Vec<SyncStatusBlock>> {
+    let rows = sqlx::query(&state_sql(
+        conn,
+        "SELECT c.provider AS provider, c.account_key AS account_key, l.account_context AS account_context, \
+         c.provider_conversation_id AS conversation_id, c.body_state AS body_state, \
+         c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, a.email AS account_email \
+         FROM chat_sync_conversations c LEFT JOIN chat_sync_listings l \
+         ON l.provider = c.provider AND l.account_key = c.account_key \
+         AND l.provider_conversation_id = c.provider_conversation_id \
+         AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id \
+         LEFT JOIN chat_accounts a ON a.provider = c.provider AND a.account_key = c.account_key \
+         AND a.org_id = c.org_id AND a.owner_user_id = c.owner_user_id \
+         WHERE c.org_id = ? AND c.owner_user_id = ?",
+    ))
+    .bind_scope(scope)
+    .fetch_all(&mut *conn)
+    .await?;
+    let accounts = list_sync_account_states_in(conn, scope).await?;
+    // Per (provider, account, context): the ids counted so far, and the block.
+    type BlockKey = (String, String, Option<String>);
+    let mut blocks: BTreeMap<BlockKey, (BTreeSet<String>, SyncStatusBlock)> = BTreeMap::new();
+    for row in &rows {
+        let provider: String = row.try_get("provider")?;
+        let account: String = row.try_get("account_key")?;
+        let context: Option<String> = row.try_get("account_context")?;
+        let id: String = row.try_get("conversation_id")?;
+        let state: String = row.try_get("body_state")?;
+        let gone: Option<String> = row.try_get("gone_at")?;
+        let next: Option<String> = row.try_get("next_attempt_at")?;
+        let label: Option<String> = row.try_get("account_email")?;
+        let key = (provider.clone(), account.clone(), context.clone());
+        let (seen, block) = blocks.entry(key).or_insert_with(|| {
+            let state_row = context.as_deref().and_then(|ctx| {
+                accounts.iter().find(|a| {
+                    a.provider == provider && a.account_key == account && a.account_context == ctx
+                })
             });
-            if !seen.insert(id) {
-                continue;
-            }
-            if gone.is_some() {
-                block.gone += 1;
-                continue;
-            }
-            block.listed += 1;
-            *block.by_state.entry(state.clone()).or_insert(0) += 1;
-            if state == SyncBodyState::Failed.as_str() {
-                if let Some(next) = next {
-                    if block.next_attempt_at.as_ref().is_none_or(|current| next < *current) {
-                        block.next_attempt_at = Some(next);
-                    }
+            (
+                BTreeSet::new(),
+                SyncStatusBlock {
+                    provider: provider.clone(),
+                    account: account.clone(),
+                    account_email: label.clone(),
+                    account_context: context.clone(),
+                    listed: 0,
+                    by_state: SyncBodyState::ALL
+                        .iter()
+                        .map(|s| (s.as_str().to_string(), 0))
+                        .collect(),
+                    gone: 0,
+                    last_complete_listing_at: state_row
+                        .and_then(|s| s.last_listing_completed_at.clone()),
+                    listing_trusted: state_row.map(|s| s.listing_trusted),
+                    next_attempt_at: None,
+                },
+            )
+        });
+        if !seen.insert(id) {
+            continue;
+        }
+        if gone.is_some() {
+            block.gone += 1;
+            continue;
+        }
+        block.listed += 1;
+        *block.by_state.entry(state.clone()).or_insert(0) += 1;
+        if state == SyncBodyState::Failed.as_str() {
+            if let Some(next) = next {
+                if block.next_attempt_at.as_ref().is_none_or(|current| next < *current) {
+                    block.next_attempt_at = Some(next);
                 }
             }
         }
-        Ok(blocks.into_values().map(|(_, block)| block).collect())
     }
+    Ok(blocks.into_values().map(|(_, block)| block).collect())
 }
 
 /// The sealed form of an envelope.
@@ -2566,12 +2953,18 @@ pub(crate) async fn apply_page_in(
                     // A seeded row (§6.2): compare with the session's own time.
                     let session_updated = match &row.session_id {
                         Some(session) => {
-                            sqlx::query("SELECT updated_at FROM chat_sessions WHERE session_id = ?")
+                            if let RecordConn::Content(content) = records {
+                                content.updated_at(conn, session).await?
+                            } else {
+                                sqlx::query(
+                                    "SELECT updated_at FROM chat_sessions WHERE session_id = ?",
+                                )
                                 .bind(session)
                                 .fetch_optional(records_conn!(records, conn))
                                 .await?
                                 .map(|r| r.try_get::<String, _>("updated_at"))
                                 .transpose()?
+                            }
                         }
                         None => None,
                     };
@@ -2621,12 +3014,13 @@ pub(crate) async fn apply_page_in(
         };
         match stored {
             None => {
-                sqlx::query(
+                sqlx::query(&state_sql(
+                    conn,
                     "INSERT INTO chat_sync_conversations (provider, account_key, provider_conversation_id, \
                      remote_created_at, remote_updated_at, remote_archived, encrypted_envelope_blob, \
                      first_listed_at, last_listed_at, body_state, org_id, owner_user_id) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'discovered', ?, ?)",
-                )
+                ))
                 .bind(page.provider)
                 .bind(page.account_key)
                 .bind(&id)
@@ -2645,7 +3039,8 @@ pub(crate) async fn apply_page_in(
                     Some(value) => value,
                     None => row.fetched_remote_updated_at.clone(),
                 };
-                sqlx::query(
+                sqlx::query(&state_sql(
+                    conn,
                     "UPDATE chat_sync_conversations SET \
                      remote_created_at = COALESCE(?, remote_created_at), \
                      remote_updated_at = COALESCE(?, remote_updated_at), \
@@ -2656,7 +3051,7 @@ pub(crate) async fn apply_page_in(
                      next_attempt_at = CASE WHEN ? = 1 THEN NULL ELSE next_attempt_at END \
                      WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
                      AND org_id = ? AND owner_user_id = ?",
-                )
+                ))
                 .bind(&item.created_at)
                 .bind(&item.updated_at)
                 .bind(i64::from(item.archived))
@@ -2675,13 +3070,14 @@ pub(crate) async fn apply_page_in(
                 .await?;
             }
         }
-        sqlx::query(
+        sqlx::query(&state_sql(
+            conn,
             "INSERT INTO chat_sync_listings (provider, account_key, provider_conversation_id, profile_name, \
              account_context, context_rank, last_listed_at, org_id, owner_user_id) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(provider, account_key, provider_conversation_id, profile_name, account_context) \
              DO UPDATE SET context_rank = excluded.context_rank, last_listed_at = excluded.last_listed_at",
-        )
+        ))
         .bind(page.provider)
         .bind(page.account_key)
         .bind(&id)
@@ -2696,13 +3092,14 @@ pub(crate) async fn apply_page_in(
     Ok(out)
 }
 
-async fn complete_listing_in(
+pub(crate) async fn complete_listing_in(
     conn: &mut AnyConnection,
     scope: &HistoryScope,
     listing: &CompleteListing<'_>,
 ) -> ChatHistoryResult<GoneOutcome> {
     let started = canonical_now(listing.started_at);
-    sqlx::query(
+    sqlx::query(&state_sql(
+        conn,
         "INSERT INTO chat_sync_accounts (provider, account_key, account_context, last_listing_completed_at, \
          last_complete_listing_count, listing_trusted, org_id, owner_user_id) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
@@ -2710,7 +3107,7 @@ async fn complete_listing_in(
          last_listing_completed_at = excluded.last_listing_completed_at, \
          last_complete_listing_count = excluded.last_complete_listing_count, \
          listing_trusted = CASE WHEN ? = 1 THEN 1 ELSE chat_sync_accounts.listing_trusted END",
-    )
+    ))
     .bind(listing.provider)
     .bind(listing.account_key)
     .bind(listing.account_context)
@@ -2725,17 +3122,17 @@ async fn complete_listing_in(
     // Rows of this context, not gone, that no listing named since this one
     // started (any profile, any context).
     let in_context = "SELECT c.provider_conversation_id AS id, \
-         CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l2 WHERE l2.provider = c.provider \
+         CAST(CASE WHEN EXISTS (SELECT 1 FROM chat_sync_listings l2 WHERE l2.provider = c.provider \
               AND l2.account_key = c.account_key AND l2.provider_conversation_id = c.provider_conversation_id \
               AND l2.org_id = c.org_id AND l2.owner_user_id = c.owner_user_id \
-              AND l2.last_listed_at >= ?) THEN 1 ELSE 0 END AS listed_now \
+              AND l2.last_listed_at >= ?) THEN 1 ELSE 0 END AS BIGINT) AS listed_now \
          FROM chat_sync_conversations c WHERE c.provider = ? AND c.account_key = ? AND c.gone_at IS NULL \
          AND c.org_id = ? AND c.owner_user_id = ? \
          AND EXISTS (SELECT 1 FROM chat_sync_listings l WHERE l.provider = c.provider \
               AND l.account_key = c.account_key AND l.provider_conversation_id = c.provider_conversation_id \
               AND l.org_id = c.org_id AND l.owner_user_id = c.owner_user_id \
               AND l.account_context = ?)";
-    let rows = sqlx::query(in_context)
+    let rows = sqlx::query(&state_sql(conn, in_context))
         .bind(&started)
         .bind(listing.provider)
         .bind(listing.account_key)
@@ -2779,11 +3176,12 @@ async fn complete_listing_in(
     }
     let completed = canonical_now(listing.completed_at);
     for id in &unnamed {
-        sqlx::query(
+        sqlx::query(&state_sql(
+            conn,
             "UPDATE chat_sync_conversations SET gone_at = ? \
              WHERE provider = ? AND account_key = ? AND provider_conversation_id = ? \
              AND org_id = ? AND owner_user_id = ?",
-        )
+        ))
         .bind(&completed)
         .bind(listing.provider)
         .bind(listing.account_key)

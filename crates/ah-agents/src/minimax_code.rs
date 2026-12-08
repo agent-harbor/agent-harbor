@@ -51,6 +51,16 @@
 //! the ZCode adapter does, because the only place `mcode` reads a provider
 //! from is the data directory.
 //!
+//! ## Agent Harbor's hooks
+//!
+//! A launch that asks for continuous snapshots or activity reports
+//! ([`AgentLaunchConfig::snapshot_cmd`], [`AgentLaunchConfig::activity_cmd`])
+//! gets them as a local plugin, [`AH_PLUGIN_DIR`]: a Claude-Code-compatible
+//! `.claude-plugin/plugin.json` and `hooks/hooks.json`. MiniMax Code enables a
+//! plugin in its `local` marketplace (`<data-dir>/plugins`) without an install
+//! step, and runs its hooks in the TUI and in `exec` alike (measured with
+//! 0.7.6, spec § "Support for custom hooks").
+//!
 //! Projecting a MiniMax account (the OAuth login, or a Token Plan key from a
 //! `KeyPlan::Minimax` account) is the credentials subsystem's job (campaign
 //! M3/M18).
@@ -66,7 +76,7 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// The executable name, and the variable that pins another binary (the
 /// convention every Agent Harbor adapter uses, e.g. `AH_ZCODE_BINARY`).
@@ -97,6 +107,10 @@ const PLACEHOLDER_API_KEY: &str = "agent-harbor-placeholder";
 /// variable that carries an endpoint launch's key to this adapter
 /// ([`MINIMAX_CODE_API_KEY_ROLE`]).
 const MCODE_PROVIDER_API_KEY: &str = "MCODE_PROVIDER_API_KEY";
+
+/// Agent Harbor's hook plugin, relative to the launch HOME (see the module
+/// docs). A plugin directory in the `local` marketplace is enabled as found.
+pub const AH_PLUGIN_DIR: &str = ".minimax/plugins/agent-harbor";
 
 /// Variables a launch never inherits (see the module docs).
 const STRIPPED_ENV: &[&str] = &[
@@ -437,6 +451,75 @@ impl MinimaxCodeAgent {
         })
     }
 
+    /// Agent Harbor's hooks for a launch, as a Claude-Code-compatible
+    /// `hooks/hooks.json` (MiniMax Code's `compatibility-reader.ts` reads that
+    /// shape, and passes the hook Claude Code's payload with Claude Code's tool
+    /// names), or `None` when the launch asked for none.
+    ///
+    /// - `snapshot_cmd` runs after every `Bash`, `Write` and `Edit` call
+    ///   (`PostToolUse`; the matcher is Claude Code's, an alternation of
+    ///   tool names).
+    /// - `activity_cmd` reports the turn boundaries: `Stop` (awaiting input)
+    ///   and `UserPromptSubmit` (resumed).
+    ///
+    /// Each is a shell `command` hook whose failure is ignored (`|| true`), as
+    /// Claude Code's are (`claude::snapshot_hook_settings`).
+    pub fn hooks_json(
+        activity_cmd: Option<&str>,
+        snapshot_cmd: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let hook = |command: String, timeout_seconds: u64| serde_json::json!({"type": "command", "command": command, "timeout": timeout_seconds});
+        let mut events = serde_json::Map::new();
+        if let Some(activity) = activity_cmd {
+            for (event, state) in [("Stop", "awaiting-input"), ("UserPromptSubmit", "resumed")] {
+                events.insert(
+                    event.into(),
+                    serde_json::json!([{
+                        "hooks": [hook(format!("{activity} --activity {state} || true"), 10)]
+                    }]),
+                );
+            }
+        }
+        if let Some(snapshot) = snapshot_cmd {
+            events.insert(
+                "PostToolUse".into(),
+                serde_json::json!([{
+                    "matcher": "Bash|Write|Edit",
+                    "hooks": [hook(format!("{snapshot} || true"), 30)]
+                }]),
+            );
+        }
+        (!events.is_empty()).then(|| serde_json::json!({ "hooks": events }))
+    }
+
+    /// Write Agent Harbor's hook plugin ([`AH_PLUGIN_DIR`]) into the isolated
+    /// launch `home`, or remove a stale one when the launch asks for no hooks
+    /// (a reused home would otherwise keep firing the hooks of an earlier
+    /// launch).
+    async fn write_hook_plugin(home: &Path, hooks: Option<serde_json::Value>) -> AgentResult<()> {
+        let dir = home.join(AH_PLUGIN_DIR);
+        let Some(hooks) = hooks else {
+            return match tokio::fs::remove_dir_all(&dir).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(AgentError::ConfigCreationFailed(format!(
+                    "Failed to remove the stale hook plugin {dir:?}: {e}"
+                ))),
+            };
+        };
+        let manifest = serde_json::json!({
+            "name": "agent-harbor",
+            "version": "1.0.0",
+            "description": "Agent Harbor's snapshot and activity hooks for this launch",
+        });
+        Self::write_private(
+            &dir.join(".claude-plugin/plugin.json"),
+            manifest.to_string().as_bytes(),
+        )
+        .await?;
+        Self::write_private(&dir.join("hooks/hooks.json"), hooks.to_string().as_bytes()).await
+    }
+
     /// Write `contents` to `path` with owner-only permissions (the file can
     /// hold an API key in plain text), creating its parent.
     async fn write_private(path: &Path, contents: &[u8]) -> AgentResult<()> {
@@ -474,7 +557,7 @@ impl MinimaxCodeAgent {
     }
 
     /// Prepare the launch home: `config.yaml` (endpoint, permissions, data
-    /// contribution off) and `mcp.json`. Nothing is written into the caller's
+    /// contribution off), `mcp.json` and Agent Harbor's hook plugin. Nothing is written into the caller's
     /// own home; an endpoint or MCP servers on such a launch are refused
     /// instead of being written into the operator's real `~/.minimax`.
     async fn prepare_home(config: &AgentLaunchConfig) -> AgentResult<()> {
@@ -494,6 +577,17 @@ impl MinimaxCodeAgent {
                      isolated home"
                         .to_string(),
                 ));
+            }
+            if config.snapshot_cmd.is_some() || config.activity_cmd.is_some() {
+                // A plugin written into the caller's own ~/.minimax would fire
+                // in every later MiniMax Code session on the host, so none is
+                // installed.
+                warn!(
+                    "MiniMax Code launch uses your own home: Agent Harbor's snapshot and \
+                     activity hooks are not installed (MiniMax Code reads hooks only from \
+                     plugins under ~/.minimax); launch it with an isolated home for \
+                     continuous snapshots"
+                );
             }
             debug!("MiniMax Code launch uses the caller's own home; ~/.minimax is left alone");
             return Ok(());
@@ -526,7 +620,13 @@ impl MinimaxCodeAgent {
             let mcp = Self::mcp_json(existing, &config.mcp_servers)?;
             Self::write_private(&mcp_path, mcp.to_string().as_bytes()).await?;
         }
-        Ok(())
+        let activity = config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let snapshot = config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        Self::write_hook_plugin(
+            home,
+            Self::hooks_json(activity.as_deref(), snapshot.as_deref()),
+        )
+        .await
     }
 
     /// True when `name` is one of the variables a launch never inherits.
@@ -749,7 +849,7 @@ impl AgentExecutor for MinimaxCodeAgent {
     /// operator's environment sets it. The operator's login store and
     /// `config.yaml` are deliberately not read.
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
-        Ok(std::env::var(MCODE_PROVIDER_API_KEY)
+        Ok(ah_proc_contain::server_secrets::var(MCODE_PROVIDER_API_KEY)
             .ok()
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty()))
@@ -1468,6 +1568,87 @@ pub(crate) mod tests {
         log.check(before == stamp(), "~/.minimax/config.yaml is untouched");
     }
 
+    /// A launch with snapshot and activity commands gets Agent Harbor's hook
+    /// plugin in the `local` marketplace, in the Claude-Code-compatible shape
+    /// MiniMax Code reads; a later launch of the same home without them
+    /// removes it; the caller's own home never gets one.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn minimax_code_snapshot_and_activity_hooks_become_a_local_plugin() {
+        let log = TestLog::new("minimax_code_snapshot_and_activity_hooks_become_a_local_plugin");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        // SAFETY: serial(env) — no other test reads the variable meanwhile.
+        unsafe { std::env::remove_var("AH_RECORDER_IPC_SOCKET") };
+        let agent = MinimaxCodeAgent::with_binary("mcode");
+        agent
+            .prepare_launch(
+                base_config(home.path(), work.path())
+                    .prompt("hi")
+                    .snapshot_cmd("ah agent fs snapshot")
+                    .activity_cmd("ah agent notify"),
+            )
+            .await
+            .expect("prepare");
+        let plugin = home.path().join(AH_PLUGIN_DIR);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(plugin.join(".claude-plugin/plugin.json")).unwrap(),
+        )
+        .unwrap();
+        log.check(
+            manifest["name"] == "agent-harbor",
+            "the manifest names the plugin",
+        );
+        let hooks: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(plugin.join("hooks/hooks.json")).unwrap())
+                .unwrap();
+        log.record("hooks", &serde_json::to_string_pretty(&hooks).unwrap());
+        let events = &hooks["hooks"];
+        let post = &events["PostToolUse"][0];
+        log.check(post["matcher"] == "Bash|Write|Edit", "PostToolUse matcher");
+        log.check(
+            post["hooks"][0]["type"] == "command"
+                && post["hooks"][0]["command"] == "ah agent fs snapshot || true",
+            "PostToolUse runs the snapshot command",
+        );
+        log.check(
+            events["Stop"][0]["hooks"][0]["command"]
+                == "ah agent notify --activity awaiting-input || true",
+            "Stop reports awaiting input",
+        );
+        log.check(
+            events["UserPromptSubmit"][0]["hooks"][0]["command"]
+                == "ah agent notify --activity resumed || true",
+            "UserPromptSubmit reports the resumed turn",
+        );
+
+        agent
+            .prepare_launch(base_config(home.path(), work.path()).prompt("hi"))
+            .await
+            .expect("prepare without hooks");
+        log.check(
+            !plugin.exists(),
+            "a launch without hooks removes the stale plugin",
+        );
+
+        if let Some(own_home) = ah_core::user_home::resolve_os_account_home() {
+            let own_plugin = own_home.join(AH_PLUGIN_DIR);
+            let existed = own_plugin.exists();
+            agent
+                .prepare_launch(
+                    base_config(&own_home, work.path())
+                        .prompt("hi")
+                        .snapshot_cmd("ah agent fs snapshot"),
+                )
+                .await
+                .expect("a hooked launch on the caller's own home is allowed");
+            log.check(
+                own_plugin.exists() == existed,
+                "the caller's own ~/.minimax gets no plugin",
+            );
+        }
+    }
+
     #[tokio::test]
     async fn minimax_code_mcp_servers_become_mcp_json_entries() {
         let log = TestLog::new("minimax_code_mcp_servers_become_mcp_json_entries");
@@ -1806,8 +1987,9 @@ pub(crate) mod tests {
     /// The real binary, launched through the adapter, runs a headless turn
     /// against the endpoint it was given, in a synthetic home, with no
     /// onboarding: the model request reaches `/v1/messages` with the API key
-    /// the adapter wrote, the reply comes back as the result, and the session
-    /// history lands in the synthetic home.
+    /// the adapter wrote, the reply comes back as the result, the session
+    /// history lands in the synthetic home, and the hook plugin's turn
+    /// boundary hooks run.
     ///
     /// A run that dies of the upstream teardown abort (see
     /// [`is_upstream_teardown_abort`]) is retried in a fresh home, at most
@@ -1832,10 +2014,14 @@ pub(crate) mod tests {
         let mut finished = None;
         for attempt in 1..=ATTEMPTS {
             let home = TempDir::new().unwrap();
+            // The activity hook appends its arguments to a marker file, which
+            // shows that the projected plugin's hooks run in a headless turn.
+            let marker = home.path().join("activity-hook.log");
             let config = base_config(home.path(), work.path())
                 .prompt("say hi")
                 .api_server(responder.url.clone())
-                .api_key("sk-mcode-test");
+                .api_key("sk-mcode-test")
+                .activity_cmd(format!("echo >> '{}'", marker.display()));
             let mut cmd = agent.prepare_launch(config).await.expect("prepare");
             cmd.stdin(Stdio::null()).kill_on_drop(true);
             log.record("argv", &format!("{:?}", args(&cmd)));
@@ -1888,5 +2074,13 @@ pub(crate) mod tests {
         }
         let history = has_history(&home.path().join(".minimax/v2/sessions"));
         log.check(history, "the session history lands in the synthetic home");
+        let activity =
+            std::fs::read_to_string(home.path().join("activity-hook.log")).unwrap_or_default();
+        log.record("activity hook", &activity);
+        log.check(
+            activity.contains("--activity resumed")
+                && activity.contains("--activity awaiting-input"),
+            "the hook plugin's UserPromptSubmit and Stop hooks ran",
+        );
     }
 }

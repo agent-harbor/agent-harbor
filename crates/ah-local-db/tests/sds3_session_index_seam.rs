@@ -5,7 +5,9 @@
 //! the page-encrypted `history.sqlite` (`Fts5HistoryStore`), against the SDS8
 //! store, which keeps the entries as `chat_sessions` rows of `daemon.sqlite`
 //! (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
-//! the history database (SDS2, SDS3)", "The coding-session index").
+//! the history database (SDS2, SDS3)", "The coding-session index", and
+//! "The coding-session index moves onto FTS5": the SDS3 store's entries are
+//! FTS5 segments, the SDS8 store's blind-index rows).
 //!
 //! Both stores get the same sessions and recordings in their
 //! `daemon.sqlite`, then the same writes through the seam: rebuilds in one
@@ -272,9 +274,34 @@ async fn assert_same_index_reads(stores: &Stores, ids: &[&str]) {
                     agent: agent.map(str::to_string),
                     limit: 10,
                 };
+                // The sessions found, each hit's metadata, and the features
+                // are the same. The ranking and the candidate counts are not
+                // compared: the SDS8 store verifies its candidates (every
+                // 3-gram of every word in its blind index) against their
+                // transcripts and ranks by turn, the SDS3 store ranks its
+                // candidates (every word in its FTS5 segments) from the index
+                // alone (`specs/Encrypted-Chat-History-Database.md`, "Search
+                // ranks from the index"; the PostgreSQL seam,
+                // `sds3_session_index_features`, compares the ranking too).
+                let l = left.search_session_index(&mut lc, org, &search).await.expect("search");
+                let r = right.search_session_index(&mut rc, org, &search).await.expect("search");
+                let found = |hits: &[ah_local_db::SessionIndexHit]| {
+                    let mut found: Vec<(String, SessionIndexMetadata)> = hits
+                        .iter()
+                        .map(|hit| (hit.session_id.clone(), hit.metadata.clone()))
+                        .collect();
+                    found.sort_by(|a, b| a.0.cmp(&b.0));
+                    found
+                };
                 assert_eq!(
-                    left.search_session_index(&mut lc, org, &search).await.expect("search"),
-                    right.search_session_index(&mut rc, org, &search).await.expect("search"),
+                    found(&l.hits),
+                    found(&r.hits),
+                    "search {org} {query:?} {agent:?}"
+                );
+                assert_eq!(l.truncated, r.truncated, "search {org} {query:?} {agent:?}");
+                assert_eq!(l.features, r.features, "search {org} {query:?} {agent:?}");
+                assert!(
+                    r.candidates <= l.candidates,
                     "search {org} {query:?} {agent:?}"
                 );
             }
@@ -317,9 +344,19 @@ async fn assert_same_index_reads(stores: &Stores, ids: &[&str]) {
             origin_filter: ChatOriginFilter::All,
             ..ChatSearchQuery::default()
         };
+        // Since SDS30 the SDS8 store scores BM25 over the entries it scans
+        // and the SDS3 store over its index's candidates: the scores, and the
+        // order they give, differ by design; the hits must not.
+        let found = |mut hits: Vec<ah_local_db::chat_history::ChatSearchHit>| {
+            for hit in &mut hits {
+                hit.bm25_score = 0.0;
+            }
+            hits.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            hits
+        };
         assert_eq!(
-            left.search_unified(&query, SessionKindFilter::All).await.expect("search"),
-            right.search_unified(&query, SessionKindFilter::All).await.expect("search"),
+            found(left.search_unified(&query, SessionKindFilter::All).await.expect("search")),
+            found(right.search_unified(&query, SessionKindFilter::All).await.expect("search")),
             "chat-history search {text:?}"
         );
     }

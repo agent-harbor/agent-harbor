@@ -43,11 +43,36 @@
 //! per reader and must come before ranking, and one ranker gives both
 //! dialects the same answer for the same corpus.
 //!
-//! **What is not served here.** The backfill's sync state machine, bundle
+//! **Bundle import and the sync state: a single-owner hub only** (HSS6;
+//! `specs/Encrypted-Chat-History-Database.md`, "A single-owner hub on
+//! PostgreSQL serves them"). On a database opened in the single-owner
+//! PostgreSQL mode ([`crate::Database::is_single_owner_postgres`]) the store
+//! serves bundle import ([`ChatSessionStore::import_target`],
+//! [`ChatSessionStore::upsert_imported_session`],
+//! [`ChatSessionStore::bundle_session_ids`]) and the backfill's sync state
+//! ([`ChatSessionStore::sync_state`], [`ChatSessionStore::apply_envelope_page`],
+//! [`ChatSessionStore::store_sync_read`]) with the same results as the
+//! SQLite store, and writes a chat as the SQLite stores do: resolved to the
+//! stored session by its account (spec §6.4 of
+//! `specs/Chat-History-Sync-State.md`), with its account row, label and sync
+//! row. The sync state's tables (migration
+//! `20261117000100_chat_history_sync_state_tenancy`) are read and written by
+//! the SQLite store's own statements (`crate::chat_history::sync`, made
+//! portable by `state_sql`), with the records reached through
+//! `RecordConn::Content`; each operation is one transaction signed for the
+//! tenant and the member that holds the member's sync-state lock
+//! (`super::sessions::lock_member_sync_state`). A listing envelope is kept
+//! as an unsealed `AHZ1` frame: nothing is sealed or keyed here. The
+//! open-time duplicate merge and seeding do not run: every write keeps its
+//! session's sync row, and a chat stored without one gets one at its next
+//! listing and read.
+//!
+//! **What is not served here.** Any other PostgreSQL database is a
+//! multi-tenant server's: there the backfill's sync state machine, bundle
 //! import and export and [`ChatSessionStore::sync_state`] answer
-//! [`ChatHistoryError::InvalidArgument`]: the backfill needs a member's
-//! browser profiles and does not run on a multi-tenant server, and a tenant
-//! data move (a draft) brings the sync state with the rows.
+//! [`ChatHistoryError::InvalidArgument`], because the backfill needs a
+//! member's browser profiles and does not run on a multi-tenant server, and
+//! a tenant data move (a draft) brings the sync state with the rows.
 //!
 //! **The session index.** The coding sessions' FSA5 index lives on the same
 //! relation: an entry is the tenant's `session-history` row, and
@@ -71,12 +96,18 @@ use sqlx::{AnyConnection, Row as _};
 use super::fts_store::{body_of, transcript_from_payload, unit_to_str, zstd_pack};
 use super::pg_session_index::PgSessionIndex;
 use super::query::HistoryQuery;
-use super::sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary};
+use super::sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SignedSyncState};
 use super::{
     ContentFilter, HistoryError, HistoryFilter, HistoryResult, HistoryStore, MAX_SCAN,
     MAX_SEARCH_CANDIDATES, MAX_SEARCH_LIMIT, SearchOutcome, SourceTally, SyncPage, adapter_store,
     filter_transcript, rank_with_fts5, request_of, snippet_of, sources_of, transcript_of,
     validate_sync_page,
+};
+use crate::chat_history::bundle::{bundle_selects, import_identity};
+use crate::chat_history::sync::{
+    ContentRecords, ExistingSession, RecordConn, SyncWriteMode, WriteIdentity, alias_target_in,
+    apply_page_in, ensure_account_row_in, frame_envelope, read_without_write_in,
+    update_sync_after_write, write_is_keyed,
 };
 use crate::chat_history::{
     BundleEntry, BundleError, BundleExportFilter, ChatAeadCipher, ChatConversationPayload,
@@ -86,10 +117,10 @@ use crate::chat_history::{
     ChatSourceCapture, ChatStorageTotals, ChatStructuredSearchHit, ConflictingConversation,
     DecryptedChatSession, EnvelopePage, HistoryScope, ImportTarget, ListingFilter,
     OpenMaintenanceReport, PageComparison, SearchProbes, SessionKind, SessionKindFilter,
-    SyncReadStored, SyncReadWrite, TENANT_WIDE_OWNER, UpsertChatSessionRequest, classify_upsert,
-    compress_framed, decompress_framed, format_chat_timestamp, is_sync_provider,
-    listing_fetch_limit, normalize_chat_timestamp, parse_chat_timestamp, select_listed,
-    sort_sessions_newest_first, summary_of,
+    StoredImportTarget, SyncReadStored, SyncReadWrite, TENANT_WIDE_OWNER, UpsertChatSessionRequest,
+    classify_upsert, compress_framed, decompress_framed, format_chat_timestamp, is_sync_provider,
+    kept_identity, listing_fetch_limit, normalize_chat_timestamp, parse_chat_timestamp,
+    select_listed, sort_sessions_newest_first, summary_of, sync_conversation_id,
 };
 
 /// How many ids one `IN (…)` list of a statement binds.
@@ -152,6 +183,13 @@ pub(super) struct StoredSessionRecord {
     source_uncompressed_bytes: Option<u64>,
     #[serde(default)]
     source_compressed_bytes: Option<u64>,
+    /// The store's `content_hash` of the payload's JSON as it was written
+    /// ([`PgContentStore::content_hash_of`]), which bundle import and an
+    /// unversioned backfill read compare (HSS6). A record written before it
+    /// was kept has none; [`Self::content_hash`] then hashes the payload it
+    /// holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_hash: Option<Vec<u8>>,
 }
 
 impl StoredSessionRecord {
@@ -187,6 +225,51 @@ impl StoredSessionRecord {
             source,
             source_uncompressed_bytes,
             source_compressed_bytes,
+            content_hash: None,
+        })
+    }
+
+    /// The record with `hash`, the content hash of the payload's JSON as the
+    /// write received it.
+    pub(super) fn with_content_hash(mut self, hash: Vec<u8>) -> Self {
+        self.content_hash = Some(hash);
+        self
+    }
+
+    /// The content hash of the payload as it was written (see the field).
+    fn content_hash(&self) -> ChatHistoryResult<Vec<u8>> {
+        match &self.content_hash {
+            Some(hash) => Ok(hash.clone()),
+            None => Ok(Sha256::digest(serde_json::to_vec(&self.payload)?).to_vec()),
+        }
+    }
+
+    /// The record as the write-path resolution reads a stored session
+    /// (`crate::chat_history::sync::ExistingSession`).
+    fn existing(&self) -> ChatHistoryResult<ExistingSession> {
+        let (in_agent_shell, incognito, ahr_session_id, ahr_path) = match &self.origin {
+            ChatOrigin::AgentAsk {
+                in_agent_shell,
+                incognito,
+                ahr_session_id,
+                ahr_path,
+            } => (
+                i64::from(*in_agent_shell),
+                i64::from(*incognito),
+                ahr_session_id.clone(),
+                ahr_path.clone(),
+            ),
+            ChatOrigin::Human { .. } => (0, 0, None, None),
+        };
+        Ok(ExistingSession {
+            session_id: self.session_id.clone(),
+            origin_kind: self.origin.origin_kind_str().to_string(),
+            in_agent_shell,
+            incognito,
+            ahr_session_id,
+            ahr_path,
+            has_source: self.source.is_some(),
+            content_hash: self.content_hash()?,
         })
     }
 
@@ -200,8 +283,19 @@ impl StoredSessionRecord {
         Ok(serde_json::from_slice(&decompress_framed(frame)?)?)
     }
 
-    /// The session the record describes.
+    /// The session the record describes. As a SQLite store's read adds its
+    /// `account_email` column to a payload that names none
+    /// (`SessionColumns::into_session`), the session's label is added here:
+    /// a keyed session's account label follows its account, so it is the
+    /// record's, not the payload's as written.
     pub(super) fn session(&self) -> DecryptedChatSession {
+        let mut payload = self.payload.clone();
+        if let Some(label) = self.account_label.as_deref().filter(|label| !label.is_empty()) {
+            payload
+                .extra_metadata
+                .entry("account_email".to_string())
+                .or_insert_with(|| label.to_string());
+        }
         DecryptedChatSession {
             session_id: self.session_id.clone(),
             provider: self.provider.clone(),
@@ -215,7 +309,7 @@ impl StoredSessionRecord {
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             summary: self.summary.clone(),
-            payload: self.payload.clone(),
+            payload,
             account_key: self.account_key.clone(),
             account_label: self.account_label.clone(),
         }
@@ -245,6 +339,21 @@ struct OwnedRecord {
 }
 
 /// `$start, $start + 1, …` for `count` binds.
+/// `text` as a PostgreSQL `text` value can hold it: PostgreSQL refuses the
+/// NUL character in text (it is the one code point its `text` type cannot
+/// store, <https://www.postgresql.org/docs/current/datatype-character.html>),
+/// and a coding session's transcript can carry one (FSA13's re-run,
+/// 2026-11-26). Each NUL becomes a space. Only the searchable columns are
+/// written this way; the conversation and the record are kept exactly in
+/// their `bytea` columns.
+pub(super) fn pg_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 pub(super) fn placeholders(start: usize, count: usize) -> String {
     (start..start + count).map(|n| format!("${n}")).collect::<Vec<_>>().join(", ")
 }
@@ -274,9 +383,9 @@ pub(super) fn into_store_error(error: HistoryError) -> ChatHistoryError {
 /// module documentation).
 fn not_served(what: &str) -> ChatHistoryError {
     ChatHistoryError::InvalidArgument(format!(
-        "the PostgreSQL history content store does not serve {what}: the backfill's sync state \
-         is a single-user deployment's (Encrypted-Chat-History-Database.md, \"The chat-session \
-         seam on PostgreSQL\")"
+        "the PostgreSQL history content store serves {what} only on a single-owner hub: the \
+         backfill's sync state is a single-user deployment's (Encrypted-Chat-History-Database.md, \
+         \"The chat-session seam on PostgreSQL\")"
     ))
 }
 
@@ -459,14 +568,14 @@ pub(super) async fn write_row(
         .bind(&conversation.platform)
         .bind(&conversation.platform_conversation_id)
         .bind(unit_to_str(conversation.unit))
-        .bind(&conversation.title)
+        .bind(pg_text(&conversation.title).as_ref())
         .bind(&participants)
         .bind(&conversation.first_activity)
         .bind(&conversation.last_activity)
         .bind(&activity)
         .bind(i64::from(conversation.message_count))
-        .bind(&conversation.url)
-        .bind(&body)
+        .bind(conversation.url.as_deref().map(|url| pg_text(url).into_owned()))
+        .bind(pg_text(&body).as_ref())
         .bind(&payload)
         .bind(record)
         .bind(index.map(|(hash, _)| hash.to_vec()))
@@ -501,6 +610,12 @@ pub struct PgContentStore {
     max_candidates: usize,
     max_scan: usize,
     open_report: Arc<OpenMaintenanceReport>,
+    /// Whether this is a single-owner hub's store, which serves bundle
+    /// import and the backfill's sync state (HSS6): the database was opened
+    /// in the single-owner PostgreSQL mode
+    /// ([`crate::Database::is_single_owner_postgres`]). Any other PostgreSQL
+    /// database is a multi-tenant server's, which refuses them.
+    serves_sync_state: bool,
 }
 
 impl std::fmt::Debug for PgContentStore {
@@ -528,13 +643,29 @@ impl PgContentStore {
             ));
         }
         Ok(Self {
-            db,
             scope: scope.stored_for(true),
             coding_sessions: None,
             max_candidates: MAX_SEARCH_CANDIDATES,
             max_scan: MAX_SCAN,
             open_report: Arc::default(),
+            serves_sync_state: db.is_single_owner_postgres(),
+            db,
         })
+    }
+
+    /// Refuse `what` unless this store serves the sync state (see
+    /// [`Self::serves_sync_state`]).
+    fn served(&self, what: &str) -> ChatHistoryResult<()> {
+        if self.serves_sync_state {
+            Ok(())
+        } else {
+            Err(not_served(what))
+        }
+    }
+
+    /// The sync state of the store's tenant and member in its database.
+    fn signed_state(&self) -> SignedSyncState<'_> {
+        SignedSyncState::new(&self.db, &self.scope)
     }
 
     /// The store with `gate` deciding which coding sessions the reader sees.
@@ -949,10 +1080,477 @@ impl PgContentStore {
         Ok(None)
     }
 
+    /// Write a chat as the member's row, or a coding session as the
+    /// tenant's, replacing what the same id held. A request without a source
+    /// capture keeps the stored one, as the SQLite stores keep it.
+    async fn upsert_record(&self, req: &UpsertChatSessionRequest) -> ChatHistoryResult<String> {
+        let (kind, payload_email) = classify_upsert(req)?;
+        let coding = kind == SessionKind::Coding;
+        let account_label = req
+            .account
+            .as_ref()
+            .and_then(|account| account.label.clone().or_else(|| payload_email.clone()));
+        let session = session_of_request(
+            req,
+            kind,
+            req.session_id.clone(),
+            req.origin.clone(),
+            account_label,
+        )?;
+        let owner = if coding {
+            TENANT_WIDE_OWNER
+        } else {
+            self.scope.owner_user_id()
+        };
+        let mut tx = if coding {
+            self.tenant_tx().await?
+        } else {
+            self.member_tx().await?
+        };
+        let source = match &req.source {
+            Some(source) => Some(source.clone()),
+            None => {
+                let stored = sqlx::query(
+                    "SELECT record FROM conversations \
+                     WHERE org_id = $1 AND owner_user_id = $2 AND id = $3 FOR UPDATE",
+                )
+                .bind(self.scope.org_id())
+                .bind(owner)
+                .bind(&req.session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match stored {
+                    Some(row) => match row.try_get::<Option<Vec<u8>>, _>("record")? {
+                        Some(frame) => StoredSessionRecord::from_frame(&frame)?.source,
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+        };
+        let payload_hash = self.content_hash_of(&serde_json::to_vec(&req.payload)?);
+        let record = StoredSessionRecord::of(&session, source)?
+            .with_content_hash(payload_hash)
+            .frame()?;
+        let transcript = conversation_of_session(&session, coding);
+        write_row(
+            &mut tx,
+            self.scope.org_id(),
+            owner,
+            &transcript,
+            Some(record),
+            None,
+        )
+        .await
+        .map_err(into_store_error)?;
+        tx.commit().await?;
+        Ok(req.session_id.clone())
+    }
+
     /// Every session the reader may see, newest first, at most
     /// [`Self::max_scan`] read.
     async fn all_sessions(&self) -> ChatHistoryResult<Vec<OwnedRecord>> {
         self.records(own_sources(SessionKindFilter::All), self.max_scan).await
+    }
+}
+
+/// The session a chat-session write stores: `req` under `session_id` and
+/// `origin` (the stored session's, when the write resolves to one), with
+/// `account_label`. The sizes and the summary are the request's, and the
+/// payload records its kind, as every store's record does.
+fn session_of_request(
+    req: &UpsertChatSessionRequest,
+    kind: SessionKind,
+    session_id: String,
+    origin: ChatOrigin,
+    account_label: Option<String>,
+) -> ChatHistoryResult<DecryptedChatSession> {
+    let payload_json = serde_json::to_vec(&req.payload)?;
+    let (_, compressed_bytes) = compress_framed(&payload_json)?;
+    let mut payload = req.payload.clone();
+    payload
+        .extra_metadata
+        .entry("session_kind".to_string())
+        .or_insert_with(|| kind.as_str().to_string());
+    Ok(DecryptedChatSession {
+        session_id,
+        provider: req.provider.clone(),
+        profile_name: req.profile_name.clone(),
+        provider_conversation_id: req.provider_conversation_id.clone(),
+        origin,
+        cipher: req.cipher,
+        turn_count: u32::try_from(req.payload.turns.len()).unwrap_or(u32::MAX),
+        uncompressed_bytes: payload_json.len(),
+        compressed_bytes,
+        created_at: normalize_chat_timestamp(&req.created_at),
+        updated_at: normalize_chat_timestamp(&req.updated_at),
+        summary: summary_of(req),
+        payload,
+        account_key: req.account.as_ref().map(|account| account.account_key.clone()),
+        account_label,
+    })
+}
+
+/// The member's chat-session records as the sync state's steps read and
+/// relabel them ([`RecordConn::Content`]): a single-owner hub keeps them in
+/// `conversations`, on the sync state's own connection (HSS6).
+struct MemberRecords<'a> {
+    scope: &'a HistoryScope,
+}
+
+#[async_trait::async_trait]
+impl ContentRecords for MemberRecords<'_> {
+    async fn updated_at(
+        &self,
+        conn: &mut AnyConnection,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<String>> {
+        Ok(record_in(conn, self.scope, session_id).await?.map(|record| record.updated_at))
+    }
+
+    /// Every chat of the account takes `email` as its label, its record and
+    /// its conversation alike (the conversation names the account's label
+    /// as its owner's participant).
+    async fn relabel(
+        &self,
+        conn: &mut AnyConnection,
+        provider: &str,
+        account_key: &str,
+        email: &str,
+    ) -> ChatHistoryResult<()> {
+        let rows = sqlx::query(
+            "SELECT record FROM conversations \
+             WHERE org_id = $1 AND owner_user_id = $2 AND source = $3 AND platform = $4 \
+               AND record IS NOT NULL \
+             ORDER BY id FOR UPDATE",
+        )
+        .bind(self.scope.org_id())
+        .bind(self.scope.owner_user_id())
+        .bind(LLM_CHAT_HISTORY_SOURCE)
+        .bind(provider)
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &rows {
+            let frame: Vec<u8> = row.try_get("record")?;
+            let mut record = StoredSessionRecord::from_frame(&frame)?;
+            if record.account_key.as_deref() != Some(account_key)
+                || record.account_label.as_deref() == Some(email)
+            {
+                continue;
+            }
+            record.account_label = Some(email.to_string());
+            let transcript = conversation_of_session(&record.session(), false);
+            write_row(
+                conn,
+                self.scope.org_id(),
+                self.scope.owner_user_id(),
+                &transcript,
+                Some(record.frame()?),
+                None,
+            )
+            .await
+            .map_err(into_store_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// The record stored under exactly `session_id` that the member reads (its
+/// own before the tenant's coding session), on `conn`.
+async fn record_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    session_id: &str,
+) -> ChatHistoryResult<Option<StoredSessionRecord>> {
+    let row = sqlx::query(
+        "SELECT record FROM conversations \
+         WHERE org_id = $1 AND (owner_user_id = $2 OR owner_user_id = '') AND id = $3 \
+           AND record IS NOT NULL \
+         ORDER BY owner_user_id DESC LIMIT 1",
+    )
+    .bind(scope.org_id())
+    .bind(scope.owner_user_id())
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match row {
+        Some(row) => Ok(Some(StoredSessionRecord::from_frame(
+            &row.try_get::<Vec<u8>, _>("record")?,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+/// Whether a record is stored under `session_id` for the member (its own or
+/// the tenant's): the `chat_sessions` primary key a SQLite store checks
+/// before it resolves an alias, and the collision it refuses
+/// (`crate::chat_history::sync::unmatched_write_collides`).
+async fn record_exists_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    session_id: &str,
+) -> ChatHistoryResult<bool> {
+    Ok(sqlx::query(
+        "SELECT 1 AS one FROM conversations \
+         WHERE org_id = $1 AND (owner_user_id = $2 OR owner_user_id = '') AND id = $3 \
+           AND record IS NOT NULL",
+    )
+    .bind(scope.org_id())
+    .bind(scope.owner_user_id())
+    .bind(session_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some())
+}
+
+/// The stored session a write updates, by the rule of
+/// `crate::chat_history::sync::resolve_write_target_in` (spec §6.4), over the
+/// member's chat records: a chat of a backfill provider by provider, account
+/// key and bare conversation id (ignoring the profile), or by `target_id`
+/// (the write's id, or the session its alias names) under the same account;
+/// among several, the one the write names, then a captured one, then the
+/// smallest id. Any other write by provider, profile and conversation id,
+/// or by its session id. The `platform` and `platform_conversation_id`
+/// columns narrow the records read; the rule itself is applied to the
+/// decoded records.
+async fn write_target_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    write: &WriteIdentity<'_>,
+    target_id: &str,
+) -> ChatHistoryResult<Option<StoredSessionRecord>> {
+    let keyed = match (write.provider_conversation_id, write.account_key) {
+        (Some(conversation), Some(key)) if write.is_chat && is_sync_provider(write.provider) => {
+            Some((conversation, key))
+        }
+        _ => None,
+    };
+    let (conversation_ids, id): (Vec<String>, &str) = match (keyed, write.provider_conversation_id)
+    {
+        (Some((conversation, _)), _) => {
+            // A Gemini id is stored bare or `c_`-prefixed (spec §4.1);
+            // every other provider's as listed, which is its key form.
+            let bare = sync_conversation_id(write.provider, conversation);
+            let prefixed = format!("c_{bare}");
+            (vec![bare, prefixed], target_id)
+        }
+        (None, Some(conversation)) => (vec![conversation.to_string()], write.session_id),
+        (None, None) => (Vec::new(), write.session_id),
+    };
+    let mut sql = "SELECT record FROM conversations \
+         WHERE org_id = $1 AND owner_user_id = $2 AND source = $3 AND record IS NOT NULL \
+           AND (id = $4"
+        .to_string();
+    if !conversation_ids.is_empty() {
+        sql.push_str(&format!(
+            " OR (platform = $5 AND platform_conversation_id IN ({}))",
+            placeholders(6, conversation_ids.len())
+        ));
+    }
+    sql.push_str(") ORDER BY id");
+    let mut statement = sqlx::query(&sql)
+        .bind(scope.org_id())
+        .bind(scope.owner_user_id())
+        .bind(LLM_CHAT_HISTORY_SOURCE)
+        .bind(id);
+    if !conversation_ids.is_empty() {
+        statement = statement.bind(write.provider);
+        for conversation in &conversation_ids {
+            statement = statement.bind(conversation.as_str());
+        }
+    }
+    let rows = statement.fetch_all(&mut *conn).await?;
+    let mut records = Vec::with_capacity(rows.len());
+    for row in &rows {
+        records.push(StoredSessionRecord::from_frame(
+            &row.try_get::<Vec<u8>, _>("record")?,
+        )?);
+    }
+    let Some((conversation, key)) = keyed else {
+        return Ok(records.into_iter().find(|record| {
+            record.session_id == write.session_id
+                || (record.provider == write.provider
+                    && record.profile_name == write.profile_name
+                    && record.provider_conversation_id.as_deref() == write.provider_conversation_id)
+        }));
+    };
+    let bare = sync_conversation_id(write.provider, conversation);
+    let mut candidates: Vec<StoredSessionRecord> = records
+        .into_iter()
+        .filter(|record| {
+            record.account_key.as_deref() == Some(key)
+                && ((record.provider == write.provider
+                    && record.session().session_kind() == SessionKind::Chat
+                    && record.provider_conversation_id.as_deref().is_some_and(|stored| {
+                        sync_conversation_id(write.provider, stored) == bare
+                    }))
+                    || record.session_id == target_id)
+        })
+        .collect();
+    // The session the write names first, then a captured one, then the
+    // smallest id, as the SQLite stores order them.
+    candidates.sort_by(|a, b| {
+        (b.session_id == target_id)
+            .cmp(&(a.session_id == target_id))
+            .then(b.source.is_some().cmp(&a.source.is_some()))
+            .then(a.session_id.cmp(&b.session_id))
+    });
+    Ok(candidates.into_iter().next())
+}
+
+/// The id a keyed write resolves its target by: the write's id when a
+/// record holds it, else the session its alias names (spec §6.3, §6.4), as
+/// the SQLite stores resolve it.
+async fn keyed_target_id_in(
+    conn: &mut AnyConnection,
+    scope: &HistoryScope,
+    write: &WriteIdentity<'_>,
+) -> ChatHistoryResult<String> {
+    if !write_is_keyed(write) || record_exists_in(conn, scope, write.session_id).await? {
+        return Ok(write.session_id.to_string());
+    }
+    Ok(alias_target_in(conn, scope, write.session_id)
+        .await?
+        .unwrap_or_else(|| write.session_id.to_string()))
+}
+
+impl PgContentStore {
+    /// A chat write of a single-owner hub, in `mode` (HSS6): resolved to the
+    /// stored session as the SQLite stores resolve it, its account row and
+    /// label and its sync row kept in the same transaction, signed for the
+    /// tenant and the member and holding the member's sync-state lock.
+    async fn upsert_with(
+        &self,
+        req: &UpsertChatSessionRequest,
+        mode: &SyncWriteMode<'_>,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        let (kind, payload_email) = classify_upsert(req)?;
+        if kind == SessionKind::Coding {
+            // A coding session has no account and no sync row: the tenant's
+            // row, as any server writes it.
+            return Ok(SyncReadStored::Written {
+                session_id: self.upsert_record(req).await?,
+            });
+        }
+        let mut tx = self.signed_state().begin().await?;
+        let result = self.upsert_chat_in(&mut tx, req, mode, payload_email).await;
+        let stored = result?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// The write of [`Self::upsert_with`] on its transaction `conn`; the
+    /// steps of the SQLite stores' `upsert_session_in`, over the member's
+    /// records.
+    async fn upsert_chat_in(
+        &self,
+        conn: &mut AnyConnection,
+        req: &UpsertChatSessionRequest,
+        mode: &SyncWriteMode<'_>,
+        payload_email: Option<String>,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        let account_key = req.account.as_ref().map(|account| account.account_key.as_str());
+        let write = WriteIdentity {
+            session_id: &req.session_id,
+            provider: &req.provider,
+            profile_name: &req.profile_name,
+            provider_conversation_id: req.provider_conversation_id.as_deref(),
+            is_chat: true,
+            account_key,
+        };
+        let target_id = keyed_target_id_in(conn, &self.scope, &write).await?;
+        let stored = write_target_in(conn, &self.scope, &write, &target_id).await?;
+        let payload_hash = self.content_hash_of(&serde_json::to_vec(&req.payload)?);
+        let existing = stored.as_ref().map(StoredSessionRecord::existing).transpose()?;
+        if let Some(existing) = &existing {
+            if let Some(outcome) =
+                read_without_write_in(conn, &self.scope, mode, existing, req, &payload_hash).await?
+            {
+                return Ok(outcome);
+            }
+        }
+        let had_source = existing.as_ref().is_some_and(|existing| existing.has_source);
+        let (session_id, origin) = match existing {
+            Some(existing) => kept_identity(existing, req),
+            None => {
+                if record_exists_in(conn, &self.scope, &req.session_id).await? {
+                    return Err(ChatHistoryError::InvalidArgument(format!(
+                        "session {} is stored for another account; not overwriting it",
+                        req.session_id
+                    )));
+                }
+                (req.session_id.clone(), req.origin.clone())
+            }
+        };
+        // A keyed session's label is its account's, from the account row,
+        // created when there is none (spec §4.1.3, §6.4).
+        let account_label = match &req.account {
+            Some(account) => {
+                let hint = account.label.as_deref().or(payload_email.as_deref());
+                ensure_account_row_in(
+                    conn,
+                    &self.scope,
+                    &req.provider,
+                    &account.account_key,
+                    hint,
+                    Utc::now(),
+                )
+                .await?
+            }
+            None => None,
+        };
+        // The stored session keeps its profile (the SQLite stores' upsert
+        // does not update `profile_name`), and its source capture when the
+        // request has none.
+        let (profile_name, stored_source) = match stored {
+            Some(stored) if stored.session_id == session_id => {
+                (Some(stored.profile_name), stored.source)
+            }
+            _ => (None, None),
+        };
+        let source = req.source.clone().or(stored_source);
+        let mut session = session_of_request(
+            req,
+            SessionKind::Chat,
+            session_id.clone(),
+            origin,
+            account_label,
+        )?;
+        if let Some(profile_name) = profile_name {
+            session.profile_name = profile_name;
+        }
+        let record = StoredSessionRecord::of(&session, source)?
+            .with_content_hash(payload_hash)
+            .frame()?;
+        write_row(
+            conn,
+            self.scope.org_id(),
+            self.scope.owner_user_id(),
+            &conversation_of_session(&session, false),
+            Some(record),
+            None,
+        )
+        .await
+        .map_err(into_store_error)?;
+        if let (true, Some(conversation), Some(key)) = (
+            is_sync_provider(&req.provider),
+            req.provider_conversation_id.as_deref(),
+            account_key,
+        ) {
+            update_sync_after_write(
+                conn,
+                &self.scope,
+                mode,
+                &req.provider,
+                conversation,
+                &session_id,
+                key,
+                had_source || req.source.is_some(),
+                req.payload.turns.len(),
+            )
+            .await?;
+        }
+        Ok(SyncReadStored::Written { session_id })
     }
 }
 
@@ -1135,83 +1733,16 @@ impl ChatSessionStore for PgContentStore {
     }
 
     /// Write a chat as the member's row, or a coding session as the
-    /// tenant's, replacing what the same id held. A request without a source
-    /// capture keeps the stored one, as the SQLite stores keep it.
+    /// tenant's. On a single-owner hub a chat is written as the SQLite
+    /// stores write it, resolved to the stored session with its account and
+    /// sync rows (HSS6, [`Self::upsert_with`]); elsewhere it replaces what
+    /// the same id held ([`Self::upsert_record`]).
     async fn upsert_session(&self, req: &UpsertChatSessionRequest) -> ChatHistoryResult<String> {
-        let (kind, payload_email) = classify_upsert(req)?;
-        let coding = kind == SessionKind::Coding;
-        let payload_json = serde_json::to_vec(&req.payload)?;
-        let (_, compressed_bytes) = compress_framed(&payload_json)?;
-        let mut payload = req.payload.clone();
-        payload
-            .extra_metadata
-            .entry("session_kind".to_string())
-            .or_insert_with(|| kind.as_str().to_string());
-        let session = DecryptedChatSession {
-            session_id: req.session_id.clone(),
-            provider: req.provider.clone(),
-            profile_name: req.profile_name.clone(),
-            provider_conversation_id: req.provider_conversation_id.clone(),
-            origin: req.origin.clone(),
-            cipher: req.cipher,
-            turn_count: u32::try_from(req.payload.turns.len()).unwrap_or(u32::MAX),
-            uncompressed_bytes: payload_json.len(),
-            compressed_bytes,
-            created_at: normalize_chat_timestamp(&req.created_at),
-            updated_at: normalize_chat_timestamp(&req.updated_at),
-            summary: summary_of(req),
-            payload,
-            account_key: req.account.as_ref().map(|account| account.account_key.clone()),
-            account_label: req
-                .account
-                .as_ref()
-                .and_then(|account| account.label.clone().or_else(|| payload_email.clone())),
-        };
-        let owner = if coding {
-            TENANT_WIDE_OWNER
+        if self.serves_sync_state {
+            Ok(self.upsert_with(req, &SyncWriteMode::Generic).await?.session_id())
         } else {
-            self.scope.owner_user_id()
-        };
-        let mut tx = if coding {
-            self.tenant_tx().await?
-        } else {
-            self.member_tx().await?
-        };
-        let source = match &req.source {
-            Some(source) => Some(source.clone()),
-            None => {
-                let stored = sqlx::query(
-                    "SELECT record FROM conversations \
-                     WHERE org_id = $1 AND owner_user_id = $2 AND id = $3 FOR UPDATE",
-                )
-                .bind(self.scope.org_id())
-                .bind(owner)
-                .bind(&req.session_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                match stored {
-                    Some(row) => match row.try_get::<Option<Vec<u8>>, _>("record")? {
-                        Some(frame) => StoredSessionRecord::from_frame(&frame)?.source,
-                        None => None,
-                    },
-                    None => None,
-                }
-            }
-        };
-        let record = StoredSessionRecord::of(&session, source)?.frame()?;
-        let transcript = conversation_of_session(&session, coding);
-        write_row(
-            &mut tx,
-            self.scope.org_id(),
-            owner,
-            &transcript,
-            Some(record),
-            None,
-        )
-        .await
-        .map_err(into_store_error)?;
-        tx.commit().await?;
-        Ok(req.session_id.clone())
+            self.upsert_record(req).await
+        }
     }
 
     async fn get_session(
@@ -1251,8 +1782,9 @@ impl ChatSessionStore for PgContentStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        // The candidates in session-id order, as the SQLite stores hand
-        // them to the ranker, which verifies every match itself.
+        // This store has no index of its own: the reader's records are
+        // ranked in memory by the SQLite store's rule (SDS-AREQ17,
+        // `chat_history::rank_by_index_rule_in_memory`), so both order alike.
         let mut candidates: Vec<DecryptedChatSession> = self
             .records(own_sources(kind_filter), self.max_scan)
             .await?
@@ -1260,7 +1792,7 @@ impl ChatSessionStore for PgContentStore {
             .map(|owned| owned.record.session())
             .collect();
         candidates.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        Ok(probes.rank(candidates, query, kind_filter))
+        probes.rank_by_index_rule(candidates, query, kind_filter).await
     }
 
     async fn has_session_source(&self, session_id: &str) -> ChatHistoryResult<bool> {
@@ -1335,7 +1867,8 @@ impl ChatSessionStore for PgContentStore {
             .filter(|session| admits_structured(filter, session))
             .collect();
         sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        let hits = probes.rank_all(&sessions, limit.max(1));
+        let hits =
+            crate::chat_history::rank_by_index_rule_in_memory(&sessions, &probes, limit).await?;
         let mut by_id: BTreeMap<String, DecryptedChatSession> = sessions
             .into_iter()
             .map(|session| (session.session_id.clone(), session))
@@ -1445,33 +1978,108 @@ impl ChatSessionStore for PgContentStore {
     }
 
     fn sync_state(&self) -> ChatHistoryResult<ChatSyncState<'_>> {
-        Err(not_served("the backfill's sync state"))
+        self.served("the backfill's sync state")?;
+        Ok(ChatSyncState::signed(&self.db, &self.scope))
     }
 
+    /// One listing page, as the SQLite stores commit it (`apply_page_in`),
+    /// in one transaction of the member's: the envelopes are kept as
+    /// unsealed frames (nothing is sealed on PostgreSQL), and a relabel
+    /// rewrites the account's records ([`MemberRecords`]).
     async fn apply_envelope_page(
         &self,
-        _page: &EnvelopePage<'_>,
+        page: &EnvelopePage<'_>,
     ) -> ChatHistoryResult<PageComparison> {
-        Err(not_served("a backfill listing page"))
+        self.served("a backfill listing page")?;
+        let framed =
+            page.items.iter().map(frame_envelope).collect::<ChatHistoryResult<Vec<_>>>()?;
+        let records = MemberRecords { scope: &self.scope };
+        let mut tx = self.signed_state().begin().await?;
+        let comparison = apply_page_in(
+            &mut tx,
+            &mut RecordConn::Content(&records),
+            &self.scope,
+            page,
+            &framed,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(comparison)
     }
 
     async fn store_sync_read(
         &self,
-        _req: &UpsertChatSessionRequest,
-        _read: &SyncReadWrite,
+        req: &UpsertChatSessionRequest,
+        read: &SyncReadWrite,
     ) -> ChatHistoryResult<SyncReadStored> {
-        Err(not_served("a backfill read"))
+        self.served("a backfill read")?;
+        self.upsert_with(req, &SyncWriteMode::Read(read)).await
     }
 
+    /// The member's human chat sessions export selects under `filter`, in id
+    /// order, by the rule of the SQLite stores
+    /// (`crate::chat_history::bundle::bundle_selects`).
     async fn bundle_session_ids(
         &self,
-        _filter: &BundleExportFilter,
+        filter: &BundleExportFilter,
     ) -> Result<Vec<String>, BundleError> {
-        Err(BundleError::Store(not_served("bundle export")))
+        self.served("bundle export").map_err(BundleError::Store)?;
+        let mut tx = self.member_tx().await?;
+        let rows = sqlx::query(
+            "SELECT record FROM conversations \
+             WHERE org_id = $1 AND owner_user_id = $2 AND source = $3 AND record IS NOT NULL",
+        )
+        .bind(self.scope.org_id())
+        .bind(self.scope.owner_user_id())
+        .bind(LLM_CHAT_HISTORY_SOURCE)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(ChatHistoryError::from)?;
+        tx.commit().await.map_err(ChatHistoryError::from)?;
+        let mut ids = Vec::new();
+        for row in &rows {
+            let frame: Vec<u8> = row.try_get("record").map_err(ChatHistoryError::from)?;
+            let session = StoredSessionRecord::from_frame(&frame)?.session();
+            if matches!(session.origin, ChatOrigin::Human { .. })
+                && session.session_kind() == SessionKind::Chat
+                && session.provider != "coding"
+                && bundle_selects(
+                    filter,
+                    &session.provider,
+                    &session.profile_name,
+                    session.account_email(),
+                    &session.updated_at,
+                )
+            {
+                ids.push(session.session_id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
     }
 
-    async fn import_target(&self, _entry: &BundleEntry) -> ChatHistoryResult<ImportTarget> {
-        Err(not_served("bundle import"))
+    /// The stored session an import of `entry` would replace, found as a
+    /// write finds it ([`write_target_in`]).
+    async fn import_target(&self, entry: &BundleEntry) -> ChatHistoryResult<ImportTarget> {
+        self.served("bundle import")?;
+        let identity = import_identity(entry);
+        let mut tx = self.signed_state().begin().await?;
+        let target_id = keyed_target_id_in(&mut tx, &self.scope, &identity).await?;
+        let target = match write_target_in(&mut tx, &self.scope, &identity, &target_id).await? {
+            Some(record) => ImportTarget::Stored(StoredImportTarget {
+                content_hash: record.content_hash()?,
+                has_source: record.source.is_some(),
+                session_id: record.session_id,
+                created_at: record.created_at,
+                updated_at: record.updated_at,
+            }),
+            None if record_exists_in(&mut tx, &self.scope, &entry.session_id).await? => {
+                ImportTarget::Collides
+            }
+            None => ImportTarget::Missing,
+        };
+        tx.commit().await?;
+        Ok(target)
     }
 
     fn content_hash_of(&self, payload_json: &[u8]) -> Vec<u8> {
@@ -1480,9 +2088,24 @@ impl ChatSessionStore for PgContentStore {
 
     async fn upsert_imported_session(
         &self,
-        _req: &UpsertChatSessionRequest,
+        req: &UpsertChatSessionRequest,
     ) -> ChatHistoryResult<String> {
-        Err(not_served("bundle import"))
+        self.served("bundle import")?;
+        Ok(self.upsert_with(req, &SyncWriteMode::Import).await?.session_id())
+    }
+}
+
+#[cfg(test)]
+mod pg_text_tests {
+    use super::pg_text;
+
+    #[test]
+    fn nul_characters_become_spaces_and_nothing_else_changes() {
+        assert_eq!(pg_text("a\0b\0"), "a b ");
+        assert!(matches!(
+            pg_text("plain"),
+            std::borrow::Cow::Borrowed("plain")
+        ));
     }
 }
 

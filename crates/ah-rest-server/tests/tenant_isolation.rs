@@ -448,7 +448,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -463,7 +463,9 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -711,6 +713,9 @@ async fn insert_poisoned_task_session_with_branch(
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "in_place".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/tmp/poisoned-cross-tenant-session".to_string(),
@@ -743,19 +748,22 @@ async fn insert_poisoned_task_session_with_branch(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
     state
         .session_store
         .insert_session(
             InternalSession {
-                extras_request: None,
+                created_from_request: false,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
@@ -764,6 +772,7 @@ async fn insert_poisoned_task_session_with_branch(
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             },
             Some(task_id.to_string()),
             None,

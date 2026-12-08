@@ -50,8 +50,8 @@ procedure converts each of them once, outside the CLI:
   pass moves them to the account they belong to: a `repair` rule of the
   map (§6), decided from the checks D1 to D5 (§5).
 - **Accounts that cannot be resolved.** An email whose account cannot be
-  signed in again has no id to map to. Their handling is an open operator
-  decision (§7). The default is a frozen **archive account** (§4.1.4).
+  signed in again has no id to map to. It goes to a frozen **archive
+  account** (§4.1.4), by operator decision (§7).
 
 It does not move anything between devices. Each device's store is migrated
 with the same approved map (§3 step 10), so the two agree on every key, and
@@ -371,7 +371,11 @@ sh migrate.sh overlap --db "$COPY" --provider grok --email "$EMAIL" --listing "$
 ```
 
 `overlap` prints how many of the selected sessions' conversations the
-listing names, and how many it does not. A provider lists only its account's
+listing names, and how many it does not. It reads one profile's listing,
+every line of which ended `ok`, and refuses a file that holds several
+profiles' listings of the provider or a listing that ended in any other
+state: a listing of the wrong account, or an incomplete one, is no
+evidence. `list` reports `error` when any page of the listing fails. A provider lists only its account's
 own conversations (§4.1), so every selected conversation listed by the
 account a profile reports now means the sessions belong to that account,
 whatever email they were stored under. None listed means another account,
@@ -398,7 +402,7 @@ sessions. The first case that matches decides:
 | A probe reports the account under another email, and D5 shows the stored conversations listed by it, or the operator confirms the address was this account's earlier one               | `id:<that id>`, label the email the probe reports, `own` (an email change)                                                |
 | A probe reports another account for the profile that recorded the email (as for the P3 and P5 Grok profiles of the 2026-10-25 evidence), and D5 lists none of the stored conversations | Not this account. The operator decides as for the next two rows                                                           |
 | No probe reports it, and the operator can sign in to it again                                                                                                                          | Sign in, probe again (§3 step 3), then the first row                                                                      |
-| No probe reports it, and it can never be signed in again                                                                                                                               | **Open decision (§7).** Default: `archived:<n>`, label the email, `own`                                                   |
+| No probe reports it, and it can never be signed in again                                                                                                                               | `archived:<n>`, label the email, `own` (§7)                                                                               |
 
 - **Ambiguity is the operator's.** When a profile now reports another
   account than the one its sessions were stored under, a probe cannot tell
@@ -419,36 +423,37 @@ sessions. The first case that matches decides:
   seals the right email into the payload, and the profiles it names record
   no account until their next sweep.
 
-## 7. Unresolvable accounts: open decision
+## 7. Unresolvable accounts: archived
 
 The 2026-10-25 probe resolved 4 of the store's 12 email-keyed accounts:
 three ChatGPT accounts and the larger Grok account. The other 8 have no
 reachable session: all five Claude accounts (expired sessions), both Gemini
 accounts (signed out), and the smaller Grok account (its profile now
-reports another account). **The operator has not decided how to handle
-accounts that stay unresolved.** The script supports each option below:
+reports another account).
 
-- **A. Archive (proposed default).** Before the migration, the operator
-  signs in to each account that is still live, so a probe can record its
-  id (§3 step 3). Each account that can never be signed in again (a
-  defunct account) goes to a frozen archive account `archived:<n>`,
-  labelled with its last email. An archive account has no provider id. No
-  sweep ever resolves to it, so it is never listed or read. Its
-  conversations stay searchable, `show` and `export` carry them, and
-  `status` lists it as archived (CLI/chat-history.md). Should the person
-  sign in again later, their sweeps key the account by its id. Their
-  conversations are then listed under the `id:` key as new rows, and
-  `status --details` shows them as held under two accounts. Nothing moves
-  them; that is why the probe comes first.
-- **B. Every account signed in.** No archive accounts: the operator signs
-  in to every account before the migration, and `check` must show no
-  `archived:` account. An account that cannot be signed in blocks the
-  migration.
-- **C. Drop them.** Not supported by the script, and not recommended. The
-  sessions of a defunct account are the only copy of its history.
+**Unresolvable accounts are archived** (operator decision, 2026-12-08;
+Chat-History-Sync-State.md §10 question 13). _Approved 2026-12-08 by ZK
+(§10 question 13: unresolvable accounts)._
 
-Until the operator decides, the procedure is not run. The milestone
-records the decision.
+- Before the migration, the operator signs in to each account that is still
+  live, so a probe can record its id (§3 step 3).
+- Each account that can never be signed in again (a defunct account) goes
+  to a frozen archive account `archived:<n>`, labelled with its last email.
+  An archive account has no provider id. No sweep ever resolves to it, so
+  it is never listed or read. Its conversations stay searchable, `show` and
+  `export` carry them, and `status` lists it as archived
+  (CLI/chat-history.md).
+- An archive account can be re-keyed later, by a procedure of its own:
+  nothing in the product moves the archived copies. Should the person sign
+  in again before that, their sweeps key the account by its id, and its
+  conversations are listed under the `id:` key as new rows, which
+  `status --details` shows as held under two accounts. That is why the
+  probe comes first.
+- The migration does not require every account to be signed in, and it
+  drops no account: the sessions of a defunct account are the only copy of
+  its history. `check` may therefore show `archived:` accounts.
+
+The milestone records the decision.
 
 ## 8. What `apply` changes
 
@@ -825,7 +830,8 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
         for (const arch of ['', '&is_archived=true']) {
           for (let off = 0, n = 0; n < 60; n++) {
             const p = await get('/backend-api/conversations?offset=' + off + '&limit=100&order=updated' + arch, h);
-            const items = (p && p.items) || []; if (!items.length) break;
+            if (!p) return { state: 'error' };
+            const items = p.items || []; if (!items.length) break;
             items.forEach(i => i && i.id && ids.add(i.id)); off += items.length;
             if (typeof p.total === 'number' && off >= p.total) break;
           }
@@ -874,6 +880,11 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
 
 overlap) # D5: how many of the selected sessions' conversations the listing names.
   need DB PROVIDER EMAIL LISTING
+  # One account's complete listing, or no evidence: one profile, every line ok.
+  n=$(jq -r --arg prov "$PROVIDER" 'select(.provider == $prov) | .profile' "$LISTING" | sort -u | wc -l | tr -d ' ')
+  [ "$n" = 1 ] || die "$LISTING holds $n profiles' listings of $PROVIDER: list one profile per file"
+  bad=$(jq -r --arg prov "$PROVIDER" 'select(.provider == $prov and .state != "ok") | .state' "$LISTING" | head -n 1)
+  [ -z "$bad" ] || die "$LISTING holds a listing of $PROVIDER that ended $bad: an incomplete listing is no evidence"
   { echo "CREATE TEMP TABLE l (cid TEXT PRIMARY KEY) WITHOUT ROWID;"
     jq -r --arg prov "$PROVIDER" --arg q "'" 'select(.provider == $prov and .state == "ok") | .ids[]
       | select(test("^[A-Za-z0-9_-]+$")) | "INSERT OR IGNORE INTO l VALUES (" + $q + . + $q + ");"' "$LISTING"
@@ -1113,6 +1124,10 @@ SELECT 'sync rows under an email or unknown key', count(*) FROM chat_sync_conver
  WHERE account_key = '' OR account_key LIKE 'email:%';
 SELECT 'sync rows whose account differs from their session', count(*) FROM chat_sync_conversations c
   JOIN chat_sessions s ON s.session_id = c.session_id WHERE c.account_key IS NOT s.account_key;
+SELECT 'sync rows naming no session', count(*) FROM chat_sync_conversations c
+ WHERE c.session_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE s.session_id = c.session_id);
+SELECT 'aliases naming no session', count(*) FROM chat_session_aliases a
+ WHERE NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE s.session_id = a.session_id);
 SELECT 'profiles pointing at no account', count(*) FROM chat_backfill_cursors b WHERE last_account_key IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM chat_accounts a WHERE a.provider = b.provider AND a.account_key = b.last_account_key);
 SELECT 'listing and account rows', (SELECT count(*) FROM chat_sync_listings) + (SELECT count(*) FROM chat_sync_accounts);

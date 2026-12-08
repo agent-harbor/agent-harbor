@@ -1,0 +1,77 @@
+#+TITLE: The topic event stream never published the prevented-halts level
+
+* Issue
+  :PROPERTIES:
+  :status: resolved: M7 D3 on halt-leaves (Session-Analytics)
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor =halt-leaves= @ =a6010601cb= (code read); the defect is present from merge =a1376716de= (2026-11-26) on
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=build_session_event_sse=), =crates/ah-rest-server/src/handlers/topic_event_stream.rs= (=follow_session_topic=)
+  :owner: [[file:../specs/Prevented-Halts-Metric.md][Prevented-Halts-Metric.md]] § "The publication path (PHM-AREQ1)"
+  :related: [[file:../milestones/Session-Analytics.milestones.org][Session-Analytics.milestones.org]] M7 D3; Hub Hot-Path Performance HHP-M4 (the topic stream)
+  :severity: medium (every surface reading a session from the hub's SQLite store showed no prevented-halts count; nothing was miscounted)
+  :END:
+
+* Observed
+
+  Two commits landed in parallel on 2026-11-26, neither an ancestor of the
+  other:
+
+  - =5e08a5e7cb= (prevented-halts count) added the PHM-AREQ1 publication to
+    =build_session_event_sse=: fold the stored history into one
+    =SessionEvent::PreventedHalts= publication, then publish a fresh level
+    after each live event that changes it.
+  - =be2c267589= (HHP-M4) served a session's event stream from its topic
+    when the store keeps topics, returning from =build_session_event_sse=
+    before the code that folds and publishes.
+
+  Merge =a1376716de= joined them with the publication only on the legacy
+  stream. =DatabaseSessionStore=, the daemon's production store, keeps
+  topics (=active_sessions()= is =Some=), so every follower of a session it
+  holds took the topic stream and was never published the level. The WebUI
+  and the TUI's REST task manager, which read the count only from that
+  publication, showed none.
+
+  The PHM-AREQ1 end-to-end test
+  (=sse_event_filtering_tests::e2e_sse_publishes_the_sessions_prevented_halts_count=)
+  did not catch it: its server runs on =InMemorySessionStore=, which keeps no
+  topics, so it exercises only the legacy stream.
+
+* Expected
+
+  [[file:../specs/Prevented-Halts-Metric.md][PHM-AREQ1]]: the count is computed
+  once, in the daemon or the session's host, and "reaches a surface *live*,
+  over the session channel or API that surface already consumes". That
+  channel is =GET /api/v1/sessions/{id}/events= whichever of its two paths
+  serves the follower; a follower must be told the level its session's
+  history folds to when it opens or resumes the stream, and each change
+  after.
+
+* Resolution
+
+  Fixed by M7 D3 on =halt-leaves=. The session's topic owns the level: it
+  folds every event it publishes (=active_session::TopicPreventedHalts=),
+  from zero when it holds the session from its first event, and otherwise
+  from a seed the store folds from the session's events it holds when it
+  publishes the next event to a topic entered mid-session (after an eviction
+  or a restart). A follower of the topic stream
+  (=topic_event_stream::FollowHalts=), fresh, resuming after a cursor or
+  filtering with =?kinds==, takes the level the topic hands out with its
+  subscription (under the lock of the ring snapshot) and publishes it once
+  caught up, before the live tail, then the level each live event that
+  changes it carries; publications carry no SSE id. The follower reads no
+  history for the level, so a reconnect stays served from the ring (HHP-M4).
+  A first version folded the history before a resumed follower's cursor in
+  =build_session_event_sse=; that reintroduced the history read HHP-M4
+  removed (=reconnect_with_last_event_id_is_served_from_the_ring_over_http=
+  failed) and was replaced by the topic-owned fold before landing.
+
+  Tests on the topic path (the =RestHarness= store keeps topics):
+  =topic_event_stream_m4::a_reconnect_mid_history_is_published_the_level_of_the_whole_session=
+  resumes with =Last-Event-ID= mid-history and requires the publication to
+  count the episodes before the cursor (count 3 with three leaves; with the
+  topic's fold disabled no level is published at all);
+  =topic_event_stream_m4::an_evicted_topic_entered_again_publishes_the_level_of_the_whole_session=
+  evicts the topic, enters it again with the next event, and requires the
+  whole session's level from the ring (no history read) and from a gap read;
+  =active_session::tests::the_topic_folds_the_prevented_halts_level_and_is_seeded_when_entered_mid_session=
+  covers the topic's own rules (seeding, a refused seed, renumbering).

@@ -45,12 +45,22 @@ VARIABLES
     networkUp,
     nodesUp,
     failuresLeft,
-    unauthorizedOutputAccepted
+    unauthorizedOutputAccepted,
+    forkChangedParent
+
+\* forkChangedParent is a history variable. Only the continuation steps of a
+\* fork set it, by comparing the parent's frame before and after the step, so
+\* an environment action on the parent (suspension, an authorized terminal
+\* request, a crash) never sets it. allVars are the system's variables, over
+\* which fairness is stated; specVars add the history variable for the step
+\* subscripts of the specifications.
 
 allVars ==
     <<obligations, executionState, executionEpoch, executionObligation,
       executionAssignment, assignments, operation, networkUp, nodesUp,
       failuresLeft, unauthorizedOutputAccepted>>
+
+specVars == <<allVars, forkChangedParent>>
 
 FirstSupervisor == CHOOSE supervisor \in Supervisors : TRUE
 FirstExecution == CHOOSE execution \in Executions : TRUE
@@ -144,8 +154,7 @@ EmptyOperation ==
      sourcePrepared |-> FALSE,
      targetVerified |-> FALSE,
      targetAdopted |-> FALSE,
-     childCreations |-> 0,
-     parentPreservedAtCommit |-> TRUE]
+     childCreations |-> 0]
 
 RunningExecutions(obligation) ==
     {execution \in Executions :
@@ -238,12 +247,12 @@ TypeOK ==
          sourcePrepared: BOOLEAN,
          targetVerified: BOOLEAN,
          targetAdopted: BOOLEAN,
-         childCreations: 0..2,
-         parentPreservedAtCommit: BOOLEAN]
+         childCreations: 0..2]
     /\ networkUp \in BOOLEAN
     /\ nodesUp \subseteq Supervisors
     /\ failuresLeft \in 0..MaxFailures
     /\ unauthorizedOutputAccepted \in BOOLEAN
+    /\ forkChangedParent \in BOOLEAN
 
 Init ==
     /\ obligations = [o \in Obligations |->
@@ -260,6 +269,7 @@ Init ==
     /\ nodesUp = Supervisors
     /\ failuresLeft = MaxFailures
     /\ unauthorizedOutputAccepted = FALSE
+    /\ forkChangedParent = FALSE
 
 ReadyRuntimeInit ==
     /\ obligations = [o \in Obligations |->
@@ -279,6 +289,7 @@ ReadyRuntimeInit ==
     /\ nodesUp = Supervisors
     /\ failuresLeft = MaxFailures
     /\ unauthorizedOutputAccepted = FALSE
+    /\ forkChangedParent = FALSE
 
 RecoveryInit ==
     /\ ReadyRuntimeInit
@@ -311,12 +322,12 @@ PostForkCrashedInit ==
          requestedExpansion |-> FALSE, checkpointDurable |-> TRUE,
          sourceExecution |-> FirstExecution, sourceEpoch |-> 1,
          sourcePrepared |-> FALSE, targetVerified |-> TRUE,
-         targetAdopted |-> TRUE, childCreations |-> 1,
-         parentPreservedAtCommit |-> TRUE]
+         targetAdopted |-> TRUE, childCreations |-> 1]
     /\ networkUp = TRUE
     /\ nodesUp = Supervisors
     /\ failuresLeft = 0
     /\ unauthorizedOutputAccepted = FALSE
+    /\ forkChangedParent = FALSE
 
 PostForkTerminalInit ==
     \* Both independently terminal obligations begin with executor and branch
@@ -345,12 +356,12 @@ PostForkTerminalInit ==
          requestedExpansion |-> FALSE, checkpointDurable |-> TRUE,
          sourceExecution |-> FirstExecution, sourceEpoch |-> 1,
          sourcePrepared |-> FALSE, targetVerified |-> TRUE,
-         targetAdopted |-> TRUE, childCreations |-> 1,
-         parentPreservedAtCommit |-> TRUE]
+         targetAdopted |-> TRUE, childCreations |-> 1]
     /\ networkUp = TRUE
     /\ nodesUp = Supervisors
     /\ failuresLeft = 0
     /\ unauthorizedOutputAccepted = FALSE
+    /\ forkChangedParent = FALSE
 
 CommitResourceIntent(obligation) ==
     /\ obligations[obligation].exists
@@ -457,6 +468,10 @@ Launch(obligation, execution, assignment) ==
     /\ obligations[obligation].leaseOwner # None
     /\ obligations[obligation].leaseOwner \in nodesUp
     /\ AuthoritativeExecutions(obligation) = {}
+    \* §4 step 6: a replacement launches only after every earlier execution of
+    \* the obligation is stopped and confirmed gone, not merely made
+    \* non-authoritative by a newer epoch.
+    /\ ExtantExecutions(obligation) = {}
     /\ executionState[execution] = "absent"
     /\ assignments[assignment].state = "adopted"
     /\ assignments[assignment].obligation = obligation
@@ -734,7 +749,7 @@ CleanupResource(obligation) ==
                     executionAssignment, assignments, operation, networkUp,
                     nodesUp, failuresLeft, unauthorizedOutputAccepted>>
 
-CoreNext ==
+CoreStep ==
     \/ \E obligation \in Obligations : CommitResourceIntent(obligation)
     \/ \E obligation \in Obligations : CreateResource(obligation)
     \/ \E obligation \in Obligations : ApprovePrerequisite(obligation)
@@ -768,7 +783,7 @@ CoreNext ==
     \/ \E assignment \in Assignments : RetireAssignment(assignment)
     \/ \E obligation \in Obligations : CleanupResource(obligation)
 
-OperationalCoreNext ==
+OperationalCoreStep ==
     \* Approval, completion-proof arrival, authorized terminal requests, and
     \* other desired-state changes are external choices, not supervisor
     \* progress. Liveness initial states already contain approval.
@@ -795,6 +810,11 @@ OperationalCoreNext ==
     \/ \E assignment \in Assignments : ConfirmAssignmentAbsent(assignment)
     \/ \E assignment \in Assignments : RetireAssignment(assignment)
     \/ \E obligation \in Obligations : CleanupResource(obligation)
+
+\* Core steps are supervisor progress and environment events; they never set
+\* the fork's history variable.
+CoreNext == CoreStep /\ UNCHANGED forkChangedParent
+OperationalCoreNext == OperationalCoreStep /\ UNCHANGED forkChangedParent
 
 RequestContinuation(kind, actor, expands, source) ==
     /\ operation.kind = None
@@ -1003,9 +1023,7 @@ CommitContinuation ==
     /\ operation' =
         [operation EXCEPT
           !.state = "committed",
-          !.targetAdopted = TRUE,
-          !.parentPreservedAtCommit =
-              operation.kind # "fork" \/ PreserveParentOnFork]
+          !.targetAdopted = TRUE]
     /\ UNCHANGED <<executionState, executionEpoch, executionObligation,
                     executionAssignment, networkUp, nodesUp, failuresLeft,
                     unauthorizedOutputAccepted>>
@@ -1023,7 +1041,7 @@ UnsafeCommitUnverifiedTarget ==
                     executionObligation, executionAssignment, networkUp,
                     nodesUp, failuresLeft, unauthorizedOutputAccepted>>
 
-OperationNext ==
+ContinuationStep ==
     \/ \E kind \in {"profile_transition", "fork"},
           actor \in {"developer", "agent", "manager", "policy"},
           expands \in BOOLEAN, source \in Executions :
@@ -1039,14 +1057,34 @@ OperationNext ==
     \/ CommitContinuation
     \/ UnsafeCommitUnverifiedTarget
 
+\* What a fork must leave alone: the parent obligation, the parent's extant
+\* executions (state, epoch, assignment) and the source assignment. An absent
+\* execution identity the parent once used may be reused for the child.
+ParentFrame ==
+    <<obligations[Parent],
+      assignments[Source],
+      [execution \in Executions |->
+          IF executionObligation[execution] = Parent
+             /\ ExecutionIsExtant(execution)
+          THEN <<executionState[execution], executionEpoch[execution],
+                 executionAssignment[execution]>>
+          ELSE None]>>
+
+OperationNext ==
+    /\ ContinuationStep
+    /\ forkChangedParent' =
+          (forkChangedParent
+           \/ (operation'.kind = "fork" /\ ParentFrame' # ParentFrame))
+
 Next == CoreNext \/ OperationNext
 OperationalNext == OperationalCoreNext \/ OperationNext
 CombinedNext ==
     OperationalNext
-    \/ (\E completionObligation \in Obligations, execution \in Executions :
-          MakeCompletionProofAvailable(completionObligation, execution))
-    \/ (\E terminalObligation \in Obligations :
-          RequestAuthorizedTerminal(terminalObligation))
+    \/ /\ \/ \E completionObligation \in Obligations, execution \in Executions :
+                MakeCompletionProofAvailable(completionObligation, execution)
+          \/ \E terminalObligation \in Obligations :
+                RequestAuthorizedTerminal(terminalObligation)
+       /\ UNCHANGED forkChangedParent
 OperationalCoreNextWithoutHealing ==
     OperationalCoreNext /\ ~HealPartition
 OperationalNextWithoutHealing ==
@@ -1109,22 +1147,22 @@ OperationFairness ==
     /\ WF_allVars(VerifyTarget)
     /\ WF_allVars(CommitContinuation)
 
-SafetySpec == Init /\ [][Next]_allVars
+SafetySpec == Init /\ [][Next]_specVars
 RecoverySpec ==
-    RecoveryInit /\ [][OperationalCoreNext]_allVars /\ OperationalFairness
+    RecoveryInit /\ [][OperationalCoreNext]_specVars /\ OperationalFairness
 ContinuationSpec ==
-    ContinuationInit /\ [][OperationalNext]_allVars
+    ContinuationInit /\ [][OperationalNext]_specVars
     /\ OperationalFairness /\ OperationFairness
 CombinedFairSpec ==
-    ContinuationInit /\ [][CombinedNext]_allVars
+    ContinuationInit /\ [][CombinedNext]_specVars
     /\ OperationalFairness /\ OperationFairness
 RecoverySpecWithoutHealing ==
-    RecoveryInit /\ [][OperationalCoreNextWithoutHealing]_allVars
+    RecoveryInit /\ [][OperationalCoreNextWithoutHealing]_specVars
     /\ OperationalFairnessWithoutHealing
 PostForkRecoverySpec ==
-    PostForkCrashedInit /\ [][OperationalNext]_allVars /\ OperationalFairness
+    PostForkCrashedInit /\ [][OperationalNext]_specVars /\ OperationalFairness
 PostForkCleanupSpec ==
-    PostForkTerminalInit /\ [][OperationalNext]_allVars /\ OperationalFairness
+    PostForkTerminalInit /\ [][OperationalNext]_specVars /\ OperationalFairness
 
 NoFalseCompletion ==
     \A obligation \in Obligations :
@@ -1144,6 +1182,10 @@ NoPrematureRelease ==
 AtMostOneAuthoritativeExecution ==
     \A obligation \in Obligations :
       Cardinality(AuthoritativeExecutions(obligation)) <= 1
+
+NoReplacementWhilePriorExecutionRuns ==
+    \A obligation \in Obligations :
+      Cardinality(RunningExecutions(obligation)) <= 1
 
 NoUnauthorizedOutputAccepted == ~unauthorizedOutputAccepted
 
@@ -1188,9 +1230,7 @@ ForkChildIntentBeforeAllocation ==
             \/ obligations[Child].resourceReleased)
         /\ assignments[Target].obligation = Child
 
-ForkPreservesParent ==
-    (operation.kind = "fork" /\ operation.state = "committed")
-    => operation.parentPreservedAtCommit
+ForkPreservesParent == ~forkChangedParent
 
 ForkDoesNotFenceParent ==
     (operation.kind = "fork"

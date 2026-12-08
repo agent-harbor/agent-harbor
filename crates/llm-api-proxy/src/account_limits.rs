@@ -22,12 +22,16 @@
 //!   `POST /api/v1/account-limits/observations:batch` on its token-only
 //!   session listener. A capture wrapper that runs inside a sandbox, where
 //!   the daemon database is hidden, records this way (milestone AL2c);
-//! * **(c)** (milestone AL17): the same buffer flushed to the Agent Harbor
-//!   server's `POST /api/v1/account-limits/observations:batch` by the remote
-//!   proxy (`serve-remote`), with its service token and the
-//!   `account-limits:write` scope ([`IngestBufferSink::with_poster`] over
-//!   [`crate::remote::ServerClient`]); the server stores the observations
-//!   under the device `proxy:<service token id>`.
+//! * **(c)** (milestone AL17): the Agent Harbor server's
+//!   `POST /api/v1/account-limits/observations:batch`, posted by the remote
+//!   proxy (`serve-remote`) with its service token and the
+//!   `account-limits:write` scope over [`crate::remote::ServerClient`]; the
+//!   server stores the observations under the device
+//!   `proxy:<service token id>`. Since LSM8-D14 it has its own outbox
+//!   ([`crate::remote::limit_outbox::LimitObservationOutbox`]), which also
+//!   uploads the proxy host's binding records (milestone EWS10,
+//!   [`BindingOutbox`]); [`IngestBufferSink::with_poster`] remains the
+//!   buffer's seam for tests.
 //!
 //! The parse runs on the response path (it is a few map lookups); the write
 //! is spawned off it. A sink failure is logged at debug level and never
@@ -113,25 +117,36 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
     }
 
     /// The proxy host recorded a binding in its store (milestone EWS10): a
-    /// sink that uploads the host's bindings ([`IngestBufferSink::with_binding_store`])
-    /// sends the new record now, even with no observation to send beside it.
+    /// sink that uploads the host's bindings (the remote proxy's
+    /// [`crate::remote::limit_outbox::LimitObservationOutbox`]) sends the new
+    /// record soon, even with no observation to send beside it.
     /// Every other sink has nothing to do.
     fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
     }
 }
 
-/// The counters of an [`IngestBufferSink`] at one instant.
+/// The counters of an [`IngestBufferSink`], or of the remote proxy's
+/// limit-observation outbox (`crate::remote::limit_outbox`), at one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct IngestSnapshot {
     /// Observations waiting for the receiver.
     pub buffered: usize,
     /// The most observations the buffer holds.
     pub capacity: usize,
-    /// Observations dropped because the buffer was full.
+    /// Observations dropped because the buffer was full: the sum of
+    /// [`Self::dropped_plain`] and [`Self::dropped_transition`].
     pub dropped: u64,
     /// Observations the receiver refused for good.
     pub rejected: u64,
+    /// Of `dropped`, the plain readings: ones a newer reading of the same
+    /// window instance would have replaced (`reason="full_plain"`). Sink (b)'s
+    /// buffer does not tell its readings apart and counts every drop here.
+    pub dropped_plain: u64,
+    /// Of `dropped`, the readings the loss detector needs: an instance's
+    /// first, its newest before a reset change, a limited flip
+    /// (`reason="full_transition"`, AL17 sink (c), "Bound and drops").
+    pub dropped_transition: u64,
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -206,6 +221,74 @@ impl AccountLimitSink for DaemonDatabaseSink {
     }
 }
 
+/// Sink (a) when a daemon answers (RA-M1b S3): the observations are posted to
+/// the daemon ([`IngestBufferSink`], which the daemon commits and de-duplicates
+/// per account and window), and the cached windows the proxy still reads
+/// (`exhausted_window`, [`AccountLimitSink::latest_windows`]) come from the
+/// daemon database through one read-only connection. The proxy then opens the
+/// file for no write and runs no migration.
+#[derive(Debug)]
+pub struct DaemonIngestSink {
+    ingest: IngestBufferSink,
+    path: PathBuf,
+    org_id: String,
+    reader: tokio::sync::OnceCell<ah_local_db::AnyPool>,
+}
+
+impl DaemonIngestSink {
+    /// Post through `ingest`; read the windows of the database at `path`.
+    pub fn new(ingest: IngestBufferSink, path: PathBuf, org_id: String) -> Self {
+        Self {
+            ingest,
+            path,
+            org_id,
+            reader: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The read-only pool of one connection, opened on the first read; a
+    /// failed open is retried on the next.
+    async fn reader(&self) -> anyhow::Result<&ah_local_db::AnyPool> {
+        self.reader
+            .get_or_try_init(|| async {
+                ah_local_db::connection::open_sqlite_read_only_with_max(&self.path, 1)
+                    .await
+                    .with_context(|| {
+                        format!("open the daemon database {} read-only", self.path.display())
+                    })
+            })
+            .await
+    }
+}
+
+impl AccountLimitSink for DaemonIngestSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.record(observations)
+    }
+
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        Box::pin(async move {
+            let pool = self.reader().await?;
+            let rows = AccountLimitStore::new(pool)
+                .latest_windows(&self.org_id, Some(account_id))
+                .await
+                .with_context(|| format!("read the limit windows of {account_id}"))?;
+            Ok(rows.into_iter().map(|row| row.values).collect())
+        })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        self.ingest.ingest_snapshot()
+    }
+
+    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.bindings_recorded()
+    }
+}
+
 /// The most observations [`IngestBufferSink`] holds while its receiver does
 /// not take them. A session's proxy produces a few observations per
 /// response, so this is minutes of traffic with the receiver down; beyond it
@@ -221,7 +304,7 @@ const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often one flush renumbers its buffer after a `409 local_seq_conflict`
 /// before it gives up until the next flush: once is enough against a
 /// receiver that answers as specified (every new number is above its own).
-const MAX_RENUMBERS_PER_FLUSH: usize = 2;
+pub(crate) const MAX_RENUMBERS_PER_FLUSH: usize = 2;
 
 /// How the receiver of an ingest batch answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,8 +436,6 @@ pub struct IngestBufferSink {
     dropped: std::sync::atomic::AtomicU64,
     /// Observations the receiver refused for good ([`Self::rejected`]).
     rejected: std::sync::atomic::AtomicU64,
-    /// The proxy host's binding records still to upload (sink (c) only).
-    bindings: Option<BindingOutbox>,
 }
 
 /// The binding records of the proxy host's store that the hub has not
@@ -372,11 +453,11 @@ pub struct IngestBufferSink {
 /// and persisting them would only save that one resend per account.
 ///
 /// The file is read again only after [`AccountLimitSink::bindings_recorded`]
-/// says it changed (and on the first flush), not on every flush: the sink
-/// flushes on every response that carries limit headers, and only this
+/// says it changed (and on the first flush), not on every flush: the outbox
+/// flushes every few seconds while anything is pending, and only this
 /// process writes the file.
 #[derive(Debug)]
-struct BindingOutbox {
+pub(crate) struct BindingOutbox {
     credentials_dir: PathBuf,
     state: std::sync::Mutex<BindingOutboxState>,
 }
@@ -393,7 +474,7 @@ struct BindingOutboxState {
 }
 
 impl BindingOutbox {
-    fn new(credentials_dir: PathBuf) -> Self {
+    pub(crate) fn new(credentials_dir: PathBuf) -> Self {
         Self {
             credentials_dir,
             state: std::sync::Mutex::new(BindingOutboxState {
@@ -410,14 +491,14 @@ impl BindingOutbox {
     }
 
     /// The store file changed: read it before the next batch.
-    fn mark_stale(&self) -> anyhow::Result<()> {
+    pub(crate) fn mark_stale(&self) -> anyhow::Result<()> {
         self.lock()?.stale = true;
         Ok(())
     }
 
     /// At most `limit` pending records, one per account, in account order,
     /// leaving out the accounts of `sent` (those this flush already sent).
-    fn pending(
+    pub(crate) fn pending(
         &self,
         limit: usize,
         sent: &std::collections::HashSet<String>,
@@ -453,7 +534,10 @@ impl BindingOutbox {
     }
 
     /// Never send `sent` again: the hub stored them, or refused them for good.
-    fn settle(&self, sent: &[ah_rest_api_contract::AccountBindingUpload]) -> anyhow::Result<()> {
+    pub(crate) fn settle(
+        &self,
+        sent: &[ah_rest_api_contract::AccountBindingUpload],
+    ) -> anyhow::Result<()> {
         let mut state = self.lock()?;
         for upload in sent {
             let acked = state.acknowledged.entry(upload.account_id.clone()).or_insert(upload.at_ms);
@@ -529,17 +613,7 @@ impl IngestBufferSink {
             flushing: tokio::sync::Mutex::new(()),
             dropped: std::sync::atomic::AtomicU64::new(0),
             rejected: std::sync::atomic::AtomicU64::new(0),
-            bindings: None,
         }
-    }
-
-    /// Also upload the proxy host's binding records, kept in the store
-    /// `credentials_dir` (`ah_credentials::account_bindings`), with the
-    /// batches (milestone EWS10, [`BindingOutbox`]). Only the remote proxy's
-    /// sink (c) does: the hub refuses bindings from any other sender.
-    pub fn with_binding_store(mut self, credentials_dir: PathBuf) -> Self {
-        self.bindings = Some(BindingOutbox::new(credentials_dir));
-        self
     }
 
     /// How many observations the buffer dropped because it was full.
@@ -561,6 +635,9 @@ impl IngestBufferSink {
             capacity: self.capacity,
             dropped: self.dropped(),
             rejected: self.rejected(),
+            // Sink (b) does not classify its readings (LSM8-D14).
+            dropped_plain: self.dropped(),
+            dropped_transition: 0,
         }
     }
 
@@ -645,23 +722,10 @@ impl IngestBufferSink {
     /// refused again, and at the head of the buffer it would hold back every
     /// later observation until the buffer overflowed. The refusal is still
     /// returned, after the rest is flushed, so the recorder logs it.
-    ///
-    /// With a binding store ([`Self::with_binding_store`], milestone EWS10)
-    /// each batch also carries up to 500 of the host's unacknowledged binding
-    /// records, and a batch goes with bindings alone when no observation is
-    /// buffered. They are settled when the acknowledgement names `bindings`,
-    /// or when the batch is refused for good (retried, it would be refused
-    /// again and hold back the observations beside it). An acknowledgement
-    /// that does not name them (a hub older than EWS10) keeps them for the
-    /// next flush. One flush sends each account's record at most once, so a
-    /// flush always ends: a record written meanwhile waits for the next one,
-    /// which [`AccountLimitSink::bindings_recorded`] starts.
     pub async fn flush(&self) -> anyhow::Result<()> {
         let _flushing = self.flushing.lock().await;
         let mut refusal: Option<anyhow::Error> = None;
         let mut renumbered = 0;
-        // The accounts whose bindings this flush has had an answer for.
-        let mut bindings_sent = std::collections::HashSet::new();
         loop {
             let batch: Vec<(i64, WindowObservation)> = {
                 let buffer = self.lock_buffer()?;
@@ -672,17 +736,9 @@ impl IngestBufferSink {
                     .cloned()
                     .collect()
             };
-            let bindings = match &self.bindings {
-                Some(outbox) => outbox.pending(
-                    ah_rest_api_contract::ACCOUNT_LIMIT_BINDINGS_MAX_BATCH,
-                    &bindings_sent,
-                )?,
-                None => Vec::new(),
-            };
-            let last_seq = batch.last().map(|(seq, _)| *seq);
-            if last_seq.is_none() && bindings.is_empty() {
+            let Some(last_seq) = batch.last().map(|(seq, _)| *seq) else {
                 return refusal.map_or(Ok(()), Err);
-            }
+            };
             let body = ah_rest_api_contract::AccountLimitObservationsBatch {
                 sent_at_ms: unix_now_ms(),
                 observations: batch
@@ -696,39 +752,19 @@ impl IngestBufferSink {
                 facts: Vec::new(),
                 roster: None,
                 device_status: None,
-                // The proxy host's latest binding per account that the hub
-                // has not acknowledged (milestone EWS10); empty for sink (b).
-                bindings,
+                // The remote proxy's bindings (milestone EWS10) go through its
+                // own outbox (`crate::remote::limit_outbox`), never this sink.
+                bindings: Vec::new(),
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
-                    if let Some(last_seq) = last_seq {
-                        if ack.acked_through_seq < last_seq {
-                            anyhow::bail!(
-                                "the receiver acknowledged {} of a batch through {last_seq}",
-                                ack.acked_through_seq
-                            );
-                        }
-                        self.remove_through(ack.acked_through_seq)?;
+                    if ack.acked_through_seq < last_seq {
+                        anyhow::bail!(
+                            "the receiver acknowledged {} of a batch through {last_seq}",
+                            ack.acked_through_seq
+                        );
                     }
-                    bindings_sent.extend(body.bindings.iter().map(|b| b.account_id.clone()));
-                    if let Some(outbox) =
-                        self.bindings.as_ref().filter(|_| !body.bindings.is_empty())
-                    {
-                        if ack
-                            .accepted
-                            .iter()
-                            .any(|member| member == ah_rest_api_contract::batch_member::BINDINGS)
-                        {
-                            outbox.settle(&body.bindings)?;
-                        } else {
-                            debug!(
-                                bindings = body.bindings.len(),
-                                "account limits: the receiver did not acknowledge the bindings \
-                                 (a hub older than EWS10); kept for the next flush"
-                            );
-                        }
-                    }
+                    self.remove_through(ack.acked_through_seq)?;
                 }
                 IngestAnswer::SequenceTaken { resume_after_seq }
                     if renumbered < MAX_RENUMBERS_PER_FLUSH =>
@@ -748,14 +784,7 @@ impl IngestBufferSink {
                     );
                 }
                 IngestAnswer::Status(status) if is_permanent_refusal(status) => {
-                    bindings_sent.extend(body.bindings.iter().map(|b| b.account_id.clone()));
-                    if let Some(outbox) = &self.bindings {
-                        outbox.settle(&body.bindings)?;
-                    }
-                    let removed = match last_seq {
-                        Some(last_seq) => self.remove_through(last_seq)?,
-                        None => 0,
-                    };
+                    let removed = self.remove_through(last_seq)?;
                     let total = self
                         .rejected
                         .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
@@ -767,9 +796,7 @@ impl IngestBufferSink {
                         "account limits: the receiver refused a batch for good; dropped it"
                     );
                     refusal = Some(anyhow::anyhow!(
-                        "the receiver refused {removed} limit observations and {} bindings: \
-                         HTTP {status}",
-                        body.bindings.len()
+                        "the receiver refused {removed} limit observations: HTTP {status}"
                     ));
                 }
                 IngestAnswer::Status(status) => {
@@ -796,7 +823,7 @@ impl IngestBufferSink {
 /// except `408 Request Timeout` and `429 Too Many Requests`, which say
 /// "later" (RFC 9110 § 15.5.9, RFC 6585 § 4). A `409` reaches here only
 /// without the `local_seq_conflict` body ([`read_ingest_answer`]).
-fn is_permanent_refusal(status: u16) -> bool {
+pub(crate) fn is_permanent_refusal(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
@@ -810,16 +837,6 @@ impl AccountLimitSink for IngestBufferSink {
 
     fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
         Some(self.snapshot())
-    }
-
-    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            let Some(outbox) = &self.bindings else {
-                return Ok(());
-            };
-            outbox.mark_stale()?;
-            self.flush().await
-        })
     }
 }
 
@@ -1287,7 +1304,7 @@ pub fn decode_usage_body<'a>(
     crate::content_coding::decode_content_coding(content_encoding, body, MAX_USAGE_BODY_BYTES)
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn unix_now_ms() -> i64 {
     i64::try_from(crate::rate_limit_wait::unix_now_ms()).unwrap_or(i64::MAX)
 }
 

@@ -66,7 +66,7 @@ fn config() -> ManagerAgentConfig {
     config.seed.system_prompt_path = Some("~/dotfiles/docs/prompt.md".into());
     config.seed.watches = vec![ManagerSeedWatch {
         name: "fleet-events".into(),
-        command: "ah agent monitor".into(),
+        command: "ah agent notifications".into(),
         description: None,
     }];
     config.seed.inherit_env = vec!["EXTRA".into()];
@@ -114,7 +114,7 @@ fn the_seed_reads_the_workspace_in_the_specs_order() {
     assert!(a.script.watches.is_empty(), "version 1 plays no watches");
     assert!(a.script.handoff.text.contains("fleet-events"));
     assert!(a.system_prompt.starts_with("ROLE PROMPT\n\nFleet prompt."));
-    assert!(a.system_prompt.contains("ah agent monitor"));
+    assert!(a.system_prompt.contains("ah agent notifications"));
     assert!(a.allowed_tools.contains(&format!("Bash({journal})")));
 }
 
@@ -141,6 +141,22 @@ fn operator_variables_reach_the_operator_fork_only() {
     assert_eq!(
         a.operator_env.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["TMUX"]
+    );
+}
+
+/// The baseline and its forks run in the local sandbox with the network
+/// allowed unless the workspace says `sandbox = "none"` (operator ruling
+/// 2026-12-04).
+#[test]
+fn the_sandbox_is_local_with_the_network_unless_turned_off() {
+    let f = fixture();
+    let a = assemble(&config(), &ctx(&f)).unwrap();
+    assert_eq!(a.sandbox, ManagerSandbox::LocalWithNetwork);
+    let mut off = config();
+    off.seed.sandbox = Some(ah_config_types::manager::ManagerSeedSandbox::None);
+    assert_eq!(
+        assemble(&off, &ctx(&f)).unwrap().sandbox,
+        ManagerSandbox::Disabled
     );
 }
 

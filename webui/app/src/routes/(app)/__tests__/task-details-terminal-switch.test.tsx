@@ -209,10 +209,6 @@ vi.mock('../../../components/task-details/ManagerPopupHeader', () => ({
   ManagerPopupHeader: () => <div data-testid="manager-popup-header" />,
 }));
 
-vi.mock('@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber', () => ({
-  SessionTimelineScrubber: () => <div data-testid="session-timeline-scrubber" />,
-}));
-
 vi.mock('../../../components/task-details/OpenInIdeButton', () => ({
   OpenInIdeButton: () => <button data-testid="open-in-ide" />,
 }));
@@ -457,7 +453,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
       within(main).getByTestId('breadcrumb-progress'),
       within(main).getByTestId('priority-light'),
       within(main).getByTestId('open-ide-desktop-actions'),
-      within(controls).getByTestId('semantic-search-toggle'),
+      within(controls).getByTestId('session-search'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),
     ];
     for (let i = 0; i < order.length - 1; i++) {

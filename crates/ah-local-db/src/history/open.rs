@@ -91,10 +91,23 @@ impl HistoryBackend {
     /// The coding-session index. Over PostgreSQL it lives on the content
     /// store's relation ([`PgSessionIndex`]).
     pub fn into_index(self) -> Arc<dyn SessionIndexStore> {
+        self.into_index_with(None)
+    }
+
+    /// [`Self::into_index`] for a server configured with `index_features`:
+    /// over PostgreSQL the index writes and searches with them (the default
+    /// ones when `None`); `history.sqlite` was built with them when it was
+    /// opened ([`open_history_backend_with`]).
+    pub fn into_index_with(
+        self,
+        index_features: Option<super::HistoryIndexFeatures>,
+    ) -> Arc<dyn SessionIndexStore> {
         match self {
             Self::Sealed(store) => Arc::new(store),
             Self::Paged(store) => Arc::new(store),
-            Self::Content(_) => Arc::new(PgSessionIndex::new()),
+            Self::Content(_) => Arc::new(PgSessionIndex::with_features(
+                index_features.unwrap_or_default(),
+            )),
         }
     }
 }
@@ -181,6 +194,43 @@ pub fn migration_recorded_beside(daemon: &Path) -> bool {
 /// The database error, a failed copy or backup, or a `history.sqlite` that
 /// cannot be opened under the history key.
 pub async fn open_history_backend(
+    sync: EncryptedChatHistoryStore,
+) -> ChatHistoryResult<HistoryBackend> {
+    open_history_backend_with(sync, None).await
+}
+
+/// [`open_history_backend`] for a server configured with `index_features`
+/// (`[history] index-features`): a `history.sqlite` built with other
+/// features has its affected index tables rebuilt before it is returned
+/// ([`Fts5HistoryStore::apply_index_features`]); `None` keeps the features
+/// the store was built with. The other stores ignore it: the SDS8 store
+/// keeps no index (SDS30), and the PostgreSQL index's features are the
+/// database's (`super::pg_session_index`).
+///
+/// # Errors
+///
+/// As [`open_history_backend`], and a failed rebuild.
+pub async fn open_history_backend_with(
+    sync: EncryptedChatHistoryStore,
+    index_features: Option<super::HistoryIndexFeatures>,
+) -> ChatHistoryResult<HistoryBackend> {
+    // Boxed, as each step is a large future (an open may migrate and rebuild).
+    let backend = Box::pin(open_history_backend_unconfigured(sync)).await?;
+    if let (HistoryBackend::Paged(store), Some(wanted)) = (&backend, index_features) {
+        if store.index_features() != wanted {
+            let report = Box::pin(store.apply_index_features(wanted)).await?;
+            tracing::info!(
+                features = %wanted.to_canonical(),
+                records = report.records,
+                segments = report.segments,
+                "history.sqlite: rebuilt the index tables for the configured index features"
+            );
+        }
+    }
+    Ok(backend)
+}
+
+async fn open_history_backend_unconfigured(
     sync: EncryptedChatHistoryStore,
 ) -> ChatHistoryResult<HistoryBackend> {
     let Some(daemon) = sqlite_file(sync.pool()).await? else {

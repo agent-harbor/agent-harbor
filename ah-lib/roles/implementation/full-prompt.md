@@ -11,7 +11,7 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 ## 2. Testing & Mock Prohibitions
 
 - **Real Boundaries**: Execute tests against actual filesystem directories, SQLite/PostgreSQL instances, and HTTP endpoints.
-- **Mock Policy**: Mocking is forbidden except for:
+- **Mock Policy**: Mock only where real execution cannot give safe, deterministic, bounded evidence, and declare each mock in `allowed_mocks` with its reason (`ah-lib/specs/Milestones-Files.md` § "Mocking Guidance"). Typical cases:
   1. Third-party external APIs with cost, rate limits, or quota controls (LLMs, Stripe).
   2. Uncontrollable external services (GitHub webhooks, OAuth identity providers).
   3. Non-deterministic physical inputs (system clock, crypto PRNG).
@@ -23,6 +23,7 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 - `ah milestone check <file>`: Validate deliverable checkmarks and verification criteria without updating state.
 - `ah milestone complete <id> <file>`: Authoritative closure gate. Runs linters and test commands before certifying completion.
 - `ah review changes`: Run multi-lens review over uncommitted working tree diffs.
+- `ah review changes <base>..HEAD`: Review the whole candidate once everything is committed, `<base>` being the commit your task started from, so the review covers exactly the commit you report as tested.
 - `ah ask --include <models>`: Consult frontier reasoning models in an isolated sub-session for architectural trade-offs.
 
 ## 4. Execution Sequence
@@ -32,5 +33,6 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 3. **Implement & Test**: Write implementation and integration tests concurrently.
 4. **Pre-Check**: Execute `ah milestone check <file>` and fix any failing criteria.
 5. **Close**: Run `ah milestone complete <id> <file>`.
+   When your task gives closure to a supervisor (a milestone loop does), stop after the pre-check and report instead: the supervisor closes after review.
 
 <!-- ah-lib:include roles/fragments/session-capabilities.md -->

@@ -161,6 +161,11 @@ fn records_a_resume(event: &SessionEvent) -> bool {
     }
 }
 
+/// How long a resume waits for a finished launch to be swept from
+/// `running_tasks` before reading it as still running: several runs of the
+/// once-a-second sweep.
+const FINISHED_LAUNCH_SWEEP_WAIT: Duration = Duration::from_secs(10);
+
 /// Request cooperative retirement and join it.
 ///
 /// Awaiting an [`AgentProcessHandle`] resolves only after its owner has
@@ -224,8 +229,11 @@ async fn retire_registered_agent_process(
     Ok(())
 }
 
+/// The private launch directory of a REST-launched session: its child
+/// sockets, its prompt snapshot and its task configuration inputs
+/// (`crate::task_config`).
 #[cfg(unix)]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -239,8 +247,10 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     PathBuf::from("/tmp").join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
+/// The private launch directory of a REST-launched session (see the Unix
+/// variant).
 #[cfg(not(unix))]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -741,11 +751,21 @@ enum LaunchLayer4BuildOutcome {
 /// the session there with the launcher defaults. The server-owned
 /// `ah.launch.*` / `ah.workspace.*` labels describe THIS daemon's launch and
 /// workspace and are not forwarded (the target would refuse them anyway).
+///
+/// `extensions` is the Extension selection stored with the session
+/// ([`stored_task_extensions_request`]). It is delivered unresolved as the
+/// target's `extensions`, which the target server resolves at its own launch, so
+/// the task is never started there without it (Department SaaS Connectors
+/// M8; platform TPWI § "Department SaaS connector hosts through the out-of-uid
+/// broker", rule 11, decision 13). A selection whose serialized `extensions` is
+/// over 1 MiB refuses the hand-off before anything is sent (decision 20;
+/// [`ah_extensions::handoff::remote_rest_handoff_extensions`]).
 fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
     origin: Option<ah_rest_api_contract::ChannelOrigin>,
     under_launch_envelope: bool,
+    extensions: Option<&ah_rest_api_contract::ExtensionsRequest>,
 ) -> Result<CreateTaskRequest> {
     if under_launch_envelope {
         anyhow::bail!(
@@ -765,6 +785,15 @@ fn remote_rest_create_task_request_for_session(
             session.id
         );
     }
+    // The refusal is folded into the error's own message rather than wrapped
+    // as a context layer: the session's recorded failure is the error's
+    // `Display` (`record_remote_rest_dispatch_error`), which prints only the
+    // outermost layer, so a `session …` context would hide the reason.
+    let extensions = ah_extensions::handoff::remote_rest_handoff_extensions(
+        &format!("the remote REST target for workspace '{target_workspace_identity}'"),
+        extensions,
+    )
+    .map_err(|refusal| anyhow::anyhow!("session {}: {refusal}", session.id))?;
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -812,7 +841,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extras: None,
+        extensions,
         manager: None,
         labels: session
             .task
@@ -834,8 +863,39 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
+}
+
+/// Department SaaS Connectors M7f S2: refuse an image launch that may run
+/// the session in a delegated VM
+/// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]) when the
+/// connector check before provisioning did not assume that route
+/// (`delegated_vm_checked` is false), so did not refuse the task's
+/// pattern-declaring connectors for it. Reached only when the starting point
+/// resolved differently at the launch than at the check.
+fn refuse_unchecked_delegated_vm_launch(
+    launcher: &dyn ProviderNativeImageLauncher,
+    delegated_vm_checked: bool,
+    session_id: &str,
+    runtime_type: &RuntimeType,
+    artifact_kind: StartingPointArtifactKind,
+    provider: &str,
+    starting_point_id: &str,
+) -> Result<()> {
+    if delegated_vm_checked
+        || !launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
+    {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to launch session {session_id}: its image starting point '{starting_point_id}' \
+         ({provider}) may run the session in a cloud VM, which is not delivered the task's \
+         Extension selection, and the connector check before provisioning assumed a launch \
+         that does not (the starting point resolved differently since)"
+    )
 }
 
 fn task_status_is_terminal(status: &str) -> bool {
@@ -847,7 +907,7 @@ fn task_status_is_terminal(status: &str) -> bool {
 /// Reads the COLUMN rather than a projection of it, which is deliberate: the
 /// task status this derives must not depend on a parse that could default. It
 /// delegates to the notification channel's classifier, which is the same
-/// vocabulary `ah agent monitor` exits on, so a session that is terminal for a
+/// vocabulary `ah agent notifications` exits on, so a session that is terminal for a
 /// reader is terminal for the task that owns it. A status this binary has
 /// never heard of is NOT terminal, and a task over it stays open.
 fn session_record_status_is_terminal(status: &str) -> bool {
@@ -1103,6 +1163,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1115,6 +1177,12 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -1123,12 +1191,22 @@ fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
         || session.agent.agent.software.has_direct_launcher()
 }
 
+/// Whether a session's task asked to run without a sandbox:
+/// `sandbox.profile = "disabled"`, the one way a REST caller that needs the
+/// host says so. A task with no `sandbox` runs under the launcher's default
+/// profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile Selection and
+/// Shared Flags, decided 2026-12-01; `specs/REST-Service/API.md`, `sandbox`).
+fn session_requests_no_sandbox(session: &Session) -> bool {
+    session.sandbox.as_ref().and_then(|config| config.profile.as_deref())
+        == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE)
+}
+
 /// The `ah.sandbox_type` of a session launched on this host: the host's
-/// local sandbox when the session asked for one, `unrestricted` otherwise
+/// local sandbox unless the session asked for none, `unrestricted` then
 /// (`specs/OpenTelemetry-Observability-Export.md`, the session context
 /// attribute table).
 fn session_sandbox_type(session: &Session) -> &'static str {
-    if session.sandbox.is_none() {
+    if session_requests_no_sandbox(session) {
         "unrestricted"
     } else if cfg!(target_os = "macos") {
         "macos-seatbelt"
@@ -1139,7 +1217,14 @@ fn session_sandbox_type(session: &Session) -> &'static str {
     }
 }
 
+/// The launcher flags of a session's sandbox request. No `sandbox` selects
+/// nothing, so the launcher resolves its default (`local`); a request naming
+/// `disabled` is `--no-sandbox` alone, since nothing else in it can apply to
+/// an unsandboxed launch.
 fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
+    if session_requests_no_sandbox(session) {
+        return vec!["--no-sandbox".to_string()];
+    }
     let Some(ref sandbox_config) = session.sandbox else {
         return Vec::new();
     };
@@ -1276,6 +1361,16 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// stored setting that does not parse, or one on a session that also resumes
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
+/// Whether the execution contract a session launches under was admitted for
+/// the launch caller `manager`: the one test of "this is a Manager session"
+/// that holds whatever labels or settings the request carried.
+fn contract_is_manager_launch(contract: Option<&crate::admission::AdmittedContract>) -> bool {
+    contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    })
+}
+
 fn manager_feed_cli_args(
     session: &Session,
     launched_by_manager: bool,
@@ -1315,7 +1410,16 @@ fn manager_feed_cli_args_in(
     // The proxy's feed stage, in the launcher's own options, then the Claude
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
-    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    let mut args = Vec::new();
+    // A baseline launched from the command line (its launch configuration,
+    // `ah manager tui`) keeps its conversation in the launching user's own
+    // home (`--home-isolation host`), so each fork of it runs there too, or
+    // Claude Code finds no conversation to resume. The host's own baseline
+    // and its forks stay in the AH-managed agent home they share.
+    if launch.launch_config.is_some() {
+        args.extend(["--home-isolation".to_string(), "host".to_string()]);
+    }
+    args.extend(["--manager-feed".to_string(), serde_json::to_string(&spec)?]);
     args.extend(
         launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
     );
@@ -1325,6 +1429,25 @@ fn manager_feed_cli_args_in(
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// Put `manager` into the agent environment of a session the Manager host
+/// launched ([`crate::manager_session::MANAGER_ROLE_LABEL`];
+/// [`ah_domain_types::ORIGIN_FRONT_END_ENV`], `specs/Session-Lifecycle.md`
+/// FES-AREQ10), so every worker the Manager's agent starts with an `ah`
+/// launcher (`ah claude`, `ah task create`, `ah session new`) records
+/// `manager`. Every other session's agent gets none: the launcher would take
+/// any other value out of its agent's environment anyway, and a session its
+/// agent starts records `cli`. Applied after the operator's overrides, which
+/// therefore cannot name an origin.
+fn push_origin_front_end_env(env_vars: &mut Vec<(String, String)>, session: &Session) {
+    env_vars.retain(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV);
+    if crate::handlers::changes::is_manager_session(&session.task.labels, None) {
+        env_vars.push((
+            ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+            ah_domain_types::OriginFrontEnd::Manager.to_string(),
+        ));
+    }
 }
 
 /// The variables a Manager baseline's launch configuration adds to its
@@ -1562,7 +1685,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
 const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 
 /// Write the MCP servers a session's Extensions deliver through its launch
-/// (Claude Code; [`crate::extras_consume::ConsumedExtras::launch_mcp_servers`])
+/// (Claude Code; [`crate::extensions_consume::ConsumedExtensions::launch_mcp_servers`])
 /// into an owner-only file in the session's private directory, for
 /// `ah agent start --mcp-config`. The launcher merges it into the session's own
 /// `--mcp-config` under the agent's home, so the servers reach the agent
@@ -1572,7 +1695,7 @@ const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 /// left is removed and `None` is returned.
 ///
 /// Every launch writes it afresh from the request stored with the session
-/// ([`stored_task_extras_request`]): the first launch, and a relaunch, which
+/// ([`stored_task_extensions_request`]): the first launch, and a relaunch, which
 /// cannot reuse the first launch's file because a park removes it
 /// ([`TaskExecutor::cleanup_session_socket`]) and a restarted server may run
 /// with another private directory.
@@ -1615,12 +1738,16 @@ fn session_extension_mcp_config(
     Ok(Some(path))
 }
 
-/// Hand the task's credentialed connectors (their Extension directories) to
-/// the launcher this server spawns, in
-/// [`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
-/// Connectors M7d): the launcher starts the session's egress broker for them,
+/// Hand the task's connectors that declare a credential or `shield_patterns`
+/// (their Extension directories,
+/// [`crate::extensions_consume::ConsumedExtensions::handed_off_connectors`]) to the
+/// launcher this server spawns, in
+/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]. For the
+/// credentialed ones the launcher starts the session's egress broker,
 /// materializes their credentials as broker placeholders and gives their
-/// servers its proxy and CA. Nothing is added when there are none.
+/// servers its proxy and CA (Department SaaS Connectors M7d); the patterns of
+/// the pattern-declaring ones it hands to the session's LLM proxy, or it
+/// refuses the launch (M7f). Nothing is added when there are none.
 ///
 /// Only this server's own resolution of the task's set may name connectors
 /// there: the launcher brokers whatever the variable lists and gives the
@@ -1628,11 +1755,11 @@ fn session_extension_mcp_config(
 /// operator's `agent_env_overrides` is dropped here, and the spawn removes the
 /// variable from the environment the launcher would inherit from this process
 /// (`HANDED_OFF_CONNECTORS_ENV` in its `env_remove`).
-fn push_brokered_connectors_env(
+fn push_handed_off_connectors_env(
     env_vars: &mut Vec<(String, String)>,
     connectors: &[PathBuf],
 ) -> Result<()> {
-    let name = ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
+    let name = ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
     env_vars.retain(|(key, _)| key != name);
     if connectors.is_empty() {
         return Ok(());
@@ -1644,19 +1771,21 @@ fn push_brokered_connectors_env(
 }
 
 /// The Extensions request stored with a session
-/// ([`crate::models::InternalSession::extras_request`]): `None` when its task
+/// ([`crate::models::InternalSession::extensions_request`]): `None` when its task
 /// named no Extension, an error naming the reason when one was stored but
 /// cannot be read. Every launch of the session reads it from there (the first,
 /// and a relaunch after a park or a server restart), so none of them runs
 /// without the Extensions its task asked for.
-fn stored_task_extras_request(
+fn stored_task_extensions_request(
     internal_session: &crate::models::InternalSession,
     session_id: &str,
-) -> Result<Option<ah_rest_api_contract::ExtrasRequest>> {
-    match internal_session.extras_request.as_ref() {
+) -> Result<Option<ah_rest_api_contract::ExtensionsRequest>> {
+    match internal_session.extensions_request.as_ref() {
         None => Ok(None),
-        Some(crate::models::StoredExtrasRequest::Request { request }) => Ok(Some(request.clone())),
-        Some(crate::models::StoredExtrasRequest::Unreadable { error }) => Err(anyhow::anyhow!(
+        Some(crate::models::StoredExtensionsRequest::Request { request }) => {
+            Ok(Some(request.clone()))
+        }
+        Some(crate::models::StoredExtensionsRequest::Unreadable { error }) => Err(anyhow::anyhow!(
             "refusing to launch session {session_id}: its task named Extensions, and the \
              stored request cannot be read ({error})"
         )),
@@ -1758,9 +1887,13 @@ fn apply_grok_max_turns_env(
 
 /// The `ah <agent>` launcher word of a resumed launch: the program of the
 /// agent's native resume recipe in the recovery capability registry
-/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
-/// without a recipe there (no registry entry, a protocol-only resume, the
-/// test mock) is refused: there is no production executable to resume it.
+/// (`ah_core::resume_recipe`), spelled as the launcher's canonical name. The
+/// two differ where the native executable is a launcher alias (MiniMax
+/// Code's `mcode`, the alias of `ah minimax-code`), so a program that names
+/// an agent is answered with that agent's [`AgentSoftware::cli_arg`]. An
+/// agent without a recipe there (no registry entry, a protocol-only resume,
+/// the test mock) is refused: there is no production executable to resume
+/// it.
 pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
     if *agent_type == AgentType::MockAgent {
         anyhow::bail!("mock agent has no production resume executable");
@@ -1768,7 +1901,8 @@ pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static
     let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
         anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
     })?;
-    Ok(recipe.recipe.program.as_str())
+    let program = recipe.recipe.program.as_str();
+    Ok(program.parse::<AgentSoftware>().map_or(program, |software| software.cli_arg()))
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
@@ -1787,6 +1921,17 @@ fn apply_resume_launch_env(
     env_vars.extend(config.env_vars.iter().cloned());
 }
 
+/// Name the file of a launch's task configuration inputs to its launcher
+/// ([`crate::task_config::TASK_CONFIG_ENV`]), replacing whatever an operator's
+/// `agent_env_overrides` set for it: the inputs are this launch's own.
+fn push_task_config_env(env_vars: &mut Vec<(String, String)>, file: &Path) {
+    env_vars.retain(|(key, _)| key != crate::task_config::TASK_CONFIG_ENV);
+    env_vars.push((
+        crate::task_config::TASK_CONFIG_ENV.to_string(),
+        file.to_string_lossy().into_owned(),
+    ));
+}
+
 /// Turn a session branch child's first launch into a resumed one
 /// (`crate::branch_resume`): the resume environment, the seeded session the
 /// launcher carries, and the agent-native resume arguments after a `--` that
@@ -1803,7 +1948,9 @@ fn append_branch_resume_launch(
 
 /// The launcher arguments that resume `config`'s session: the seeded session
 /// file (`--resume-session-file`), which the launcher carries into the home and
-/// working directory it runs the agent with before the agent starts, then a
+/// working directory it runs the agent with before the agent starts, and the
+/// lost execution a relaunch continues (`--resume-recover-cwd`,
+/// [`ah_core::AgentLaunchConfig::recover_from_cwd`]), then a
 /// `--` and the agent-native resume arguments
 /// ([`ah_core::AgentLaunchConfig::resume_args`], rendered from the recovery
 /// capability registry) and the configuration's extra arguments. No `--cwd`:
@@ -1822,6 +1969,13 @@ pub fn resumed_agent_cli_args(
             launcher.push("--resume-session-file".to_string());
             launcher.push(session_file.to_string_lossy().into_owned());
         }
+    }
+    // A relaunch names the execution it continues, whose own transcript the
+    // launcher resumes when the recorded history is behind it, including when
+    // the history held nothing to seed a resume with (`resume_mode` false).
+    if let Some(lost_cwd) = &config.recover_from_cwd {
+        launcher.push("--resume-recover-cwd".to_string());
+        launcher.push(lost_cwd.to_string_lossy().into_owned());
     }
     launcher.push("--".to_string());
     launcher.extend(native);
@@ -2527,9 +2681,16 @@ pub struct TaskExecutor {
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that type delivered prompts at the agent's boundary, and
+    /// the prompts sent to them (`crate::boundary_prompts`).
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Launcher side-connections that consume `SendPrompt` as structured ACP
     /// turns. Kept separate from recorders, which only consume PTY controls.
     prompt_subscribers: PromptSubscriberRegistry,
+    /// Each session's ACP client turn-control link
+    /// (`TaskManagerMessage::RegisterTurnControl`), which takes
+    /// `InterruptTurn` and sends the agent `session/cancel`.
+    turn_controls: TurnControls,
     accept_loop_running: Arc<Mutex<bool>>,
     task_socket_hub: Arc<crate::task_socket::TaskSocketHub>,
     task_manager_socket_path: PathBuf,
@@ -2539,6 +2700,25 @@ pub struct TaskExecutor {
     /// process-configured socket directory (`AH_SOCKET_DIR`, the platform
     /// runtime directory), read when each endpoint is allocated.
     socket_dir: Option<PathBuf>,
+    /// The `[supervision]` settings of the runners this executor starts
+    /// through the managed launch, resolved by the daemon from the host's own
+    /// layers (Agent Session Supervision §3.3,
+    /// `ah_session_supervision::runner_settings`). Defaults when the host gave
+    /// none.
+    runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    /// Whether the managed launch starts each runner as a transient systemd
+    /// user service of its own where a user manager answers
+    /// (`specs/Live-Upgrades.md` § Who starts the runner, rule 1), rather than
+    /// as this process's child. Set by the per-user daemon
+    /// ([`Self::with_runner_units`]); an executor built for anything else
+    /// (a test, the standalone REST server) keeps its runners its children.
+    runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, whose path does not
+    /// depend on the daemon's process id: the address a supervised runner
+    /// reconnects to (Agent Session Supervision §4, operator decision
+    /// 2026-12-06, requirement 2). Set by the per-user daemon
+    /// ([`Self::with_daemon_task_manager_socket`]); `None` elsewhere.
+    daemon_task_manager_socket: Option<PathBuf>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -2617,13 +2797,13 @@ pub struct TaskExecutor {
     /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
     proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
     /// The paid-Extra entitlement source consulted when materializing a task's
-    /// structured `ExtrasRequest` server-side (EX9). Production wires the real
+    /// structured `ExtensionsRequest` server-side (EX9). Production wires the real
     /// platform HTTP client
-    /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
+    /// ([`crate::extensions_entitlement::PlatformEntitlementSource`]) via
     /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
-    entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    entitlement_source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     /// Whether this executor may claim and start sessions at all. False in a
     /// hosted deployment ([`crate::hosted_placement::local_execution_allowed`]):
     /// there every session runs on its organization's executor, and this one
@@ -2639,7 +2819,7 @@ pub struct TaskExecutor {
     /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
     /// organization as `AH_TENANT_ID`: the recorder runs the session's live
     /// Anti-Halting Monitor and publishes its conclusions to the session's
-    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// queue, resolving it exactly as `ah agent notifications` does — so the two
     /// have to name this file, not whatever the recorder's environment would
     /// otherwise default to.
     session_database_path: Option<PathBuf>,
@@ -2647,6 +2827,14 @@ pub struct TaskExecutor {
     /// campaign this executor runs is emitted through
     /// ([`Self::emit_campaign_span_if_root`]).
     campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
+    /// The notification store whose queues the sessions' `ah agent notifications`
+    /// reads, for `completion.unmet` (`specs/Task-Completion-Criteria.md`
+    /// TCC-AREQ7; [`Self::with_notification_store`]).
+    notification_store: Option<ah_notification_routing::NotificationStore>,
+    /// Per-session completion-criteria state (`completion_gate`).
+    completion_gate: Arc<completion_gate::CompletionGate>,
+    /// How a not-met exit is continued; `None` is the production delivery.
+    completion_continuation: Option<Arc<dyn completion_gate::CompletionContinuation>>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
@@ -2819,9 +3007,9 @@ impl TaskExecutor {
     ///   its parent session, its role (the `sdk.role` / `role` task label) and
     ///   its sandbox type;
     /// - `AH_TELEMETRY_OTEL`: the session's `[telemetry.otel]` table, when the
-    ///   session's own configuration — its organization's and team's database
-    ///   layers over the file layers of its workspace, with their `enforced`
-    ///   pins applied — sets one.
+    ///   configuration of its task — resolved from `task`, its inputs
+    ///   (`crate::task_config`), with the layers' `enforced` pins applied —
+    ///   sets one.
     ///
     /// The launched process never inherits the daemon's own
     /// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`]: they are always in
@@ -2836,7 +3024,11 @@ impl TaskExecutor {
     /// session is handed a disabled table, so that its processes do not fall
     /// back to a resolution of their own that lacks the database layers'
     /// pins.
-    async fn session_telemetry_env(&self, session: &Session) -> SessionTelemetryEnv {
+    async fn session_telemetry_env(
+        &self,
+        session: &Session,
+        task: &crate::task_config::TaskConfigInputs,
+    ) -> SessionTelemetryEnv {
         let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
         let scope = self.session_scope(session).await;
         let attributes = ah_otel::LaunchSessionAttributes {
@@ -2856,7 +3048,7 @@ impl TaskExecutor {
             campaign_key: Some(root),
         };
         let mut env: Vec<(String, String)> = attributes.env_pair().into_iter().collect();
-        let table = self.session_otel_table(session, &scope).await;
+        let table = crate::session_otel::task_otel_table(&session.id, task.clone()).await;
         let refused = match table {
             Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
                 Ok(pairs) => {
@@ -2900,71 +3092,19 @@ impl TaskExecutor {
         }
     }
 
-    /// The configuration scope of `session` (its organization, team,
-    /// workspace and repository), defaulting to its organization alone when
-    /// the scope cannot be read.
+    /// The configuration scope of `session` ([`crate::session_otel::session_scope`]).
     async fn session_scope(&self, session: &Session) -> ah_local_db::SessionConfigScope {
-        let org_id = session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        match crate::config::session_config_scope(&self.db, &org_id, &session.id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
-                org_id,
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-        }
+        crate::session_otel::session_scope(&self.db, session).await
     }
 
-    /// The `[telemetry.otel]` table of `session`'s own configuration — its
-    /// organization's and team's database layers over the file layers of its
-    /// workspace (`resolve_session_config`), their `enforced` pins applied,
-    /// and the export settings honoured only from trusted layers (M6) —
-    /// when one is set. `Err`: the configuration cannot be resolved or the
-    /// table does not deserialize (the reason).
+    /// The `[telemetry.otel]` table of `session`'s own configuration
+    /// ([`crate::session_otel::session_otel_table`]).
     async fn session_otel_table(
         &self,
         session: &Session,
         scope: &ah_local_db::SessionConfigScope,
     ) -> Result<Option<ah_config_types::telemetry::OtelConfig>, String> {
-        let workspace = (!session.workspace.mount_path.is_empty())
-            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-        let paths = config_core::paths::discover_paths(workspace.as_deref());
-        crate::config::resolve_session_config(
-            &self.db,
-            &crate::config::DbLayerSelectors::for_session(scope),
-            &paths,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            // OpenTelemetry M6: the loader kept the repository's export
-            // settings out of the table (`config_core::otel_floor`); say
-            // which, per session, naming keys and never values.
-            if !resolved.otel_floor.is_empty() {
-                let keys: Vec<&str> =
-                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
-                warn!(
-                    session_id = %session.id,
-                    ?keys,
-                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
-                     trusted layer chooses where telemetry is exported and which credentials it \
-                     sends"
-                );
-            }
-            resolved
-                .json
-                .get("telemetry")
-                .and_then(|telemetry| telemetry.get("otel"))
-                .cloned()
-                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
+        crate::session_otel::session_otel_table(&self.db, session, scope).await
     }
 
     /// Emit the `ah.campaign` span of the campaign `session_id` is the root
@@ -3040,6 +3180,94 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// The environment [`Self::push_manager_credential_env`] gives session
+    /// `session_id` of `org_id`, read from the session's stored execution
+    /// contract as a launch reads it: a test's window onto what a launch
+    /// would hand the agent.
+    #[cfg(feature = "test-support")]
+    pub async fn manager_credential_env_for_test(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let tenant = ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(org_id).map_err(|error| anyhow::anyhow!("{error}"))?,
+        );
+        let task_id = ah_local_db::SessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(session_id)
+            .await?
+            .and_then(|record| record.task_id);
+        let contract =
+            crate::admission::contract_for_launch(&self.db, org_id, session_id, task_id.as_deref())
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut env = Vec::new();
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref())
+            .await;
+        Ok(env)
+    }
+
+    /// FM23 (B38): the Manager session's credentials for the ordinary CLI,
+    /// `AH_JWT` and `AH_API_BASE_URL`, appended after the session capability
+    /// environment so no override can substitute them. Only a session whose
+    /// execution contract was admitted for the launch caller `manager` gets
+    /// them; any other session's environment is left as it is. A launch that
+    /// cannot be given them (no URL a session reaches the server by, no
+    /// signing key, no installer) goes without and logs why; the credential
+    /// itself is never logged. The credential lives as long as the session's
+    /// capability token from this launch (FM23 step 5, Q4,
+    /// [`crate::manager_consent::ManagerCredentials::for_session_tokens`])
+    /// and is minted anew by every launch, relaunch included: the launch is
+    /// the session's renewal point. Its `sub` is the installer stored with the
+    /// session's durable record, so a restarted server still names it.
+    async fn push_manager_credential_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+        org_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) {
+        let Some(credentials) = self
+            .session_capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.manager_credentials())
+        else {
+            return;
+        };
+        if !contract_is_manager_launch(contract) {
+            return;
+        }
+        // Whatever the operator's overrides or the launch plan put under these
+        // names is not the Manager's credential.
+        env_vars.retain(|(key, _)| {
+            key != crate::manager_consent::MANAGER_JWT_ENV
+                && key != crate::manager_consent::API_BASE_URL_ENV
+        });
+        let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
+        // The installer stored with the session is read through the database
+        // admission writes with (the request login on a hosted server).
+        match credentials
+            .environment(self.admission_database(), session_id, org_id, principal)
+            .await
+        {
+            Ok(entries) => {
+                // The session and organization only: the credential is a
+                // secret and is never logged, nor is its payload.
+                info!(
+                    session_id = %session_id,
+                    org_id = %org_id,
+                    "minted Manager session credentials (AH_JWT, AH_API_BASE_URL)"
+                );
+                env_vars.extend(entries);
+            }
+            Err(why) => warn!(
+                session_id = %session_id,
+                org_id = %org_id,
+                "no Manager session credentials: {why}; the session's CLI has no credential"
+            ),
+        }
+    }
+
     /// Create a new task executor with command tracing option.
     ///
     /// When `enable_command_tracing` is true, each spawned agent will have a
@@ -3061,6 +3289,7 @@ impl TaskExecutor {
         enable_filtered_snapshot_policy: bool,
         expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
+        let boundary_prompts = boundary_prompts_recording_to(Arc::clone(&session_store));
         // Create default starting point provider using a stub filesystem snapshot backend.
         // Production deployments will supply a real provider via a future
         // `with_starting_point_provider()` builder method.
@@ -3115,11 +3344,16 @@ impl TaskExecutor {
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
+            boundary_prompts,
             prompt_subscribers: PromptSubscriberRegistry::new(),
+            turn_controls: TurnControls::default(),
             accept_loop_running: Arc::new(Mutex::new(false)),
             task_socket_hub: Arc::new(crate::task_socket::TaskSocketHub::new()),
             task_manager_socket_path,
             socket_dir: None,
+            runner_supervision: Default::default(),
+            runner_units: false,
+            daemon_task_manager_socket: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3137,7 +3371,7 @@ impl TaskExecutor {
             // Fail-closed default: an empty in-memory source refuses every paid
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
-            entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            entitlement_source: Arc::new(ah_extensions::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
             execution_settings: crate::operation_execution::ExecutionSettings::new(
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
@@ -3145,6 +3379,9 @@ impl TaskExecutor {
             ),
             session_database_path: None,
             campaign_telemetry: Arc::default(),
+            notification_store: None,
+            completion_gate: Arc::default(),
+            completion_continuation: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -3175,6 +3412,38 @@ impl TaskExecutor {
         let socket_dir = socket_dir.into();
         self.task_manager_socket_path = Self::task_manager_socket_path_under(Some(&socket_dir));
         self.socket_dir = Some(socket_dir);
+        self
+    }
+
+    /// Give the runners this executor starts the `[supervision]` settings
+    /// `settings` (Agent Session Supervision §3.3): the daemon resolves them
+    /// from the host's own layers once, when it starts.
+    pub fn with_runner_supervision(
+        mut self,
+        settings: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    ) -> Self {
+        self.runner_supervision = settings;
+        self
+    }
+
+    /// Start each runner as a transient systemd user service of its own,
+    /// `ah-runner-<session id>-<generation>`, where a systemd user manager
+    /// answers (`specs/Live-Upgrades.md` § Who starts the runner, rules 1 and
+    /// 2; Agent Session Supervision §3.2 rule 3), so it outlives this process
+    /// and a stop of this process's unit. Without a user manager the runner
+    /// stays this process's child, and the launch logs why. The per-user
+    /// daemon sets it.
+    pub fn with_runner_units(mut self, enabled: bool) -> Self {
+        self.runner_units = enabled;
+        self
+    }
+
+    /// Give the supervised runners this executor launches `socket`, the
+    /// daemon's stable task-manager socket, to reconnect to (Agent Session
+    /// Supervision §4, operator decision 2026-12-06, requirement 2). The
+    /// per-user daemon sets it; `None` passes no address.
+    pub fn with_daemon_task_manager_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.daemon_task_manager_socket = socket;
         self
     }
 
@@ -3317,11 +3586,11 @@ impl TaskExecutor {
 
     /// Inject the paid-Extra entitlement source consulted during server-side
     /// Extras materialization (EX9). Production wires the real platform HTTP
-    /// client ([`crate::extras_entitlement::PlatformEntitlementSource`]); the
+    /// client ([`crate::extensions_entitlement::PlatformEntitlementSource`]); the
     /// default is the fail-closed empty in-memory source.
     pub fn with_entitlement_source(
         mut self,
-        source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+        source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     ) -> Self {
         self.entitlement_source = source;
         self
@@ -3546,11 +3815,16 @@ impl TaskExecutor {
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             prompt_subscribers: self.prompt_subscribers.clone(),
+            turn_controls: self.turn_controls.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
             task_socket_hub: Arc::clone(&self.task_socket_hub),
             task_manager_socket_path: self.task_manager_socket_path.clone(),
             socket_dir: self.socket_dir.clone(),
+            runner_supervision: self.runner_supervision.clone(),
+            runner_units: self.runner_units,
+            daemon_task_manager_socket: self.daemon_task_manager_socket.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
@@ -3570,6 +3844,9 @@ impl TaskExecutor {
             execution_settings: self.execution_settings.clone(),
             session_database_path: self.session_database_path.clone(),
             campaign_telemetry: Arc::clone(&self.campaign_telemetry),
+            notification_store: self.notification_store.clone(),
+            completion_gate: Arc::clone(&self.completion_gate),
+            completion_continuation: self.completion_continuation.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -3796,6 +4073,7 @@ impl TaskExecutor {
         // it. Counters are surfaced for metrics. A per-connection gate is built
         // inside `handle_recorder_connection`.
         let pause_hook: Arc<dyn RecorderPauseHook> = Arc::new(ExecutorPauseHook {
+            db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             recorder_senders: Arc::clone(&self.recorder_senders),
             running_tasks: Arc::clone(&self.running_tasks),
@@ -3904,8 +4182,21 @@ impl TaskExecutor {
                 resuming.remove(&reserved_session_id);
             }
         });
-        if self.running_tasks.read().await.contains_key(session_id) {
-            anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+        // A launch that has finished stays listed until the once-a-second
+        // sweep (`cleanup_completed_tasks`) joins and removes it, while the
+        // session already reads its end. A follow-up's resume waits for that
+        // removal instead of reading the launch as running (Note 764,
+        // finding (2)); a launch that still runs refuses it.
+        let deadline = tokio::time::Instant::now() + FINISHED_LAUNCH_SWEEP_WAIT;
+        loop {
+            let finished = match self.running_tasks.read().await.get(session_id) {
+                None => break,
+                Some(launch) => launch.is_finished(),
+            };
+            if !finished || tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(reservation)
     }
@@ -4528,18 +4819,43 @@ impl TaskExecutor {
         if session.session.status.is_terminal() {
             return Ok(false);
         }
+        let daemon_owned = self.retire_owned_agent_process(session_id).await?;
+        if !matches!(session.session.status, SessionStatus::Paused) {
+            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
+        }
+        Ok(daemon_owned)
+    }
+
+    /// Retire the agent process of a session paused by budget
+    /// ([`crate::dependencies::TaskController::retire_agent_process`]): as
+    /// [`Self::park_task`] retires it, keeping the workspace, snapshots and
+    /// history, but writing no status, so the session stays
+    /// `paused_by_budget` and an approval resumes it through the dormant
+    /// continuation. A process this executor did not launch is not signalled,
+    /// and neither is the process of a session no longer paused by budget (an
+    /// approval resumed it into that process).
+    pub async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(false);
+        };
+        if session.session.status != SessionStatus::PausedByBudget {
+            return Ok(false);
+        }
+        self.retire_owned_agent_process(session_id).await
+    }
+
+    /// Retire the agent process this executor runs for `session_id`, if it
+    /// runs one, and report whether it did. As in `stop_task`, a retirement
+    /// is deliberate, so the recorder is told over its task-manager
+    /// connection before its process is retired, and does not read the
+    /// retirement as a lost execution.
+    async fn retire_owned_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
-            // As in `stop_task`: a park is deliberate, so the recorder is told
-            // over its task-manager connection before its process is retired,
-            // and does not read the retirement as a lost execution.
             #[cfg(unix)]
             self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
-        }
-        if !matches!(session.session.status, SessionStatus::Paused) {
-            self.transition_session_status(session_id, SessionStatus::Paused, None).await?;
         }
         Ok(daemon_owned)
     }
@@ -4590,6 +4906,7 @@ impl TaskExecutor {
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -4611,6 +4928,24 @@ impl TaskExecutor {
         if session.session.status.is_terminal()
             || matches!(session.session.status, SessionStatus::Running)
         {
+            return Ok(());
+        }
+
+        // A supervised session this daemon launched or adopted resumes by
+        // undoing the mechanism its pause used (thawing its session cgroup,
+        // or `SIGCONT` to its process tree), and is `running` only once the
+        // controller observed the tree running again (`session_freeze`). The
+        // check comes first so a refusal leaves the session's state as it
+        // was.
+        if session_freeze::control_session_tree(
+            &self.db,
+            &session.session,
+            session_freeze::SessionTreeControl::Resume,
+        )
+        .await?
+        .is_some()
+        {
+            self.transition_session_status(session_id, SessionStatus::Running, None).await?;
             return Ok(());
         }
 
@@ -4734,7 +5069,18 @@ impl TaskExecutor {
         // and its telemetry (M4).
         env_vars
             .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
-        let telemetry = self.session_telemetry_env(&session.session).await;
+        // The relaunch resolves the configuration its task launched with, and
+        // its launcher is handed the same inputs (CKS-M2).
+        let task_config = self.launched_task_config(session_id, &session).await?;
+        let launch_dir = rest_child_socket_dir(session_id);
+        ensure_private_dir(&launch_dir).with_context(|| {
+            format!("prepare the private launch directory for session {session_id}")
+        })?;
+        let task_config_file =
+            crate::task_config::write_task_config_file(&launch_dir, &task_config)
+                .with_context(|| format!("refusing to relaunch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
+        let telemetry = self.session_telemetry_env(&session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
@@ -4743,10 +5089,10 @@ impl TaskExecutor {
         envelope.env_remove.extend(telemetry.remove);
         // M7d: as on the first launch, the launcher brokers only the
         // connectors this server names below, never ones this process
-        // inherited (`push_brokered_connectors_env`).
+        // inherited (`push_handed_off_connectors_env`).
         envelope
             .env_remove
-            .push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+            .push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -4775,25 +5121,31 @@ impl TaskExecutor {
         }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
-        // the session (`stored_task_extras_request`), because the file the first
+        // the session (`stored_task_extensions_request`), because the file the first
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
-        let mut brokered_connectors = Vec::new();
-        if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
-            let (mcp_config, brokered) = self
-                .consume_task_extras(session_id, &session, None, &extras_request)
+        let mut handed_off_connectors = Vec::new();
+        if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
+            let (mcp_config, handed_off) = self
+                .consume_task_extras(
+                    session_id,
+                    &session,
+                    None,
+                    &task_config,
+                    &extensions_request,
+                )
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
                 extra_cli_args.push("--mcp-config".to_string());
                 extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
             }
-            brokered_connectors = brokered;
+            handed_off_connectors = handed_off;
         }
-        // M7d: the relaunch brokers the task's connectors as the first launch
-        // did, and only those.
-        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+        // M7d and M7f: the relaunch hands the launcher the task's connectors
+        // as the first launch did, and only those.
+        push_handed_off_connectors_env(&mut env_vars, &handed_off_connectors)
             .with_context(|| format!("refusing to relaunch session {session_id}"))?;
         // The task's LLM provider, as on the first launch. Read back after a
         // server restart, the record holds its endpoint only: the configured
@@ -4832,6 +5184,7 @@ impl TaskExecutor {
             session.session.llm_provider.as_ref(),
             session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+        push_origin_front_end_env(&mut env_vars, &session.session);
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -4839,6 +5192,13 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        )
+        .await;
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -5037,6 +5397,24 @@ impl TaskExecutor {
         .await
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// to the session's recorder, over its attested control connection only:
+    /// never the follower session socket, which followers reach and a
+    /// passthrough recorder ignores the frame on.
+    pub async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        let sender = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(sender) = sender else {
+            anyhow::bail!("no recorder control connection for session {session_id}");
+        };
+        sender.send(TaskManagerMessage::GateDecision(decision)).map_err(|_| {
+            anyhow::anyhow!("the recorder control connection for session {session_id} closed")
+        })
+    }
+
     /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
     /// answer for a parked question) to the recorder that owns `session_id`'s
     /// PTY.
@@ -5110,11 +5488,48 @@ impl TaskExecutor {
         session_id: &str,
         answer: &str,
     ) -> anyhow::Result<()> {
-        self.deliver_terminal_control(
-            session_id,
-            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
-        )
-        .await
+        // An ACP session holds its permission requests and takes their
+        // answers over its turn-control link; any other session's question is
+        // its recorder's.
+        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec());
+        if self.turn_controls.send(session_id, frame.clone()).await {
+            return Ok(());
+        }
+        self.deliver_terminal_control(session_id, frame).await
+    }
+
+    /// Interrupt `session_id`'s current turn and keep the session
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    ///
+    /// The session's ACP client takes it first, over its turn-control link,
+    /// and sends the agent `session/cancel`. Without one, the session's
+    /// recorder takes it over its control link and types the agent's
+    /// interrupt keys; an agent with none
+    /// ([`ah_domain_types::AgentSoftware::interrupt_keys`]) is not sent a
+    /// guess.
+    pub async fn interrupt_turn(&self, session_id: &str) -> crate::dependencies::TurnInterrupt {
+        use crate::dependencies::TurnInterrupt;
+        let frame =
+            TaskManagerMessage::InterruptTurn(ah_core::task_manager_wire::INTERRUPT_TURN_CURRENT);
+        if self.turn_controls.send(session_id, frame.clone()).await {
+            return TurnInterrupt::Taken;
+        }
+        let recorder = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(recorder) = recorder else {
+            return TurnInterrupt::NoRecorder;
+        };
+        let interruptible =
+            self.session_store.get_session(session_id).await.ok().flatten().is_some_and(
+                |session| session.session.agent.agent.software.interrupt_keys().is_some(),
+            );
+        if !interruptible {
+            return TurnInterrupt::NotInterruptible;
+        }
+        if recorder.send(frame).is_ok() {
+            TurnInterrupt::Taken
+        } else {
+            TurnInterrupt::NoRecorder
+        }
     }
 
     /// Ask the runner of `session_id` to prepare an agent upgrade
@@ -5152,9 +5567,13 @@ impl TaskExecutor {
     fn recorder_routes(&self) -> RecorderRoutes {
         RecorderRoutes {
             senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             attachments: Arc::clone(&self.recorder_control_attachments),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
+            turn_controls: self.turn_controls.clone(),
+            turn_end_hook: Some(self.completion_turn_end_hook()),
+            completion_gate: Arc::clone(&self.completion_gate),
         }
     }
 
@@ -5180,6 +5599,51 @@ impl TaskExecutor {
         #[cfg(unix)]
         self.deliver_undelivered_stop(claim.session_id(), &stop_route).await;
         Ok(())
+    }
+
+    /// `session_id`'s recorder, adopted through the daemon's aggregator and
+    /// writing to it on `sender`, offered to type delivered prompts at the
+    /// agent's boundary (`crate::boundary_prompts`).
+    pub fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        self.boundary_prompts.offered(session_id, &sender.downgrade());
+    }
+
+    /// `session_id`'s recorder answered for a prompt it was handed.
+    pub fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        self.boundary_prompts.answered(session_id, ack);
+    }
+
+    /// Hand `message` (operation `operation_id` of `org_id`) to the session's
+    /// recorder to type at the agent's prompt boundary, and wait for its
+    /// answer (`specs/Session-Lifecycle.md` § Unified Delivery).
+    pub async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        self.boundary_prompts
+            .deliver(
+                session_id,
+                org_id,
+                operation_id,
+                message,
+                crate::boundary_prompts::RECORDER_PROMPT_HOLD
+                    + crate::boundary_prompts::ANSWER_SLACK,
+            )
+            .await
     }
 
     /// Undo [`Self::attach_recorder_control`]; see [`RecorderRoutes::detach`].
@@ -5533,6 +5997,48 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// The configuration inputs of `internal_session`'s task, gathered now from
+    /// its workspace path and its configuration scope
+    /// ([`crate::task_config::gather_task_config_inputs`]): what every task key
+    /// this executor reads for the task is resolved from, and what its launch
+    /// is handed (`specs/Configuration.md` § "Per-task resolution"). The
+    /// executor's own working directory is never one of them.
+    async fn gather_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        let root = crate::task_config::session_workspace_root(&internal_session.session);
+        crate::task_config::gather_task_config_inputs(&self.db, &scope, root.as_deref())
+            .await
+            .with_context(|| {
+                format!("refusing to launch session {session_id}: its configuration cannot be read")
+            })
+    }
+
+    /// The configuration inputs a relaunch of `internal_session` resolves:
+    /// those its launch recorded, so a running task keeps the resolution it
+    /// launched with, else gathered now
+    /// ([`crate::task_config::session_task_config`]).
+    async fn launched_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        crate::task_config::session_task_config(
+            &self.db,
+            &internal_session.session,
+            &scope,
+            &rest_child_socket_dir(session_id),
+        )
+        .await
+        .with_context(|| {
+            format!("refusing to relaunch session {session_id}: its configuration cannot be read")
+        })
+    }
+
     /// The configuration scope a session's Extensions resolve in: its own
     /// configuration scopes (WA1), its team's and its workspace's DB layers on
     /// top of the organization's. An unreadable scope falls back to the
@@ -5575,49 +6081,147 @@ impl TaskExecutor {
     /// The installed Extensions with the built-ins of the server's ah-lib
     /// (packaged or embedded) beneath them: built-ins are installed by default
     /// and contribute their default enablement (Enabled-Practices EP1).
-    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
+    fn extras_store_with_builtins() -> ah_extensions::builtin::InstalledWithBuiltins {
+        ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extensions::store::extensions_store_roots(),
         )
     }
 
     /// Department SaaS Connectors M7f (operator decision E) and decision F3:
-    /// refuse a session whose task's Extension set has a connector declaring
-    /// `shield_patterns`, or, under a third-party grant, a connector declaring
-    /// a credential, before its workspace is provisioned and before its launch
-    /// is routed (local, a remote REST executor or a delegated VM). No route
-    /// from this server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
-    /// may hold a third-party session's connector credential until M8. A
-    /// session whose task named no Extensions is not consumed and so not
-    /// checked.
+    /// refuse, before its workspace is provisioned and before its launch is
+    /// routed, a session whose task's Extension set has a connector declaring
+    /// an unknown shield pattern; a connector declaring `shield_patterns` in a
+    /// role's set, or in the task's set when the task may run in a delegated
+    /// VM ([`Self::connector_check_route`]); or, under a third-party grant, a
+    /// connector declaring a credential
+    /// ([`crate::extensions_consume::refuse_unlaunchable_connector_set`]). A task
+    /// this server launches itself hands its pattern-declaring connectors to
+    /// the launcher, which runs their patterns in the session's LLM proxy (S1);
+    /// a remote REST hand-off delivers the selection to a server that does
+    /// the same (S2); a delegated VM's guest is delivered no selection yet
+    /// ([`crate::extensions_consume::DELEGATED_VM_UNSHIELDED_WHY`]; S3); and no
+    /// broker may hold a third-party session's connector credential until M8.
+    ///
+    /// Returns the route the check assumed, which provisioning holds the
+    /// launch to ([`Self::provision_workspace_on_checked_route`]), or `None`
+    /// when nothing was checked: a session whose task named no Extensions is
+    /// not consumed, and an unreadable request is refused by consumption.
     async fn refuse_unlaunchable_connector_set(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
-    ) -> Result<()> {
-        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+        from_named_view: bool,
+    ) -> Result<Option<crate::extensions_consume::ServerLaunchRoute>> {
+        let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
-            return Ok(());
+            return Ok(None);
         };
+        let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unlaunchable_connector_set(
+        // Before provisioning: the configuration of the workspace the task
+        // names, which provisioning copies or uses in place.
+        let task = self.gather_task_config(session_id, internal_session).await?;
+        crate::extensions_consume::refuse_unlaunchable_task_connector_set(
             &self.db,
             &scope,
+            Some(&task),
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
             // The grant marker of this process, as the gateway this path
             // wraps connector servers in is told (`translate_and_materialize`).
             ah_config_types::session_trust::third_party_grant_presence_from_env(),
+            route,
         )
         .await
-        .with_context(|| format!("refusing to launch session {session_id}"))
+        .with_context(|| format!("refusing to launch session {session_id}"))?;
+        Ok(Some(route))
     }
 
-    /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
+    /// Where `session`'s agent runs, for the connector checks that run before
+    /// its workspace is provisioned (Department SaaS Connectors M7f).
+    ///
+    /// Only an image starting point can route a session off this server
+    /// (`provision_workspace`: an image launch may return a remote REST access
+    /// point or a delegated VM session), so a session that resolves to a
+    /// repository branch or a filesystem snapshot, or that works in the view
+    /// its contract prepared (`from_named_view`, which `provision_workspace`
+    /// launches as a repository branch), runs here. The resolution is
+    /// `provision_workspace`'s own; it is repeated here because the image
+    /// launch it leads to runs inside provisioning, and a delegated VM runs
+    /// the agent there.
+    ///
+    /// An image starting point (for a dirty source-only delta, the clean one
+    /// that is launched) is told apart by the launcher it is routed to
+    /// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]): one that
+    /// only returns a local workspace or a remote REST access point, which
+    /// delivers the task's Extension selection, is
+    /// [`MayHandOffOverRest`](crate::extensions_consume::ServerLaunchRoute::MayHandOffOverRest);
+    /// one that may run the session in a cloud VM is
+    /// [`MayRunInDelegatedVm`](crate::extensions_consume::ServerLaunchRoute::MayRunInDelegatedVm).
+    /// With no launcher, or a resolution that fails, the route cannot be
+    /// told and counts as a delegated VM, failing closed (provisioning reports
+    /// the failure itself when the connectors declare no pattern).
+    async fn connector_check_route(
+        &self,
+        session: &Session,
+        from_named_view: bool,
+    ) -> crate::extensions_consume::ServerLaunchRoute {
+        use crate::extensions_consume::ServerLaunchRoute;
+        if from_named_view {
+            return ServerLaunchRoute::ThisServer;
+        }
+        let launched_image = match self.resolve_session_starting_point_launch(session).await {
+            Ok(
+                ResolvedStartingPointLaunch::RepositoryBranch { .. }
+                | ResolvedStartingPointLaunch::FilesystemSnapshot { .. }
+                | ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta { .. }
+                | ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                    ..
+                },
+            ) => return ServerLaunchRoute::ThisServer,
+            Ok(ResolvedStartingPointLaunch::ImageArtifact {
+                artifact_kind,
+                provider_ref,
+                ..
+            }) => (artifact_kind, provider_ref),
+            Ok(ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+                clean_artifact_kind,
+                clean_provider_ref,
+                ..
+            }) => (clean_artifact_kind, clean_provider_ref),
+            Err(_) => return ServerLaunchRoute::MayRunInDelegatedVm,
+        };
+        let (artifact_kind, provider_ref) = launched_image;
+        if self.image_launch_may_run_in_delegated_vm(
+            &session.runtime.runtime_type,
+            artifact_kind,
+            &provider_ref.provider,
+        ) {
+            ServerLaunchRoute::MayRunInDelegatedVm
+        } else {
+            ServerLaunchRoute::MayHandOffOverRest
+        }
+    }
+
+    /// Whether the image launch of an artifact of this shape may run the
+    /// session in a delegated VM: the answer of the launcher it is routed to,
+    /// and `true` when this executor has none (fail closed; such a launch
+    /// fails before anything runs).
+    fn image_launch_may_run_in_delegated_vm(
+        &self,
+        runtime_type: &RuntimeType,
+        artifact_kind: StartingPointArtifactKind,
+        provider: &str,
+    ) -> bool {
+        self.provider_native_image_launcher.as_ref().is_none_or(|launcher| {
+            launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
+        })
+    }
+
+    /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]).
+    /// ([`crate::extensions_consume::consume_task_extras`]).
     ///
     /// Fail-closed: an Extension set the final enablement-resolution step
     /// refuses (`specs/Extensions.md` §"Slots"; Enabled-Practices EP1), or one
@@ -5630,14 +6234,16 @@ impl TaskExecutor {
     /// MCP servers reach the agent through its launch (Claude Code), for the
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
-    /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extras_consume::ConsumedExtras::brokered_connectors`]).
+    /// connectors the launcher is handed (it brokers their credentials and
+    /// runs their shield patterns in the session's LLM proxy,
+    /// [`crate::extensions_consume::ConsumedExtensions::handed_off_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
-        request: &ah_rest_api_contract::ExtrasRequest,
+        task: &crate::task_config::TaskConfigInputs,
+        request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
@@ -5656,9 +6262,10 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_for_task(
             &self.db,
             &scope,
+            Some(task),
             request,
             &store,
             agent,
@@ -5684,12 +6291,12 @@ impl TaskExecutor {
                     roles = consumed.roles.len(),
                     artifacts = consumed.artifacts.len(),
                     launch_mcp_servers = consumed.launch_mcp_servers.len(),
-                    "Consumed structured ExtrasRequest into task workspace"
+                    "Consumed structured ExtensionsRequest into task workspace"
                 );
                 let mcp_config =
                     session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
                         .with_context(|| format!("refusing to launch session {session_id}"))?;
-                Ok((mcp_config, consumed.brokered_connectors))
+                Ok((mcp_config, consumed.handed_off_connectors))
             }
             Ok(None) => session_extension_mcp_config(session_id, &[])
                 .with_context(|| format!("refusing to launch session {session_id}"))
@@ -6428,34 +7035,43 @@ impl TaskExecutor {
         };
 
         // Department SaaS Connectors M7f (decision E) and decision F3: a task
-        // whose connectors declare `shield_patterns`, or a third-party task
-        // whose connectors declare credentials, cannot run from this server,
-        // whichever way it would be routed below; it is refused before its
-        // workspace is provisioned, and its own record says why.
-        if let Err(error) =
-            self.refuse_unlaunchable_connector_set(session_id, &internal_session).await
+        // whose connectors declare `shield_patterns` it cannot run shielded
+        // on the route below (a role's set, or a delegated VM, which is not
+        // delivered the selection), or a third-party task whose connectors
+        // declare credentials, is refused before its workspace is provisioned,
+        // and its own record says why. A task this server launches itself
+        // hands its pattern-declaring connectors to the launcher; a remote
+        // REST hand-off delivers the selection to a server that does.
+        let from_named_view =
+            launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
+        let checked_route = match self
+            .refuse_unlaunchable_connector_set(session_id, &internal_session, from_named_view)
+            .await
         {
-            error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
-            let _ = self
-                .session_store
-                .add_session_event(
+            Ok(route) => route,
+            Err(error) => {
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
                     session_id,
-                    SessionEvent::error(
-                        format!("{error:#}"),
-                        chrono::Utc::now().timestamp_millis() as u64,
-                    ),
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
                 )
-                .await;
-            self.fail_task_start_after_workspace_error(
-                session_id,
-                &mut internal_session,
-                &working_copy_mode_str,
-                false,
-                &error,
-            )
-            .await?;
-            return Err(error);
-        }
+                .await?;
+                return Err(error);
+            }
+        };
 
         if let Some(contract) = &launch_context.contract {
             info!(
@@ -6535,61 +7151,67 @@ impl TaskExecutor {
         // top of it (`provision_workspace`'s `from_named_view`).
         let from_named_view =
             launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
-        let (provisioned_workspace, provisioned_cleanup) =
-            match self.provision_workspace(&mut internal_session.session, from_named_view).await {
-                Ok(WorkspaceProvisioningOutcome::LocalExecution {
-                    provisioned_workspace,
-                    cleanup,
-                }) => (provisioned_workspace, cleanup),
-                Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+        let (provisioned_workspace, provisioned_cleanup) = match self
+            .provision_workspace_on_checked_route(
+                &mut internal_session.session,
+                from_named_view,
+                checked_route,
+            )
+            .await
+        {
+            Ok(WorkspaceProvisioningOutcome::LocalExecution {
+                provisioned_workspace,
+                cleanup,
+            }) => (provisioned_workspace, cleanup),
+            Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+                target_rest_url,
+                target_workspace_identity,
+            }) => {
+                self.dispatch_remote_rest_task(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    needs_async_provisioning,
                     target_rest_url,
                     target_workspace_identity,
-                }) => {
-                    self.dispatch_remote_rest_task(
-                        session_id,
-                        &mut internal_session,
-                        &working_copy_mode_str,
-                        needs_async_provisioning,
-                        target_rest_url,
-                        target_workspace_identity,
-                        launch_context.plan.is_some(),
-                    )
+                    launch_context.plan.is_some(),
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
+                self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
                     .await?;
-                    return Ok(());
-                }
-                Ok(WorkspaceProvisioningOutcome::DelegatedVmSession(outcome)) => {
-                    self.record_delegated_vm_session(session_id, &mut internal_session, &outcome)
-                        .await?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    error!(
-                        "Workspace provisioning failed for task {}: {}",
-                        session_id, e
+                return Ok(());
+            }
+            Err(e) => {
+                error!(
+                    "Workspace provisioning failed for task {}: {}",
+                    session_id, e
+                );
+                // A sub-session that asked for a workspace of its own learns
+                // why it did not get one from its own record.
+                if internal_session
+                    .session
+                    .task
+                    .labels
+                    .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
+                {
+                    internal_session.session.task.labels.extend(
+                        crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
                     );
-                    // A sub-session that asked for a workspace of its own learns
-                    // why it did not get one from its own record.
-                    if internal_session
-                        .session
-                        .task
-                        .labels
-                        .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
-                    {
-                        internal_session.session.task.labels.extend(
-                            crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
-                        );
-                    }
-                    self.fail_task_start_after_workspace_error(
-                        session_id,
-                        &mut internal_session,
-                        &working_copy_mode_str,
-                        needs_async_provisioning,
-                        &e,
-                    )
-                    .await?;
-                    return Err(e);
                 }
-            };
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    needs_async_provisioning,
+                    &e,
+                )
+                .await?;
+                return Err(e);
+            }
+        };
 
         // A workspace a SUB-SESSION asked for (`crate::sub_session_workspace`)
         // outlives the session: the loop that asked for it collects the work
@@ -6630,7 +7252,7 @@ impl TaskExecutor {
             }
         }
 
-        // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
+        // EX13/EX14: CONSUME the structured `ExtensionsRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
         // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
@@ -6641,30 +7263,61 @@ impl TaskExecutor {
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         // The request is the one stored with the session
-        // (`InternalSession::extras_request`), so a relaunch reads the same one;
+        // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
-        let stored_extras = stored_task_extras_request(&internal_session, session_id);
-        let task_extras_request = stored_extras.as_ref().ok().cloned().flatten();
-        let consumed = match (&stored_extras, task_extras_request.as_ref()) {
+        //
+        // Every task key this launch reads — the Extensions below, the prompt,
+        // the session's telemetry — and its launcher resolve from one set of
+        // inputs, gathered here once its workspace path is final
+        // (`specs/Configuration.md` § "Per-task resolution", CKS-M2).
+        let task_config = match self.gather_task_config(session_id, &internal_session).await {
+            Ok(task_config) => task_config,
+            Err(error) => {
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        let stored_extras = stored_task_extensions_request(&internal_session, session_id);
+        let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
+        let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
             (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
-            (Ok(_), Some(extras_request)) => Some(
+            (Ok(_), Some(extensions_request)) => Some(
                 self.consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    extras_request,
+                    &task_config,
+                    extensions_request,
                 )
                 .await,
             ),
             (Ok(_), None) => None,
         };
         let mut extension_mcp_config: Option<PathBuf> = None;
-        let mut brokered_connectors: Vec<PathBuf> = Vec::new();
+        let mut handed_off_connectors: Vec<PathBuf> = Vec::new();
         if let Some(consumed) = consumed {
             match consumed {
-                Ok((mcp_config, brokered)) => {
+                Ok((mcp_config, handed_off)) => {
                     extension_mcp_config = mcp_config;
-                    brokered_connectors = brokered;
+                    handed_off_connectors = handed_off;
                 }
                 Err(error) => {
                     // The task's Extensions were refused, or could not be resolved or
@@ -6706,7 +7359,8 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
-            task_extras_request.as_ref(),
+            Some(&task_config),
+            task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
         .await
@@ -6849,18 +7503,10 @@ impl TaskExecutor {
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
         //
-        // Launcher commands (ah codex, ah claude, ah acp client, …) have sandbox
-        // enabled by default. `get_agent_command` adds `--no-sandbox` as a baseline.
-        // When sandbox IS requested, we omit `--sandbox` (launchers don't accept it
-        // as a flag — they use `--no-sandbox` to disable instead) and instead strip
-        // the `--no-sandbox` from the base command via a special `__enable_sandbox`
-        // marker that `spawn_agent_process_with_env` processes.
-        //
-        // For `ah agent start` (legacy path), sandbox is off by default so we need
-        // the explicit `--sandbox` flag.
-        // Does this agent use launcher-style sandbox semantics (on by default)?
-        // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
-        // have sandbox enabled by default and use --no-sandbox to disable.
+        // `get_agent_command` selects no sandbox profile, so the launcher's
+        // resolver picks its default (`local`) for a task with no `sandbox`;
+        // a task naming `sandbox.profile = "disabled"` gets `--no-sandbox`
+        // (`sandbox_extra_cli_args_for_session`).
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         extra_cli_args.extend(account_choice_cli_args(&internal_session.session)?);
@@ -6883,7 +7529,10 @@ impl TaskExecutor {
         // handed to the launcher, which starts the session's egress broker for
         // them and gives their servers (in the `--mcp-config` above) its proxy
         // and CA; their credentials reach the session only as placeholders.
-        push_brokered_connectors_env(&mut env_vars, &brokered_connectors)
+        // M7f: and the task's pattern-declaring connectors, whose
+        // `shield_patterns` the launcher hands to the session's LLM proxy, or
+        // refuses the launch.
+        push_handed_off_connectors_env(&mut env_vars, &handed_off_connectors)
             .with_context(|| format!("refusing to launch session {session_id}"))?;
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
@@ -6894,6 +7543,7 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        push_origin_front_end_env(&mut env_vars, &internal_session.session);
         // SDS5: the session's capability token, after the envelope so no
         // plan or override can replace it. SDS7: it lists the contract's
         // `data-sources` grant.
@@ -6902,6 +7552,17 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            internal_session
+                .session
+                .org_id
+                .as_deref()
+                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        )
+        .await;
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -6914,7 +7575,7 @@ impl TaskExecutor {
         // OpenTelemetry (M4): the session's telemetry table and the session
         // attributes its recorder exports with; the daemon's own are withheld
         // (`telemetry_remove`, applied with the envelope's removals below).
-        let telemetry = self.session_telemetry_env(&internal_session.session).await;
+        let telemetry = self.session_telemetry_env(&internal_session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         let telemetry_remove = telemetry.remove;
         env_vars.push((
@@ -6960,12 +7621,18 @@ impl TaskExecutor {
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
         ));
+        // The launcher resolves every configuration of the task from the
+        // inputs this launch resolved from, named in `AH_TASK_CONFIG` (CKS-M2).
+        let task_config_file =
+            crate::task_config::write_task_config_file(&child_socket_dir, &task_config)
+                .with_context(|| format!("refusing to launch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
 
         // M10: the session's `ah agent record` runs its live Anti-Halting
         // Monitor (on the bridge the shim in the agent's commands reports to;
         // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
         // concluded stall to this session's notification queue. It resolves
-        // that queue the way `ah agent monitor` does — the daemon database
+        // that queue the way `ah agent notifications` does — the daemon database
         // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
         // names — so it is told this server's database and the session's
         // organization. The evidence directory follows `--repo` (the
@@ -7236,15 +7903,15 @@ impl TaskExecutor {
         // on a broken configuration so it never blocks an agent launch.
         let task_prompt = {
             let base = internal_session.session.task.prompt.clone();
-            let org_id = internal_session
-                .session
-                .org_id
-                .as_deref()
-                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
-            let workspace_root =
-                std::path::Path::new(&internal_session.session.workspace.mount_path);
-            match crate::config::resolve_session_org_context(&self.db, org_id, Some(workspace_root))
-                .await
+            // The task's own configuration (CKS-M2): its organization's and
+            // team's database layers, its workspace file and its repository's
+            // files, as the launcher resolves them.
+            match crate::task_config::resolve_task_configuration_blocking(
+                task_config.clone(),
+                Vec::new(),
+            )
+            .await
+            .and_then(|resolved| crate::config::org_context_from_configuration(&resolved.json))
             {
                 Ok(Some(ctx)) => match ctx.people_prose_preamble_from_config() {
                     Some(preamble) => format!("{preamble}\n\n{base}"),
@@ -7295,10 +7962,7 @@ impl TaskExecutor {
 
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
-        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
-            contract.stored.caller_kind
-                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-        });
+        let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -7314,8 +7978,8 @@ impl TaskExecutor {
         let mut env_remove = envelope.env_remove;
         env_remove.extend(telemetry_remove);
         // M7d: the launcher brokers only the connectors this server named
-        // (`push_brokered_connectors_env`), never ones this process inherited.
-        env_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+        // (`push_handed_off_connectors_env`), never ones this process inherited.
+        env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent
@@ -7482,12 +8146,32 @@ impl TaskExecutor {
                 return Err(error);
             }
         };
-        let target_request = match remote_rest_create_task_request_for_session(
-            &internal_session.session,
-            &target_workspace_identity,
-            origin,
-            under_launch_envelope,
-        ) {
+        // Decision 18 (platform TPWI rule 11; DSC M8 decision D2): a session
+        // under a third-party grant is not handed off to a remote REST
+        // target, which could not authenticate the grant and would treat the
+        // session as trusted. Read from this process's grant marker, the input
+        // of every other launch-time refusal of a third-party session here
+        // (`refuse_unlaunchable_connector_set`), and checked before the
+        // request is built or anything is sent. The session's stored
+        // Extension selection is read next: one that cannot be read refuses
+        // the hand-off rather than sending the task without it.
+        let target_request =
+            ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
+                ah_config_types::session_trust::third_party_grant_presence_from_env(),
+                &target_rest_url,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|()| stored_task_extensions_request(internal_session, session_id))
+            .and_then(|extensions| {
+                remote_rest_create_task_request_for_session(
+                    &internal_session.session,
+                    &target_workspace_identity,
+                    origin,
+                    under_launch_envelope,
+                    extensions.as_ref(),
+                )
+            });
+        let target_request = match target_request {
             Ok(request) => request,
             Err(error) => {
                 self.fail_task_start_after_workspace_error(
@@ -8332,11 +9016,40 @@ impl TaskExecutor {
     /// still carries one here is refused too.
     ///
     /// Returns where the task should execute after workspace provisioning.
+    ///
+    /// The launch itself calls [`Self::provision_workspace_on_checked_route`];
+    /// this unchecked form is the tests'.
+    #[cfg(test)]
     async fn provision_workspace(
         &self,
         session: &mut Session,
         from_named_view: bool,
     ) -> Result<WorkspaceProvisioningOutcome> {
+        self.provision_workspace_on_checked_route(session, from_named_view, None).await
+    }
+
+    /// [`Self::provision_workspace`], held to the route the connector check
+    /// before provisioning assumed (`checked_route`, from
+    /// [`Self::refuse_unlaunchable_connector_set`]; `None` when nothing was
+    /// checked).
+    ///
+    /// Department SaaS Connectors M7f S2: an image launch that may run the
+    /// session in a delegated VM, whose guest is delivered no Extension
+    /// selection, is refused right before the launcher is called unless the
+    /// check assumed that route (and so already refused every connector
+    /// declaring `shield_patterns`). The starting point is resolved again
+    /// here, so a selection that changed after the check (a starting point
+    /// recorded meanwhile) cannot start a pattern-declaring connector's
+    /// session in a VM that cannot shield it.
+    async fn provision_workspace_on_checked_route(
+        &self,
+        session: &mut Session,
+        from_named_view: bool,
+        checked_route: Option<crate::extensions_consume::ServerLaunchRoute>,
+    ) -> Result<WorkspaceProvisioningOutcome> {
+        let delegated_vm_checked = checked_route.is_none_or(|route| {
+            route == crate::extensions_consume::ServerLaunchRoute::MayRunInDelegatedVm
+        });
         let working_copy_mode = session.workspace.snapshot_provider.clone();
         let source_path = session.workspace.mount_path.clone();
         let launch_starting_point = if from_named_view {
@@ -8424,6 +9137,15 @@ impl TaskExecutor {
                     format!("record starting point usage for {selected_starting_point_id}")
                 })?;
                 if let Some(launcher) = self.provider_native_image_launcher.as_ref() {
+                    refuse_unchecked_delegated_vm_launch(
+                        launcher.as_ref(),
+                        delegated_vm_checked,
+                        &session.id,
+                        &session.runtime.runtime_type,
+                        *artifact_kind,
+                        &provider_ref.provider,
+                        selected_starting_point_id,
+                    )?;
                     let request = ProviderNativeImageLaunchRequest {
                         session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
                         tenant,
@@ -8600,6 +9322,15 @@ impl TaskExecutor {
                     )
                 })?;
 
+                refuse_unchecked_delegated_vm_launch(
+                    launcher.as_ref(),
+                    delegated_vm_checked,
+                    &session.id,
+                    &session.runtime.runtime_type,
+                    *clean_artifact_kind,
+                    &clean_provider_ref.provider,
+                    selected_clean_starting_point_id,
+                )?;
                 let request = ProviderNativeImageLaunchRequest {
                     session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
                     tenant: tenant.clone(),
@@ -8933,30 +9664,20 @@ impl TaskExecutor {
                 "Using a visible workspace cache for AntiGravity provisioning"
             );
         }
-        cmd.arg("branch")
-            .arg("create")
-            .arg("--json")
-            .arg("--branch-id")
-            .arg(&branch_id)
-            .arg("--working-copy")
-            .arg(cli_mode)
-            .arg("--cwd")
-            .arg(&source);
-
-        if let Some(provider) = fs_snapshots.as_deref() {
-            cmd.arg("--fs-snapshots").arg(provider);
-        }
-        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
-            cmd.arg("--from-snapshot").arg(starting_point);
-        }
         // A sub-session that named the branch its checkout starts on
         // (`crate::sub_session_workspace`); validated when it was spawned.
-        if let Some(branch) =
+        let task_branch =
             crate::sub_session_workspace::requested_branch_from_labels(&session.task.labels)
-                .map_err(anyhow::Error::msg)?
-        {
-            cmd.arg("--task-id").arg(branch);
-        }
+                .map_err(anyhow::Error::msg)?;
+        let create = executor_branch_create(
+            &branch_id,
+            cli_mode,
+            &source,
+            fs_snapshots.as_deref(),
+            selected_filesystem_selector.as_deref(),
+            task_branch.map(str::to_string),
+        );
+        cmd.args(create.args());
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.
@@ -8980,20 +9701,11 @@ impl TaskExecutor {
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
 
-        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
-            serde_json::from_str(&stdout)
-                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
-
-        // The obligation names `branch_id`; a workspace allocated under any
-        // other id would be one no obligation names.
-        if let Some(allocated) = workspace_output.branch_id.as_deref() {
-            if allocated != branch_id {
-                return Err(anyhow::anyhow!(
-                    "workspace prepare allocated branch '{allocated}' but the session's \
-                     obligation names '{branch_id}'"
-                ));
-            }
-        }
+        // The obligation names `branch_id`; the parser refuses a workspace
+        // allocated under any other id, which no obligation names.
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput = create
+            .parse_output(stdout.as_bytes())
+            .map_err(|e| anyhow::anyhow!("workspace prepare for session {}: {e}", session.id))?;
 
         info!(
             "Provisioned workspace at: {} (mode: {}, provider: {})",
@@ -9180,16 +9892,74 @@ impl TaskExecutor {
             self.cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
                 .await;
 
-            if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
+            let settled = self.session_store.get_session(&session_id).await?;
+            let found = settled.is_some();
+            if let Some(mut internal_session) = settled {
                 let already_terminal = internal_session.session.status.is_terminal();
+                // A session whose task declared completion criteria has them
+                // evaluated at an exit with status 0, before the status the
+                // exit publishes is decided (Task-Completion-Criteria.md
+                // TCC-AREQ3). The evaluation runs the task's validator, which
+                // may take minutes, so it runs in the background rather than
+                // holding up this sweep for every other session; it finishes
+                // the settlement itself.
+                if !already_terminal && outcome.success {
+                    if let Some(criteria) = internal_session.completion_criteria.take() {
+                        let executor = self.clone_for_background_task();
+                        tokio::spawn(async move {
+                            Arc::clone(&executor)
+                                .settle_exit_by_criteria(&session_id, criteria)
+                                .await;
+                            if let Err(error) =
+                                executor.finish_session_settlement(&session_id, true).await
+                            {
+                                warn!(
+                                    %session_id,
+                                    error = %format!("{error:#}"),
+                                    "could not finish settling a session after its completion check"
+                                );
+                            }
+                        });
+                        continue;
+                    }
+                }
+                // A supervised session's launcher that exits 0 without a
+                // completion proof leaves the session waiting for the manager,
+                // `interrupted`, never `completed` (Agent Session Supervision
+                // SS-15). Read only when that is what is being settled.
+                let waits_for_manager = !already_terminal
+                    && outcome.success
+                    && self.settles_as_supervised(&internal_session.session).await;
                 let final_status = if already_terminal {
                     internal_session.session.status.clone()
+                } else if waits_for_manager {
+                    SessionStatus::Interrupted
                 } else if outcome.success {
                     SessionStatus::Completed
                 } else {
                     SessionStatus::Failed
                 };
                 if !already_terminal {
+                    if waits_for_manager {
+                        // SS-15: the wait, with the reason as the session's
+                        // error, is published before the session becomes
+                        // `interrupted` (the row update below publishes that
+                        // status), so the wait is open when the execution ends
+                        // and stays open under it, as the recorder and the ACP
+                        // bridge publish it.
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        for event in SessionEvent::zero_exit_without_proof_wait(now) {
+                            if let Err(error) =
+                                self.session_store.add_session_event(&session_id, event).await
+                            {
+                                warn!(
+                                    %session_id,
+                                    %error,
+                                    "Failed to record the wait of an exit 0 without a completion proof"
+                                );
+                            }
+                        }
+                    }
                     internal_session.session.status = final_status.clone();
                     internal_session.session.ended_at = Some(chrono::Utc::now());
                     let _ = self.session_store.update_session(&session_id, &internal_session).await;
@@ -9235,23 +10005,9 @@ impl TaskExecutor {
                         )
                         .await;
                 }
-
-                if let Err(err) =
-                    self.reconcile_parent_task_after_session_terminal(&session_id).await
-                {
-                    warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "Failed to reconcile parent task status after session completion"
-                    );
-                }
-                // OpenTelemetry (M5): a campaign root that ended ends its
-                // campaign span.
-                self.emit_campaign_span_if_root(&session_id).await;
             }
 
-            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
-                .await?;
+            self.finish_session_settlement(&session_id, found).await?;
 
             // TODO: Clean up workspace, logs, etc.
         }
@@ -9259,8 +10015,61 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// What follows the settlement of a launcher's exit, once the session's
+    /// status is published: the parent task's status and the campaign span
+    /// (when the session was found), then the provider image the launch
+    /// used. Shared by the completion sweep and the settlement that follows a
+    /// completion check (`completion_gate`).
+    async fn finish_session_settlement(&self, session_id: &str, found: bool) -> Result<()> {
+        if found {
+            if let Err(err) = self.reconcile_parent_task_after_session_terminal(session_id).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to reconcile parent task status after session completion"
+                );
+            }
+            // OpenTelemetry (M5): a campaign root that ended ends its
+            // campaign span.
+            self.emit_campaign_span_if_root(session_id).await;
+        }
+        self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+            .await?;
+        Ok(())
+    }
+
     async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
         reconcile_parent_task_after_session_terminal(&self.db, session_id).await
+    }
+
+    /// Whether `session` is supervised (Agent Session Supervision §1): it has
+    /// an open managed obligation in its organization's ledger
+    /// (`SessionObligationStore::supervises`). A session with none, or with a
+    /// `legacy_unmanaged` or terminal one, is not.
+    ///
+    /// A ledger that cannot be read leaves the answer unknown. The
+    /// specification does not say what a settlement then publishes (milestone
+    /// M3, Outstanding Tasks, M3 P5); until it does, the session is settled as
+    /// it was before SS-15, as the daemon's recorder treats an unreadable
+    /// obligation, and the failure is logged.
+    async fn settles_as_supervised(&self, session: &Session) -> bool {
+        let answer = match tenant_context_for_launch(session) {
+            Ok(tenant) => {
+                ah_local_db::SessionObligationStore::for_database(self.db.as_ref(), &tenant)
+                    .supervises(&session.id)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            Err(error) => Err(error),
+        };
+        answer.unwrap_or_else(|error| {
+            warn!(
+                session_id = %session.id,
+                error = %format!("{error:#}"),
+                "could not read the session's supervision obligation; settling it as unsupervised"
+            );
+            false
+        })
     }
 
     /// Hold `cleanup` for `session_id` until a stop or cancel releases the
@@ -10143,6 +10952,9 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            // Folded into the episode it precedes by the
+                            // client; never returned (Session-Analytics M7 D2).
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -10606,11 +11418,15 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 }
 
 /// Pause a session through the runtime controller boundary — the shared core of
-/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
-/// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
+/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. A supervised
+/// session this daemon launched or adopted is paused by its containment
+/// controller (its session cgroup frozen, or its process tree stopped with
+/// signals), or refused ([`session_freeze`]); any other session is transitioned
+/// to Pausing, its runtime SIGSTOPped (when connected), and then marked
 /// Paused. Factored out so both the REST `/pause` path and the spool-pressure
 /// pause use the exact same mechanism (DRY).
 async fn pause_session_core(
+    db: Arc<Database>,
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -10634,6 +11450,24 @@ async fn pause_session_core(
     if session.session.status.is_terminal()
         || matches!(session.session.status, SessionStatus::Paused)
     {
+        return Ok(());
+    }
+
+    // A supervised session this daemon launched or adopted is paused by its
+    // containment controller, and is `paused` only once the controller
+    // observed its whole tree stopped and the mechanism is recorded; one no
+    // mechanism can pause is refused with its state unchanged (Agent Session
+    // Supervision §4, "Pausing and resuming a daemon-launched session";
+    // `session_freeze`).
+    if session_freeze::control_session_tree(
+        &db,
+        &session.session,
+        session_freeze::SessionTreeControl::Pause,
+    )
+    .await?
+    .is_some()
+    {
+        transition(SessionStatus::Paused).await?;
         return Ok(());
     }
 
@@ -10693,6 +11527,7 @@ pub trait RecorderPauseHook: Send + Sync {
 /// runtime-controller boundary as the REST `/pause` path, reusing
 /// [`pause_session_core`].
 pub struct ExecutorPauseHook {
+    pub db: Arc<Database>,
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     pub running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -10702,6 +11537,7 @@ pub struct ExecutorPauseHook {
 impl RecorderPauseHook for ExecutorPauseHook {
     async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store),
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -10760,6 +11596,10 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -10788,6 +11628,128 @@ where
     let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
 
+/// One session's turn-control link: its number (a link that closes removes
+/// itself only while no newer link of the session has replaced it) and the
+/// sender of its frames.
+type TurnControlLink = (u64, mpsc::UnboundedSender<TaskManagerMessage>);
+
+/// Each session's ACP client turn-control link
+/// (`TaskManagerMessage::RegisterTurnControl`): the route an interrupt of the
+/// session's turn takes first ([`TaskExecutor::interrupt_turn`]).
+#[derive(Clone, Default)]
+struct TurnControls {
+    links: Arc<Mutex<HashMap<String, TurnControlLink>>>,
+    next_link: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TurnControls {
+    /// Send `frame` on `session_id`'s link; `false` when it has none.
+    async fn send(&self, session_id: &str, frame: TaskManagerMessage) -> bool {
+        self.links
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|(_, sender)| sender.send(frame).is_ok())
+    }
+
+    /// Serve `stream` as `session_id`'s link until it closes. A newer link of
+    /// the session replaces it; a link that closes removes only itself.
+    async fn serve(&self, stream: BoxedIpcStream, session_id: String) {
+        let id = self.next_link.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        self.links.lock().await.insert(session_id.clone(), (id, sender));
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        // The echo of the registration tells the client this task manager
+        // serves the link (`ah_agents::turn_control::connect`): only then does
+        // it hold the agent's permission requests for answers sent here.
+        let echo = TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec());
+        if echo.write_to(&mut writer).await.is_ok() {
+            loop {
+                tokio::select! {
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if frame.write_to(&mut writer).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    // The client sends nothing after its opener: a read that ends
+                    // is the link closing.
+                    read = TaskManagerMessage::read_from(&mut reader) => {
+                        if read.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut links = self.links.lock().await;
+        if links.get(&session_id).is_some_and(|(link, _)| *link == id) {
+            links.remove(&session_id);
+        }
+        debug!(%session_id, "turn-control link closed");
+    }
+}
+
+/// How many times, and how far apart, a processed prompt's mark is retried
+/// while its delivery's evidence is not recorded yet (about 5 s in all).
+const PROCESSED_MARK_RETRIES: usize = 25;
+const PROCESSED_MARK_RETRY_PAUSE: Duration = Duration::from_millis(200);
+
+/// Boundary-prompt routes that record a processed prompt on its durable
+/// delivery row, through `session_store`'s tenant-scoped journal
+/// (`SessionDeliveryStore::mark_processed`).
+fn boundary_prompts_recording_to(
+    session_store: Arc<DatabaseSessionStore>,
+) -> crate::boundary_prompts::BoundaryPrompts {
+    crate::boundary_prompts::BoundaryPrompts::with_processed_sink(Arc::new(move |processed| {
+        let session_store = Arc::clone(&session_store);
+        // The answer arrives on a recorder connection's reader; the write
+        // must not hold it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            use crate::models::SessionStore as _;
+            let Some(store) = session_store.session_delivery_store(&processed.org_id) else {
+                return;
+            };
+            // The recorder sends "processed" right behind "delivered", often
+            // before the delivering request has recorded the boundary as the
+            // operation's evidence, which the mark requires: look again for a
+            // few seconds before giving up.
+            let mut marked =
+                store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            for _ in 0..PROCESSED_MARK_RETRIES {
+                if !matches!(marked, Ok(false)) {
+                    break;
+                }
+                tokio::time::sleep(PROCESSED_MARK_RETRY_PAUSE).await;
+                marked = store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            }
+            match marked {
+                Ok(true) => info!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    "the agent started the turn a delivered prompt submitted"
+                ),
+                Ok(false) => debug!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    "a processed answer matched no boundary delivery to record"
+                ),
+                Err(error) => warn!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    %error,
+                    "could not record that a delivered prompt was processed"
+                ),
+            }
+        });
+    }))
+}
+
 /// The recorder routes of one executor, and the only code that registers a
 /// recorder in them: this executor's own task-manager socket
 /// ([`handle_recorder_connection`]) and the daemon's aggregator
@@ -10796,13 +11758,142 @@ where
 struct RecorderRoutes {
     /// The route `inject_*` and runtime signals use, per session.
     senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that offered to type delivered prompts at the boundary.
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Who registered each sender, and what it added.
     attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     hub: Arc<crate::task_socket::TaskSocketHub>,
+    /// Each session's ACP client turn-control link.
+    turn_controls: TurnControls,
+    /// Called with the session id for each turn end the recorder reports
+    /// (`specs/Task-Completion-Criteria.md` TCC-AREQ3); `None` evaluates
+    /// nothing.
+    turn_end_hook: Option<completion_gate::TurnEndHook>,
+    /// Whether a recorder status must not be published because a met
+    /// verdict is completing the session (TCC-AREQ6).
+    completion_gate: Arc<completion_gate::CompletionGate>,
+}
+
+/// What a recorder's event means for the session's completion criteria
+/// (`specs/Task-Completion-Criteria.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionRelevance {
+    /// Nothing.
+    None,
+    /// A turn end: once stored, the criteria are evaluated (TCC-AREQ3).
+    TurnEnd,
+    /// Not published: a status reported for the stop that fenced a session a
+    /// met verdict is completing (TCC-AREQ6 step 1), or the recorder's own
+    /// settlement of an exit with status 0 of a session that declared
+    /// criteria, which the executor settles by evaluating them instead
+    /// (TCC-AREQ3 trigger 2).
+    Suppressed,
+}
+
+/// What one recorder connection has learned about its session's completion
+/// criteria (see [`RecorderRoutes::completion_relevance`]).
+#[derive(Debug, Default)]
+struct CompletionFilter {
+    /// Whether the session declared criteria; read once, when first needed.
+    has_criteria: Option<bool>,
+    /// Whether the recorder's SS-15 wait for an exit with status 0 was
+    /// withheld, so the `interrupted` that follows it is withheld too.
+    exit_wait_withheld: bool,
+}
+
+impl CompletionFilter {
+    async fn has_criteria(
+        &mut self,
+        session_store: &Arc<dyn SessionStore>,
+        session_id: &str,
+    ) -> bool {
+        if let Some(known) = self.has_criteria {
+            return known;
+        }
+        // A session that cannot be read is treated as having none: the
+        // recorder's settlement is then published as it always was.
+        let known = session_store
+            .get_session(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.completion_criteria.is_some());
+        self.has_criteria = Some(known);
+        known
+    }
 }
 
 impl RecorderRoutes {
+    /// What `event` from `session_id`'s recorder means for its completion
+    /// criteria.
+    ///
+    /// Every REST session's recorder settles the end of its agent itself and
+    /// sends that settlement before its launcher exits: `completed` for an
+    /// exit with status 0, or, for a supervised session, SS-15's wait (the
+    /// reason as an error, the awaiting-input pair) and `interrupted`. For a
+    /// session that declared criteria that settlement is withheld, so the
+    /// session is still running when the executor reaps the launcher and
+    /// settles the exit by evaluating the criteria (TCC-AREQ3 trigger 2). Any
+    /// other end (a non-zero exit, a signal, a stop) passes through.
+    async fn completion_relevance(
+        &self,
+        session_store: &Arc<dyn SessionStore>,
+        session_id: &str,
+        event: &SessionEvent,
+        filter: &mut CompletionFilter,
+    ) -> CompletionRelevance {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let zero_exit_request = ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST.as_bytes();
+        if matches!(event, SessionEvent::Status(_))
+            && self.completion_gate.suppresses_recorder_status(session_id)
+        {
+            return CompletionRelevance::Suppressed;
+        }
+        let zero_exit_settlement = match event {
+            SessionEvent::Error(error) => {
+                error.message.as_slice() == ZERO_EXIT_WITHOUT_PROOF_REASON.as_bytes()
+            }
+            SessionEvent::SessionAwaitingInput(park) => {
+                park.request.as_slice() == zero_exit_request
+            }
+            SessionEvent::SessionAwaitingInputKind(kind) => {
+                kind.request.as_slice() == zero_exit_request
+            }
+            SessionEvent::Status(status) => {
+                status.status == SessionStatus::Completed
+                    || (status.status == SessionStatus::Interrupted && filter.exit_wait_withheld)
+            }
+            _ => false,
+        };
+        if zero_exit_settlement && filter.has_criteria(session_store, session_id).await {
+            if !matches!(event, SessionEvent::Status(_)) {
+                filter.exit_wait_withheld = true;
+            }
+            return CompletionRelevance::Suppressed;
+        }
+        match event {
+            SessionEvent::SessionAwaitingInputKind(kind)
+                if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded
+                    && kind.request.as_slice() != zero_exit_request =>
+            {
+                CompletionRelevance::TurnEnd
+            }
+            _ => CompletionRelevance::None,
+        }
+    }
+
+    /// Run what a stored event of `relevance` asks for.
+    fn after_stored(&self, session_id: &str, relevance: CompletionRelevance) {
+        if relevance == CompletionRelevance::TurnEnd {
+            if let Some(hook) = &self.turn_end_hook {
+                hook(session_id.to_string());
+            }
+        }
+    }
+
     /// Register `sender` as `claim`'s session's recorder route.
     ///
     /// A claim is only ever made by `ah_core::recorder_control::authorize`, so
@@ -10910,9 +12001,13 @@ impl RecorderRoutes {
     ) -> Self {
         Self {
             senders,
+            boundary_prompts: crate::boundary_prompts::BoundaryPrompts::default(),
             attachments: Arc::new(Mutex::new(HashMap::new())),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
+            turn_controls: TurnControls::default(),
+            turn_end_hook: None,
+            completion_gate: Arc::default(),
         }
     }
 }
@@ -11165,6 +12260,28 @@ async fn serve_registered_prompt_subscriber(
     Ok(())
 }
 
+/// Store a runner report carried on an attested recorder control connection
+/// of `session_id` (Agent Session Supervision §3.3), logging what became of
+/// it: never an error of the connection.
+async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json: &[u8]) {
+    use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
+    match store_carried_report(pool, session_id, report_json).await {
+        Ok(CarriedReport::Recorded(outcome)) => {
+            debug!(session = %session_id, ?outcome, "runner report");
+        }
+        Ok(CarriedReport::Malformed(error)) => {
+            warn!(session = %session_id, %error, "dropping a malformed runner report");
+        }
+        Ok(CarriedReport::OtherSession(reported)) => {
+            warn!(session = %session_id, %reported, "dropping a runner report that names another session");
+        }
+        Ok(CarriedReport::NoSessionRow) => {
+            debug!(session = %session_id, "no session row; the runner report is not stored");
+        }
+        Err(error) => warn!(session = %session_id, %error, "could not store the runner report"),
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -11210,6 +12327,16 @@ async fn handle_recorder_connection(
             TASK_MANAGER_REGISTRATION_TIMEOUT.as_secs()
         )
     })??;
+    // An ACP client's turn-control link: it takes `InterruptTurn` and nothing
+    // else, so it is served apart from every recorder route.
+    if let Ok(TaskManagerMessage::RegisterTurnControl(session_id)) =
+        <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf)
+    {
+        let session_id = String::from_utf8(session_id)?;
+        anyhow::ensure!(!session_id.is_empty(), "turn-control session id is empty");
+        routes.turn_controls.serve(stream, session_id).await;
+        return Ok(());
+    }
     let (session_id, is_prompt_subscriber, recorder_registration, advertise_terminal_publication) =
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
             Ok(TaskManagerMessage::RegisterSession(payload)) => {
@@ -11380,6 +12507,7 @@ async fn handle_recorder_connection(
     // set `producer_drained`, and whichever arrives first stops the read loop,
     // so the terminal status is published exactly once.
     let mut last_reported_status = None;
+    let mut completion_filter = CompletionFilter::default();
     let mut event_persistence_failed = false;
     let mut producer_drained = false;
     // The runner's usage-timing carriers (`SessionEventSeq` frames numbered
@@ -11443,6 +12571,17 @@ async fn handle_recorder_connection(
                 let Some(event) = usage_timing.fold(event) else {
                     continue;
                 };
+                let completion = routes
+                    .completion_relevance(
+                        &session_store,
+                        &session_id,
+                        &event,
+                        &mut completion_filter,
+                    )
+                    .await;
+                if completion == CompletionRelevance::Suppressed {
+                    continue;
+                }
                 let reported_status = match &event {
                     SessionEvent::Status(status) => Some(status.status.clone()),
                     _ => None,
@@ -11503,6 +12642,7 @@ async fn handle_recorder_connection(
                         if let Some(status) = reported_status {
                             last_reported_status = Some(status);
                         }
+                        routes.after_stored(&session_id, completion);
                     }
                     Err(error) => {
                         event_persistence_failed = true;
@@ -11618,11 +12758,37 @@ async fn handle_recorder_connection(
                 // legacy RegisterSession frame.
                 debug!(session = %session_id, "Received unexpected RegisterRunner on REST executor socket; ignoring");
             }
+            // The recorder types delivered prompts at the agent's boundary
+            // (`crate::boundary_prompts`); only the attested recorder's own
+            // control connection can say so.
+            Ok(TaskManagerMessage::SessionEventSeq(payload))
+                if payload.is_boundary_prompts_offer() =>
+            {
+                if let Some(sender) = recorder_sender_identity.as_ref() {
+                    routes.boundary_prompts.offered(&session_id, sender);
+                }
+            }
+            Ok(TaskManagerMessage::PromptDeliveryAck(ack)) if accepts_recorder_control => {
+                routes.boundary_prompts.answered(&session_id, &ack);
+            }
             Ok(TaskManagerMessage::SessionEventSeq(payload))
                 if payload.is_usage_timing_carrier() =>
             {
-                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
-                    let _ = usage_timing.fold(carrier);
+                match payload.decode_event() {
+                    Ok(carrier @ SessionEvent::LlmUsageTiming(_)) => {
+                        let _ = usage_timing.fold(carrier);
+                    }
+                    // A runner's report (Agent Session Supervision §3.3):
+                    // stored from the attested recorder control connection
+                    // only, as the daemon's aggregator stores it; the runner
+                    // this executor launched reports here until its daemon
+                    // goes, and to the daemon's stable socket after.
+                    Ok(SessionEvent::RunnerReport(report)) if accepts_recorder_control => {
+                        if let Some(pool) = append_pool.as_ref() {
+                            store_runner_report(pool, &session_id, &report.report_json).await;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
@@ -11633,6 +12799,17 @@ async fn handle_recorder_connection(
                 if let Some(event) =
                     payload.decode_event().ok().and_then(|event| usage_timing.fold(event))
                 {
+                    let completion = routes
+                        .completion_relevance(
+                            &session_store,
+                            &session_id,
+                            &event,
+                            &mut completion_filter,
+                        )
+                        .await;
+                    if completion == CompletionRelevance::Suppressed {
+                        continue;
+                    }
                     // M8c: durably append + cumulative-ack before the in-memory
                     // store, reusing the hot-upgrade sequenced-frame number as
                     // the append-store sequence so a replayed SessionEventSeq is
@@ -11667,6 +12844,7 @@ async fn handle_recorder_connection(
                             if let Some(status) = reported_status {
                                 last_reported_status = Some(status);
                             }
+                            routes.after_stored(&session_id, completion);
                         }
                         Err(error) => {
                             event_persistence_failed = true;
@@ -11736,7 +12914,11 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::SessionControlAck(_)
                 | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                 | TaskManagerMessage::NativeWatchVerdict(_)
-                | TaskManagerMessage::NativeFilesChanged(_),
+                | TaskManagerMessage::NativeFilesChanged(_)
+                | TaskManagerMessage::EventsAcknowledged(_)
+                | TaskManagerMessage::InterruptTurn(_)
+                | TaskManagerMessage::RegisterTurnControl(_)
+                | TaskManagerMessage::GateDecision(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.
@@ -11783,6 +12965,17 @@ async fn handle_recorder_connection(
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
+                    let completion = routes
+                        .completion_relevance(
+                            &session_store,
+                            &session_id,
+                            &event,
+                            &mut completion_filter,
+                        )
+                        .await;
+                    if completion == CompletionRelevance::Suppressed {
+                        continue;
+                    }
                     let reported_status = match &event {
                         SessionEvent::Status(status) => Some(status.status.clone()),
                         _ => None,
@@ -11792,6 +12985,7 @@ async fn handle_recorder_connection(
                             if let Some(status) = reported_status {
                                 last_reported_status = Some(status);
                             }
+                            routes.after_stored(&session_id, completion);
                         }
                         Err(error) => {
                             event_persistence_failed = true;
@@ -11901,6 +13095,26 @@ async fn ingest_event_frame(
     event: &SessionEvent,
 ) -> bool {
     use ah_local_db::AdmitOutcome;
+    // A derived publication (PHM-AREQ1's prevented-halts level) is not source
+    // data and must never become a durable row, so it is refused here, before
+    // either branch: returning `false` makes the caller release the sequence
+    // number it had assigned, exactly as it does for a dropped frame, so the
+    // cumulative-ack space stays gap-free over the frames that ARE delivered
+    // and the NEXT frame simply takes that number. The ingest helpers refuse
+    // it again on their own (`gateway_event_ingest::is_derived_publication`),
+    // which is what protects every other caller of theirs; this early return
+    // exists so the refusal also gets the sequence bookkeeping right on the
+    // ungated path, whose branch below cannot distinguish an append error from
+    // a refusal.
+    if crate::gateway_event_ingest::is_derived_publication(event) {
+        warn!(
+            session = %session_id,
+            seq,
+            event_kind = session_event_kind(event),
+            "recorder ingest: derived publication not appended (computed state, never durable)"
+        );
+        return false;
+    }
     match gate {
         None => {
             if let Err(e) = crate::gateway_event_ingest::ingest_durably(
@@ -13332,7 +14546,83 @@ fn starting_point_filesystem_snapshot_reference(
     }
 }
 
+mod adopted_runner;
+mod completion_gate;
 mod managed_launch;
+mod session_freeze;
+pub use session_freeze::SessionControlRefused;
 
 #[cfg(test)]
 mod tests;
+
+/// The executor's `ah branch create` (WA3b G1-3,
+/// [`ah_core::branch_ops::BranchCreate`]): the branch id its obligation
+/// names, the working copy, the source, the provider and starting point the
+/// session selected, and a sub-session's task branch. Cleanup goes with the
+/// session's obligation (`AH_BRANCH_EPHEMERAL_OWNER`, which the caller also
+/// sets before applying the operator's overrides).
+pub(crate) fn executor_branch_create(
+    branch_id: &str,
+    working_copy: &str,
+    source: &std::path::Path,
+    fs_snapshots: Option<&str>,
+    from_snapshot: Option<&str>,
+    task_branch: Option<String>,
+) -> ah_core::branch_ops::BranchCreate {
+    ah_core::branch_ops::BranchCreate {
+        branch_id: Some(branch_id.to_string()),
+        name: None,
+        working_copy: Some(working_copy.to_string()),
+        fs_snapshots: fs_snapshots.map(str::to_string),
+        cwd: Some(source.to_path_buf()),
+        from_snapshot: from_snapshot.map(str::to_string),
+        task_id: task_branch,
+        base_branch: None,
+        ephemeral_owner: true,
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::executor_branch_create;
+
+    /// WA3b G1-3: the executor's `ah branch create` is the shared
+    /// builder's, with the obligation's branch id; the parser refuses an
+    /// answer for another branch.
+    #[test]
+    fn the_executor_composes_branch_create_through_the_builder() {
+        let create = executor_branch_create(
+            "b-9",
+            "isolated",
+            std::path::Path::new("/src"),
+            Some("btrfs"),
+            Some("sp"),
+            Some("feature".into()),
+        );
+        let args: Vec<String> =
+            create.args().into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "branch",
+                "create",
+                "--json",
+                "--branch-id",
+                "b-9",
+                "--working-copy",
+                "isolated",
+                "--fs-snapshots",
+                "btrfs",
+                "--cwd",
+                "/src",
+                "--from-snapshot",
+                "sp",
+                "--task-id",
+                "feature",
+            ]
+        );
+        assert!(create.ephemeral_owner);
+        let other = br#"{"exec_path":"/w","working_copy":"isolated","provider":"btrfs","cleanup_token":null,"branch_id":"b-8"}"#;
+        assert!(create.parse_output(other).is_err());
+    }
+}

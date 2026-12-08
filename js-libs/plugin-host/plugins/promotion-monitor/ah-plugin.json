@@ -27,10 +27,19 @@
       "key": "repos",
       "type": "json",
       "label": "Repositories",
-      "description": "Repositories to watch, as owner/name (a bare name means metacraft-labs/name). The repositories of the campaign map are watched too.",
+      "description": "Repositories to watch, as owner/name (a bare name means metacraft-labs/name) or as the repository's URL, https://github.com/owner/name. The repositories of the campaign map are watched too. The server's repository state fetcher keeps the repositories named by URL fetched.",
       "schema": {
         "type": "array",
-        "items": { "type": "string", "pattern": "^([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$" }
+        "items": {
+          "anyOf": [
+            { "type": "string", "pattern": "^([A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+$" },
+            {
+              "type": "string",
+              "format": "repository-url",
+              "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/?$"
+            }
+          ]
+        }
       }
     },
     {
@@ -44,12 +53,21 @@
       "key": "campaigns",
       "type": "json",
       "label": "Campaign map",
-      "description": "Session description -> the repositories it promotes.",
+      "description": "Session description -> the repositories it promotes, as owner/name or https://github.com/owner/name.",
       "schema": {
         "type": "object",
         "additionalProperties": {
           "type": "array",
-          "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" }
+          "items": {
+            "anyOf": [
+              { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" },
+              {
+                "type": "string",
+                "format": "repository-url",
+                "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/?$"
+              }
+            ]
+          }
         }
       }
     },
@@ -61,9 +79,9 @@
       "description": "How long a promotion pull request stays red with no push before it needs someone."
     }
   ],
+  "consumes": [{ "interface": "forge.provider", "version": "1.1", "cardinality": "one" }],
   "capabilities": {
-    "network": ["api.github.com"],
-    "secrets": ["github_token"],
-    "sessions": ["read"]
+    "sessions": ["read"],
+    "repositories": ["read"]
   }
 }

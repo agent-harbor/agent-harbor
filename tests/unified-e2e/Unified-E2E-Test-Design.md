@@ -348,7 +348,7 @@ POST /api/v1/tasks
 
 After this call, the test orchestrator does nothing but **observe**.
 
-## Verification: Three Layers
+## Verification Layers
 
 ### Layer 1: SSE Event Stream
 
@@ -377,6 +377,13 @@ After scenario completes:
 - `src/greeting.py` exists with `greet()` function
 - `tests/test_greeting.py` exists
 - `src/farewell.py` exists with `farewell()` function
+- On every enrolled executor, the fleet test run of each milestone passed: the
+  milestone's `ah agent followers run --fence` command writes
+  `.ah/follower-tests/<executor>-<milestone-test>.passed` only after `pytest`
+  exits 0 on that executor, and the test requires both sentinels (greeting and
+  farewell) from each of the three executors. A missing sentinel fails the run,
+  so a follower whose tests fail, or that never ran them, cannot pass the oracle
+  of the seeded Feature-Spec ("All tests must pass on all fleet machines").
 - `Feature.milestones.org` has M0 and M1 marked `completed`
 - `.ah/memory/` files were accessed (verified via agent logs)
 
@@ -509,20 +516,23 @@ used to enrich the manager agent's prompt:
 - The task handler's log shows `semantic_hits > 0` in the "Built enriched manager
   prompt" message (verifies the server-side enrichment path was exercised)
 
-### Layer 8: Task Diff
+### Layer 8: Session Diff
 
-The test calls `GET /api/v1/tasks/{task_id}/diff` after task execution completes
-and verifies the accumulated git diff captures all agent-written files:
+After task execution completes, the test calls `GET /api/v1/sessions/{id}/diff`
+for the M0 and M1 implementation sessions. That is the snapshot-backed diff
+between each session's starting and ending snapshots (see
+[API.md](../../specs/REST-Service/API.md), the conceptual note on diffs before
+`GET /api/v1/tasks/{id}/diff`), so it covers what the session wrote whether or
+not the agent committed it, and nothing that was in the workspace before the
+session started. It verifies:
 
-- `filesChanged >= 4` (at minimum the 4 Python implementation files)
-- `linesAdded > 0` (code was actually written)
-- The `diff` text or `untrackedFiles` list includes `greeting.py`
-- The `stat` field shows a `git diff --stat` summary
+- the M0 session's diff adds `src/greeting.py` and `tests/test_greeting.py`;
+- the M1 session's diff adds `src/farewell.py` and its test, and does not
+  repeat M0's files;
+- each diff reports added lines (`linesAdded > 0`).
 
-This endpoint computes the diff by running `git diff HEAD` in the task's workspace.
-Untracked files are made visible to diff via `git add -N .` (intent-to-add without
-staging content). The response includes the full unified diff, stat summary,
-numeric change counts, and the list of untracked files.
+The deprecated `GET /api/v1/tasks/{id}/diff` is not part of the acceptance
+oracle.
 
 ### WebUI Integration (design, not tested in E2E)
 
@@ -610,7 +620,7 @@ Start server + proxy + executors as subprocesses. Follow existing patterns from
 
 ### Phase 6: Verification & Evidence Capture
 
-Six-layer verification + dump directory.
+Verification layers 1–8 + dump directory.
 
 ## Test Execution
 

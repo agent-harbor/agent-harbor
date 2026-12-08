@@ -104,6 +104,18 @@ pub struct BootstrapFromCarrierArgs {
     /// container exec channel. Malformed carriers still fail loudly.
     #[arg(long = "allow-missing-carrier", hide = true)]
     pub allow_missing_carrier: bool,
+
+    /// Install the creator's break-glass SSH key and do nothing else.
+    ///
+    /// The appliance runs this step independently of the TLS/database
+    /// selection (specs/One-Click-Cloud-Launchers.md, Runtime Selection §4 item 3
+    /// and §6), so that a boot whose selection was refused still lets the
+    /// operator log in as `admin`. It stages nothing, seeds no registry and
+    /// leaves the carrier in place for the enrolling step. An absent carrier is
+    /// a no-op: the key of an earlier boot of the same instance is already on
+    /// the root disk.
+    #[arg(long = "creator-key-only")]
+    pub creator_key_only: bool,
 }
 
 impl BootstrapFromCarrierArgs {
@@ -126,6 +138,16 @@ impl BootstrapFromCarrierArgs {
         let allow_missing_carrier = self.allow_missing_carrier
             || std::env::var_os("AH_BOOTSTRAP_ALLOW_MISSING_CARRIER").is_some();
 
+        if self.creator_key_only {
+            return run_creator_key_only(&BootstrapTargets {
+                bootstrap_json,
+                enrollments_toml,
+                home_dir: self.home_dir.clone(),
+                test_mode,
+                allow_missing_carrier,
+            });
+        }
+
         run_bootstrap(BootstrapTargets {
             bootstrap_json,
             enrollments_toml,
@@ -145,6 +167,26 @@ struct BootstrapTargets {
     allow_missing_carrier: bool,
 }
 
+/// The selection-independent step: write the creator key of the launch's own
+/// carrier. Service-owned staged state is never a source (it is writable by
+/// `ah-enroll`, see `transient_handoff_state`), so with no carrier there is
+/// nothing to install. Unlike `run_bootstrap` a failure to write the key is an
+/// error here: this step is the operator's only way in after a refused
+/// selection and its failure must be visible.
+fn run_creator_key_only(targets: &BootstrapTargets) -> Result<()> {
+    let Some(found) = locate_carrier(&targets.bootstrap_json, targets.test_mode)? else {
+        info!("no bootstrap carrier found; creator key step skipped");
+        return Ok(());
+    };
+    let payload = parse_carrier(&found)
+        .with_context(|| format!("parse bootstrap from {}", found.source.display()))?;
+    validate_schema_version(&payload)?;
+    write_authorized_key(&payload, targets.home_dir.as_deref(), targets.test_mode)
+        .context("install the creator key")?;
+    info!(carrier = %found.source.display(), "creator key installed");
+    Ok(())
+}
+
 fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     // ---- Idempotency gate for an already staged redemption copy.
     //
@@ -156,19 +198,42 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
             prepare_existing_staged_payload(&targets.bootstrap_json, targets.test_mode)?;
         let payload = parse_canonical_payload(&mut staged_file, &targets.bootstrap_json)?;
         validate_schema_version(&payload)?;
-        if let Some(transient_handoff) =
-            matching_transient_handoff(&targets.bootstrap_json, &payload, targets.test_mode)?
-        {
-            // The staged file is writable by ah-enroll and must never, by
-            // itself, authorize a later root process to modify another
-            // account's authorized_keys. A matching root-owned transient
-            // handoff proves the creator fields still came from this launch.
-            if let Err(err) =
-                write_authorized_key(&payload, targets.home_dir.as_deref(), targets.test_mode)
-            {
-                warn!(error = %err, "write_authorized_key recovery failed (continuing)");
+        match transient_handoff_state(&targets.bootstrap_json, &payload, targets.test_mode)? {
+            TransientHandoff::None => {}
+            TransientHandoff::Matching(transient_handoff) => {
+                // The staged file is writable by ah-enroll and must never, by
+                // itself, authorize a later root process to modify another
+                // account's authorized_keys. A matching root-owned transient
+                // handoff proves the creator fields still came from this launch.
+                if let Err(err) =
+                    write_authorized_key(&payload, targets.home_dir.as_deref(), targets.test_mode)
+                {
+                    warn!(error = %err, "write_authorized_key recovery failed (continuing)");
+                }
+                scrub_transient_handoff(&transient_handoff)?;
             }
-            scrub_transient_handoff(&transient_handoff)?;
+            TransientHandoff::Different {
+                path,
+                payload: new_launch,
+            } => {
+                // A retained volume attached to a new instance (decision L,
+                // approved 2026-11-26 by operator, relayed by fm-mgr): the volume
+                // is the identity, so its staged payload and registry are kept,
+                // and the new launcher document's creator key is still
+                // installed so that the operator can log in. The handoff is
+                // root-owned and written by this launch's cloud-init, which is
+                // what authorizes its creator fields. Its enrollment token is
+                // not used: the volume is already enrolled.
+                write_authorized_key(&new_launch, targets.home_dir.as_deref(), targets.test_mode)
+                    .context("install the new launch's creator key")?;
+                warn!(
+                    handoff = %path.display(),
+                    staged = %targets.bootstrap_json.display(),
+                    "transient bootstrap handoff belongs to a different launch; \
+                     kept the volume's staged state and installed the new creator key"
+                );
+                scrub_transient_handoff(&path)?;
+            }
         }
         seed_enrollment_if_needed(&targets, &payload)?;
         trigger_daemon_if_needed(
@@ -518,22 +583,37 @@ fn carrier_error_is_not_found(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Authenticate a transient handoff left by a crash after staging.
+/// What a root-owned transient handoff next to staged state means.
+enum TransientHandoff {
+    /// No handoff is present.
+    None,
+    /// A crash left the handoff of the launch that staged the state.
+    Matching(PathBuf),
+    /// The handoff belongs to a different launch (a retained volume attached
+    /// to a new instance). Carries its parsed payload.
+    Different {
+        path: PathBuf,
+        payload: Box<BootstrapPayload>,
+    },
+}
+
+/// Classify the transient handoff left next to staged state.
 ///
-/// A different payload is never silently discarded: it can represent a new
-/// VM launch and requires the instance-identity reconciliation described by
-/// the wire specification. Failing closed is safer than enrolling with stale
-/// state while destroying the only copy of the new credential.
-fn matching_transient_handoff(
+/// The handoff is read as a `TransientHandoff` carrier, which requires it to be
+/// root-owned with mode 0600 and a single link, so its creator fields come from
+/// this launch's cloud-init. A different payload is never enrolled with and
+/// never silently ignored: the caller keeps the staged state and installs the
+/// handoff's creator key.
+fn transient_handoff_state(
     canonical_target: &Path,
     staged_payload: &BootstrapPayload,
     test_mode: bool,
-) -> Result<Option<PathBuf>> {
+) -> Result<TransientHandoff> {
     let transient_handoff = std::env::var_os("AH_BOOTSTRAP_TRANSIENT_JSON_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(TRANSIENT_BOOTSTRAP_JSON_PATH));
     if transient_handoff == canonical_target || !transient_handoff.is_file() {
-        return Ok(None);
+        return Ok(TransientHandoff::None);
     }
 
     let transient_carrier =
@@ -541,14 +621,14 @@ fn matching_transient_handoff(
     let transient_payload = parse_carrier(&transient_carrier)
         .context("parse transient bootstrap handoff during crash recovery")?;
     validate_schema_version(&transient_payload)?;
-    if !same_bootstrap_handoff(staged_payload, &transient_payload) {
-        bail!(
-            "transient bootstrap handoff `{}` differs from staged state `{}`; refusing to discard either credential",
-            transient_handoff.display(),
-            canonical_target.display()
-        );
+    if same_bootstrap_handoff(staged_payload, &transient_payload) {
+        Ok(TransientHandoff::Matching(transient_handoff))
+    } else {
+        Ok(TransientHandoff::Different {
+            path: transient_handoff,
+            payload: Box::new(transient_payload),
+        })
     }
-    Ok(Some(transient_handoff))
 }
 
 fn scrub_transient_handoff(transient_handoff: &Path) -> Result<()> {

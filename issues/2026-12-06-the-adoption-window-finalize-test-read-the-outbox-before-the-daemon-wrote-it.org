@@ -1,0 +1,32 @@
+#+TITLE: The adoption-window finalize test read the outbox before the daemon wrote it
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ afd4f70a4ecf (hub-perf-fanout-h, the G1 f4 gate on gpu-server-002)
+  :area: crates/ah-server/tests/direct_upstream_m20.rs (=a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_window=)
+  :END:
+
+* Observed
+
+  The test failed now and then at its second assertion, "nothing more is
+  owed": the stand-in hub had counted the finalize, and the session's
+  outbox (=<recordings>/<id>/upstream/hub.json=) did not say =finalized=
+  yet. From one nextest archive of the base (=afd4f70a4ecf=) and one of the
+  G1 f4 change, run alternately on the same host under the same load, 20
+  runs each: the base failed 2 of 20 and the change 2 of 20. A timing race
+  of the test, not of the change.
+
+* Cause
+
+  The hub counts a finalize when it receives the request; the daemon
+  records it in the outbox only after it has read the hub's answer
+  (=direct_upstream= writes =finalized= on the accepted answer). The test
+  waited for the hub's count, then read the outbox once: on a loaded host
+  the daemon had not written it yet.
+
+* Fix
+
+  The test waits for the outbox to say =finalized=, with the same 20 s
+  deadline it gives the hub's count. What it asserts is unchanged.

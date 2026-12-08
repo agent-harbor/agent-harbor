@@ -1,0 +1,140 @@
+#+TITLE: A connector gateway can run without a session, and then forwards every read-tier call without checking the capability policy
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ ccf0f8d5c3
+  :area: =crates/ah-extensions/src/gateway_launch.rs=, =crates/ah-cli/src/agent/extras_launch.rs=, =crates/ah-cli/src/extras/gateway.rs=
+  :END:
+
+* Observed
+
+  A connector's Connector Tool Gateway can be started without an Agent
+  Harbor session. It can happen in three ways:
+
+  - *A launch with no session id.* =ah agent start= takes its session id
+    from =--session-id= or =AH_SESSION_ID= (=AgentStartArgs::session_id=,
+    =crates/ah-cli/src/agent/start.rs= ~4119). Both are optional. A sub-session
+    report may supply one (=apply_reporting_launch_config=). When none
+    arrives, =self.session_id= is =None= and is passed as such to
+    =materialize_apply_and_inject_with_options= (~14069) and to
+    =refuse_connectors_before_launch= (~14403).
+  - *The launch refuses only write-gated connectors.* The refusal for a missing
+    session is =require_session_for_write_gated=
+    (=crates/ah-extensions/src/gateway_launch.rs= ~308, called from
+    =refuse_connectors_before_launch=, =extras_launch.rs= ~671). It refuses a
+    connector only when that connector has a write-gated tool. A connector
+    whose tools are all read-only or forbidden launches.
+    =wrap_connector_servers= (~496) then omits =--session=, so the gateway
+    starts with =session = None=.
+  - *The gateway accepts no =--session=.* =GatewayArgs::session= is an
+    =Option= (=crates/ah-cli/src/extras/gateway.rs= ~1114). Run by hand,
+    or by any launcher that leaves the flag out, the gateway starts.
+
+  A gateway without a session does three things:
+  - it refuses each write-gated call (gateway.rs ~443), as decision B
+    requires;
+  - it reads no capability policy, because the policy is per session;
+  - it forwards every read-tier call to the connector
+    (=on_read=, gateway.rs ~613), recording it in the call log with no session
+    and no policy revision.
+
+  So under a workspace policy that sets a read capability to =denied= or
+  =approval=, the agent's read still runs when the launch carried no session
+  id. The tool is not hidden from =tools/list=. The server never learns
+  which session made the read.
+
+* Expected
+
+  The operator answered open question 13 of
+  [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]]
+  § "Open questions for the operator" on 2026-11-27, relayed by fm-mgr. The
+  answer, verbatim: "Isn't this a bug? The connector should always be aware of
+  which session is requesting something".
+
+  A connector call always belongs to a known session. The effect of every
+  read-tier call is decided from that session's effective policy
+  (APR-AREQ7 to APR-AREQ9, [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]]).
+  APR-AREQ8 defines the effect per context, and the only contexts are
+  =session= and =trigger=. A connector call made by an agent with no session
+  is in neither context, so no policy can decide it.
+
+  The approved text of decision B (§ "The interceptor", ~2020, and § "Which
+  workspace", ~2099) already refuses a launch without a session for a
+  connector with write-gated tools. It is silent on the other connectors,
+  which is how this mode survived.
+
+* Proposed fix
+
+  The spec text is in § "Capabilities and Grant Bundles for Connector Tool
+  Calls", § "Every connector call has a session", which replaces open
+  question 13. The operator approved it on 2026-11-28, relayed by fm-mgr,
+  with the section as a whole, and its edits to the approved text of
+  decision B are applied. It is not built. The fix:
+
+  1. Every launch path starts *any* connector, meaning any Extension with
+     =[connector_policy]=, only with a non-blank session id. A launch with
+     none obtains one from the daemon (below), or else refuses. This happens
+     before anything is translated or written, as decision B already does for
+     write-gated connectors. =require_session_for_write_gated= becomes a
+     check for every connector.
+  2. The gateway refuses to start without a non-blank =--session=. It exits
+     with an error naming the connector, before it starts the connector's
+     server, so it cannot forward anything. The flag becomes required.
+  3. The gateway's read path for a missing session, and the call-log record
+     with no session, are removed.
+
+  A plain =ah agent start --with <connector>= run outside the daemon then
+  needs a session id. The operator answered open question 17 on 2026-11-28,
+  relayed by fm-mgr, with option (a): such a launch obtains a session from
+  the daemon itself, in the launch's workspace, and passes it as
+  =--session=. A ruling of the same day, relayed by fm-mgr, settles what the
+  daemon registers: a full server session, a session row the server holds
+  with its workspace, whose effective policy the gateway fetches
+  (APR-AREQ11). That is more than a direct =ah <agent>= launch registers
+  today ([[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  describes a direct launch that "registers only its recording"), and the
+  connector launch path does it. The launch is refused, naming the connector, only when
+  no daemon answers, or when the daemon answers with an error and registers
+  no session. A launch never runs a connector without a session.
+
+  Existing tests that run the gateway without a session change with the
+  fix:
+  - the gateway runs in =crates/ah-cli/tests/connector_gateway_cli.rs= that
+    pass no =--session= (~955);
+  - =without_a_session_a_read_is_forwarded_and_logged_with_no_revision= in
+    =gateway.rs= (~1982), which pins the behaviour this issue reports.
+
+* Resolution
+
+  Resolved by slice 8 of the Department SaaS Connectors campaign
+  (specs/Department-SaaS-Connectors.md § "Every connector call has a
+  session", "A launch with no session id"). Each of the three ways is
+  closed:
+
+  - *A launch with no session id* asks the local daemon to register a
+    session before anything is translated or written, runs its agent in it
+    (=AH_SESSION_ID=) and gives it to each gateway as =--session=; with no
+    daemon answering, or a daemon that registers no session, it is refused,
+    naming the connector (=crates/ah-cli/src/agent/connector_session.rs=).
+    Regression tests in that module:
+    =a_read_only_connector_launch_without_a_session_and_without_a_daemon_is_refused=,
+    =with_a_daemon_the_launch_registers_a_session_and_the_gateway_gets_it=,
+    =a_daemon_that_registers_no_session_refuses_the_launch_naming_its_error=,
+    =the_agent_runs_in_the_registered_session_and_its_end_settles_it=.
+  - *The launch refused only write-gated connectors.* The check is now
+    =require_session_for_connectors=, for every connector. Regression tests:
+    =every_connector_without_a_session_is_refused_naming_it= and
+    =a_connector_server_is_never_wrapped_without_a_session= in
+    =crates/ah-extensions/src/gateway_launch.rs=, and
+    =a_read_only_connector_without_a_session_is_refused_at_launch= in
+    =crates/ah-cli/src/agent/extensions_launch.rs=.
+  - *The gateway accepted no =--session=.* It refuses to start without a
+    non-blank =--session=, naming the connector, before it starts the
+    connector's server; its read path and call-log record for a missing
+    session are gone. Regression tests:
+    =the_gateway_refuses_to_start_without_a_session_naming_the_connector= in
+    =crates/ah-cli/tests/connector_gateway_cli.rs= and
+    =an_interceptor_without_a_session_cannot_be_built= in
+    =crates/ah-cli/src/extensions/gateway.rs=.

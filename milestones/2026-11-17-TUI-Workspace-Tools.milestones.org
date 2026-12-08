@@ -1,0 +1,1181 @@
+#+TITLE: TUI Workspace Tools Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M2 completed (its spec changes, option A's included, approved by the operator 2026-12-04; landed on agents). M3 completed and landed on agents (81a44ce045). Next after M2: M4b, the `.ahr` replay viewer's port and the "workspace no longer exists" chip (with its specs/CLI/session.md sentence, for the operator's approval). M5 (remote, devcontainer and VM sessions) waits on its external prerequisite, Executor-Enrollment. Open follow-up: report the zellij 0.44.1 focus limit upstream (issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+  :last_updated: 2026-12-08
+  :current_milestone: M4b
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M1 done: leader t/g/e call a WorkspaceTools port that reports every tool unconfigured until M3; the switch is leader Tab or F4. M2 done: [workspace-tools] and `ah session run` for local sessions work (snapshot sessions in a path-preserving view); the 2026-11-30 decisions are implemented with passing tests (workspace records carry the launch's continuousSnapshots opt-in, which alone drives the REST per-event snapshots, and AgentHarborFS records provider agentharborfs with its transport), and option A for direct AgentHarborFS launches (on Linux a kernel-transport branch is bound over the source path; interpose and off-Linux branches keep option C) is built with passing tests; the operator approved the spec text on 2026-12-04. Remote, devcontainer and VM sessions are refused until M5. M4 done: the status row's tools widget shows one chip per tool the viewer's WorkspaceTools port says is configured (`t Shell  g Changes  e Editor` in the live recorder, keyless in the post-record and replay viewers), and a click opens the tool through the follower's path. M3 done: the tools open through `ah session run` in a new window or beside the session through the split routine (zellij keeps every marker in its one pane name, and on zellij 0.44.1 views from the fourth on halve the newest side pane, a known limit the operator accepted; under GNU screen, which cannot split a chosen pane, a split tool opens in the viewer), are marked and focused again, and outlive the session; the live recorder and the post-record viewer are given the port (manager decision, 2026-12-01). M4b (planned): the `.ahr` replay viewer's port, split out of M3 by the operator on 2026-12-01.
+  :manager: @ah-fleet-mgmt
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A task's window holds only the session TUI; a terminal, the configured VCS changes viewer and the configured editor in the task's workspace are one leader chord away (t, g, e), listed in the status row, and run through `ah session run` in the session's runtime with the user's own rights
+  :related_specs: milestones/Executor-Enrollment.milestones.org (external prereq of M5); milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (owns the status-row layout); specs/TUI-PRD.md (Task Window and Workspace Tools, TWT-AREQ1..3); specs/Session-Viewer-Status-Bar.md (SVSB-AREQ13, Leader mode); specs/ah-agent-record.md (§6.0.5 LRK-AREQ2, LRK-AREQ9); specs/TUI-Keyboard-Shortcuts.md; specs/CLI/session.md (ah session run); specs/Configuration.md ([workspace-tools]); specs/Clickable-Identifiers.md (Split routine, CLK-AREQ8); specs/Terminal-Multiplexers/
+  :END:
+
+  The operator asked on 2026-10-23 for the task window to "always open just the agent
+  harbor session TUI, but to offer shortcuts in that TUI for opening a terminal in the
+  task branch, another shortcut for opening a configured VCS changes viewer (e.g. lazy
+  git), another shortcut for opening a configured editor … The shortcuts can be listed in
+  the agent harbor session status bar". On 2026-11-17 the operator assigned leader `t` to
+  the terminal; the switch to the AH TUI moves to leader `Tab` (leader `F4` keeps working).
+
+  Today `ah task` already opens one agent pane per task window
+  (`SessionLauncher`, agent-only layout; `tui-user-shell` is only logged), so TWT-AREQ1
+  needed a regression test and one missing stamp (`@ah_attach_session` on the task pane,
+  added in M0). Nothing of TWT-AREQ2/3 exists: no `ah session
+  run`, no `[workspace-tools]` configuration, no workspace-tool followers, no `tools`
+  widget.
+
+  Coordination (ah-status-row, 2026-11-23): the Status-Row-And-Cost-Meter plan
+  (@ah-status-row) owns the status row's layout. Its 7f2627d9bd already reserves the
+  `tools` widget (`WidgetKind::Tools`, compact form, drop step) with no content; this plan
+  supplies the content. This plan owns the move of switch-to-ah-tui from leader t to Tab,
+  including the leader-mode row and help strings.
+
+  Tests that drive tmux use a private socket (`tmux -L <unique>`) and kill only the
+  server they started.
+
+* Milestones
+
+** M0: The spec lands; the one-pane task window is pinned by a test
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] The spec commit "task window runs only the session TUI; workspace tools on leader t, g, e" is on `agents` (517fd20090, approved by the operator 2026-11-27)
+    - [X] A regression test proves `ah task` under tmux creates exactly one pane in the task window, marked `@ah_attach_session`, and no shell or editor pane, also when `tui-user-shell` is set
+
+*** Spec Changes
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools
+      summary: A task window runs only the session TUI (TWT-AREQ1); a terminal, a changes viewer and an editor open from leader t, g, e (TWT-AREQ2) and are listed in the status row (TWT-AREQ3); placement new-window or split through the one split routine.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/ah-agent-record.md
+      sections: 6.0.5 Leader Key; LRK-AREQ2; LRK-AREQ3; LRK-AREQ4; LRK-AREQ9
+      summary: Followers t, g, e open the workspace tools; the switch to the AH TUI moves from leader t to leader Tab; the replay viewer discards the new followers.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: SVSB-AREQ13; Segments; Default templates; Leader mode
+      summary: A `tools` widget lists the configured tools with their followers (click-only in the post-record and replay viewers); the leader-mode row lists Tab for the switch and the tool followers.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: New `ah session run <SESSION_ID> [--tty] -- <COMMAND>` runs a command in the session's workspace and runtime.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/Configuration.md
+      sections: [workspace-tools] Section
+      summary: New `[workspace-tools]` section (terminal, changes, editor, placement); `tui-user-shell` becomes an alias of `workspace-tools.terminal`.
+      commits: 517fd20090
+      approval: approved 2026-11-27 by operator (relayed by ah-fleet-mgmt)
+
+*** Verification
+    - test_name: e2e_task_window_has_only_the_session_pane
+      file: tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
+      description: Under a private tmux server, `ah task` creates one pane in the task window, marked @ah_attach_session, with tui-user-shell set and unset
+      status: passing
+      vacuity_guard: Exactly one `ah-task-*` window exists; the pane's process tree contains `ah agent record`; the pane's @ah_session_id is non-empty and equals @ah_attach_session; with tui-user-shell set, `ah config show --show-origin tui-user-shell` under the launch's environment reports it from the user layer
+      negative_control: Re-enabling the shell pane in SessionLauncher makes the pane count 2 and the test fails (verified 2026-11-27)
+      falsifying_mutation: Dropping the @ah_attach_session stamp from SessionLauncher leaves the marker empty and the test fails (the state before 2026-11-27)
+      allowed_mocks: mock-agent as the project's ACP agent instead of an LLM-driven agent; no provider or credentials may be used, and the layout under test does not depend on the agent
+
+*** Implementation Details
+    - The test drives the real `ah task create` (local task manager, no remote server) with an isolated AH_HOME, its own daemon and a private tmux server selected through the production `TMUX_TEST_SOCKET` seam (`TMUX` unset). It runs twice: `tui-user-shell` unset, and set to `sh -i` in the user layer (`$AH_HOME/config.toml`). The fixture's Drop stops the daemon by its pid file and kills only its own tmux server.
+    - The pane count was already one (agent-only layout), but the task pane carried only `@ah_task_id` and `@ah_session_id`, not the `@ah_attach_session` marker TWT-AREQ1, tmux.md § Creating a Task Window and CLI/session.md require. `SessionLauncher`'s pane stamp (`best_effort_tag_tmux_task_pane`) now also sets `@ah_attach_session=<session id>` on every tmux task pane (dedicated window, split, shared window). No spec text changed.
+    - `tui-user-shell` is not read by any production caller today (`ah task`, the daemon and the TUI construct the launcher and task manager with `None`); the configured case therefore pins that configuring it in the user layer does not add a pane. Wiring it as the alias of `workspace-tools.terminal` is M2's.
+
+*** Key Source Files
+    - tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs - e2e_task_window_has_only_the_session_pane (TWT-AREQ1)
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - `best_effort_tag_tmux_task_pane` stamps the task pane with `@ah_attach_session`
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the launcher_task_window test target
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui-multiplexer/src/session_launcher.rs — `SessionLauncher` (agent-only layout; the `tui-user-shell` log line)
+    - crates/ah-cli/src/task.rs — `launch_via_task_manager`
+    - crates/ah-cli/src/detach.rs — `tag_viewer_pane` (sets `@ah_attach_session`)
+
+** M1: Leader followers for the tools; the switch moves to Tab
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] `KeyboardOperation::SwitchToAhTui` defaults to `Tab` instead of `t`; leader `F4` still switches
+    - [X] New operations `open-workspace-terminal` (`t`), `open-workspace-changes` (`g`), `open-workspace-editor` (`e`) in the live recorder's command table, keymap config and command palette; `open-new-workspace-terminal`, `-changes`, `-editor` in the palette with no default key
+    - [X] The followers dispatch to a `WorkspaceTools` port (a trait) that M3 implements; a tool with no command configured reports "not configured" with the key to set
+    - [X] The leader-mode row lists `Tab Switch to AH TUI`, then `t Shell`, `g Changes`, `e Editor` after `Views`, each only while its tool is configured
+    - [X] The `.ahr` replay viewer's leader discards Tab, t, g, e (LRK-AREQ9)
+    - [X] The help modal, the command palette and every status-row hint that names the switch show `Tab` (and `F4`), never `t`
+
+*** Verification
+    - test_name: lrk_follower_tab_switches_to_the_ah_tui
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then Tab switches to the Agent Activity view and back; replaces lrk_follower_t_switches_to_the_ah_tui
+      status: passing
+    - test_name: lrk_follower_t_opens_the_workspace_terminal
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then t (and g, e) calls the WorkspaceTools port with the right tool and writes nothing to the agent's PTY
+      status: passing
+      negative_control: A bare t, g or e reaches the agent's PTY and calls no tool
+    - test_name: lrk_unconfigured_tool_reports_the_key_to_set
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: Leader then g with no changes viewer configured shows "not configured" naming workspace-tools.changes
+      status: passing
+    - test_name: lrk_leader_row_lists_configured_tools
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The leader-mode row shows Tab Switch to AH TUI and only the configured tools' followers, in spec order
+      status: passing
+    - test_name: lrk_palette_lists_open_another_tool_commands
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The command palette lists Open another terminal / changes viewer / editor, and Enter on one calls the port with open-new
+      status: passing
+    - test_name: esc_and_other_keys_leave_leader_mode
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The .ahr replay viewer's leader discards Tab, t, g and e (with h, ?, a, F4, F10, F6 and its own keys) without opening, scrolling or quitting (LRK-AREQ9)
+      status: passing
+    - test_name: leader_followers_list_only_the_configured_tools
+      file: crates/ah-tui/src/live_keys.rs
+      description: The leader-mode row's items in spec order, with each tool's follower only while it is configured
+      status: passing
+    - test_name: session_palette_adds_the_workspace_tools
+      file: crates/ah-tui/src/live_keys.rs
+      description: The session TUI's palette adds the tools' commands (followers t, g, e; Open another … with no key); the attach viewer's shared rows carry none
+      status: passing
+
+*** Implementation Details
+    **The WorkspaceTools port.** `crates/ah-tui/src/workspace_tools.rs` holds the TUI's
+    side of the tools: `WorkspaceTool` (`Terminal`, `Changes`, `Editor`, with each tool's
+    `config_key()` `workspace-tools.<tool>`, its row label and its two operations),
+    `ToolOpening` (`OpenOrFocus` for the follower, `OpenNew` for the palette's "Open
+    another …"), `WorkspaceToolError` (`NotConfigured(tool)` displays as `<Tool> not
+    configured: set workspace-tools.<tool>`; `Failed { tool, message }`) and the trait:
+
+    #+begin_src rust
+    pub trait WorkspaceTools: Send {
+        fn is_configured(&self, tool: WorkspaceTool) -> bool;
+        fn open(&mut self, tool: WorkspaceTool, opening: ToolOpening) -> Result<(), WorkspaceToolError>;
+        fn configured(&self) -> Vec<WorkspaceTool> { /* ALL filtered by is_configured */ }
+    }
+    #+end_src
+
+    `UnconfiguredWorkspaceTools` answers every tool unconfigured. `SwitchableSession`
+    owns a `Box<dyn WorkspaceTools>` (default `UnconfiguredWorkspaceTools`), replaced by
+    `SwitchableSession::set_workspace_tools`; the live recorder injects
+    `UnconfiguredWorkspaceTools` explicitly in `record.rs`
+    `build_live_switchable_session`, the spot M3 replaces with the `[workspace-tools]`
+    implementation. No configuration is read in M1 (the `[workspace-tools]` parsing is
+    M2's).
+
+    **Dispatch.** The six operations (`OpenWorkspaceTerminal`/`Changes`/`Editor`,
+    defaults `t`/`g`/`e`; `OpenNewWorkspace*`, no default) are `KeyboardOperation`s with
+    `KeymapConfig` fields and defaults. They live in a second command table,
+    `live_keys::WORKSPACE_TOOL_COMMANDS`, beside `LIVE_RECORDER_COMMANDS`;
+    `session_commands()` chains the two, and the follower resolution
+    (`handle_follower`, `live_command_for`) and the session TUI's palette
+    (`session_palette_entries`) walk it. `palette_entries` keeps listing
+    `LIVE_RECORDER_COMMANDS` only, because `ah session attach` (`attach_chrome.rs`)
+    builds its palette from it and has no port to run a tool. `run_live_command` maps a
+    tool operation to `WorkspaceTool::for_operation`, asks `is_configured` and calls
+    `open` only for a configured tool; a not-configured or failed opening is said in the
+    status row's notice place (`StatusTemplateState::announce_widget`, both views, for
+    the template notice's ten seconds). The outcome is `LiveKeyOutcome::Consumed`: nothing
+    reaches the agent and the view stays as it is, over either view.
+
+    **Rows and hints.** `SwitchToAhTui` defaults to `Tab`, so every hint that names the
+    switch by its follower (`command_key_label`: the leader-mode row's `Tab Switch to AH
+    TUI`, the palette's `Ctrl+6 Tab`) changed with the default. `LEADER_ROW` gains `t
+    Shell`, `g Changes`, `e Editor` after `Views`; `leader_followers_offering` takes the
+    configured tools (`WorkspaceTools::configured`) and lists a tool's item only while it
+    is among them. The `?` help modal (`dialogs.rs`) adds `<leader> Tab` "Switch to the
+    AH TUI in the live recorder" beside the bare `F4` row. The `.ahr` replay viewer
+    already discards every key after its leader but `c`, `$` and `v`; M1 adds no code
+    there beyond naming Tab, t, g and e in that branch's comment, and its test now
+    presses them.
+
+    **Decisions.** The palette lists a tool's commands whether or not it is configured
+    (LRK-AREQ4 lists every command; an unconfigured one reports the key to set,
+    TWT-AREQ2); only the leader-mode row filters by configuration. The not-configured
+    wording (`Changes viewer not configured: set workspace-tools.changes`) is this
+    milestone's choice: the specs require only "not configured" and the key.
+
+    **`ah session attach` keeps its switch on leader `t`.** TUI-Keyboard-Shortcuts.md says
+    attach reads the leader followed by `t` or `F4`, and its key scanner
+    (`session_attach_terminal.rs`) is unchanged. Its palette rows, built from the shared
+    `palette_entries`, would have named the live recorder's `Ctrl+6 Tab`; they now come from
+    `live_keys::attach_palette_entries`, which names the switch by
+    `ATTACH_SWITCH_FOLLOWER` (`Ctrl+6 t`). `attach_chrome.rs` `palette_rows` calls it, and
+    `palette_rows_name_the_attach_switch_follower` pins it. The attach key scanner's table
+    (`session_attach_terminal.rs` `LEADER_COMMANDS`) reads the same constant, so the row and
+    the key it names cannot drift apart.
+
+    **Stale strings in tests M1 relies on, brought up to date.** In ah-cli's
+    `recorder_terminal_input_e2e`:
+    - the palette expectation is now the live recorder's `Ctrl+6 Tab`;
+    - `LEADER_CAPTION` is now `Ctrl+6 then key`, the caption the spec
+      (Session-Viewer-Status-Bar.md, `<leader> then key`) and the code render. It read
+      `Ctrl+6 to execute AH commands`, the attach viewer's caption;
+    - `recorder_live_view_switches_to_agent_activity_and_back` no longer expects the
+      caption to be absent from the Agent Activity view: the spec shows it in both views;
+    - the palette search types `between`, a word of the toggle's current name ("Switch
+      between the agent's TUI and the AH TUI"), instead of `activity`.
+
+    `attach_chrome`'s `palette_lists_the_rows_it_is_given` now takes the toggle's name
+    from `KeyboardOperation::english_description` rather than an old literal. So do the
+    attached-viewer tests in `crates/ah-cli/tests/live_upgrades_m3.rs` (`switch_name()`),
+    which looked for "Switch between native and Agent Activity UI", a name the toggle lost
+    before M1 (renamed in 2e99d64e6e, so the three palette tests failed before this change);`attach_palette_lists_the_in_process_entries_and_filters`
+    also checks that the attached palette names the switch `Ctrl+6 t`, never `Ctrl+6 Tab`.
+    `snapshot_session_viewer_status_bar.rs` names the live switch by
+    `live_keys::command_key_label` instead of a literal `t`.
+
+*** Key Source Files
+    - crates/ah-tui/src/workspace_tools.rs - The `WorkspaceTools` port, `WorkspaceTool`, `ToolOpening`, `WorkspaceToolError`, `UnconfiguredWorkspaceTools`
+    - crates/ah-tui/src/settings.rs - `SwitchToAhTui` defaults to `Tab`; the six workspace-tool operations, their `KeymapConfig` fields and defaults
+    - crates/ah-tui/src/live_keys.rs - `WORKSPACE_TOOL_COMMANDS`, `session_commands`, `session_palette_entries`; the tools in `LEADER_ROW` and `leader_followers_offering`
+    - crates/ah-tui/src/switchable.rs - The port on `SwitchableSession` (`set_workspace_tools`, `open_workspace_tool`), follower resolution over both tables, the leader-mode row's configured tools
+    - crates/ah-tui/src/record.rs - `build_live_switchable_session` injects `UnconfiguredWorkspaceTools` (M3 replaces it)
+    - crates/ah-tui/src/view/dialogs.rs - The help modal names the switch's leader `Tab` follower
+    - crates/ah-tui/src/viewer.rs - The replay viewer's discard branch names the new followers
+    - crates/ah-tui/tests/live_recorder_leader_key.rs - The milestone's tests, with the `RecordingTools` fake of the port
+    - crates/ah-tui/tests/replay_viewer_leader.rs - LRK-AREQ9 discard of Tab, t, g, e
+    - crates/ah-cli/src/attach_chrome.rs - The attach palette's rows come from `attach_palette_entries` (switch `Ctrl+6 t`)
+    - crates/ah-cli/tests/recorder_terminal_input_e2e.rs - The live recorder's palette expectation is `Ctrl+6 Tab`
+    - crates/ah-cli/src/session_attach_terminal.rs - The attach key scanner reads `ATTACH_SWITCH_FOLLOWER`
+    - crates/ah-cli/tests/live_upgrades_m3.rs - The attached palette's switch row by its current name and `Ctrl+6 t`
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/settings.rs — `KeyboardOperation`, the default `KeyboardOperationDefinition` list (`SwitchToAhTui` → "t"), `KeymapConfig`
+    - crates/ah-tui/src/live_keys.rs — `LIVE_RECORDER_COMMANDS`, `LEADER_ROW`, `leader_followers()`, `palette_entries()`
+    - crates/ah-tui/src/switchable.rs — `handle_live_key`, `handle_follower`, `live_command_for`, `run_live_command`
+    - crates/ah-tui/src/viewer.rs — replay viewer `handle_key` (its leader is LRK-AREQ9 work owned by its own plan; add only the discard of the new followers)
+
+** M2: `[workspace-tools]` and `ah session run` for local sessions
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] `[workspace-tools]` configuration: `terminal` (default the login shell), `changes` (default none), `editor` (default `{editor} .`), `placement` (`new-window` default, `split`); templates `{workspace}`, `{branch}`, `{session}`, `{editor}`; `tui-user-shell` read as an alias of `terminal`
+    - [X] `ah session run <SESSION_ID> [--tty] -- <COMMAND>` for a local session: runs the command in the session's workspace with the user's own rights (not the agent sandbox), forwards the exit status
+    - [X] A remote session reports "not supported yet" naming M5, with a non-zero exit
+    - [X] A snapshot session (its workspace a clone bound over the source path) runs the command in a path-preserving view of that workspace at the source path, as `ah branch exec` does: still the caller's rights, no agent sandbox policy, the exit status forwarded; `sudo` does not work there; other local sessions unchanged
+    - [X] A direct launch whose workspace is a ZFS/Btrfs clone (`--working-copy cow-overlay`, `--fs-snapshots`) records its workspace on its session row before the agent starts: the resolved provider and working-copy mode, the source path, and the bound clone's path and dataset (specs/CLI/README.md § "Session Workspace Recording")
+    - [X] A direct AgentHarborFS launch (`--fs-snapshots agentharborfs`, the kernel transport, and `agentharborfs-interpose`; `agentharborfs-fuse` and an `auto` that picks AgentHarborFS take the same path) records its workspace on its session row before the agent starts: the provider `agentharborfs`, the working-copy mode, and as provider metadata the branch id and the transport the branch was made through (`fuse`, `interpose`). On Linux a kernel-transport (FUSE) branch is bound over the source path as a ZFS/Btrfs clone is (option A, operator 2026-11-30; spec text approved 2026-12-04): the agent runs at the source path, the record names the source path as the workspace path and the branch directory as the bound clone (no dataset), and the launch removes the branch when the run ends. An interpose branch, and any AgentHarborFS branch off Linux, keeps option C: the host-visible branch directory its agent works in is the workspace path
+    - [X] Every launcher's workspace record (direct ZFS/Btrfs and AgentHarborFS, ACP, a `--branch` registration) carries the launch's opt-in as `continuousSnapshots` (`on|off`); the REST server records it for a session it creates from a request (`on` when the request names a provider) and persists it; its automatic per-event snapshots run only for a session recorded `on`, never inferred from `snapshotProvider` (operator's decisions of 2026-11-30; spec text approved 2026-12-04)
+    - [X] `ah session run` on a Linux kernel-transport AgentHarborFS session runs the command in the path-preserving view of its branch, at the source path, as for a ZFS/Btrfs snapshot session (option A); on any other AgentHarborFS session (interpose, or off Linux) it runs the command directly in that branch directory: no namespace (`sudo` keeps working), the caller's rights, no sandbox, the exit status forwarded; a branch directory that no longer exists is refused, never replaced by the source checkout
+
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: Branching / Forking Agent-Native Sessions (the status note after the list)
+      summary: Status correction, no behaviour change: the note says `ah session run` is implemented in the CLI for a session on this machine only (870cf06293), and that `ah session attach` is an implemented top-level CLI command with no REST endpoint of its own, attaching a session on another machine over `WS /api/v1/sessions/{id}/terminal` (this commit).
+      commits: 870cf06293 63b049eeeb
+      approval: editorial
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: A snapshot session's tool runs in a path-preserving view of its workspace (the clone bound over the source path), where `sudo` is unavailable.
+      commits: 450d718cbb
+      approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: For a snapshot session, whose workspace is a clone bound over the source path, the command runs in a path-preserving view of that workspace, where `sudo` is unavailable.
+      commits: 450d718cbb
+      approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: Option C (superseded by the option A entry below, not to be approved on its own): an AgentHarborFS session's tool runs in the host-visible branch directory its agent works in, with no namespace.
+      commits: 7b0f684f2c
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run (the `--` form)
+      summary: Option C (superseded by the option A entry below, not to be approved on its own): for an AgentHarborFS session the command runs in the host-visible branch directory its agent works in, with no namespace.
+      commits: 7b0f684f2c
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run (DESCRIPTION, first sentence)
+      summary: Editorial alignment with the `--` form: "Launch a process … inside the session namespace … safely" now reads "in the session's workspace and runtime context, as the `--` form below describes"; a local session runs directly in its workspace, a snapshot session in a path-preserving view.
+      commits: 7b0f684f2c
+      approval: editorial
+    - spec: specs/CLI/README.md
+      sections: Session Workspace Recording
+      summary: The record gains `continuousSnapshots` (`on|off`), the launch's opt-in decision (the one exported as `AH_CONTINUOUS_SNAPSHOTS`), which the REST server's automatic per-event snapshots read instead of the provider; the AgentHarborFS provider metadata gains `transport` (`fuse`, `fskit`, `winfsp`, `interpose`) beside the branch id. The recorded provider stays `agentharborfs`: `agentharborfs-<transport>` is only an `--fs-snapshots` selector value (the transport-qualified provider names 7b0f684f2c proposed are dropped).
+      commits: 30cc9f0bc1
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Continuous snapshots are opt-in; State Persistence Integration
+      summary: The opt-in decision is recorded as `continuousSnapshots`: a launcher records its own launch's decision, the REST server records it for a session it creates from a request (`on` when the request names a provider in `snapshot_provider`), and a record without the key is off. The REST server's per-event snapshots run only for a session recorded `on` and never infer the decision from `snapshotProvider`. The State Persistence list names `continuousSnapshots` and the AgentHarborFS branch id and `transport` in the provider metadata.
+      commits: 30cc9f0bc1
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Continuous snapshots are opt-in
+      summary: The 2026-11-30/12-01 decisions as built (manager's answers): `on` is necessary, not sufficient — the REST server takes automatic per-event snapshots only for a session it created itself from a request whose record says `on`; a session whose launch recorded its own workspace (direct ZFS/Btrfs/AgentHarborFS, `--branch`, ACP) snapshots through its own hook and takes none from the server. Whether the server created a session is persisted with it, and a session without it counts as not created by the server. A launcher writes `continuousSnapshots` only when the record holds none, so the executor's `--continuous-snapshots off` agent does not overwrite the server's decision. This replaces the 30cc9f0bc1 sentence "run only for a session whose record says `on`".
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/README.md
+      sections: Session Workspace Recording
+      summary: `continuousSnapshots` is written by a launcher only when none is recorded and is read by the REST server only for sessions it created; every AgentHarborFS workspace records a `transport`, read (as built, manager 2026-12-01) from the cleanup token's shape, then the launch's selector, then the platform default, with the macOS limit stated (an opaque token reads as `fskit`; issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org). Option A: `workspace_path` is where the agent's processes run, the source path for a working copy bound over it (ZFS/Btrfs clone, Linux AgentHarborFS kernel-transport branch), whose own path is recorded beside it.
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Adaptations vs the legacy plan (AgentHarborFS bullet); State Persistence Integration
+      summary: Option A (operator 2026-11-30): on Linux an AgentHarborFS kernel-transport branch is bound over the source path in a mount namespace as a ZFS or Btrfs clone is, so a direct launch's agent and the session's workspace tools see it at the repository's own path; `workspace_path` is the source path for a bound working copy, with the working copy's path beside it.
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: Option A, replacing the option C text: a local session's tool runs where its agent sees the workspace — for a workspace bound over the source path (ZFS/Btrfs clone, or on Linux an AgentHarborFS kernel-transport branch) in the same path-preserving view at the source path, where `sudo` is unavailable; for any other AgentHarborFS session (interpose, or off Linux) in the branch directory its agent works in, with no namespace; otherwise directly in the workspace.
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session run (the `--` form)
+      summary: Option A, replacing the option C text; the same rule as the TUI-PRD entry above.
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/snapshot.md
+      sections: ah branch exec ("Working directory and path preservation"; the user-namespace limits paragraph)
+      summary: Option A: the path-preserving view on Linux covers an AgentHarborFS kernel-transport branch as well as a ZFS/Btrfs clone (what `ah branch exec` already builds, `plan_branch_view`), and a launch that provisions its own AgentHarborFS kernel-transport workspace enters it with the same user-namespace limits.
+      commits: d74309aaac
+      approval: approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/CLI/session.md
+      sections: ah session show (the `Isolated:` line)
+      summary: An AgentHarborFS workspace has no dataset, so for an AgentHarborFS session, bound over the source path or not, `ah session show`'s `Isolated:` line names the branch id and the transport the branch was made through instead (`Isolated:  agentharborfs branch <id> (fuse)`). Manager-authored, landed on agents separately; this branch implements it and changes no spec file (379f5cb1ee, merged into this branch by 688b4c5dee).
+      commits: 379f5cb1ee
+      approval: approved 2026-12-04 by operator (relayed by the manager)
+    - spec: specs/CLI-FS-Snapshot-Provider-Selection.md
+      sections: Providers (supported); Algorithm
+      summary: On macOS, FUSE (FUSE-T or macFUSE) is an experimental AgentHarborFS transport for differential diagnosis and performance comparisons only: used only when named (`--fs-snapshots agentharborfs-fuse`), never picked by `auto`, not part of the product for end users, and its test coverage may be more limited; a macOS host without FSKit scores AgentHarborFS through interpose, not FUSE-T (operator's decision of 2026-12-07; manager-authored, landed with M2).
+      commits: fd7989aa5f
+      approval: approved 2026-12-07 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/FS-Snapshots/FS-Snapshots-Overview.md
+      sections: Providers by platform; Provider Selection (Auto)
+      summary: The same decision: macOS's AgentHarborFS kernel transport is FSKit, with FUSE an experimental transport used only when named, not part of the product for end users and with possibly more limited test coverage; FUSE-T is no longer a fallback (operator's decision of 2026-12-07; manager-authored, landed with M2).
+      commits: fd7989aa5f
+      approval: approved 2026-12-07 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/AgentHarborFS/AgentHarborFS.md
+      sections: Conceptual Model (Cross-Platform)
+      summary: The same decision: macOS's overlay implementation is FSKit, with FUSE experimental and used only when named, in place of "FSKit (FUSE-T fallback)" (operator's decision of 2026-12-07; manager-authored, landed with M2).
+      commits: fd7989aa5f
+      approval: approved 2026-12-07 by operator (relayed by ah-fleet-mgmt)
+    - spec: specs/Workspace-Repositories.md
+      sections: Full workspace starting points and session subsets
+      summary: The same decision: a macOS session subset's copy-on-write provider is an AgentHarborFS branch through FSKit, with no FUSE-T fallback (operator's decision of 2026-12-07; manager-authored, landed with M2).
+      commits: fd7989aa5f
+      approval: approved 2026-12-07 by operator (relayed by ah-fleet-mgmt)
+
+*** Verification
+    - test_name: test_workspace_tools_config_defaults_and_alias
+      file: crates/config-core/tests/workspace_tools_layers.rs
+      description: Defaults resolve as specified; tui-user-shell populates workspace-tools.terminal; an explicit terminal wins over the alias
+      status: passing
+      vacuity_guard: Real TOML files through the real loader (`load_all`) with no layer errors; the login shell given to the resolution is a sentinel no file spells, so a terminal equal to it came from the default
+      negative_control: With the alias and the key both set (in one file, and the key in the less specific layer) the key wins; `a_misspelled_workspace_tools_key_is_refused_by_name` refuses an unknown key and an unknown placement, each named
+      falsifying_mutation: Dropping the `tui-user-shell` fallback from `WorkspaceToolsKeys::resolve` makes the aliased terminal the login shell and the test fails (verified 2026-11-28)
+    - test_name: e2e_session_run_local_runs_in_the_workspace
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: `ah session run <id> -- pwd` prints the session's workspace path and returns the command's exit status
+      status: passing; on macOS too, passing 2026-12-07 (on m3, macOS 26.5). The file is `cfg(unix)`, no longer `cfg(target_os = "linux")`. On macOS its fixtures are rooted in the system temporary directory, as in `session_run_snapshot.rs`: under a deep target directory the private daemon's control socket path is longer than macOS allows (issues/2026-12-07-a-daemon-socket-path-too-long-for-sun-path-is-misreported-as-another-process-serving-it.org).
+      vacuity_guard: The session is a real recorded `ah claude` launch registered with the fixture's own daemon; `ah session run` is run from a directory that is not the workspace
+      negative_control: A command that exits 3 makes `ah session run` exit 3, as one shell line (`exit 3`) and as a program with arguments (`sh -c 'exit 3'`)
+      falsifying_mutation: Not setting the command's working directory in `session_run::local_command` makes `pwd` print the caller's directory and the test fails (verified 2026-11-28)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) instead of the real agent, with a placeholder key and a dead-end base URL; what is observed is the recorded session and `ah session run`, not the agent
+    - test_name: e2e_session_run_is_not_sandboxed
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: A command run through `ah session run` can write outside the paths the agent sandbox allows
+      status: passing (Linux). It is `cfg(target_os = "linux")` (session_run.rs:144): on macOS the agent of a launch in the sandbox's static posture is not given `AH_SESSION_ID` at all, so the fixture cannot find the session. Reproduced 2026-12-07 on m3 on a clean origin/agents d045763689 with the gate widened, by a stand-in that printed its environment (`AH_SESSION_ID=[unset]`; the workspace write and the sandbox's refusal both worked). The defect is outside `ah session run`: issues/2026-12-07-on-macos-an-agent-launched-in-the-sandbox-is-not-given-its-ah-session-id.org.
+      vacuity_guard: The same session's agent, launched in the sandbox's static posture, attempts the write outside its workspace and is refused (`denied` recorded in the workspace, no file left); only then does `ah session run` write there
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that attempts one exact write and records the outcome; the sandbox, daemon and `ah session run` are production code
+    - test_name: e2e_session_run_on_a_remote_session_is_not_supported_yet
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: A session the named server holds and this machine does not run is refused with "not supported yet" naming M5 and a non-zero exit; the command does not run
+      status: passing; on macOS too, passing 2026-12-07 (on m3, macOS 26.5)
+      vacuity_guard: `ah session show --remote-server` finds the session on the real in-process REST server before the refusal is checked
+      negative_control: An id neither this machine nor the server knows fails as "No session …", not as "not supported yet"
+      allowed_mocks: mock-agent as the project's ACP agent for `ah task create`; the read-only server never launches it
+    - test_name: devcontainer_and_vm_sessions_are_routed_to_their_guest_and_refused_on_the_host
+      file: crates/ah-cli/src/session_run.rs
+      description: A session record with the devcontainer runtime, the devcontainer or vm workspace provider, or devcontainer details is classified as that guest, and its command is refused (naming M5) rather than run on the host
+      status: passing
+      negative_control: `a_local_session_runs_in_its_workspace`: a local record classifies as local and is not refused
+    - test_name: e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: On a live direct `ah claude --working-copy cow-overlay --fs-snapshots zfs` session, `ah session run <id> -- …` run from elsewhere prints the source path for `pwd`, reads the file the agent wrote into its clone, writes into the clone and not the source checkout, and exits with the command's status
+      status: passing
+      vacuity_guard: The agent reports that it runs at the source path, and the source checkout seen from the host lacks the agent's file before `ah session run` is called; the repository is on the ZFS test dataset and the clone is a real clone made through the test snapshot daemon (the test fails, never skips, without them)
+      negative_control: A command that exits 7 makes `ah session run` exit 7
+      falsifying_mutation: Classifying every local record as `SessionRuntime::Local` (dropping the `LocalSnapshot` arm of `SessionRuntime::of`) runs the command in the source checkout, `cat` finds no agent file and the test fails (verified 2026-11-29)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that writes one file into its workspace and waits to be released, with a placeholder key and a dead-end base URL; the launch, the clone, the daemon and `ah session run` are production code
+    - test_name: e2e_a_direct_snapshot_launch_records_its_workspace
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: The direct launch's session row in the local state database records `snapshotProvider` zfs, `workingCopy` cow-overlay, `continuousSnapshots` on (its `--fs-snapshots zfs` opted in), the source path as `mountPath`, and `boundClone` with the clone's path and dataset; `ah session show` prints `(provider: zfs)` and the `Isolated:` line naming the dataset
+      status: passing
+      vacuity_guard: The recorded clone path holds the file the agent wrote, and the mount it is on has the recorded dataset as its source, a clone of the test dataset
+      negative_control: `ah session show` never prints `provider: in_place` for the session
+      falsifying_mutation: Not calling `record_bound_launch_workspace` from `settle_launch_workspace` leaves the row with no recorded workspace and the test fails (verified 2026-11-29)
+      allowed_mocks: As above
+    - test_name: a_session_with_a_clone_bound_over_its_workspace_runs_in_a_view_of_it
+      file: crates/ah-cli/src/session_run.rs
+      description: A record whose bound clone is at another path than the workspace classifies as a snapshot session; one recorded at the workspace path, or with an empty clone path, stays a plain local session
+      status: passing
+    - test_name: a_snapshot_sessions_missing_clone_is_reported_not_replaced_by_the_source
+      file: crates/ah-cli/src/session_run.rs
+      description: A snapshot session whose clone is gone is refused with a message saying so, not run in the source checkout
+      status: passing
+    - test_name: only_a_session_created_from_a_request_takes_automatic_snapshots
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: A session a launcher recorded `on` takes no automatic snapshots whatever its workspace (a direct ZFS clone bound over its source, a ZFS clone at its own path, a direct AgentHarborFS branch, an ACP launch in place, a `--branch` launch's branch); the same records created from a request take them when `on` and not when `off`. Replaces `a_clone_bound_over_its_source_takes_no_automatic_snapshots` (2026-12-01)
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Making `session_snapshot_provider` ignore the creator (only `continuousSnapshots` decides) fails it and `a_session_recorded_off_or_absent_gets_no_per_event_snapshot` (2 of 9 focused ah-rest-server tests red), and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` and `a_branch_launch_registers_its_opt_in_beside_the_provider` (2 of 2 focused ah-cli tests red); verified 2026-12-02 on nixos-ci-bare-002
+    - test_name: e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: Option A. A live direct `ah claude --working-copy cow-overlay --fs-snapshots agentharborfs` session (FUSE, the host's snapshot daemon) runs its agent at the source path; the record has `snapshotProvider` agentharborfs, `transport` fuse, `mountPath` the source path, `boundClone` the branch directory (holding the agent's file) with an empty dataset, `continuousSnapshots` on, `workingCopy` cow-overlay and a `branchId`; the source checkout on the host (outside the view) lacks the agent's file; the opted-in snapshot hook's command (`ah agent fs snapshot --fs-snapshots agentharborfs`) run by the agent inside the view exits 0 and prints a snapshot id; `ah session run <id> -- 'pwd; cat <file>; echo … > from-session-run.txt'` run from elsewhere prints the source path and the agent's file, and its write lands in the branch, not the source checkout; exit 7 is forwarded; `ah session show` names the source path, the provider and the branch directory; the launch removes the branch when the run ends. Replaces the option C test `e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory`; since 2026-12-04 `ah session show` prints exactly `Isolated:  agentharborfs branch <the recorded branchId> (fuse)` (`specs/CLI/session.md`, 379f5cb1ee) and no ` clone  at ` text, and the older check that it printed the branch directory (which only the clone-form line printed) is dropped
+      status: passing 2026-12-04 (on nixos-ci-bare-003)
+      vacuity_guard: The bound clone is a `/branches/` directory other than the source path and holds the agent's file; the snapshot hook must print a `snapshot:` id line, which only a snapshot the daemon took prints; the branch directory exists while the session runs (the session run's write is read back from it) before its removal is asserted
+      negative_control: A command that exits 7 makes `ah session run` exit 7; the source checkout on the host never holds the agent's or the command's file
+      falsifying_mutation: (A) Option C restored (`agentharborfs_branch_is_bound_over_source` returning false): the test fails at "the agent runs at the source path" (the agent ran in /run/user/1013/agentharborfs-…/branches/…), and `only_a_linux_kernel_transport_agentharborfs_branch_is_bound_over_the_source` fails ("fuse on linux"); 2 of 2 red. (B) The bound launch recording no bound clone (`record_launch_workspace(…, None)` for agentharborfs only): fails at "the branch directory is recorded as the bound clone" (the record names the branch directory as `mountPath`). (C) The bound launch not removing an AgentHarborFS branch: fails at "the launch removed its branch". Each verified 2026-12-03 on nixos-ci-bare-003, each file restored byte-identical (cmp). (E) The `Isolated:` line: reverting its rendering (`format_session_isolation` skipping its AgentHarborFS arm, the code before 2026-12-04) fails the exact-line check (verified 2026-12-04; session_cmd.rs restored byte-identical, cmp).
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that writes one file into its workspace, runs the snapshot hook's command and waits to be released, with a placeholder key and a dead-end base URL; the launch, the AgentHarborFS mount, the daemon and `ah session run` are production code
+    - test_name: e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: Option C, kept for interpose by option A. A live `--fs-snapshots agentharborfs-interpose` session, served by a test-owned `ah-fs-snapshots-daemon` (its supervisor and `agentharborfs-daemon`): the agent works in the daemon's host-visible branch view, which the record holds as `mountPath` with no `boundClone`, `snapshotProvider` agentharborfs, `transport` interpose, `continuousSnapshots` on, `workingCopy` cow-overlay and a `branchId`; `ah session run` prints that directory and the agent's file, in the caller's own user and mount namespaces, and forwards exit 7; `ah session show` names the directory and the provider; since 2026-12-04 `ah session show` prints exactly `Isolated:  agentharborfs branch <the recorded branchId> (interpose)` (`specs/CLI/session.md`, 379f5cb1ee)
+      status: passing 2026-12-04 (on nixos-ci-bare-003); on macOS too, passing 2026-12-07 (on m3, macOS 26.5, 4 runs, and 2 more in the macOS review). The test now builds there as well. On macOS, which has no namespaces, it checks the command's uid where Linux checks its user and mount namespaces.
+      vacuity_guard: The agent's directory is not the source checkout and holds the agent's file, which the source checkout lacks
+      negative_control: A command that exits 7 makes `ah session run` exit 7
+      falsifying_mutation: Not recording the unbound AgentHarborFS workspace in `settle_launch_workspace` (then `record_agentharborfs_launch_workspace`, now `record_launch_workspace(…, None)`) leaves the row with no recorded workspace path and the test fails; not setting the command's working directory in `session_run::local_command` makes `ah session run` print the caller's directory and the test fails (both verified 2026-11-29). Reverting the `Isolated:` rendering (`format_session_isolation` skipping its AgentHarborFS arm) fails the exact-line check: the unbound session prints no `Isolated:` line (verified 2026-12-04; session_cmd.rs restored byte-identical, cmp).
+      allowed_mocks: As above
+    - test_name: e2e_session_run_in_an_agentharborfs_fskit_session_runs_in_its_branch_directory
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: Option C off Linux, macOS only (`cfg(target_os = "macos")`). The test makes its own AgentHarborFS FSKit volume (`ah system create-fskit-image` and `mount-fskit-image`) and pins the launch to it (`AGENTHARBORFS_FSKIT_MOUNT_POINT`). On it runs a live direct `ah claude --working-copy cow-overlay --fs-snapshots agentharborfs-fskit` session. Its agent works in a branch directory of that volume, and the record holds that directory as `mountPath` with no `boundClone`, plus `snapshotProvider` agentharborfs, `transport` fskit, `continuousSnapshots` on, `workingCopy` cow-overlay and a `branchId`. `ah session run`, run from elsewhere, prints that directory and the agent's file as the caller's own uid, and forwards exit 7. `ah session show` names the directory and the provider, and prints exactly `Isolated:  agentharborfs branch <id> (fskit)`. The volume is unmounted at the end, and the test asserts it is gone. Closes the FSKit half of issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org
+      status: passing 2026-12-07 (on m3, macOS 26.5, 4 runs, and 2 more in the macOS review)
+      vacuity_guard: The agent's directory is a `branches/` directory of the test's FSKit volume, which `mount` lists as AgentHarborFS. It holds the agent's file, and the source checkout does not. The test fails, never skips, when FSKit cannot mount the volume.
+      negative_control: A command that exits 7 makes `ah session run` exit 7
+      falsifying_mutation: (A) `agentharborfs_transport` reading an opaque token on macOS as `fuse` fails this test and the bare-selector one below at the transport ("fuse" for "fskit"), 2 of 2 red. (B) `settle_launch_workspace` not recording the unbound AgentHarborFS branch fails at "the workspace path is the directory the agent works in" (`mountPath` None). Each was verified 2026-12-07 on m3, with the file restored byte-identical (cmp). (C) `session_run::local_command` not setting the command's working directory (nor `PWD`) fails this test, the bare-selector one and the interpose one at "the command runs in the agent's branch directory", 3 of 3 red (macOS review, 2026-12-07 on m3; session_run.rs restored byte-identical, cmp).
+      allowed_mocks: As for the other cases of this file; the FSKit extension, the mount, the launch, the daemon and `ah session run` are production code
+    - test_name: e2e_a_bare_agentharborfs_launch_on_macos_records_its_fskit_transport
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: macOS only. The same as the case above with the bare `--fs-snapshots agentharborfs`, which on macOS takes FSKit when it is usable. The record says `transport` fskit, which is read from the branch's cleanup token, not from a selector that names the transport.
+      status: passing 2026-12-07 (on m3, macOS 26.5, 4 runs, and 2 more in the macOS review)
+      falsifying_mutation: (A) above
+      allowed_mocks: As above
+    - test_name: e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: A live direct `--fs-snapshots btrfs` session on a fresh subvolume of the Btrfs test filesystem records `snapshotProvider` btrfs, the source path and the bound subvolume snapshot; `ah session run` prints the source path, reads the agent's file, writes into the snapshot and not the source, and forwards exit 7
+      status: passing
+      vacuity_guard: The agent reports the source path and the source checkout lacks the agent's file; the test fails, never skips, without the Btrfs test filesystem
+      negative_control: A command that exits 7 makes `ah session run` exit 7
+      allowed_mocks: As above
+    - test_name: an_unbound_agentharborfs_session_runs_in_its_branch_directory
+      file: crates/ah-cli/src/session_run.rs
+      description: A record with provider `agentharborfs`, an `interpose` or `fskit` transport and a branch directory as `mountPath`, with no bound clone, classifies as a local session in that directory and is not refused (renamed from `an_agentharborfs_session_runs_in_its_branch_directory`; its `fuse` case moved to the option A test below)
+      status: passing 2026-12-03
+    - test_name: a_kernel_transport_agentharborfs_session_runs_in_a_view_of_its_branch
+      file: crates/ah-cli/src/session_run.rs
+      description: Option A. A record with provider `agentharborfs`, transport `fuse`, `mountPath` the source path and the branch directory as its bound clone with an empty dataset classifies as `LocalSnapshot` with provider `agentharborfs` and is not refused; `plan_branch_view` for that provider binds the branch over the source on Linux (and stays at the branch's path elsewhere)
+      status: passing 2026-12-03
+      vacuity_guard: Compares the whole `SessionRuntime` and `BranchView` values, the latter over real temporary directories
+    - test_name: a_removed_agentharborfs_branch_is_reported_not_replaced_by_the_source
+      file: crates/ah-cli/src/session_run.rs
+      description: Option A. `run_in_snapshot_view` for provider `agentharborfs` with a branch directory that no longer exists is refused ("not available", naming the directory), and the command runs nowhere
+      status: passing 2026-12-03
+      vacuity_guard: The command would create a marker file in the source checkout; the test asserts it does not exist
+    - test_name: only_a_linux_kernel_transport_agentharborfs_branch_is_bound_over_the_source
+      file: crates/ah-cli/src/run_sessions.rs
+      description: Option A's decision, a pure function: `agentharborfs_branch_is_bound_over_source` is true for `fuse` on `linux` only (false for `interpose` on Linux, every transport on macOS, FUSE-T included, and on Windows), and composes with `agentharborfs_transport` so a Linux FUSE cleanup token binds and an interpose one does not
+      status: passing 2026-12-03
+      falsifying_mutation: Returning false (option C) fails it ("fuse on linux") and the e2e option A test (verified 2026-12-03)
+    - test_name: a_missing_branch_directory_is_refused_and_nothing_runs
+      file: crates/ah-cli/src/session_run.rs
+      description: A branch directory that no longer exists is refused naming it, and the command runs nowhere
+      status: passing
+    - test_name: a_branch_directorys_command_runs_there_and_its_status_is_forwarded
+      file: crates/ah-cli/src/session_run.rs
+      description: The command's working directory is the branch directory and its exit status (5) is returned
+      status: passing
+    - test_name: record_workspace_keeps_an_agentharborfs_branch_directory_and_id
+      file: crates/ah-cli/src/run_sessions.rs
+      description: Recording an AgentHarborFS workspace keeps the branch directory as `mountPath`, the provider `agentharborfs`, no bound clone, `workingCopy`, `branchId`, `transport` and `continuousSnapshots`, read back through the contract's `WorkspaceInfo`
+      status: passing
+    - test_name: an_agentharborfs_cleanup_token_names_the_transport_recorded
+      file: crates/ah-cli/src/run_sessions.rs
+      description: Every AgentHarborFS workspace records a transport: what `ah branch create` took, as its cleanup token says (`agentharborfs:interpose…` → `interpose`; `agentharborfs:fuse:` → `fuse`, FUSE-T on macOS included, `winfsp` on Windows; an FSKit session's opaque id on macOS → `fskit`), else the launch's own selector (`agentharborfs-fskit`, `-interpose`, `-fuse`/`-winfsp`), else the platform's default (FSKit on macOS, WinFsp on Windows, FUSE elsewhere); every platform's rule is run with `os` injected
+      status: passing
+    - test_name: an_older_record_workspace_without_the_newer_fields_still_decodes
+      file: crates/ah-cli/src/session_write.rs
+      description: A `RecordWorkspace` op from a launcher that predates `working_copy`, `branch_id`, `transport` and `continuous_snapshots` still decodes, as a record of none of them
+      status: passing
+    - test_name: automatic_snapshots_follow_the_recorded_opt_in_never_the_provider
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: For every recorded provider (named ones, working-copy modes, nothing), `continuousSnapshots` absent or `off` takes no automatic snapshot; `on` takes one with the named provider, or detection when none is named; `disable` never
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Making `session_snapshot_provider` decide from `snapshotProvider` again (a named provider instead of the `continuous_snapshots_on` check) fails it, `a_session_recorded_off_or_absent_gets_no_per_event_snapshot` and `only_a_session_created_from_a_request_takes_automatic_snapshots` (3 of 9 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: a_record_without_the_opt_in_key_takes_no_automatic_snapshots
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: A persisted workspace record with no `continuousSnapshots`, or one that is neither `on` nor `off`, reads as not recorded (off) and stays readable
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_request_opts_in_by_naming_a_provider
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: A request's `snapshot_provider` naming `zfs|btrfs|agentharborfs|git` records `on`; working-copy modes, `auto`, `disable` and nothing record `off`; a derived session is `on` only when its parent is
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_session_recorded_off_or_absent_gets_no_per_event_snapshot
+      file: crates/ah-rest-server/src/auto_snapshot.rs
+      description: `create_snapshot` on a real Git repository takes no snapshot for a file-edit event on a server-created session recorded `off` or with no record of the opt-in, nor on a launch-recorded session recorded `on`, and takes one for a server-created session recorded `on`
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: The event is one `should_snapshot` accepts, and the `on` case does take a snapshot in the same repository
+    - test_name: a_requested_provider_records_continuous_snapshots_that_survive_a_reload
+      file: crates/ah-rest-server/src/models.rs
+      description: A session the database store creates from a request with `working_copy_mode` zfs or git records `on`, in_place, overlay or none `off`, and is marked as created from a request; a fresh store whose cache never held it reads both back from the database, and `session_snapshot_provider` follows them
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Not reading `created_from_request` back in `parse_persisted_runtime_config` fails it (1 of 1 red) and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (1 of 1 red); verified 2026-12-02 on nixos-ci-bare-002
+    - test_name: the_recorded_transport_labels_an_agentharborfs_sessions_snapshots
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: A record's `transport` decides the timeline snapshots' label and reportability: `interpose` → `agentharborfs-interpose`, not reportable; `fuse`, `fskit`, `winfsp` → `agentharborfs`; the provider string does not override it
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_record_without_a_transport_falls_back_to_the_provider
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: A record with no transport is labelled from its provider string as before (`overlay_interpose` → `agentharborfs-interpose`, `zfs`, `btrfs`, `git`, else `agentharborfs`)
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: record_workspace_keeps_the_opt_in_already_recorded
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A launcher's record writes its decision only where the row's record has none; a later record with another decision, or none, keeps the recorded `on` and rewrites the rest
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Not keeping the `continuousSnapshots` already on the row in `record_workspace_direct` fails `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (2 of 7 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: A REST session the server's own `DatabaseSessionStore::create_session` creates from a request naming `agentharborfs` (recorded `on`, created from a request), whose agent the executor launches `--continuous-snapshots off --fs-snapshots agentharborfs`, keeps the server's per-event snapshots after the agent records its AgentHarborFS workspace (`AgentStartArgs::acp_workspace_record`: no opt-in of its own), in the server that created it and in a fresh store (a restarted server); a direct ACP launch in place that opted in (`--fs-snapshots zfs`, recorded `on`) and a direct `auto` ACP launch that resolved to ZFS (recorded `zfs`, `off`) get no server snapshots
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: Before the agent records anything, the server's `session_snapshot_provider` is some for the REST session; the restarted server reads the agent's `mountPath`, so the record it judges is the one the agent wrote
+      falsifying_mutation: Not keeping the `continuousSnapshots` already on the row in `record_workspace_direct` fails `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (2 of 7 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+      allowed_mocks: None: the REST server's own `DatabaseSessionStore` creates the session in a real SQLite database, real `RunSessions` writes the agent's record into it, and the server reads it back
+    - test_name: record_workspace_without_a_decision_writes_no_opt_in
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A record with no decision writes no `continuousSnapshots`, which the contract reads as off
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: a_branch_launch_registers_its_opt_in_beside_the_provider
+      file: crates/ah-cli/src/run_sessions.rs
+      description: A `--branch` registration writes the branch's provider and `continuousSnapshots` `on`/`off` from the launch's decision, none without one, and the REST server reading the row (`DatabaseSessionStore`) takes no per-event snapshots of it, even recorded `on`
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      falsifying_mutation: Dropping `continuousSnapshots` from `workspace_record_json` fails it, `record_workspace_merges_provider_without_dropping_other_keys`, `record_workspace_keeps_an_agentharborfs_branch_directory_and_id`, `record_workspace_keeps_the_opt_in_already_recorded` and `an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off` (5 of 8 focused tests red; verified 2026-12-02 on nixos-ci-bare-002)
+    - test_name: a_record_workspace_carries_its_fields_beside_the_op
+      file: crates/ah-cli/src/session_write.rs
+      description: The `RecordWorkspace` op serializes every record field beside `op` (`transport`, `continuous_snapshots` as `on`/`off` included) and round-trips
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: an_older_launch_wire_without_the_opt_in_still_decodes
+      file: crates/ah-cli/src/session_write.rs
+      description: A `LaunchWire` without `continuous_snapshots` decodes with no decision
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+    - test_name: e2e_an_auto_snapshot_launch_records_continuous_snapshots_off
+      file: crates/ah-cli/tests/session_run_snapshot.rs
+      description: A live direct `ah claude --working-copy cow-overlay --fs-snapshots auto` launch on the ZFS test dataset records `snapshotProvider` zfs (what `auto` resolved to) and `continuousSnapshots` off, which the REST projection reads as off
+      status: passing 2026-12-02 (on nixos-ci-bare-002)
+      vacuity_guard: The recorded provider is a named one that, read as the opt-in, would have turned the REST per-event snapshots on
+      allowed_mocks: As for the other cases of this file
+    - test_name: format_session_detail_names_the_agentharborfs_branch_and_transport
+      file: crates/ah-cli/src/session_cmd.rs
+      description: `ah session show` for an AgentHarborFS session prints exactly `Isolated:  agentharborfs branch <id> (<transport>)` (`specs/CLI/session.md`, 379f5cb1ee, operator 2026-12-04): a bound FUSE branch with an empty dataset reads `Isolated:  agentharborfs branch br-fuse-1 (fuse)` and never as a clone; an unbound interpose branch reads `Isolated:  agentharborfs branch br-ip-2 (interpose)`
+      status: passing 2026-12-04 (on nixos-ci-bare-003)
+      negative_control: `format_session_detail_keeps_the_zfs_and_btrfs_clone_line`: ZFS and Btrfs keep the exact clone line, and print none without a bound clone
+      falsifying_mutation: Reverting the rendering (`format_session_isolation` skipping its AgentHarborFS arm, i.e. the code before this change) fails this test and the next one, and `e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view` and `e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory` (verified 2026-12-04; the file restored byte-identical, cmp)
+    - test_name: format_session_detail_marks_an_unrecorded_agentharborfs_branch_or_transport
+      file: crates/ah-cli/src/session_cmd.rs
+      description: A row without a branch id or transport renders `Isolated:  agentharborfs branch unrecorded (transport unrecorded)` (blank values too), never an empty field or the clone form; a workspace record without `branchId` falls back to the session's `agentharborfsBranchId` (`Isolated:  agentharborfs branch branch-42 (fskit)`)
+      status: passing 2026-12-04 (on nixos-ci-bare-003)
+      falsifying_mutation: As above
+    - test_name: format_session_detail_keeps_the_zfs_and_btrfs_clone_line
+      file: crates/ah-cli/src/session_cmd.rs
+      description: ZFS and Btrfs `Isolated:` lines are unchanged: `Isolated:  <provider> clone <dataset> at <path>, bound over the workspace path`, and no line without a bound clone
+      status: passing 2026-12-04 (on nixos-ci-bare-003)
+    - test_name: test_workspace_info_branch_id_is_optional_and_published
+      file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
+      description: `WorkspaceInfo::branch_id` is the optional REST key `branchId`: an AgentHarborFS record with it round-trips beside `transport`; a ZFS workspace and an AgentHarborFS record that predates the key deserialize to `None` and serialize without the key (never `null`); the generated and the published OpenAPI `WorkspaceInfo` schemas declare `branchId` with a description and do not require it
+      status: passing 2026-12-04 (on nixos-ci-bare-003)
+      falsifying_mutation: Dropping `skip_serializing_if = "Option::is_none"` from the field fails it ("a ZFS workspace serializes without `branchId`": `"branchId":null`); verified 2026-12-04, types.rs restored byte-identical (cmp)
+    - macOS 26.5 on Apple silicon (m3), 2026-12-07, at m2-mac 688b4c5dee plus the macOS port of `session_run_snapshot.rs` and `session_run.rs` and the two FSKit cases (the `test(ah-cli)` commit before the one that adds this record). Every test above ran and passed on macOS except the six Linux-only ones listed below; each was seen passing (`test … ok`) in these runs, and its name was confirmed with `cargo nextest list`. Counts are from nextest's summaries, through `scripts/run-test-suite.sh` and `--profile single`.
+      The runs: `-p ah-cli --test session_run_snapshot`, 3 run, 3 passed, in two separate runs in the review (and four by the implementation). `-p launcher-commands-e2e --test session_run`, 2 run, 2 passed. `-p config-core --test workspace_tools_layers`, 2 run, 2 passed. `-p ah-rest-api-contract --test public_contract_tests`, 10 run, 10 passed. `-p ah-rest-server --lib -E 'test(/auto_snapshot::|a_requested_provider_records_continuous_snapshots_that_survive_a_reload|the_recorded_transport_labels_an_agentharborfs_sessions_snapshots|a_record_without_a_transport_falls_back_to_the_provider/)'`, 11 run, 11 passed. `-p ah-cli --lib --bin ah -E 'test(/^(session_run|run_sessions|session_cmd|session_write|agent::start)::/)'`, 415 run, 413 passed, 2 failed (below).
+      FSKit: the AgentHarborFS extension `com.agentharbor.AgentHarbor.AgentHarborFS` 0.2 (`/Applications/Agent Harbor.app`, registered 2026-08-27, enabled in `pluginkit`) is the `FSKIT_EXTENSION_ID` of `crates/agentharborfs/src/modes/fskit_enablement.rs`; it needed no install or approval. Each FSKit case mounts a volume of its own and unmounts it; after every run the mount table listed no AgentHarborFS volume and `hdiutil info` listed the same images as before. The launch is pinned to that volume because a mount the provider makes for itself cannot be handed from `ah branch create` to the launch: issues/2026-12-07-a-direct-fskit-launch-with-no-shared-mount-fails-because-the-mount-it-creates-cannot-be-handed-off.org.
+      Multiplexers: not applicable; no M2 test uses one.
+      Not run on macOS (Linux-only, each fails rather than skips without its Linux fixture): `e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view` (crates/ah-cli/tests/session_run_snapshot.rs:153), `e2e_a_direct_snapshot_launch_records_its_workspace` (:244), `e2e_an_auto_snapshot_launch_records_continuous_snapshots_off` (:355), `e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view` (:399), `e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view` (:505), all ZFS, Btrfs or Linux FUSE; and `e2e_session_run_is_not_sandboxed` (tests/e2e-tests/launcher-commands/tests/session_run.rs:144), gated on issues/2026-12-07-on-macos-an-agent-launched-in-the-sandbox-is-not-given-its-ah-session-id.org.
+      Gaps. issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org is closed without a FUSE-T end-to-end case: FUSE on macOS (FUSE-T, macFUSE) is an experimental backend for differential diagnosis and performance comparisons, not for end users, so its coverage is the transport-rule unit test `run_sessions::tests::an_agentharborfs_cleanup_token_names_the_transport_recorded` (operator's decision of 2026-12-07, relayed by ah-fleet-mgmt). The Linux build of the two ported files is not verified: `cargo check --target aarch64-unknown-linux-gnu` on m3 stops in the build scripts of `ring`, `aws-lc-sys` and `openssl-sys` (no cross C compiler), so their Linux arms were reviewed by reading only. They must be built and run on a Linux test host before M2 is closed.
+      The two failures are not M2's; both fail the same way on a clean origin/agents d045763689 built on m3. `session_cmd::tests::format_session_detail_surfaces_every_rest_leaf_value` (`/originFrontEnd`) is issues/2026-11-29-the-session-detail-leaf-parity-test-fails-on-origin-front-end-which-ah-session-show-does-not-print.org. `agent::start::tests::test_an_agent_inherits_no_telemetry_vendor_credential` reads `/proc/self/environ`, which macOS lacks: issues/2026-12-07-the-telemetry-credential-inheritance-test-reads-proc-self-environ-and-fails-on-macos.org.
+
+*** Implementation Details
+    - `[workspace-tools]` is declared once, self-contained, in `crates/ah-config-types/src/workspace_tools.rs` (`WorkspaceToolsConfig`, `deny_unknown_fields`), and is included by path into `config-core`'s build script, so the checked-in `specs/config.schema.expected.json` is generated from the runtime type; `SchemaRoot` gains `workspace-tools`, and `UiRoot` (both copies) gains `tui-user-shell`. A misspelled key or placement is a fault of its layer naming the key, as for other sections.
+    - Resolution is `WorkspaceToolsKeys::resolve(login_shell)`, read from the merged configuration with `config_core::extract::get`: `terminal` = `workspace-tools.terminal`, else `tui-user-shell`, else the login shell (`login_shell_from_env`: `$SHELL`, else `/bin/sh`); `changes` = none by default; `editor` = `{editor} .`; `placement` = `new-window`. A blank value counts as unset. The alias is read only when the key is unset, in any layer, so an explicit terminal always wins. `expand_template` substitutes `{workspace}`, `{branch}`, `{session}` as one POSIX shell word each (quoted when needed) and `{editor}` verbatim (it is a command). Nothing reads the section at run time yet (M3); `SessionLauncher` still receives no `tui-user-shell`, so the task window stays one pane.
+    - `ah session run` (`crates/ah-cli/src/session_run.rs`) resolves the session as the attach does: the id goes through the `LocalFirst` session-id slot, then this machine's daemon is asked first (`RestTarget::this_machines_daemon`, observer-safe, never for a direct `--api-base-url`), then the server the caller names or configured (`session_exists_in_fleet`), and `resolve_attach` decides the route. A local route is classified from the daemon's record (`SessionRuntime::of`): devcontainer (runtime type, `devcontainer` provider or devcontainer details), VM (`vm` provider; both written by the `vm-sessions/launch` pipeline), remote (a record whose workspace another machine withholds), else local in `workspace.mountPath`.
+    - A local command runs as `$SHELL -c <line>` (one argument is the line; several are quoted word by word, the `<PROCESS> [ARGS...]` form) with the workspace as its working directory and `PWD`, this process's environment and rights, through `ah_proc_contain::forward_signals::run_as_stand_in` (signals reach it; it keeps the caller's terminal and process group). No sandbox is constructed on this path. The exit code is the command's, or 128+N for a signal. `--tty` is accepted; a local command runs in the caller's own terminal.
+    - Devcontainer and VM sessions are refused with a non-zero exit until M5 (DispatchProcess, Executor-Enrollment), and never run on the host; the refusal names M5. Nothing records a session's container or VM id (`WorkspaceInfo::devcontainer_details` is never populated), `DispatchProcess` is unimplemented, and `VmOrchestrator::exec` is a buffered utility the VM spec forbids for interactive use. Manager decision (ah-fleet-mgmt, 2026-11-28), applying the operator's gating of M5 on Executor-Enrollment; not the operator's own ruling: running inside the container or VM is M5's deliverable; no host-side `docker exec` or `ssh -t` path is added.
+    - Resolutions approved by the manager (ah-fleet-mgmt, 2026-11-28): `--tty` uses the caller's terminal for a local session; `{workspace}`, `{branch}` and `{session}` are shell-quoted while `{editor}` is inserted as written.
+    - A remote session (found on a server, or a share link) is refused with "running a command in a remote session is not supported yet (M5 of the TUI Workspace Tools plan)" and exit 1.
+    - Spec: only the status note in `specs/CLI/session.md` (§ "Branching / Forking Agent-Native Sessions", after the list) changed: it says `ah session run` is implemented in the CLI for a session on this machine, and that `ah session attach` is implemented (it had still said it was not); no behaviour changed (see Spec Changes).
+    - Snapshot sessions run in a path-preserving view (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt; option B). `SessionRuntime::of` classifies a local record whose `workspace.boundClone.clonePath` is set and differs from `workspace.mountPath` as `LocalSnapshot`. `run_in_snapshot_view` plans the view with `branch_context::plan_branch_view` and enters it with `branch_context::run_in_bound_view` (now `pub(crate)`), the machinery `ah branch exec` uses: a user and mount namespace in which the clone, or its whole dataset, is bound over the source path, with Agent Harbor's live state carried. The command runs at the source path as `$SHELL -c <line>`, with the caller's environment and rights and no sandbox policy, and its exit status is forwarded. `sudo` does not work in the view's user namespace, which the operator accepted. Off Linux, where no bound view exists, the command runs at the clone's path. A clone that no longer exists (it is removed when the session ends) is reported as such, and the command does not run in the source checkout. Spec wording: specs/TUI-PRD.md "Where the tool runs" and specs/CLI/session.md "ah session run" (see Spec Changes).
+    - Direct launches record their workspace (operator's decisions of 2026-11-29, relayed by ah-fleet-mgmt). `settle_launch_workspace` calls `record_bound_launch_workspace` once the clone's view is planned and before the re-run starts the agent. It writes through `RunSessions::record_workspace`, the same route the ACP path uses (through the daemon while one runs): `snapshotProvider` is the resolved provider, `workingCopy` the resolved mode (new; the `RecordWorkspace` wire op gains an optional `working_copy`), `mountPath` the source path, and `boundClone` the clone's path and the dataset from the cleanup token. `mountPath` stays the source path for three reasons. The row already named it, every reader of `mountPath` (session Git inspection at the session's end, editor support, snapshot listings) keeps working once the clone is removed, and `BoundClone` documents its path as the clone "before it is bound over the canonical workspace path". The session id is the row registered for this launch: an adopted row, `AH_DETACHED_SESSION_ID` or `AH_LAUNCH_SESSION_REGISTERED`, never an inherited `AH_SESSION_ID`, which can name an enclosing session. Consumer kept correct: a recorded `zfs` provider would have opted the session into the REST server's automatic per-event snapshots of `mountPath`, the source dataset. `auto_snapshot::session_snapshot_provider` now returns none for a clone bound over another path, so those snapshots stay off for such a session, as they were. Btrfs takes the same path. The review checked it by hand on 2026-11-29: a direct `--fs-snapshots btrfs` launch on a Btrfs subvolume recorded `snapshotProvider` btrfs, `workingCopy` cow-overlay, the source path and the bound subvolume snapshot. `ah session run` then printed the source path and read the agent's file there. Not covered: direct Git worktree launches still record nothing, so `ah session run` runs their tools in the source checkout (see issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org, Progress). The ACP path still records the workspace it was handed with `mountPath` set to the clone path. That record overwrites the one written for a recorded direct ACP launch of a bound clone, and it opts an `auto` launch into the REST per-event snapshots (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+    - Direct AgentHarborFS launches (option C; superseded by option A, below, for a kernel-transport branch on Linux, and still what an interpose branch and every AgentHarborFS branch off Linux do): manager's decision (ah-fleet-mgmt, 2026-11-29) applying the operator's 2026-11-29 rule that tools see the same paths as the agent: option C, refined the same day to use the existing workspace path instead of a new contract field. Where the agent runs is unchanged: `settle_launch_workspace` returns the AgentHarborFS workspace as before, and now first calls `record_agentharborfs_launch_workspace`. It records the prepared `exec_path`, the host-visible branch directory the agent's working directory is set to (the kernel transport's mount `/run/user/<uid>/agentharborfs-<hash>/branches/<id>`, or the interpose daemon's branch view `<runtime>/backstore-*/branch-view/branches/<id>`), as `mountPath`, the "path where agent processes should run" of FS-Snapshots-Overview.md and the `workspace_path` of "Session Workspace Recording". The provider is the transport named by the branch's cleanup token (`run_sessions::agentharborfs_recorded_provider`: `agentharborfs:fuse:` → `agentharborfs-fuse`, `agentharborfs:interpose…` → `agentharborfs-interpose`), with `workingCopy` and the `ah branch` id as `branchId` (the `RecordWorkspace` wire op gains an optional `branch_id`; neither key is in the REST projection). The row is chosen as for a bound clone (`launch_registered_runs`, factored out of `record_bound_launch_workspace`). `ah session run` needed no new branch: with no bound clone the record classifies as `SessionRuntime::Local` and `run_local` runs the command in `mountPath` with no namespace, the caller's rights and no sandbox, forwarding the exit status; a missing directory is refused ("is not available on this machine"). Consumers checked: `ah session show` prints `<branch dir> (provider: agentharborfs-fuse)`; the session's Git inspection (`session_git::record_session`) reads the branch directory, which holds the agent's work and, while issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org stands, still exists at the session's end; editor support runs through `ah session run`. The REST server's automatic per-event snapshots stay off: `auto_snapshot::parse_named_snapshot_provider` accepts only the bare `agentharborfs` as an opt-in, so the transport-qualified names a launch records do not opt in (pinned by `a_direct_agentharborfs_launch_record_takes_no_automatic_snapshots`). A recorded ACP launch still overwrites this record with the bare `agentharborfs` and the branch directory (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org). The e2e tests clean up the on-demand FUSE mount the daemon made for the launch (`UnmountAgentHarborFsFuse`) and the interpose daemon they started; the branch the launch leaves in the daemon is the filed never-removes-its-branch defect.
+    - Option A, built 2026-12-03 (operator's decision of 2026-11-30, relayed by ah-fleet-mgmt; spec text d74309aaac, approved 2026-12-04 by operator (relayed by ah-fleet-mgmt)): on Linux a direct AgentHarborFS launch whose branch was made through the kernel transport (FUSE) takes the ZFS/Btrfs path. Decision: `run_sessions::agentharborfs_branch_is_bound_over_source(transport, os)` is true exactly for `fuse` on `linux`, the transport read by `agentharborfs_transport` (the cleanup token's shape, then the launch's selector, then the platform's default; `AgentStartArgs::agentharborfs_transport_of` wraps it, and the ACP record uses the same helper). In `settle_launch_workspace` such a branch gets the provider `agentharborfs` and goes through `plan_workspace_branch_view` (which delegates to `plan_branch_view` for a non-ZFS/Btrfs provider, and that binds any non-git provider on Linux) → `BranchView::BoundOverSourcePath`, `export_branch_env` (provider `agentharborfs`, `AH_BRANCH_PATH` the source path, `AH_BRANCH_EXEC_PATH` the branch directory), the record, `hand_prepared_workspace_to_rerun` and `rerun_in_bound_view`; this process then removes the branch through `cleanup_prepared_workspace_after_session` (the `agentharborfs:` cleanup token → `AgentHarborFsProvider::cleanup`), as it removes a clone. An interpose branch, any branch off Linux (FSKit, WinFsp, FUSE-T), and a branch whose view plan is not bound are recorded unbound and returned as before (option C). The two record functions are merged into `AgentStartArgs::record_launch_workspace(provider, workspace, branch_id, bound)`: `bound = Some((exec_path, source_path))` records `mountPath` = source path and `boundClone` = (branch directory or clone path, the dataset from the cleanup token, empty for AgentHarborFS as `BoundClone::dataset` documents), `None` records the branch directory as `mountPath`; an AgentHarborFS record always carries `branchId` and `transport`; `continuousSnapshots` is `recorded_continuous_snapshots()` and still never overwrites a recorded value. `ah session run` needed no code change: a record whose bound clone differs from `mountPath` classifies as `SessionRuntime::LocalSnapshot` and `run_in_snapshot_view` plans `plan_branch_view(branch, source, "agentharborfs")`, which binds on Linux; a removed branch is reported as missing ("not available on this machine"), never replaced by the source checkout. Consumers checked: the session row's `agentharborfs_branch_id` column, its head/base snapshot ids and `fs_snapshots` rows are written by the REST server (`ah-rest-server` models), not by this record, and are unchanged in name and meaning; the per-tool-call snapshot hook (`ah agent fs snapshot --fs-snapshots agentharborfs`) run from inside the view snapshots `AH_BRANCH_EXEC_PATH`, the branch directory, through the host's snapshot daemon (the socket under `/run/user/<uid>` is outside the bind), as the e2e test shows; the end-of-session Git inspection (`session_git::record_session` on `mountPath`, and the launcher's `freeze_git_inspection` on the row's `workspace_path` column) reads the source path from outside the view, the source checkout, as for ZFS, so it never sees the agent's work in the branch (a probe on 2026-12-03 showed `ah session files` after the session listing a file written into the source checkout on the host and not the agent's file, for ZFS and AgentHarborFS FUSE alike; filed as issues/2026-12-03-the-git-inspection-of-a-session-bound-over-its-source-path-reads-the-source-checkout-so-the-agents-work-is-never-recorded.org, not M2 scope); `ah session show` prints `<source path> (provider: agentharborfs)` and an `Isolated:` line naming the branch directory (with an empty dataset). Side effect: the FUSE half of issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org no longer applies to a direct Linux launch, which now removes its branch (recorded in that issue's Progress section; interpose and off-Linux branches keep it open). Not changed: a recorded ACP launch's re-run still records the workspace handed to it (the branch directory as `mountPath`, no bound clone), overwriting this record, as it does for a bound ZFS clone (issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org).
+      - Verified 2026-12-03 on nixos-ci-bare-003, against its ZFS test dataset, its Btrfs loop mount and its AgentHarborFS daemon `agent-harbor-db613607`: `session_run_snapshot` 6 run, 6 passed; `ah-cli` lib tests 4820 run with it (4826 in the step), all passed but four that fail identically on a clean origin/agents worktree at 909a216629 (`m1_prime_is_substituted_off_linux_and_outside_the_measured_versions`, `native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path`, `format_session_detail_surfaces_every_rest_leaf_value` (`/originFrontEnd`), `production_derived_layer4_dockerfile_obeys_starting_point_layer_budget` (uninitialized `agent-harbor-public` submodule)); clippy `-D warnings` on `ah-cli --all-targets` clean; rustfmt clean. `just test-rust-package ah-cli` hit heavy-slot's 90-minute limit at 4901 of 7670 tests (4891 passed). Review, 2026-12-04 on nixos-ci-bare-003: the rest of the package ran with `--no-fail-fast` in six `just test-rust-package-focused ah-cli` steps split by integration-test binary (the 4900 completed tests plus 817, 727, 602, 321 and 303 cover all 7670 once; two steps cut by the time limit were resumed from the binary that was running, so a few tests ran twice). 183 distinct tests failed. 179 also fail on a clean origin/agents worktree at 36ac141ee4, the nine above included: browser automation without a built Electron app, the host snapshot daemon (started 2026-11-22) refusing ZFS teardown requests, `cli_doc_flag_parity` still listing `ah session run` as unimplemented, milestone-file lint and parser checks, and others outside M2. Four failed only under the concurrent load of those runs and passed on a rerun on this tree: `fleet_launch_m14::test_no_repo_task_gets_scratch_workspace`, `runner_upgrade_resume_lu_m6::the_resumed_headless_runner_knows_its_ledgers_classes` and `sandbox_jobs_rest::t_ah_rest_direct_launch` alone, and `remote_llm_proxy_e2e::e2e_remote_proxy_rotated_ca_picked_up_on_next_launch` in the resumed step. The first three also pass on origin/agents. None is in code this change touches. `session_run_snapshot` ran again after the review's message-only test edit: 6 run, 6 passed. After `record_launch_workspace` moved to start_launch_workspace.rs (start.rs had passed the 1 MiB `check-added-large-files` limit): clippy `-D warnings` on the `ah-cli` lib and `session_run_snapshot` clean, rustfmt clean, and the `session_run::`, `run_sessions::` and `agent::start::` lib tests with `session_run_snapshot` 375 run, 375 passed. Negative controls (A), (B) and (C) of the option A e2e test's Verification entry each failed with the fix reverted, and each file was restored byte-identical (cmp).
+    - Operator's decisions of 2026-11-30 (relayed by ah-fleet-mgmt): continuousSnapshots opt-in key; transport in AgentHarborFS provider metadata. Implemented against the spec text of 30cc9f0bc1 (specs/CLI/README.md "Session Workspace Recording", specs/FS-Snapshots/FS-Snapshots-Overview.md § "Continuous snapshots are opt-in" and "State Persistence Integration"), which the operator approved on 2026-12-04 (relayed by ah-fleet-mgmt). This supersedes the transport-qualified provider names and the provider-name opt-in described in the two entries above.
+      - The record: `run_sessions::WorkspaceRecord` (provider, `mountPath`, bound clone, `workingCopy`, `branchId`, `transport`, `continuousSnapshots`) is what `RunSessions::record_workspace` writes into the row's `workspace` object (`workspace_record_json`) and is the `RecordWorkspace` wire op's body (`SessionOp::RecordWorkspace(WorkspaceRecord)`): its fields stay beside `op` as before, and every field after the first release defaults, so an older launcher's op decodes as no transport and no decision. `LaunchWire` gains an optional `continuous_snapshots` the same way.
+      - The decision: `AgentStartArgs::recorded_continuous_snapshots` is `on` exactly when `continuous_snapshot_provider` (`continuous_snapshots::launch_continuous_provider`, the decision exported as `AH_CONTINUOUS_SNAPSHOTS`) names a provider. Every record path writes it: `record_bound_launch_workspace` (ZFS/Btrfs), `record_agentharborfs_launch_workspace`, the ACP path in `run_acp_with_socket_forwarding`, and a `--branch` registration (`LaunchRunDescriptor::continuous_snapshots`, carried by `LaunchSession`/`DetachableWork`; `ah agent start` passes its own decision, a per-agent launcher the same `launch_continuous_provider` over its `--fs-snapshots`). Other `DetachableWork` commands (task, spec, plan, implement, research) make no decision and record none.
+      - AgentHarborFS: the provider is `agentharborfs`, and every AgentHarborFS workspace records a `transport` (manager's answer of 2026-11-30, from the specs: FSKit's comes from the launch's own transport choice). The transport is chosen inside `ah branch create`, which hands back no transport field, so `run_sessions::agentharborfs_transport(selector, cleanup_token, os)` reads the choice it made from the token's shape (`agentharborfs:interpose…` → `interpose`; `agentharborfs:fuse:` → `fuse`, FUSE-T on macOS included, `winfsp` on Windows; an FSKit session's opaque id on macOS → `fskit`), then the launch's own selector (`AgentStartArgs::transport_selector`: its `--fs-snapshots`, or the configured one when that is `auto`), then the platform's default. A direct FSKit launch is now recorded. No e2e test covers FSKit: issues/2026-11-30-no-end-to-end-test-covers-a-direct-fskit-agentharborfs-launch-recording-its-workspace-and-transport.org. Accepted limit for M2 (manager, 2026-12-01): on macOS every opaque token reads as `fskit`, so a branch made from a snapshot of an interpose session (whose token comes from `generate_unique_id` in `AgentHarborFsProvider::branch_from_snapshot`) is labelled `fskit`; the code comment on `agentharborfs_transport` says so, and the follow-up, `ah branch create` reporting the transport it used, is issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org. The ACP path records `transport` as well.
+      - No overwrite (manager's answer of 2026-11-30, from FS-Snapshots-Overview.md § "Continuous snapshots are opt-in"): the REST server records the opt-in for a session it creates, and its executor launches every agent `--continuous-snapshots off` only to keep the agent's own hook quiet. So `RunSessions::record_workspace_direct` keeps a `continuousSnapshots` the row's record already has and writes the launcher's decision only where there is none, and `recorded_continuous_snapshots` is `None` when an orchestrator's `--continuous-snapshots` override decided the value. The ACP record is built by `AgentStartArgs::acp_workspace_record`, factored out of `run_acp_with_socket_forwarding`.
+      - The REST side: `WorkspaceInfo` gains `continuousSnapshots` (an `on|off` `ContinuousSnapshots`, read leniently: an unknown value reads as not recorded rather than making the record unreadable) and `transport`, so both reach the REST projection and the persisted `runtime_config` (`persisted_runtime_config_json` serializes `WorkspaceInfo`), and survive a reload. Sessions the server creates from a request record `auto_snapshot::requested_continuous_snapshots` of the requested `snapshot_provider` (`on` for `zfs|btrfs|agentharborfs|git`): the task/session creation paths in models.rs, handlers/tasks.rs and handlers/sdk.rs; a child, branch or template copy records `inherited_continuous_snapshots` (`on` only when the parent's record is `on` and its own provider names one); server-made in-place, continuation and VM sessions record `off`.
+      - The server's rule (the manager's reading of FS-Snapshots-Overview.md § "Continuous snapshots are opt-in", 2026-12-01; it replaces the bound-clone and transport skips of 2026-11-30): `auto_snapshot::session_snapshot_provider(session, creator)` returns a provider only for a session this server created itself from a request (`SessionCreator::Request`) whose record says `continuousSnapshots: on`, the provider taken from `snapshotProvider` (one that names none leaves it to detection; `disable` none). Every launch that recorded its own workspace (direct ZFS/Btrfs and AgentHarborFS, `--branch`, ACP in place or in a clone at its own path) snapshots through its own hook and takes none from the server. The two skips are gone as dead code, the transport-name check with them, and the function's doc comment states the rule with its spec references.
+      - Who created the session is a fact of the session, not of its workspace record, which the agent the executor launches rewrites: `InternalSession::created_from_request`, set by every path that creates a session from a request (the task store's `create_session`/`create_sessions_bound`, `hosted_task_session`, the executor start-up anchor, POST /sessions, session branches, SDK sub-sessions and asks, continuations, VM sessions) and persisted in the session's `runtime_config` under `created_from_request` (`persisted_runtime_config_json`; POST /sessions writes its own runtime configuration and adds the key there). No existing persisted field fits: `origin_front_end` names the client (`ah task` and the TUI create server sessions as `cli`/`tui` too). A row without the key (a launcher's, or one written before it existed) reads as not created from a request, which takes no automatic snapshots. A launcher's workspace record rewrites only `workspace`, so the key survives the executor's agent recording its own workspace; a cached session keeps it (`merge_cached_session_with_persisted` ORs the row's in). `create_snapshot` takes the creator; its three callers pass `InternalSession::creator()`. `agentharborfs_branch_id` is untouched.
+      - Verified 2026-12-02 on nixos-ci-bare-002, because bare-003 was too loaded to grant a heavy-build slot. The run used a sibling workspace `~/ah/fixes/tui-session-run-b2` checked out at the review snapshot 88b8eca02e, which equals this tree. Results:
+        - `cargo check` passed.
+        - ah-rest-server focused lib tests: 11 run, 11 passed.
+        - ah-cli focused lib tests: 59 run, 59 passed.
+        - `session_run_snapshot`: 6 run, 6 passed, against that host's ZFS test dataset, its Btrfs loop mount and its AgentHarborFS daemon `agent-harbor-e9b107ac` (the one serving `~/ah/dev`, the checkout nearest origin/agents). The two AgentHarborFS cases first failed because the fresh target lacked `ah-fs-snapshots-daemon`, `agentharborfs-daemon` and the interpose shim; they passed once those were built.
+        - clippy `-D warnings` was clean on the four changed crates.
+        - Negative controls (d), (e), (a), (b) and (c) each failed with their fix reverted, and each file was restored byte-identical (cmp).
+
+        No code change was needed.
+      - Labels: `handlers::sessions::session_snapshot_provider_label` reads `workspace.transport` (`interpose` → `agentharborfs-interpose`, metadata-only and not reportable; any other → `agentharborfs`), falling back to the provider-string heuristic for a record without one (older rows, REST working-copy modes such as `overlay_interpose`).
+      - Consumers checked: `ah session show` prints `<branch dir> (provider: agentharborfs)`; `SessionRuntime::of` does not read the provider for local records; `session_git::record_session` reads `mountPath`; `managed_launch`/`parse_working_copy_mode` read only REST-created sessions' working-copy names; `--branch` registration keeps `snapshotProvider`/`mountPath`.
+
+    - `Isolated:` line for AgentHarborFS (operator decision of 2026-12-04, relayed by the manager; the spec sentence is the manager's 379f5cb1ee in specs/CLI/session.md, operator-approved 2026-12-04, merged into this branch by 688b4c5dee). Before, a bound AgentHarborFS FUSE session printed the ZFS/Btrfs clone form with its empty dataset (`Isolated:  agentharborfs clone  at <branch dir>, bound over the workspace path`) and an unbound one (interpose, off Linux) printed no `Isolated:` line.
+      - Rendering: `format_session_detail` takes the line from the new `format_session_isolation(session)`. For the provider `agentharborfs` it is exactly `agentharborfs branch <id> (<transport>)`, bound or not, with nothing appended: the approved sentence gives the line no bound path, and the `Workspace:` line already shows the source path the branch is bound over. The branch id is `WorkspaceInfo::branch_id`, falling back to the session's `agentharborfsBranchId` (`Session::agentharborfs_branch_id`, read only) for a record without one; the transport is `WorkspaceInfo::transport`. A missing or blank id reads `unrecorded` and a missing transport `transport unrecorded`, so the line is `Isolated:  agentharborfs branch unrecorded (transport unrecorded)` for an older row; both values pass through `session_report::inert_text`, as the `Host:` line does. Every other provider keeps the clone line exactly as before.
+      - Plumbing: the launch already wrote `branchId` into the row's `workspace` object (`run_sessions::workspace_record_json`), but `WorkspaceInfo` had no field for it, so the REST projection (`ah-rest-server` models, `serde_json::from_value::<WorkspaceInfo>`) dropped it. `WorkspaceInfo` gains `branch_id: Option<String>` (`branchId`, optional, omitted when absent), which reads that key back; the 40 `WorkspaceInfo` literals across ah-cli, ah-rest-mock-client and ah-rest-server set it to `None`, and public-repo/api/openapi.json gains the property (the golden `public_contract_tests` compares). Nothing renames, drops or re-means the session row's `agentharborfs_branch_id` column, its head/base snapshot ids or its `fs_snapshots` rows: the column is not written or read differently, only used as a display fallback.
+      - Coverage: `session_cmd::tests::sample_session` now records the AgentHarborFS provider metadata (`branchId` `branch-42`, `transport` `fuse`), so `format_session_detail_surfaces_every_rest_leaf_value`, the REST-leaf parity check, covers both leaves on the `Isolated:` line. Its only missing leaf on 2026-12-04 is `/originFrontEnd = "unknown"`, which fails identically on a clean origin/agents d48c49cc2d, so it is not this change. `test_workspace_info_branch_id_is_optional_and_published` (ah-rest-api-contract) pins the key as optional and published.
+      - Verified 2026-12-04 on nixos-ci-bare-003 (its ZFS test dataset, Btrfs loop mount and AgentHarborFS daemon `agent-harbor-db613607`): ah-cli `session_cmd` lib tests and `session_run_snapshot` in one focused run, 64 run, 63 passed, 1 failed: `format_session_detail_surfaces_every_rest_leaf_value` (missing `/originFrontEnd = "unknown"`), which fails identically on a clean origin/agents d48c49cc2d worktree (reproduced 2026-12-04), so it is not caused by this change; all 6 `session_run_snapshot` cases passed. ah-rest-api-contract package tests: 501 run, 501 passed (5 skipped), the OpenAPI golden `test_generated_openapi_output_validates_current_contract_types` among them. clippy `-D warnings` clean on ah-cli, ah-rest-api-contract, ah-rest-server and ah-rest-mock-client (all targets); rustfmt clean on the changed files. Negative control: with the AgentHarborFS arm of `format_session_isolation` disabled (the old rendering), the two new AgentHarborFS unit tests and both AgentHarborFS e2e cases fail (8 run, 3 passed, 5 failed, the fifth the pre-existing leaf-value failure), and the ZFS/Btrfs test still passes; session_cmd.rs was restored byte-identical (cmp).
+*** Key Source Files
+    - crates/ah-config-types/src/workspace_tools.rs - `WorkspaceToolsConfig`, `WorkspaceToolsKeys::resolve`, `expand_template`, `login_shell_from_env`
+    - crates/ah-config-types/src/ui.rs - `UiRoot::tui_user_shell`
+    - crates/config-core/src/schema.rs - `SchemaRoot::workspace_tools`
+    - crates/config-core/build.rs - includes `workspace_tools.rs`; mirrors `workspace-tools` and `tui-user-shell`
+    - specs/config.schema.expected.json - regenerated (`just regen-config-schema`)
+    - crates/config-core/tests/workspace_tools_layers.rs - test_workspace_tools_config_defaults_and_alias
+    - crates/ah-cli/src/session_run.rs - `SessionRunArgs`, `SessionRuntime::of`, `run_local`, `handle_session_run`
+    - crates/ah-cli/src/session_cmd.rs - `SessionCommands::Run`, its session-id slot and dispatch
+    - crates/ah-cli/src/rest_cli.rs - `RestTarget::this_machines_daemon`
+    - tests/e2e-tests/launcher-commands/tests/session_run.rs - the e2e tests (local, not sandboxed, remote)
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the session_run test target
+    - crates/ah-cli/src/session_run.rs - `SessionRuntime::LocalSnapshot`, `run_in_snapshot_view`
+    - crates/ah-cli/src/branch_context.rs - `run_in_bound_view` (`pub(crate)`, shared with `ah branch exec`)
+    - crates/ah-cli/src/agent/start.rs - `record_bound_launch_workspace`, called from `settle_launch_workspace`; the ACP path passes its working-copy mode
+    - crates/ah-cli/src/run_sessions.rs - `record_workspace` / `record_workspace_direct` record `workingCopy`
+    - crates/ah-cli/src/session_write.rs - `SessionOp::RecordWorkspace::working_copy`
+    - crates/ah-cli/src/daemon/session_writer.rs - passes `working_copy` through
+    - crates/ah-cli/src/session_priority.rs - `launch_registered_session_id`
+    - crates/ah-rest-server/src/auto_snapshot.rs - `session_snapshot_provider` skips a clone bound over its source path
+    - crates/ah-cli/tests/session_run_snapshot.rs - the snapshot-session e2e tests (view, recording)
+    - specs/TUI-PRD.md, specs/CLI/session.md - the path-preserving view wording
+    - issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org - Progress (2026-11-29)
+    - crates/ah-cli/src/agent/start.rs - `record_agentharborfs_launch_workspace`, `launch_registered_runs`
+    - crates/ah-cli/src/run_sessions.rs - `agentharborfs_recorded_provider`; `record_workspace` records `branchId`
+    - crates/ah-cli/src/session_write.rs, crates/ah-cli/src/daemon/session_writer.rs - `SessionOp::RecordWorkspace::branch_id`
+    - crates/ah-cli/src/session_run.rs - AgentHarborFS sessions run in their branch directory (`SessionRuntime::Local`)
+    - crates/ah-rest-server/src/auto_snapshot.rs - transport-qualified AgentHarborFS records take no automatic snapshots
+    - crates/ah-cli/tests/session_run_snapshot.rs - AgentHarborFS (FUSE, interpose) and Btrfs e2e cases
+    - specs/CLI/README.md - Session Workspace Recording (AgentHarborFS provider)
+    - crates/ah-rest-api-contract/src/types.rs - `WorkspaceInfo::continuous_snapshots` / `transport`, `ContinuousSnapshots` (2026-11-30 decisions)
+    - crates/ah-cli/src/run_sessions.rs - `WorkspaceRecord`, `workspace_record_json`, `agentharborfs_transport`; `LaunchRunDescriptor::continuous_snapshots`
+    - crates/ah-cli/src/session_write.rs, crates/ah-cli/src/daemon/session_writer.rs - `SessionOp::RecordWorkspace(WorkspaceRecord)`, `LaunchWire::continuous_snapshots`
+    - crates/ah-cli/src/agent/start.rs - `recorded_continuous_snapshots`; the three record paths and the ACP path record it
+    - crates/ah-cli/src/detach.rs, crates/ah-cli/src/agent_launchers.rs - `LaunchSession`/`DetachableWork::continuous_snapshots` for a `--branch` registration
+    - crates/ah-rest-server/src/auto_snapshot.rs - `session_snapshot_provider` reads `continuousSnapshots`; `requested_continuous_snapshots`, `inherited_continuous_snapshots`
+    - crates/ah-rest-server/src/models.rs, handlers/tasks.rs, handlers/sdk.rs, handlers/sessions.rs - sessions the server creates record the opt-in; `session_snapshot_provider_label` reads `transport`
+    - issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org - Progress (2026-12-01)
+    - crates/ah-rest-server/src/models.rs - `InternalSession::created_from_request`, `PERSISTED_CREATED_FROM_REQUEST_KEY`, `creator()`
+    - crates/ah-rest-server/src/auto_snapshot.rs - `SessionCreator`; `session_snapshot_provider(session, creator)`
+    - issues/2026-12-01-ah-branch-create-does-not-report-the-agentharborfs-transport-it-used-so-a-branch-of-an-interpose-snapshot-reads-as-fskit.org - follow-up (not M2 scope): the accepted FSKit mislabel
+    - crates/ah-cli/src/agent/start.rs - option A: `settle_launch_workspace` binds a Linux kernel-transport AgentHarborFS branch
+    - crates/ah-cli/src/agent/start_launch_workspace.rs - option A: `AgentStartArgs::record_launch_workspace` (replaces `record_bound_launch_workspace` and `record_agentharborfs_launch_workspace`) and `agentharborfs_transport_of`, a child module of start.rs; moved there in review because start.rs had grown past the 1 MiB `check-added-large-files` limit
+    - crates/ah-cli/src/run_sessions.rs - option A: `agentharborfs_branch_is_bound_over_source`
+    - crates/ah-cli/src/session_run.rs - option A: a Linux kernel-transport AgentHarborFS session is a `LocalSnapshot`
+    - crates/ah-cli/tests/session_run_snapshot.rs - option A: the AgentHarborFS FUSE case
+    - crates/ah-cli/src/session_cmd.rs - `format_session_isolation`: the `Isolated:` line, `agentharborfs branch <id> (<transport>)` for AgentHarborFS (2026-12-04)
+    - crates/ah-rest-api-contract/src/types.rs - `WorkspaceInfo::branch_id`: the recorded `branchId` read back into the session view (2026-12-04)
+    - issues/2026-12-03-the-git-inspection-of-a-session-bound-over-its-source-path-reads-the-source-checkout-so-the-agents-work-is-never-recorded.org - follow-up (not M2 scope): the Git inspection of a bound session reads the source checkout
+
+*** Outstanding Tasks
+    - [X] Option A, code (operator's decision of 2026-11-30, relayed by ah-fleet-mgmt; replaces option C): on Linux a direct AgentHarborFS kernel-transport launch binds its branch directory over the source path, as ZFS/Btrfs do, and `ah session run` uses the same path-preserving view (built and tested 2026-12-03)
+    - [X] Option A, approval: the operator's approval of its spec text (d74309aaac; the option A Spec Changes entries): approved 2026-12-04 by operator (relayed by ah-fleet-mgmt), with the M2 spec diff 047b7328ce..d74309aaac
+    - [X] Operator approval of the pending Spec Changes entries (specs/CLI/README.md "Session Workspace Recording", specs/FS-Snapshots/FS-Snapshots-Overview.md, and the option C entries); the continuousSnapshots opt-in key and the AgentHarborFS `transport` are implemented with passing tests (2026-12-01): approved 2026-12-04 by operator (relayed by ah-fleet-mgmt), with the M2 spec diff 047b7328ce..d74309aaac (30cc9f0bc1, d74309aaac, and 7b0f684f2c's option C text it replaces)
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session_cmd.rs — `SessionCommands` (add `Run` beside `Attach`), `handle_session_attach` for session resolution
+    - crates/ah-tui/src/tui_config.rs — `TuiConfig`, where the TUI sections are read
+    - crates/ah-core/src/local_task_manager.rs — where `tui_user_shell` is threaded today
+
+** M3: Opening and focusing a tool: new-window and split
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1 M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] The `WorkspaceTools` implementation: builds the tool's command from `[workspace-tools]` and runs it through `ah session run`
+    - [X] `new-window`: a new multiplexer window named after the session and tool, through `Multiplexer::open_window`; with no external multiplexer (or under ah-mux-ah) a full-screen view reached through the view switcher (tmux by e2e; the viewer-hosted view by a `SwitchableSession` test, not end to end)
+    - [X] `split`: through the viewer's one split routine (the path click-to-open uses), direction `session-viewer.side-split-direction` (see Implementation Details); on zellij the routine focuses the planned pane before splitting it (specs/Clickable-Identifiers.md § Split routine, "zellij"), and on zellij, which keeps one visible name per pane, a tool's pane keeps the split routine's marker beside its own; under GNU screen, which cannot split a chosen pane, a split tool opens in the viewer's built-in split; on zellij 0.44.1 views from the fourth on halve the newest side pane (known limit, operator decision 2026-12-03, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+    - [X] The opened pane is marked (`@ah_workspace_tool=<session>:<tool>` on tmux, the backend's `tag_pane` elsewhere); pressing the key again focuses it, also after the session TUI restarts; open-new opens a second one — marking, focusing and open-new are tested end to end; "after the session TUI restarts" is shown by a stand-in (a fresh viewer process with a new port), as the operator decided on 2026-12-01, not by a restart of the session TUI itself (issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org)
+    - [X] Exit status 0 closes the pane or window; non-zero keeps it open with the status and "press any key to close"; ending the session does not close tools
+    - [X] The post-record viewer is given the `[workspace-tools]` port for the recorded session (`agent_session_loop::build_viewer_session`; manager decision 2026-12-01, settled by SVSB-AREQ13 and TWT-AREQ2): a click on its keyless chips opens the tool in the session's workspace after the session ended. The `.ahr` replay viewer is not in M3 (operator decision 2026-12-01): M4b
+
+*** Spec Changes
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates example); Segments (the Tools row)
+      summary: Status correction, no behaviour change: the `tools` widget is live in the live recorder and the post-record viewer, which are given the `[workspace-tools]` port for their session (its workspace staying the tools' working directory after the session ended); the `.ahr` replay viewer is given no configured port yet (M4b).
+      commits: this commit
+      approval: editorial
+    - spec: specs/TUI-PRD.md
+      sections: Task Window and Workspace Tools ("Where the tool runs")
+      summary: Status correction, no behaviour change: `ah session run` is implemented for local sessions (M2) and refuses remote, devcontainer and VM sessions; it was still described as not implemented.
+      commits: this commit
+      approval: editorial
+    The two spec texts that go with the operator's decisions of 2026-12-03, the zellij minimum of 0.44 (specs/Terminal-Multiplexers/Zellij.md) and the TWT-AREQ2 sentence that an unmarked tool's pane is said in the status row (specs/TUI-PRD.md), are not changed by this milestone: they land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
+
+*** Deviations
+    Changes to this plan (not to a spec), each with its ruling or approval:
+    - M3 Verification (e2e_workspace_tool_split_uses_the_split_routine): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine and CLK-AREQ8, no spec change. The test's description said the multiplexer's pane count stays unchanged; it now states the routine's specified outcome (one pane marked `ah_side_split=<anchor>` in the side split, the anchor keeping its half, later tools subdividing the side split). The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the spec settles this, relayed by the coordinator.
+    - M3 Verification (e2e_workspace_tool_found_after_tui_restart); M3 Follow-up Tasks: plan change. The restart test is a stand-in (a fresh viewer process with a new port focuses the pane marked earlier), because no session TUI that carries the tools can restart while its session runs; a real restart test is the issue issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org. Approved 2026-12-01 by operator (relayed by the coordinator).
+    - M3 Deliverables (the post-record viewer); M3 Verification (e2e_workspace_tool_post_record_chip_opens_in_workspace): plan fix that agrees with specs/Session-Viewer-Status-Bar.md SVSB-AREQ13 and specs/TUI-PRD.md TWT-AREQ2 ("their working directory remains the session's workspace until branch cleanup removes it"), no spec change: M3 gives the post-record viewer the `[workspace-tools]` port, which no milestone had assigned. The manager (ah-fleet-mgmt) ruled on 2026-12-01 that the specs settle this, relayed by the coordinator.
+    - M4b (new); M4 Follow-up Tasks: plan change. The `.ahr` replay viewer's port, and what its chips say once the session's workspace is gone, move out of M3 into a new milestone M4b, which also carries the specs/CLI/session.md sentence for that case. Approved 2026-12-01 by operator (relayed by the coordinator).
+    - M3 Implementation Details (GNU screen counts as "cannot split"): plan fix that agrees with specs/Clickable-Identifiers.md § Split routine, no spec change. Under GNU screen, which can neither target nor focus a region, a split tool opens in the viewer's built-in split. The manager (ah-fleet-mgmt) ruled on 2026-12-02 that the spec settles this, relayed by the coordinator.
+    - M3 Verification (zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers); M3 Implementation Details; M3 Follow-up Tasks: plan change. On zellij 0.44.1 views from the fourth on halve the newest side pane rather than the planner's largest (`zellij run` does not follow `focus-pane-id`); accepted as a known limit, the test asserts the anchor split once, both markers and the first three views, and the issue tracks the upstream report and restoring the fourth view's assertion. Approved 2026-12-03 by operator (relayed by the coordinator).
+
+*** Verification
+    - test_name: e2e_workspace_tool_opens_once_then_focuses
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server; leader t twice leaves one marked terminal pane, focused, whose cwd is the workspace
+      status: passing
+      vacuity_guard: A tmux client is attached (tmux focuses only an attached session), and before the second press the recorder's window is made the one shown, so a focused terminal afterwards is the second press's doing; the terminal pane's process tree runs `ah session run <session> --tty --`; its window is named `ah-terminal-<session>`. The recorder's own pane is in the workspace too, so the working directory alone would not show that `ah session run` set it; the process-tree check does
+      negative_control: Removing the marker lookup makes the second press open a second pane and the test fails (verified 2026-12-01: with the lookup in `open_or_focus_workspace_tool` disabled, the second press opened a second marked `ah-terminal-<session>` pane and the test failed; reverted)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that records its session id and sleeps, with a placeholder key and a dead-end base URL; the recorder, the daemon, the tmux adapter and `ah session run` are production code
+    - test_name: e2e_workspace_tool_open_new_opens_a_second
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: The palette's Open another terminal opens a second marked pane
+      status: passing
+      vacuity_guard: The first terminal is open before the palette runs the command; each of the two panes runs `ah session run`, each in a window of its own
+      allowed_mocks: As above
+    - test_name: e2e_workspace_tool_split_uses_the_split_routine
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server, placement = split and session-viewer.side-split-direction = vertical; (a) the first tool adds exactly one pane, marked both `ah_side_split=<anchor pane>` and `@ah_workspace_tool=<session>:<tool>`; (b) the anchor (the session's pane) keeps its half of the window, side by side, at full height; (c) a second tool subdivides the side split (the first tool's pane is split) and the anchor is not split again
+      status: passing
+      vacuity_guard: The anchor fills its window before the first tool; the first tool's pane is narrower after the second tool
+      falsifying_mutation: Making `split_beside_viewer` split the anchor for every request (the planned side pane ignored) fails (c), "the anchor is not split a second time" (verified 2026-12-01; reverted)
+      allowed_mocks: As above
+    - test_name: e2e_workspace_tool_nonzero_exit_holds_the_pane
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: A tool that exits 1 stays open showing the status; one that exits 0 closes
+      status: passing
+      vacuity_guard: The held pane is still alive seconds after the message, and its own output (`CHANGES-RAN`) is on it; the tool that exits 0 left its file in the workspace (its working directory) before its window was gone
+      negative_control: A key in the held pane closes it
+      allowed_mocks: As above
+    - test_name: e2e_workspace_tool_survives_session_end
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Required by the deliverable "ending the session does not close tools". Private tmux server; the terminal is opened through the live recorder; the session then ends the normal way (the stand-in agent exits, Esc closes the recorder, the `ah claude` launch ends); the terminal's pane is still there, alive, still marked `@ah_workspace_tool=<session>:terminal`, and its shell still runs under `ah session run`
+      status: passing
+      vacuity_guard: Before the session ends the terminal runs through `ah session run` in the workspace; the launch's exit is observed (`AH-EXITED` in its pane), not assumed
+      negative_control: A recorder that kills its session's marked tool panes when it ends makes the terminal's pane disappear and the test fails (verified 2026-12-01: a teardown in `record.rs` killing panes marked `<session>:*` failed the test with "the terminal's pane is gone after the session ended"; reverted)
+      allowed_mocks: As above; the stand-in agent waits for a release file and exits 0
+    - test_name: e2e_workspace_tool_found_after_tui_restart
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: A fresh viewer process with a new workspace-tools port (`workspace_tools_viewer_probe`), on the same session and the same private tmux server, presses leader e and focuses the editor pane the live recorder marked earlier; no second pane opens (one marked editor pane, the total pane count unchanged) and tmux's active pane is the one marked before. This proves rediscovery by marker with no in-memory state, standing in for a real restart (operator's decision of 2026-12-01; issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org)
+      status: passing
+      falsifying_mutation: Disabling the marker lookup in `open_or_focus_workspace_tool` makes the fresh viewer open a second `ah-editor-<session>` pane and the test fails (verified 2026-12-01; reverted)
+      vacuity_guard: Before the press the client shows the probe's window, so the editor being focused afterwards is the probe's doing; the probe reports that it handled the keys
+      allowed_mocks: As above; the probe builds the live recorder's `SwitchableSession` and the production port, and draws nothing
+    - test_name: the_planner_splits_the_anchor_once_then_the_largest_side_pane
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: The split routine's planner splits the anchor only for the first view, then the largest side pane, the newest among equals; it never returns the anchor again
+      status: passing
+    - test_name: hosted_workspace_tool_is_focused_again_and_open_new_hosts_another
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: With no external multiplexer, leader t hosts the terminal as a full-screen view the view switcher lists and shows, keys go to it, leader t again shows it without asking the port, and Open another terminal hosts a second view
+      status: passing
+      negative_control: Before a tool is open the same bare key reaches the agent
+      allowed_mocks: `HostingTools`, a fake of the port answering `ToolOpened::InViewer` with a `sleep` pane (justified beside it)
+    - test_name: a_tool_opens_in_a_marked_window_through_ah_session_run
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: The port opens the editor in a window `ah-editor-<session>` running `/bin/sh -c` the pane script with `ah session run <session> --tty --` the expanded template, marks the pane `<session>:editor`, focuses it on the key again and opens a second on Open another
+      status: passing
+    - test_name: split_placement_splits_beside_the_viewer
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: placement = split splits through `split_beside_viewer` in the side split's direction and opens no window
+      status: passing
+    - test_name: without_a_multiplexer_the_viewer_hosts_the_tool
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: With no external multiplexer the port answers `InViewer`: full screen for new-window, the side split for split
+      status: passing
+    - test_name: the_key_opens_a_marked_window_once_then_focuses_it
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: Find-then-focus over the Multiplexer trait; another tool of the same session gets its own window
+      status: passing
+    - test_name: title_marker_backends_find_the_window_by_its_title
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: GNU screen (markers are window titles) and marker-less backends find the tool's window by its title `ah-<tool>-<session>`
+      status: passing
+    - test_name: the_pane_script_holds_only_a_failed_tool
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: The pane script, run under /bin/sh with a stand-in `ah`, ends at once on status 0 and shows `[Terminal exited with status 3] press any key to close` on status 3
+      status: passing
+    - test_name: e2e_workspace_tool_post_record_chip_opens_in_workspace
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server; a session `ah claude` launched ends the normal way; `ah agent record --agent-activity-ui --session-id <session>` in its workspace shows the post-record viewer once its agent exits; in its native view (F4; the Agent Activity view asks the terminal for no mouse reports, issues/2026-12-02-the-post-record-viewers-agent-activity-view-asks-for-no-mouse-reports-so-its-tools-chips-cannot-be-clicked.org) a click on its `Shell` chip (an SGR mouse press and release sent by the attached client's terminal, which tmux with `mouse on` hands to the viewer) opens one terminal marked `@ah_workspace_tool=<session>:terminal`, in a window `ah-terminal-<session>`, whose working directory is the session's workspace
+      status: passing
+      vacuity_guard: Before the click no terminal of the session exists; the viewer is the post-record one (keyless chips `Shell  Editor`, no leader caption, its recorder still running); the terminal's process tree runs `ah session run <session> --tty --`, since the viewer's own pane is in the workspace too
+      falsifying_mutation: Not giving `build_viewer_session` the port leaves the row without a chip and the test fails waiting for it (verified 2026-12-02: "timed out waiting for the post-record viewer shows its chips"; reverted)
+      allowed_mocks: As for the other e2e tests (the shell-script `claude`); the post-record viewer's own agent is `sh -c 'echo …'`, since the viewer, not an agent, is under test
+    - test_name: test_marker_names_hold_several_markers
+      file: crates/ah-mux-core/src/lib.rs
+      description: One visible pane name holds every marker of a pane (`ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`): a second key is appended, the same key replaced in place, a program's title replaced; each marker is found by itself and only an exact key and value matches
+      status: passing
+    - test_name: the_split_routine_focuses_the_planned_pane_before_splitting_on_zellij
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: Over a model of zellij's semantics (`split_model.rs`: `zellij run` splits the focused pane whatever the target), with the user back in the anchor before each request, the routine focuses each planned pane before splitting it; the anchor is split once, then the side panes, and each new pane is named with the side split's marker
+      status: passing
+      falsifying_mutation: Removing the focus before the split makes every split divide the anchor and the test fails (verified 2026-12-02; reverted)
+      allowed_mocks: `SplitModel`, a model of each backend's split, focus and marker semantics (justified in its header); the real zellij is driven by zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers
+    - test_name: the_split_routine_targets_the_planned_pane_on_tmux
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: tmux honours the target: the planned panes are split as planned with no focus asked for
+      status: passing
+      allowed_mocks: `SplitModel` (as above)
+    - test_name: split_tools_keep_the_side_split_marker_on_every_backend
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: With placement = split, on the tmux and zellij models, the terminal's pane carries both `ah_side_split=<anchor>` and `ah_workspace_tool=s-1:terminal`; the editor then finds the side split (two side panes) and subdivides it; the terminal's key focuses its pane again and opens nothing
+      status: passing
+      falsifying_mutation: Making `merge_pane_marker_name` return the new marker alone (a second tag erases the first, the defect it fixes) fails the test on zellij (verified 2026-12-02, together with the real-zellij and the then real-screen marker tests, which failed on the lost `ah_side_split` marker; reverted)
+      allowed_mocks: `SplitModel` (as above)
+    - test_name: zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers
+      file: crates/ah-cli/tests/split_routine_zellij.rs
+      description: Run as production runs it: `workspace_tools_viewer_probe split-tools` runs inside a pane of a real zellij session (private socket directory, a real client in a private tmux server; started with `zellij run`, so its pane is the anchor) and opens four tools with `placement = split` through `open_or_focus_workspace_tool` (terminal, editor, changes, another terminal), focusing its own pane before each as a user working in the viewer does. From the listings it records after each: the session's (anchor) pane is split exactly once and keeps its half through all four tools; every tool opens as a real zellij pane named `ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`; the first three views follow the planner exactly (the anchor's other half, then the first tool's pane halved, then the second's). The fourth view's target is not asserted (zellij 0.44.1 known limit, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org)
+      status: passing
+      vacuity_guard: Every tool must open; each of the first three views must divide exactly the planned pane (halved, give or take zellij's one-column border shifts)
+      falsifying_mutation: Dropping the `ah_side_split` marker in `split_beside_viewer` fails the test ("the terminal's pane" is not found by its name; verified 2026-12-03, reverted). Making the routine split the anchor every time does not fail it on zellij 0.44.1, which ignores both the target and the focus (verified 2026-12-03, reverted); that is the known limit above
+      allowed_mocks: None: a real zellij server; a missing zellij or tmux fails the test
+    - test_name: test_current_pane_id_is_the_adapters_pane_id
+      file: crates/ah-mux/src/zellij.rs
+      description: The pane zellij names in a process's environment (`ZELLIJ_PANE_ID`, `ZELLIJ_SESSION_NAME`) is reported as `<session>.terminal_<n>`, the id focus_pane, tag_pane and the marker lookup use, so the split routine's anchor can be focused
+      status: passing
+    - test_name: a_split_tool_under_screen_opens_in_the_viewer_and_screen_is_not_split
+      file: crates/ah-tui/tests/workspace_tools_screen.rs
+      description: The production port given the real GNU screen backend (a private screen session with a display attached from a private tmux server): a `placement = split` tool opens in the viewer's built-in side split (`ToolOpened::InViewer`, split mode Vertical), screen's region count (from its `layout dump`) stays 1 and no screen window opens; a `new-window` tool still opens a screen window, and the regions stay 1
+      status: passing
+      vacuity_guard: The display is checked to show exactly one region before the split; the new-window tool shows the backend is live and used
+      allowed_mocks: None
+    - test_name: a_split_under_a_multiplexer_that_cannot_split_is_hosted_by_the_viewer
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: Under a multiplexer whose `can_split_a_chosen_pane` is false, `placement = split` is hosted in the viewer's split (no multiplexer line in its script) and the multiplexer is neither split nor given a window; `new-window` still opens a window there
+      status: passing
+      allowed_mocks: `FakeMux` (the port's fake, justified beside it)
+    - test_name: only_backends_that_split_a_chosen_pane_can_split
+      file: crates/ah-tui-multiplexer/src/view_placement.rs
+      description: The routine's backend selection (`outer_multiplexer_can_split`): tmux and zellij can split, GNU screen cannot
+      status: passing
+      allowed_mocks: `SplitModel` (as above)
+
+    - test_name: test_split_pane_reports_an_error_when_run_opened_no_pane
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij's `split_pane` names the pane `zellij run` opened (the id it printed, else the one pane the listing gained) or fails: no pane listed, several new panes, or a session that cannot be listed is a `CommandFailed` naming the cause, never an id that names no pane (`pane_opened_by_run`)
+      status: passing
+      falsifying_mutation: Making `pane_opened_by_run` answer the old placeholder for `NoneListed` fails it (it got `Ok("zellij-pane-s")`; verified 2026-12-03, reverted)
+    - test_name: a_split_that_opened_no_pane_is_an_error_not_opened
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: On the zellij model with a `zellij run` that opens no pane (answered by the adapter's own `pane_opened_by_run`), the split routine (`split_beside_viewer`) and the tool's placement (`open_or_focus_workspace_tool`, placement = split) return the error, not `Opened { tagged: false }`, and nothing is marked
+      status: passing
+      falsifying_mutation: The same placeholder answer fails it (the split routine answered `Ok("zellij-pane-zs")`; verified 2026-12-03, reverted)
+      allowed_mocks: `SplitModel` (as above), whose no-pane answer is the zellij adapter's production decision function
+    - test_name: test_tag_pane_never_renames_from_a_name_it_could_not_read
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij's tag attempts (`tag_listed_pane`, the body of `tag_pane` over its `list-panes` and `rename-pane` calls): a first listing that fails renames nothing, and the next attempt merges the marker into the name it read (`ah_side_split=…,ah_workspace_tool=…`), renaming once; a listing that never answers renames nothing and fails naming the listing's error
+      status: passing
+      falsifying_mutation: Restoring the old attempt (a failed listing keeps the previous name, the marker alone on the first attempt) fails it: the pane is left named `ah_workspace_tool=s-1:terminal`, its `ah_side_split` erased (verified 2026-12-03, reverted)
+      allowed_mocks: closures standing in for `list-panes` and `rename-pane` (the attempt logic is under test; the real zellij rename is covered by zellij_split_tools_from_a_viewer_pane_split_where_planned_and_keep_both_markers)
+    - test_name: the_title_lookup_does_not_take_another_sessions_window
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: On a backend whose markers are window titles and on one without markers, the editor of session `s-1` is not found as the window `ah-editor-s-10` of session `s-10`: the key opens `s-1`'s own window and then focuses it
+      status: passing
+      falsifying_mutation: Making `find_marked_placement` look the title up with `list_windows(Some(title))` (substring) again fails it: `s-1`'s key focuses `s-10`'s window `w0` (verified 2026-12-03, reverted)
+      allowed_mocks: `FakeMux` (justified beside it)
+    - test_name: test_windows_titled_matches_the_whole_title
+      file: crates/ah-mux/src/screen.rs
+      description: GNU screen's exact title lookup keeps only the window titled exactly `ah-editor-s-1` of a listing whose substring filter also returns `ah-editor-s-10` and `xah-editor-s-1`
+      status: passing
+    - test_name: the_repo_flag_names_the_workspace_before_the_working_directory
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: `recorded_session_workspace`, the workspace both the live recorder's and the post-record viewer's tools use, is the `--repo` path (canonicalized) when given, else the working directory
+      status: passing
+    - test_name: zellij_split_capability_follows_its_version
+      file: crates/ah-mux/src/zellij.rs
+      description: `zellij_version_can_split_a_chosen_pane`, the decision behind zellij's `can_split_a_chosen_pane`: 0.44.0, 0.44.1, 0.44.3, `zellij 0.44.1`, `v0.45.0` and 1.0.0 can split a chosen pane; 0.43.1, 0.43.99, 0.40.0, an empty or unparsable version and no version at all cannot
+      status: passing
+      falsifying_mutation: Making `zellij_version_can_split_a_chosen_pane` answer true for every version (the gate reverted) fails it at `0.43.1` (verified 2026-12-04, reverted)
+    - test_name: zellij_below_0_44_cannot_split_and_split_tools_open_in_the_viewer
+      file: crates/ah-tui/tests/workspace_tools_zellij_version.rs
+      description: The real zellij backend over a stand-in `zellij` that reports a set version: for 0.43.1 and for a `--version` that fails, `outer_multiplexer_can_split` is false and the production port hosts a `placement = split` tool in the viewer's side split (`ToolOpened::InViewer`, split mode Vertical), asking zellij for nothing but its version; for 0.44.0 and 0.44.1 the routine can split and the tool goes to zellij
+      status: passing
+      negative_control: the 0.44.x cases
+      falsifying_mutation: The same reverted gate fails it: "zellij 0.43.1: the split routine must not split it" (verified 2026-12-04, reverted)
+      allowed_mocks: the stand-in `zellij` script (justified in the file's header: one zellij release is installed on a host, and the 0.43 behaviour cannot be reached with it)
+    - test_name: a_pane_whose_marking_failed_is_reported
+      file: crates/ah-tui-multiplexer/src/workspace_tool_placement.rs
+      description: A tool pane that opened (new window or split) but whose `tag_pane` failed is `Opened { tagged: false, marking_failed: true }`; on a backend without markers (`NotAvailable`) it is `marking_failed: false`
+      status: passing
+      falsifying_mutation: Answering `(false, false)` for a failed `tag_pane` (the flag reverted) fails it: `NewWindow: Opened { …, tagged: false, marking_failed: false }` (verified 2026-12-04, reverted)
+      allowed_mocks: `FakeMux` (justified beside it), given a `tag_fails` switch
+    - test_name: lrk_tool_whose_pane_cannot_be_marked_says_it_cannot_be_refocused
+      file: crates/ah-tui/tests/live_recorder_leader_key.rs
+      description: The live recorder's `SwitchableSession` with the production port (`SessionWorkspaceTools`, new-window) over a multiplexer whose `tag_pane` fails: leader `t` opens the tool and the rendered status row says `Terminal opened, but cannot be refocused`; the key again opens another window. Negative control: with marking that works the row says nothing of it and the key focuses the one window
+      status: passing
+      negative_control: the multiplexer whose marking works
+      falsifying_mutation: Mapping a `marking_failed` placement to `ToolOpened::Placed` (the port's mapping reverted) fails it: the status row shows no notice (verified 2026-12-04, reverted)
+      allowed_mocks: `MarkingMux` (justified in the file's header: no real backend fails `tag_pane` on demand)
+    - macOS 26.5 on Apple silicon (m3), 2026-12-07, at m3-mac fbf610f79b (9bfc5a55d8 plus the e2e port and the WA3b lint fix bbb9485660). Every test above ran and passed, counted from nextest's summaries.
+      The runs: `-p ah-mux-core -p ah-mux -p ah-tui-multiplexer`, 347 run, 347 passed, 1 skipped (`ah-mux::integration_tests tests::gui::test_kitty_comprehensive`, `#[ignore]` because Kitty needs GLFW/X11; not an M3 test). `-p ah-tui --lib --test live_recorder_leader_key --test workspace_tools_screen --test workspace_tools_zellij_version --test replay_viewer_leader --test status_row_layout -E 'test(/^workspace_tools::/) | kind(test)'`, 63 run, 63 passed. `-p ah-cli --test split_routine_zellij --test workspace_tools_e2e --test cli_doc_flag_parity`, 11 run, 10 passed, 1 failed (below). `workspace_tools_e2e` alone twice more, 7 of 7 each time: once on the dev shell's tmux and once with the host's tmux 3.8 first on `PATH`.
+      Multiplexers: the dev shell's tmux 3.6a, zellij 0.44.1 and GNU screen 5.0.1 for every run; the host's tmux 3.8 for the one e2e run (the host's zellij 0.44.3 was not run in this verification). Apple's `/usr/bin/screen` (4.00.03) is not supported: `workspace_tools_screen` fails in its fixture with it, because 4.00.03 has neither `layout` nor `-Q`. That is issues/2026-12-07-apples-gnu-screen-4-00-03-lacks-q-and-layout-so-the-screen-backend-cannot-list-mark-or-refocus-windows.org.
+      The e2e port: the seven `workspace_tools_e2e` tests were built for Linux only because their fixture read `/proc`. They now run on macOS too, reading the same process facts from `ps` (`descendants`, `processes_under` in `common/launch_fixture.rs`, and `reap_namespace` in `common/private_daemon.rs`). The Linux code paths and every assertion are unchanged.
+      The one failure, `cli_doc_flag_parity::every_command_the_specs_document_is_a_command_the_binary_accepts` ("ah agent-config preview"), is not M3's. On this host it fails the same way at the merge base 219ec8c4cd and passes on agents 7619c94348, which has the fix cae065ee35, so it goes away when agents is merged in.
+
+*** Implementation Details
+    **The port.** `SessionWorkspaceTools` (`crates/ah-tui/src/workspace_tools.rs`) implements `WorkspaceTools` over `[workspace-tools]`: M2's `WorkspaceToolsKeys::resolve` (read from the merged configuration with `config_core::extract::get`; `tui-user-shell` the terminal's alias) decides which tools are configured (terminal and editor always, through their defaults; changes only when set). Opening expands the template with `{workspace}` (the session's workspace), `{branch}` (read from the workspace with `ah_repo::VcsRepo`, only when the template names it), `{session}` and `{editor}` (the `editor` key, `Settings::editor_program`). `workspace_tools_for_this_terminal` builds it for the live recorder: `ah` is the running executable, and the target is the external multiplexer this process runs in (`determine_multiplexer_choice` + `build_user_multiplexer`: inside tmux the server and session of this pane, not the dashboard's socket), else the viewer itself. `record.rs` `execute` injects it, right after `build_live_switchable_session`, for the recorded session (its `--session-id`, and as the workspace `recorded_session_workspace`: the `--repo` path, else the working directory, canonicalized, the same directory the post-record viewer uses) in place of M1's `UnconfiguredWorkspaceTools`; a recording with no session id keeps the unconfigured port.
+
+    **The trait changed.** `WorkspaceTools::open` now returns `Result<ToolOpened, WorkspaceToolError>`: `ToolOpened::Placed` (the port placed or focused the tool in a multiplexer), `ToolOpened::PlacedUnmarked` (placed, but its pane could not be marked; below) or `ToolOpened::InViewer(HostedTool)` (no external multiplexer: the viewer hosts it). The fakes of M1 and M4 (`RecordingTools` in three test files) answer `Placed`.
+
+    **The pane's command** (`ah_tui_multiplexer::tool_pane_script`): `ah session run <session> --tty -- <tool command line>` (the line as one argument, so `ah session run` runs it with the user's shell in the workspace, M2), then the status: 0 ends the script; anything else prints `[<Tool> exited with status <N>] press any key to close` and reads one key in non-canonical mode before it ends. A multiplexer runs it as `/bin/sh -c <script>` (the user's `default-shell` need not be POSIX). tmux's adapter wraps every window command with `remain-on-exit on`, which would keep a pane whose tool exited 0, so on tmux the script turns it off for its own pane first. `ah session run` itself is unchanged (the black box M2 built). Ending the session does not close a tool: nothing ties the pane to the session's processes, which `e2e_workspace_tool_survives_session_end` shows (the agent exits and the recorder closes; the tool's pane and its `ah session run` shell stay).
+
+    **new-window** (`ah_tui_multiplexer::open_or_focus_workspace_tool`, `crates/ah-tui-multiplexer/src/workspace_tool_placement.rs`): `Multiplexer::open_window` with the title `ah-<tool>-<session>`, focused, the window's one pane marked `ah_workspace_tool = <session>:<tool>` through `tag_pane` (tmux: the pane option `@ah_workspace_tool`). The tool's key first looks the marker up (`find_marked_placement`, the lookup `find_attach_placement` now shares, factored out of `attach_placement.rs`) and focuses the pane it finds; nothing is kept in the TUI, so the lookup does not depend on the process that opened the pane. Open another skips the lookup. A backend whose markers are window titles (GNU screen) keeps the window's title, and one without markers is found by it too. That title lookup matches the whole title (`Multiplexer::list_windows_titled`, new in `ah-mux-core`; implemented by GNU screen, kitty and WezTerm, whose listings carry titles), so `ah-editor-s-1` is not the window `ah-editor-s-10` that `list_windows`' substring filter also returns; a backend that cannot match a title exactly (iTerm2, Ghostty, Tilix, Windows Terminal, the editor backends) answers `NotAvailable`, and the lookup then keeps the substring lookup those backends had before, so a second press still focuses there; on them alone the `s-1`/`s-10` collision remains (Follow-up Tasks). `find_attach_placement` shares the lookup, so the same holds for attachments. With no external multiplexer the viewer hosts the tool (`SwitchableSession::host_workspace_tool`): an interactive `ah-mux-ah` pane running the same script without the tmux line, full screen, added to the view switcher and shown; the key again shows it (`ViewCompositor::raise_view`) instead of asking the port; while it is shown and focused it takes every key but the leader. The live recorder's loop now pumps hosted panes (a 30 ms tick only while one is hosted), reaps them on exit, and resizes them.
+
+    **split**: under an external multiplexer the port splits through `ah_tui_multiplexer::split_beside_viewer`, which click-to-open's external dispatch (`agent_session_loop.rs` `dispatch_external_editor_open`) calls too, so the two share one routine; without one, the viewer hosts the tool in its side split (the compositor path the in-viewer file view uses). The routine (`crates/ah-tui-multiplexer/src/view_placement.rs`) implements the outer-multiplexer side of specs/Clickable-Identifiers.md § Split routine: the anchor is the viewer's pane (`$TMUX_PANE` under tmux, else the backend's current pane); the panes it opened are found by the marker `ah_side_split=<anchor>`, in opening order; the planner `plan_side_split` (pure arithmetic: the anchor is split once, then the largest side pane, the newest among equals, is halved) picks the pane to split; the split targets that pane in the direction `session-viewer.side-split-direction` (which `Settings` now reads, inheriting `default-split-mode`) and the new pane is marked. Deviations from that section, to be settled by CLK3 of the Clickable-Identifiers plan, which owns the routine: the planner lives in `ah-tui-multiplexer`, not `ah-mux-ah`; it replays its splits from the number of open side panes, so a side pane the user closed makes its next choice approximate (it never splits the anchor again); the built-in multiplexer still lays views out with the compositor's own split chain; closing is not part of the routine; and on zellij 0.44.1 views from the fourth on halve the newest side pane, not the planner's largest, because `zellij run` does not follow `focus-pane-id` (known limit, operator decision 2026-12-03, issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org).
+
+    **GNU screen counts as "cannot split"** (manager's reading of the spec, 2026-12-02; no spec change). § Split routine uses an outer multiplexer's `split_pane` only "under an outer multiplexer that can split", and otherwise composes the built-in multiplexer inside the viewer; and its anchor "keeps half of the window and is never split twice", which takes a split of a pane the routine chooses. Screen can neither target nor focus a region (its `split` divides the focused region; specs/Terminal-Multiplexers/GNU-Screen.md § Region Navigation), so for the routine it cannot split. The backend says so through a trait capability, `Multiplexer::can_split_a_chosen_pane` (default true, screen false), and the routine's backend-selection point is `ah_tui_multiplexer::outer_multiplexer_can_split`, which cites both passages. The port (`SessionWorkspaceTools::open`) asks it: a `placement = split` tool under screen is hosted in the viewer's built-in side split, as with no outer multiplexer; `new-window` still opens a screen window. The click-to-open editor's external dispatch (`dispatch_external_editor_open`, consumer 4 of the section, owned by the Clickable-Identifiers plan's CLK3) is unchanged. The click-to-open dispatch still reaches tmux through `multiplexer_by_name` (Agent Harbor's dashboard socket), as before M3.
+
+    **Markers on single-marker backends.** tmux keeps one pane option per marker key, so a split tool's pane carries `@ah_side_split=<anchor>` and `@ah_workspace_tool=<session>:<tool>` side by side. zellij (the pane name) and GNU screen (the window title) keep one visible name per pane, and the tool's tag used to erase the routine's: the next tool then found no side pane and split the anchor again. Both now keep every marker of a pane in that name: one or more `<key>=<value>` markers joined by `,` (`ah_side_split=<anchor>,ah_workspace_tool=<session>:<tool>`). The encoding has one source of truth in `ah-mux-core`: `pane_marker_name` (one marker; a value may hold no whitespace, control character or `,`, a key is `[A-Za-z0-9_]+`), `parse_pane_marker_name`, `pane_marker_name_carries` and `merge_pane_marker_name` (the markers already there kept in order, the same key replaced in place, a new key appended, a name that is not a marker name, such as a program's title, replaced). `tag_pane` on both backends merges into the pane's current name (zellij reads it from `list-panes` on every attempt and confirms the merged name, and an attempt whose listing fails or does not list the pane yet renames nothing, `tag_listed_pane`, so a name it could not read never replaces the markers there; screen reads the window's title once, before `dynamictitle off`), and `find_tagged_panes` matches a pane whose name carries the marker, alone or beside others. The `Multiplexer::tag_pane` contract now says so: a pane carries any number of markers, one per key, on every backend. tmux is unchanged. A zellij session with no client lists no `zellij run` pane, so there a tag can only replace the name, as before.
+
+    **zellij: focus before the split.** `zellij run` ignores the target and opens its pane beside a focused pane. Known limit, accepted by the operator on 2026-12-03 (option (b): keep real zellij panes; issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org): on zellij 0.44.1 a pane `zellij run` opened from the CLI keeps a focus of its own, which `zellij action focus-pane-id` does not move, so `run` splits the newest pane; with the routine run from a viewer inside a zellij pane (`split_routine_zellij`), the first three views land where the planner puts them (the newest pane is the planned one), the session's pane is split only once, and from the fourth view on zellij halves the newest side pane instead of the planner's largest. The focus step stays, right for a zellij that honours it. No spec change. The section puts this on the zellij applier, so the routine (`split_beside_viewer`) does it: a backend whose `Multiplexer::split_pane_splits_the_focused_pane()` is true (zellij only) has the planned pane focused before the split; a backend that cannot focus it (`NotAvailable`, an older zellij) splits the focused pane, with a warning. For the anchor to be focusable, zellij's `current_pane` now reports `ZELLIJ_PANE_ID` in the adapter's own id form, `<session>.terminal_<n>` (it reported the bare number, which `focus_pane` and the marker lookup do not take). The routine orders side panes by creation for zellij (`terminal_<n>`) and screen (window numbers) as for tmux (`%N`). GNU screen reports false: its `focus_pane` would replace what the viewer's region shows.
+
+    **zellij: a split that opened no pane is an error.** `zellij run` prints the new pane's id, or nothing when its server answered before the pane was spawned (a loaded machine); the adapter then finds the pane as the one the session's listing gained. When no pane appeared, `split_pane` returned the id `zellij-pane-<window>`, which names no pane: the split routine and `open_or_focus_workspace_tool` took it for an opened pane that could not be marked (`Opened { tagged: false }`), so the user pressed the key, nothing opened, and no error was shown. `split_pane` now names the pane or fails (`ah_mux::zellij::pane_opened_by_run`): no new pane listed, several new panes (which is ours is unknown), or a session that cannot be listed (no session named, no client attached, a zellij older than 0.44) is a `CommandFailed` naming the cause, which the routine and the placement return and the session TUI reports as the tool's failure to open. The trait's `split_pane` contract says so. No caller depended on the placeholder form (`editor_mux.rs`, `session_watch.rs`, the session launcher and the layouts in `ah-tui-multiplexer` use the id only to report or address the pane); `pane_to_session_name` still accepts it from callers that build it. A pane the routine opened but could not mark is not a failure; a tool's pane that could not be marked is said in the status row (below).
+
+    **zellij below 0.44 counts as "cannot split"** (operator decision 2026-12-03, relayed by the coordinator; the Zellij.md minimum of 0.44 lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). An older zellij has no `zellij action list-panes`, so the pane a split opened cannot be found, marked or focused, and `split_pane` fails there (above). `ZellijMultiplexer::can_split_a_chosen_pane` (`crates/ah-mux/src/zellij.rs`) now answers from the version the adapter already reads (`Multiplexer::version`, `zellij --version`) through `zellij_version_can_split_a_chosen_pane`: true from `ZELLIJ_SPLIT_MIN_VERSION` (0.44) on, false below it and when the version is missing or unparsable (the conservative answer). So under such a zellij the routine's backend selection (`outer_multiplexer_can_split`) and the port (`SessionWorkspaceTools::open`) take the in-viewer path exactly as for GNU screen: a `placement = split` tool is hosted in the viewer's side split, and `new-window` still opens a zellij window. The version is read on each `can_split_a_chosen_pane` call (one `zellij --version` per tool opening), not cached, as the adapter is a unit struct. The other version parser in the tree, `ah-cli`'s health guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`), lives in a crate `ah-mux` cannot depend on, so the adapter has its own `major.minor` parse.
+
+    **A tool's pane that could not be marked is said in the status row** (operator decision 2026-12-03, relayed by the coordinator; its TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch; see Spec Changes). `WorkspaceToolPlacement::Opened` gains `marking_failed`: true when the backend has markers but `tag_pane` returned an error other than `NotAvailable` (the warning `open_or_focus_workspace_tool` logs, unchanged). The port answers such an opening with the new `ToolOpened::PlacedUnmarked`, and both viewers that open tools (`SwitchableSession::open_workspace_tool` in the live recorder and post-record viewer, `viewer.rs` in the replay viewer) say `unmarked_tool_notice` (`<Tool> opened, but cannot be refocused: its pane could not be marked`) in the status row's notice place, through the template-notice mechanism (`announce_widget`) the not-configured and did-not-open reports use, for the notice's time. A backend without markers (`NotAvailable`), a window kept by its title (GNU screen) and the split routine's own `ah_side_split` marker are unchanged: none of them is reported, as before (the last does not affect finding the tool again).
+
+    **The post-record viewer** (manager decision 2026-12-01). `AgentSessionDependencies` gains `workspace_tools_session_id`; `record.rs` sets it to the recorded session (`--session-id`) for its post-record viewer, whose workspace is `workspace_root` (`recorded_session_workspace`, as for the live recorder: the `--repo` path, else the working directory); `run_session_viewer` passes it to `build_viewer_session`, which gives the session the same port the live recorder has (`workspace_tools_for_this_terminal`). Every other viewer built there (`ah session view`, `ah session join`, the ACP and mock paths) sets none. The post-record loop already pumps hosted panes, so a tool the viewer must host itself (no external multiplexer) runs there too. `ah claude` never shows a post-record viewer (it records without `--agent-activity-ui`); `ah agent record --agent-activity-ui` does, which is how the e2e test reaches it.
+
+    Spec text changed only in two status notes (see Spec Changes); no specified behaviour changed here. The spec texts for the two operator decisions of 2026-12-03 land in the coordinator's specs commit 379f5cb1ee, merged into this branch.
+
+*** Follow-up Tasks
+    - Decided by the operator on 2026-12-03 (relayed by the coordinator): a tool whose pane opened but could not be marked stays open and is not a failure; the viewer says briefly in the status row that it opened but cannot be refocused, and the warning stays in the log (done in M3, see Implementation Details; the TWT-AREQ2 sentence lands in the coordinator's specs commit 379f5cb1ee, merged into this branch).
+    - The window-title lookup is exact only on GNU screen, kitty and WezTerm (`Multiplexer::list_windows_titled`). iTerm2, Ghostty, Tilix, Windows Terminal and the editor backends keep their substring lookup, so on them the key of session `s-1` can still focus the window of `s-10`; each needs its own exact lookup, tested on that backend.
+    - Decided by the operator on 2026-12-03 (relayed by the coordinator): the minimum zellij is 0.44 (specs/Terminal-Multiplexers/Zellij.md, in the coordinator's specs commit 379f5cb1ee, merged into this branch), and below 0.44, or when its version cannot be read, the split routine treats zellij as unable to split a chosen pane and takes the in-viewer path, as for GNU screen (done in M3, see Implementation Details). `ah health`'s zellij guidance (`crates/ah-cli/src/health/formatters/guidance/zellij.rs`) still recommends "0.43.1 or older" and flags newer releases as possibly incompatible; it needs to follow the new minimum: issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org.
+    - `crates/ah-tui/src/record.rs` is 1,047,951 bytes after M3 met origin/agents 219ec8c4cd, 625 bytes under the 1 MiB large-file hook. The merge already moved `recorded_session_workspace` and its test out to `workspace_tools.rs` (5e557c71c9) to get under it. The next change to record.rs will likely exceed it, so the recorder's loop or its tests need to be split into modules first.
+    - zellij 0.44.1 does not let the split routine steer its splits (known limit, operator decision 2026-12-03): report it upstream and, once a zellij release honours `focus-pane-id` for `zellij run`, restore the fourth view's assertion in `split_routine_zellij`; tracked by issues/2026-12-03-zellij-0-44-run-ignores-focus-pane-id-so-the-split-routine-halves-the-newest-side-pane.org.
+    - A real session TUI restart test, once a session TUI that carries the tools can restart: tracked outside this plan by issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org; M3 is complete with the stand-in the operator decided on 2026-12-01.
+
+*** Key Source Files
+    - crates/ah-tui/src/workspace_tools.rs - `SessionWorkspaceTools`, `ToolTarget`, `ToolSession`, `ToolOpened`, `HostedTool`, `workspace_tools_for_this_terminal`; unit tests
+    - crates/ah-tui-multiplexer/src/workspace_tool_placement.rs - `open_or_focus_workspace_tool`, `WORKSPACE_TOOL_MARKER`, `workspace_tool_marker_value`, `workspace_tool_window_title`, `tool_pane_script`, `tool_pane_command_line`; unit tests
+    - crates/ah-tui-multiplexer/src/attach_placement.rs - `find_marked_placement` (shared lookup, exact title fallback), `focus_existing`
+    - crates/ah-tui-multiplexer/src/view_placement.rs - `split_beside_viewer` (focus before the split on zellij), `plan_side_split`, `SIDE_SPLIT_MARKER`, `viewer_anchor_pane`; per-backend apply tests
+    - crates/ah-tui-multiplexer/src/split_model.rs - `SplitModel`, the test model of tmux's, zellij's and GNU screen's split, focus and marker semantics, and of a `zellij run` that opens no pane (answered by the adapter's `pane_opened_by_run`)
+    - crates/ah-cli/tests/split_routine_zellij.rs - the routine and split tools on a real zellij server, run from a viewer process inside a zellij pane
+    - crates/ah-tui/tests/workspace_tools_screen.rs - a split tool under a real GNU screen opens in the viewer; screen is not split
+    - crates/ah-tui/tests/workspace_tools_zellij_version.rs - under a zellij older than 0.44 (a stand-in reporting its version) a split tool opens in the viewer; from 0.44 it goes to zellij
+    - crates/ah-cli/tests/common/private_daemon.rs - `PrivateDaemon::reap_namespace`, which the e2e teardown runs so no test leaves its daemon behind
+    - crates/ah-mux-core/src/lib.rs - `PANE_MARKER_SEPARATOR`, `parse_pane_marker_name`, `pane_marker_name_carries`, `merge_pane_marker_name`; `Multiplexer::split_pane_splits_the_focused_pane`, `Multiplexer::can_split_a_chosen_pane`, `Multiplexer::list_windows_titled`; the `tag_pane` contract (several markers per pane); the `split_pane` contract (an error, never an id that names no pane)
+    - crates/ah-mux/src/zellij.rs - merging `tag_pane` (`tag_listed_pane`), `find_tagged_panes` by carried marker, `current_pane` in the adapter's id form, `split_pane_splits_the_focused_pane`, `split_pane` naming its pane or failing (`pane_opened_by_run`, `ZellijNewPane`)
+    - crates/ah-mux/src/screen.rs - merging `tag_pane`, `find_tagged_panes` by carried marker, `list_windows_titled`
+    - crates/ah-mux/src/kitty.rs, crates/ah-mux/src/wezterm.rs - `list_windows_titled`
+    - crates/ah-tui/src/session_viewer_deps.rs - `AgentSessionDependencies::workspace_tools_session_id`
+    - crates/ah-cli/src/bin/workspace_tools_viewer_probe.rs - the fresh viewer process of the restart stand-in, and in its `split-tools` mode the viewer side of `split_routine_zellij`; a plain `[[bin]]` like ah-cli's other probes, which no shipping path installs (the Nix `ah` package builds `--bin ah` and named binaries only; macOS staging and the desktop app copy named files)
+    - crates/ah-cli/tests/cli_doc_flag_parity.rs - `ah session run` is no longer listed as documented but unimplemented (M2 implemented it)
+    - issues/2026-12-01-workspace-tools-need-a-real-session-tui-restart-test.org - the real restart test, deferred
+    - crates/ah-tui/src/agent_session_loop.rs - `dispatch_external_editor_open` splits through `split_beside_viewer`; `build_viewer_session` gives the post-record viewer the port
+    - crates/ah-tui/src/switchable.rs - hosted tools (`host_workspace_tool`, `hosted_tool_view`, `show_hosted_view`), live key routing to a shown hosted tool, `has_hosted_views`
+    - crates/ah-tui/src/compositor.rs - `ViewCompositor::raise_view`
+    - crates/ah-tui/src/record.rs - the port's injection; `recorded_session_workspace`, the workspace of both the live recorder's and the post-record viewer's tools; the hosted-view pump tick and resize in the live loop; the post-record viewer's `workspace_tools_session_id`
+    - crates/ah-tui/src/settings.rs - `session-viewer.side-split-direction`
+    - crates/ah-tui/src/viewer.rs - the replay viewer reports a tool it would have to host as not opened
+    - crates/ah-cli/tests/workspace_tools_e2e.rs - the milestone's e2e tests
+    - crates/ah-cli/tests/common/private_tmux.rs - `PrivateTmux::start_running_configured` (the server's environment is every window's)
+    - crates/ah-tui/tests/live_recorder_leader_key.rs - `hosted_workspace_tool_is_focused_again_and_open_new_hosts_another`
+    - .config/nextest.toml - `workspace_tools_e2e`, `split_routine_zellij` and `workspace_tools_screen` in the host-interactive e2e test group
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/agent_session_loop.rs — `dispatch_external_editor_open` (the open_window / split_pane choice to reuse)
+    - crates/ah-tui/src/click_to_open.rs — `EditorPlacement`
+    - crates/ah-mux-core/src/lib.rs — `Multiplexer::open_window`, `split_pane`, `tag_pane`
+    - crates/ah-mux/src/tmux.rs, zellij.rs, screen.rs — `tag_pane` per backend
+    - crates/ah-tui-multiplexer/src/attach_placement.rs — `open_or_focus_attach` (the find-then-focus pattern)
+
+** M4: The status row's `tools` widget
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Content for the reserved `WidgetKind::Tools` (`{tools}`, already in the parser, the three default templates, the compact form and the drop order, from the status-row plan's 7f2627d9bd): one chip per configured workspace tool
+    - [X] Chips `t Shell  g Changes  e Editor` in the live recorder's views (the leader named once by the caption, SVSB-AREQ14), compact form from the status-row layout; `Shell  Changes  Editor` with no keys in the post-record and replay viewers; only configured tools are shown
+    - [X] Each chip registers a hit zone; a click does what the follower does
+
+*** Spec Changes
+    - spec: specs/Session-Viewer-Status-Bar.md
+      sections: Authoritative requirements (status line); SVSB-AREQ13; SVSB-AREQ14 (the not-live note and the default-templates note); Segments (the Tools row); Configuration (the widget table's `tools` row)
+      summary: Status correction, and a record of the built behaviour on one point the spec was silent on; no specified behaviour changes. The `tools` widget is now said to be built but not yet live: the viewers draw it and take its clicks from their WorkspaceTools port, and no production viewer is given a port that configures a tool until the `[workspace-tools]` implementation lands (M3). The Tools row's compact column records, as built, that keyless chips (post-record and replay viewers) have no compact form: the spec was silent, and whether they should is an open question for the operator, so the cell states the current behaviour, not a decision. Its click column says a chip does what its `keys:open-workspace-*` key does.
+      commits: af8f01cc40
+      approval: editorial
+
+*** Verification
+    - test_name: status_row_tools_widget_lists_configured_tools
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: With terminal and editor configured the live recorder's Agent Activity row's right group reads `t Shell  e Editor  F4 Switch to Claude TUI  Ctrl+6 then key` and the native live row's `t Shell  e Editor  Ctrl+6 then key` (exact rows at 202 columns); narrowed one column at a time from 202 until the widget and New conversation are both gone, the widget takes its compact form `t e` (keys only) one column short of its full form, before it drops, and drops before New conversation
+      status: passing
+      vacuity_guard: The rows are compared whole, cell by cell, against rows built from the spec's groups; the narrowing walk asserts that the full form, the compact form and New conversation are each shown at some width, and the compact form at the first width the full form is not
+      negative_control: The same session with no tool configured shows no chip; its right group is the switch and the caption alone
+      falsifying_mutation: Making `StatusWidget::tools` return `None` turns the test red at the first row (verified 2026-11-29)
+      allowed_mocks: `RecordingTools`, a fake of the WorkspaceTools port that answers which tools are configured and records the openings (justified in the file's header)
+    - test_name: status_row_tools_widget_click_opens_the_tool
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: A click on `e Editor` (its key's cell and its label's) asks the WorkspaceTools port for (Editor, OpenOrFocus), the call leader `e` makes, in both views of the live recorder, without the leader and with the click taken (`Composited`, nothing forwarded to the agent); `t Shell` opens the terminal; the blanks between the chips are no target
+      status: passing
+      vacuity_guard: Leader `e` is first shown to make exactly that call, and each click's recorded call is compared with it
+      negative_control: With the editor not configured the row has no Editor chip, and clicks over the cells it took ask for no editor
+      falsifying_mutation: Removing the `OpenWorkspaceTool` arm of the native view's click dispatch in `SwitchableSession::handle_mouse_click` turns the test red (the click then returns `Native`), and so does removing the Agent Activity view's arm (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
+    - test_name: status_row_tools_widget_has_no_keys_without_a_leader
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The post-record viewer's row (both its views) shows `Shell  Changes  Editor` before the switch affordance, with no key and no leader caption (exact rows at 202 columns), and a click on `Changes` asks the port for (Changes, OpenOrFocus)
+      status: passing
+      vacuity_guard: Exact whole rows; the click's recorded call is asserted
+      negative_control: With no tool configured the row is the one without the widget, exactly
+      falsifying_mutation: Dropping the post-record branch of `SwitchableSession::refresh_live_status` (the keyless chips) turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (as above)
+    - test_name: the_tools_chips_carry_no_keys_and_a_click_opens_the_tool
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The `.ahr` replay viewer over a real recording shows keyless chips `Shell  Editor` before its caption; leader `e` still opens nothing (LRK-AREQ9); clicks between the chips ask for nothing and a click on `Editor` asks the port for (Editor, OpenOrFocus) and opens no popup
+      status: passing
+      vacuity_guard: The ordinary row with its caption is asserted before and after the leader; the recorded calls are asserted after each step
+      negative_control: Before a port is set the row has no chip
+      falsifying_mutation: Making `ReplayViewer::handle_mouse` take a chip's click without calling `open_workspace_tool` turns the test red (verified 2026-11-29)
+      allowed_mocks: `RecordingTools` (justified in the file's header)
+    - test_name: the_tools_widget_with_no_tool_configured_takes_no_space
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: No chip, no widget: `StatusWidget::tools(&[])` is `None` and the row holds the caption alone
+      status: passing
+    - test_name: the_tools_widget_lists_each_chip_with_its_own_hit_zone
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Only the chips given are drawn, each key and label a hit zone of its tool over exactly its cells; the blanks between chips are no target
+      status: passing
+    - test_name: the_tools_widget_compacts_to_its_keys_then_drops_with_the_caption
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: One column short of the full form the widget is `t g e`, each key its chip's target; one column short of that it drops and the caption with it (the last leader command gone)
+      status: passing
+    - test_name: keyless_chips_show_their_labels_and_have_one_form
+      file: crates/ah-tui/src/view/status_bar.rs
+      description: Keyless chips read `Shell  Changes  Editor`, have one form and are no leader command; a chip whose key is unbound keeps its label in the compact form
+      status: passing
+    - test_name: open_workspace_tool_asks_the_port_only_for_a_configured_tool
+      file: crates/ah-tui/src/workspace_tools.rs
+      description: The shared opening path hands a configured tool to the port with the opening asked for and reports an unconfigured one without calling it
+      status: passing
+
+*** Implementation Details
+    **The widget.** `StatusWidget::tools(chips, theme, hit)` (`crates/ah-tui/src/view/status_bar.rs`) builds the `tools` widget from `ToolChip`s (`tool: WorkspaceTool`, `key: ShortcutKey`), `None` for no chip, so the widget takes no space. Its full form is each chip's key (accent) then its label (`WorkspaceTool::label`: Shell, Changes, Editor), the chips two blanks apart (`TOOL_CHIP_SEPARATOR`: one widget, so no `•`); its compact form is the keys only, single-spaced (`t g e`), which the status-row plan's step 5 already selects (`Level::Form(1)`). A keyless chip shows its label alone, in the compact form too; a widget with no key at all has one form only, so `Shell  Changes  Editor` never shortens (the spec was silent; see Spec Changes). A key typed after the leader makes the widget a leader command (`needs_leader`), so the caption is shown for it and drops with the last of them, by the status-row plan's existing rule. Every key and label piece is a hit zone of its chip's tool; the separators are none. No layout, drop-order or tier logic changed.
+
+    **Where the chips come from.** `StatusShortcuts` gains `tools: Vec<ToolChip>` and `ShortcutHits` gains `tool: fn(WorkspaceTool) -> K`; `shortcut_widgets` adds the widget before the caption, so both renderers (`session_viewer.rs` `native_status_row` with `SessionViewerMouseAction::OpenWorkspaceTool`, `agent_session_view.rs` with `AgentSessionMouseAction::OpenWorkspaceTool`) get it with no code of their own. Configured-ness comes only from each viewer's WorkspaceTools port (`configured()`), asked before every frame:
+    - Live recorder (`SwitchableSession::for_live_recording`): `refresh_live_status` sets `live_tool_chips(keymap, configured)` on both views, each chip's key the tool's follower as the leader-mode row names it (`command_key_label` of `keys:open-workspace-*`, after the leader).
+    - Post-record viewer (`SwitchableSession::new`, `agent_session_loop::build_viewer_session`): the same function's non-live branch sets `keyless_tool_chips(configured)` on both views, replacing only the chips.
+    - `.ahr` replay viewer: `ReplayViewer` gains a port (`set_workspace_tools`, default `UnconfiguredWorkspaceTools`), and its `render` adds `keyless_tool_chips` to `replay_status_shortcuts`.
+    M2's `[workspace-tools]` resolution (`WorkspaceToolsKeys::resolve`) is not read by any viewer: the port is the one source of configured-ness, because a chip must open through the port, and a chip a viewer could not open would contradict TWT-AREQ2. In production every viewer still has `UnconfiguredWorkspaceTools` (the live recorder's injection in `record.rs` is untouched; the post-record and replay viewers set none), so no chip appears until M3's implementation is injected.
+
+    **The click reuses the follower's path.** `workspace_tools::open_workspace_tool(port, tool, opening)` is the one opening routine: it calls `open` only for a configured tool and otherwise returns `NotConfigured`. `SwitchableSession::open_workspace_tool`, which the followers and the palette reach through `run_live_command`, now calls it, and a chip click in either view calls `SwitchableSession::open_workspace_tool(tool, ToolOpening::OpenOrFocus)`, the follower's opening; the click is `Composited`, so the recorder forwards nothing to the agent. The replay viewer's `handle_mouse` calls the same routine and says an error in the relay notice's place (`announce_widget`), as the live recorder does. The replay viewer's leader still discards `t`, `g`, `e` (LRK-AREQ9): the chips are its only way to a tool, as SVSB-AREQ13 says.
+
+*** Follow-up Tasks
+    - The `.ahr` replay viewer's chips are built (above) but incomplete: no production port configures a tool there, so its row shows no chip until M4b gives it the `[workspace-tools]` port (operator decision 2026-12-01). The live recorder's chips are live since M3, and the post-record viewer's since M3's port injection (manager decision 2026-12-01).
+
+*** Key Source Files
+    - crates/ah-tui/src/view/status_bar.rs - `StatusWidget::tools`, `ToolChip`, `TOOL_CHIP_SEPARATOR`, `StatusShortcuts::tools`, `ShortcutHits::tool`, `shortcut_widgets`; unit tests
+    - crates/ah-tui/src/workspace_tools.rs - `open_workspace_tool`, the shared opening path
+    - crates/ah-tui/src/live_keys.rs - `live_tool_chips`, `keyless_tool_chips`
+    - crates/ah-tui/src/switchable.rs - `refresh_live_status` (chips in every mode), `open_workspace_tool`, the chip clicks in `handle_mouse_click`
+    - crates/ah-tui/src/viewer.rs - `ReplayViewer::set_workspace_tools`, its chips and their clicks
+    - crates/ah-tui/src/view_model/session_viewer_model.rs, crates/ah-tui/src/view_model/agent_session_model.rs - `OpenWorkspaceTool` mouse actions
+    - crates/ah-tui/src/view/session_viewer.rs, crates/ah-tui/src/view/agent_session_view.rs - the chips' hit type
+    - crates/ah-tui/tests/status_row_layout.rs - the milestone's three tests, with the `RecordingTools` fake
+    - crates/ah-tui/tests/replay_viewer_leader.rs - the replay viewer's chips
+    - specs/Session-Viewer-Status-Bar.md - status of SVSB-AREQ13 (built, not yet live), keyless chips' compact form
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/view/status_bar.rs — `WidgetKind::from_name`, default templates, `DEFAULT_DROP_ORDER`
+    - crates/ah-config-types/src/status_bar_template.rs — `BUILT_IN_WIDGETS`
+    - crates/ah-tui/src/view/session_viewer.rs — status row rendering and hit zones
+
+** M4b: The `.ahr` replay viewer's workspace tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M4
+   :complexity: medium
+   :END:
+
+   Split out of M3 by the operator's decision of 2026-12-01: the replay viewer's chips (M4) open nothing until it is given the port, and a replay can outlive its session's workspace.
+
+*** Deliverables
+    - [ ] The `.ahr` replay viewer is given the `[workspace-tools]` port for the recording's session (`ReplayViewer::set_workspace_tools`, M4's seam; the port M3 gives the live recorder and the post-record viewer): a click on a keyless chip opens the tool through `ah session run <session>` in the session's workspace, or focuses the one already open
+    - [ ] When the session's workspace no longer exists (branch cleanup removed it, or the recording is replayed on another machine), a chip says "workspace no longer exists" in the status row's notice place and opens nothing; a recording with no session id shows no chip
+
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: ah session run
+      summary: Planned (operator decision 2026-12-01; not yet written): when the session's workspace no longer exists (after branch cleanup, or a recording replayed on another machine), the viewer's workspace-tool chips say "workspace no longer exists" and open nothing.
+      commits: pending
+      approval: pending
+
+*** Verification
+    - test_name: replay_viewer_chip_opens_the_recorded_sessions_tool
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: The `.ahr` replay viewer over a real recording, given the production port for the recording's session, shows `Shell  Editor` and a click on `Editor` places the editor through `ah session run <session>` in the session's workspace
+      status: pending
+    - test_name: replay_viewer_chip_says_the_workspace_no_longer_exists
+      file: crates/ah-tui/tests/replay_viewer_leader.rs
+      description: With the recording's workspace removed, a click on a chip shows "workspace no longer exists" and opens nothing (the port is not asked to place anything)
+      status: pending
+    - test_name: e2e_replay_viewer_chip_opens_in_workspace
+      file: crates/ah-cli/tests/workspace_tools_e2e.rs
+      description: Private tmux server; `ah agent replay --viewer` of a finished session's recording shows the keyless chips, and a click on `Shell` opens one terminal marked `@ah_workspace_tool=<session>:terminal` whose working directory is the session's workspace
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/viewer.rs — `ReplayViewer::set_workspace_tools`, its chips and their clicks (M4)
+    - crates/ah-tui/src/workspace_tools.rs — `workspace_tools_for_this_terminal`, `SessionWorkspaceTools` (M3)
+    - crates/ah-tui/src/agent_session_loop.rs — `build_viewer_session`, how the post-record viewer is given the port (M3)
+
+** M5: `ah session run` for remote sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :external_prereqs: Executor-Enrollment (the executor.dispatch_process permission gating DispatchProcess / ah session run)
+   :END:
+
+*** Deliverables
+    - [ ] `ah session run` on a remote session runs the command on its executor over the session's attach WebSocket, with a TTY when `--tty` is given; no SSH details are needed
+    - [ ] The tools open locally in the multiplexer and run remotely, as for a local session
+    - [ ] A devcontainer or VM session runs the command inside the container or VM (through DispatchProcess, Executor-Enrollment; moved from M2 by the manager's decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment; M2 refuses such sessions)
+
+*** Verification
+    - test_name: e2e_session_run_remote_runs_on_the_executor
+      description: Against a test executor, `ah session run <id> -- hostname` prints the executor's host and forwards the exit status
+      status: pending
+    - test_name: e2e_workspace_terminal_on_a_remote_session
+      description: Leader t on a remote session opens a local pane whose shell runs in the remote workspace
+      status: pending
+    - test_name: e2e_session_run_devcontainer_and_vm_run_inside_the_guest
+      description: `ah session run <id> -- pwd` on a devcontainer session and on a VM session prints the guest's workspace path and forwards the exit status; nothing runs on the host
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session_attach.rs — `connect`, `daemon_terminal_opener`
+    - crates/ah-cli/src/session_attach_resolve.rs — `resolve_attach`
+    - specs/Self-Hosted-Fleet.md §3.5 — session commands and attach

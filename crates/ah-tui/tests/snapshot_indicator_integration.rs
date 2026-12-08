@@ -1868,6 +1868,8 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
     fn probe_process<T>(pid: i32, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
         let pid = SysPid::from_u32(pid.try_into().ok()?);
         let mut system = System::new();
+        // Test: reads the process's status as well as its identity (RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
@@ -2700,9 +2702,10 @@ impl TestHarness {
         if config.no_monitoring && !launch_via_agent_start {
             args_vec.push("--no-monitoring".to_string());
         }
-        if !launch_via_agent_start {
-            args_vec.push("--no-sandbox".to_string());
-        }
+        // Both launches run on the host: these tests are about the snapshot
+        // indicator, not the sandbox. `ah agent start` sandboxes by default
+        // too since Sandbox Profiles SBP-M3, so it says so explicitly.
+        args_vec.push("--no-sandbox".to_string());
         // Continuous snapshots are opt-in: name the provider explicitly. Git,
         // never auto-detection: a test must not reach a real ZFS dataset
         // through the machine-wide snapshots daemon.

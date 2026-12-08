@@ -5,8 +5,8 @@
 # Wrapper around cargo that blocks `cargo test` in the dev shell.
 #
 # `cargo test` bypasses the resource-isolation setup provided by
-# scripts/run-test-suite.sh (cgroup memory limits, worktree-specific
-# tmux sockets).  Use `just test-rust` or `scripts/run-test-suite.sh`
+# scripts/run-test-suite.sh (worktree-specific tmux sockets, the RunQuota
+# lease).  Use `just test-rust` or `scripts/run-test-suite.sh`
 # instead.
 #
 # `cargo nextest run` is also guarded (via a nextest setup script in
@@ -145,6 +145,19 @@ case "$(cargo_subcommand "$@")" in
       # § "Development Mode"). `cargo test` runs no nextest setup script, so
       # this is where a hand-typed `cargo test` selects it.
       export AH_DEV_MODE=1
+      # For the same reason this is where a hand-typed `cargo test` is
+      # refused while it inherits an installed Agent Harbor's variables, which
+      # scripts/run-test-suite.sh unsets, as the nextest guard
+      # (scripts/check-test-resource-guard.sh) refuses a `cargo nextest run`.
+      # shellcheck source=../scripts/lib/ambient-ah-vars.sh
+      source "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/ambient-ah-vars.sh"
+      ambient="$(ah_installed_vars_set)"
+      if [[ -n "$ambient" ]]; then
+        echo "ERROR: this test run inherits Agent Harbor variables that name an installed build:" >&2
+        printf '  %s\n' $ambient >&2
+        echo "  scripts/run-test-suite.sh unsets them (see scripts/lib/ambient-ah-vars.sh)." >&2
+        exit 1
+      fi
       exec "$REAL_CARGO" "$@"
     fi
     echo ""
@@ -162,6 +175,25 @@ case "$(cargo_subcommand "$@")" in
     echo "=========================================================================="
     echo ""
     exit 1
+    ;;
+  nextest)
+    # nextest builds EVERY test target of a package before it applies a
+    # filter, so `cargo nextest run -p ah-cli -E '<two binaries>'` builds
+    # about 470 binaries, 54 GiB, and filled /home on fleet hosts overnight
+    # (issues/2026-11-27-the-focused-test-recipe-builds-every-test-binary-of-the-package-whatever-the-filter-selects.org).
+    # For a filtered run of a package with many test targets, the guard
+    # narrows the build to the binaries the filter names exactly, or refuses
+    # with the ways to bound it. Without python3 or the script (a partial
+    # checkout), the run goes on unchanged.
+    guard_script="$(dirname "${BASH_SOURCE[0]}")/../scripts/focused_test_targets.py"
+    if [[ -f "$guard_script" ]] && command -v python3 >/dev/null 2>&1; then
+      narrowed="$(AH_REAL_CARGO="$REAL_CARGO" python3 "$guard_script" guard "$@")"
+      case $? in
+        10) eval "set -- $narrowed" ;;
+        20) exit 1 ;;
+      esac
+    fi
+    exec "$REAL_CARGO" "$@"
     ;;
   *)
     exec "$REAL_CARGO" "$@"

@@ -127,7 +127,7 @@ ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 - `--branch <NAME>`: Target branch name (auto-generated if not specified)
 - `--headless`: Run cursor-cloud in headless mode (default: true)
 - `--show`: Show cursor-cloud browser window
-- `--parallel <N>`: Number of parallel attempts for jules-cloud
+- `--parallel <N>`: jules-cloud only: start N sessions (at most 5) for the same task; one "Session ID" line is printed per session
 
 **Examples:**
 
@@ -144,7 +144,7 @@ ah task cloud submit --agent cursor-cloud --show --repo username/myrepo "Add dar
 # Submit with custom branch name
 ah task cloud submit --agent jules-cloud --repo zah/dotfiles --branch feature/vim-plug "Add vim-plug"
 
-# Jules with parallel attempts
+# Jules with parallel sessions (prints three Session IDs)
 ah task cloud submit --agent jules-cloud --repo zah/dotfiles --parallel 3 "Optimize build"
 ```
 
@@ -163,6 +163,18 @@ ah task cloud submit --agent jules-cloud --repo zah/dotfiles --parallel 3 "Optim
 Monitor progress with:
   ah agent follow-cloud-task ses_abc123
 ```
+
+#### When the outcome is unknown
+
+Submitting creates a remote task, so it is not repeated blindly. Once the request may have
+reached the provider (the provider's CLI was started, or the web form was sent), a failure to
+read back a session ID does not mean the task was rejected. The adapter then reports
+`SUBMISSION_UNKNOWN`, with the repository, the prompt's first line and the time of the
+attempt, and does not retry the submission. Check [List Tasks](#list-tasks) for the task
+before submitting it again. Only errors raised before the request left (not authenticated,
+invalid repository, provider CLI not installed) may be retried automatically. An adapter
+never invents a session ID: a submit that cannot name the remote session is
+`SUBMISSION_UNKNOWN`, not a success.
 
 ### Check Task Status
 

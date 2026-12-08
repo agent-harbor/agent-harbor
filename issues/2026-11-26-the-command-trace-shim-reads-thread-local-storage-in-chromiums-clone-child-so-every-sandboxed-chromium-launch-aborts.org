@@ -1,0 +1,223 @@
+#+TITLE: The command-trace shim reads thread-local storage in Chromium's sandbox =clone= child, so every sandboxed Chromium launch aborts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: nixos-ci-bare-004, recorded agent sessions (=LD_PRELOAD=/nix/store/855k6na6kfa0lcrj95nsb6m13f59xbsy-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=, agent-harbor-cli 0.6.17, tag =v0.6.17= =e02ab80965=); the code path is unchanged at agents @ 8d9b29f6d2
+  :area: =crates/stackable-hooks/src/ld_preload.rs= (the generated =__stackable_dispatch_<fn>=, =hooks_allowed=, =HookGuard=, the =HOOK_DEPTH= thread-local); =crates/ah-command-trace-shim/src/posix.rs= (=my_underscore_exit= → =send_self_end_signal_safe= → =with_client_signal_safe=, =client_touched=)
+  :END:
+
+* Observed
+
+  Under a recorded session, every Chromium launch that uses the zygote
+  sandbox (the default: no =--no-sandbox=) aborts at start-up:
+
+  #+begin_example
+  $ repro exec -- chromium --headless=new --dump-dom about:blank   # chromium-146.0.7680.164 from nixpkgs
+  [1014829:1014829:1126/104358.561690:FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:221] Check failed: . : No such file or directory (2)
+  timeout: the monitored command dumped core
+  #+end_example
+
+  Three processes dump core per launch. The first is the one that matters:
+  the zygote's sandbox helper, a =clone= child running
+  =sandbox::ChrootToSelfFdinfo=, dies of =SIGSEGV= inside the shim. The
+  zygote then fails a =CHECK= in =sandbox::Credentials::DropFileSystemAccess=
+  (=SIGTRAP=), and the browser aborts with the =FATAL= above (=SIGABRT=).
+
+  =coredumpctl info 1016484= (2026-11-26 10:43:56 EET), the helper's stack:
+
+  #+begin_example
+  Signal: 11 (SEGV)
+  Command Line: …/chromium-unwrapped-146.0.7680.164/libexec/chromium/chromium --type=zygote --headless=new …
+  #0  0x0000769baad80394 __tls_get_addr (ld-linux-x86-64.so.2 + 0x1a394)
+  #1  0x0000769baacb2024 __stackable_dispatch__exit (libah_command_trace_shim.so + 0x5d024)
+  #2  0x0000769baacb73ae _exit (libah_command_trace_shim.so + 0x623ae)
+  #3  0x00005fbc1b2ed012 sandbox::(anonymous namespace)::ChrootToSelfFdinfo(void*) (chromium + 0xc0a9012)
+  #4  0x0000769ba9919404 __clone (libc.so.6 + 0x125404)
+  #+end_example
+
+  The same core under gdb 17.2:
+
+  #+begin_example
+  $_siginfo._sifields._sigfault.si_addr = 0x0
+     0x769baad80384 <__tls_get_addr+4>:   mov    %fs:0x8,%rdx
+  => 0x769baad80394 <__tls_get_addr+20>:  cmp    %rax,(%rdx)          rdx = 0x0
+  fs_base 0x7ffc52140dd0     rsp 0x7ffc52148d68
+  x/2gx $fs_base:  0x0000000000000000  0x0000000000000000
+  #+end_example
+
+  The child's thread pointer is not a glibc thread control block. It points
+  at a zeroed block on the stack, 32 KiB below the stack pointer, so the TCB
+  self-pointer (=%fs:0=) and the DTV pointer (=%fs:8=) are both 0.
+  =__tls_get_addr= loads the DTV pointer and dereferences it: a fault at
+  address 0. This matches Chromium's sandbox code, which, as far as we know,
+  clones this helper with =CLONE_VM= and a zeroed on-stack TLS area
+  (=sandbox/linux/services/credentials.cc=,
+  https://source.chromium.org/chromium/chromium/src/+/main:sandbox/linux/services/credentials.cc).
+  The helper then calls =_exit=, which the shim interposes. That part was
+  read from the core, not from the Chromium source. The helper never calls
+  =pthread_create=, so no glibc TLS ever exists in it, and the real =_exit=
+  (an =exit_group= system call) works there without the shim.
+
+  The faulting TLS access is the hook layer's, before the shim's hook body
+  runs. The generated =__stackable_dispatch__exit= calls =hooks_allowed()=,
+  and =HookGuard::new()= after it. Both read the =HOOK_DEPTH= thread-local
+  (=crates/stackable-hooks/src/ld_preload.rs:58-60=, =:84=, =:108-112=,
+  dispatcher at =:855-866=). The library is preloaded, so that read goes
+  through =__tls_get_addr=. If that read passed, the hook body would touch
+  thread-locals next: =my_underscore_exit= (=posix.rs:2118=) →
+  =send_self_end_signal_safe= → =with_client_signal_safe= (=posix.rs:473=)
+  → =client_touched= (=CLIENT_TOUCHED.try_with=, =posix.rs:120=) and
+  =TraceGuard::try_enter=. =try_with= checks only whether the slot was torn
+  down. It reaches the slot through the same DTV, so it cannot detect a
+  thread pointer that is not a TCB.
+
+  Effects:
+  - On this host, no puppeteer, playwright or plain Chromium launch from an
+    agent shell gets past the zygote. The isonim js-framework-benchmark suite
+    is blocked: its runner (krausest =chrome146=, puppeteer, =--headless=new=)
+    launches with the sandbox on.
+  - =env -u LD_PRELOAD chromium …= does not help. The shim's propagation
+    puts itself back into the environment of children
+    (=specs/Command-Execution-Tracing.md= § "8. Propagation Cannot Be
+    Escaped"), so the only workarounds are =--no-sandbox= or a shell outside
+    the recorded session. Both drop a protection and are the operator's call.
+  - =coredumpctl list= on nixos-ci-bare-004 shows 658 Chromium-family cores
+    since 2026-10-29 (171 SIGSEGV, 309 SIGTRAP, 170 SIGABRT, 8 SIGILL; uid
+    1004 and others). Only the three of 2026-11-26 10:43 were examined.
+    That the rest have this cause is plausible, not verified.
+
+* Expected
+
+  [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+  § "9. Signal-context safety": "Tracing must never crash or corrupt the
+  traced process". § "Goals": "Fail open: when tracing infrastructure is
+  unavailable, the developer workload must continue uninterrupted". § 9 also
+  requires the =_exit= hook to "report an end without leaving that bar": it
+  may do only async-signal-safe work, because =_exit= is called from signal
+  handlers and from =fork=/=vfork= children.
+
+  The specific case, a hook entered on a thread whose thread pointer is not
+  a glibc TCB (a raw =clone= child with =CLONE_VM=, with or without
+  =CLONE_SETTLS=), is not specified. § 9 and § 1 cover signal handlers and
+  the =fork=/=vfork=-to-=exec= window. Proposed: on such a thread, a hook and
+  the hook layer touch no thread-local storage, no allocator and no lock.
+  They make the real call: for =_exit=, the system call itself. The process
+  is not reported by its own hook; its parent's wait hook reports it, as §
+  9 already allows for a thread with no connection.
+
+* Evidence
+
+  - The three cores of one launch on nixos-ci-bare-004, 2026-11-26 10:43:56
+    to 10:43:59 EET: pid 1016484 (=--type=zygote= helper, SIGSEGV, stack
+    above), 1016483 (zygote, SIGTRAP in
+    =sandbox::Credentials::DropFileSystemAccess= ←
+    =sandbox::policy::SandboxLinux::EngageNamespaceSandboxInternal= ←
+    =content::ZygoteMain=), 1014829 (browser, SIGABRT). Reproduce with the
+    command under "Observed" from any shell where the shim is in
+    =LD_PRELOAD=. Then run =coredumpctl info <pid>= on the newest
+    =SIGSEGV= =chromium= entry.
+  - Code at agents @ 8d9b29f6d2 (unchanged since =v0.6.17= =e02ab80965=:
+    =git diff v0.6.17 origin/agents= has no change to the dispatcher,
+    =hooks_allowed=, =HookGuard=, =my_underscore_exit= or
+    =send_self_end_signal_safe=): the file and line references under
+    "Observed".
+  - Search before filing: =issues/= and =specs/= at agents @ 8d9b29f6d2 have
+    no record that mentions =zygote=, =ChrootToSelf=, =__tls_get_addr= or a
+    hook on a thread without TLS. The archive search (=git log -S= over
+    =issues/=) could not finish on the checkout used: it is a partial clone,
+    and the history walk fetches objects one at a time through the shared
+    pool's lock. A resolved earlier record cannot be ruled out.
+
+* Suggested direction
+
+  1. In the hook layer (stackable-hooks, Linux), check the thread pointer
+     before the first TLS access of every generated dispatcher and of
+     =__stackable_call_next_<fn>=. On x86-64 glibc the TCB starts with a
+     pointer to itself (=tcbhead_t.tcb=), so =%fs:0 == fs_base= holds on
+     every glibc thread and fails on a zeroed or foreign block. Read both
+     with =mov %fs:0= and =rdfsbase= (or =arch_prctl(ARCH_GET_FS)= where
+     =FSGSBASE= is unavailable), which needs no TLS. On AArch64, check that
+     =tpidr_el0= is non-zero and that the DTV word it points at is
+     non-null. When the check fails, go straight to
+     =__stackable_call_real_<fn>=. That path reads only statics once the real
+     function is resolved, and the constructors resolve it before any such
+     child can exist. This covers every hooked function, not only =_exit=.
+  2. As a second line for =_exit= and =_Exit=, which must never fail: when
+     the check fails, make the =exit_group= system call directly with the
+     raw-syscall entry. Do not forward through the chain.
+  3. The hook body must not rely on =LocalKey::try_with= as a
+     "TLS is usable" probe. It does not detect this case.
+
+  Regression test, in the =signal_context_wait.rs= style. Under the shim
+  with a live =TestServer=, a test program clones a child with
+  =CLONE_VM | CLONE_VFORK | CLONE_SETTLS= and a zeroed TLS block, and the
+  child calls =_exit(7)=. Assert that the parent reaps the child with exit
+  status 7, not =SIGSEGV=. Run it on x86-64 and AArch64. Once the fix ships
+  in an =agent-harbor-cli= release, the end-to-end check is the =chromium
+  --headless=new --dump-dom about:blank= command above, which must print
+  the DOM and exit 0.
+
+* Related
+
+  - [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]]:
+    the same rule (a hook on an async-signal-safe function must not harm the
+    process), another context.
+  - [[file:2026-11-15-vendored-aarch64-raw-syscall-entry-lets-a-clone-vm-child-return-through-the-parents-frame.org]]:
+    another =CLONE_VM=-child hazard in the interposition layer.
+  - =crates/ah-cli/src/display_session.rs= (=electron_automation_flags=) and
+    =crates/ah-cli/src/browser_playwright_runtime.js= (=launchArgs= under
+    =CI=) pass =--no-zygote --no-sandbox= for their own launches. That may
+    have hidden this defect from agent-harbor's own browser tests. Not
+    verified.
+  - metacraft-pm
+    =issues/2026-11-26-the-isonim-and-codetracer-projects-include-agent-harbor-without-the-sibling-its-repro-nim-imports-so-no-agent-harbor-push-passes-the-gate.md=:
+    why this file was not pushed from the isonim workspace it was found in.
+
+* Update (2026-12-01): Google Chrome 147 on nixos-ci-bare-001, and a test suite that hung because of it
+
+  The same abort, on a second host and a second browser build, with the
+  shim unchanged (=LD_PRELOAD=/nix/store/855k6na6kfa0lcrj95nsb6m13f59xbsy-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  agent-harbor-cli 0.6.17). Found while landing isonim-email test fixes
+  (isonim-email =agents= at =2808424= plus two test commits).
+
+  - *Browser.* Google Chrome =147.0.7727.137= from nixpkgs
+    (=/nix/store/dqvrb8ybqygsd0cgk5jchvzq4hvm6szx-google-chrome-147.0.7727.137=),
+    the one isonim-email's hosted-webmail suites drive through Playwright
+    with the sandbox on. Same failure as "Observed":
+    =FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:221] Check failed: . : No such file or directory (2)=.
+  - *Core.* =coredumpctl info 3713546= (2026-12-01 08:30:49 EET, a
+    =--type=zygote= process, =SIGSEGV=). The stack is the one under
+    "Observed", frame for frame:
+    #+begin_example
+    #0  __tls_get_addr (ld-linux-x86-64.so.2 + 0x1a394)
+    #1  __stackable_dispatch__exit (libah_command_trace_shim.so + 0x5d024)
+    #2  _exit (libah_command_trace_shim.so + 0x623ae)
+    #3  n/a (chrome + 0xba1dab2)
+    #4  __clone (libc.so.6 + 0x125404)
+    #+end_example
+    =coredumpctl list --since "2026-12-01 00:00"= on that host shows 315
+    Google Chrome cores (206 =SIGTRAP=, 105 =SIGSEGV=, 4 =SIGABRT=) between
+    07:51 and 08:30 EET, all uid 1004. Only 3713546 was examined.
+  - *The same tests, with and without the shim.* isonim-email's =just
+    test-ts= (588 tests) at =2808424= plus the two test commits. From the
+    recorded agent shell, 13 tests fail: every webmail sign-in and profile
+    case that starts Chrome, with "the browser exited (SIGTRAP) before
+    running a sandboxed renderer" (=webmail_profiles.test.ts=,
+    =webmail_signin_session.test.ts=). Run as a transient
+    =systemd-run --user --wait --pipe= service, which takes the user
+    manager's environment and has no shim, 588 of 588 pass (2026-12-01
+    07:37 to 07:43 UTC). The hosted-webmail suite (33 tests) passes 33 of
+    33 the same way (06:45 to 07:14 UTC). This is the only way out of the
+    shim that worked for a whole suite. It confirms "Effects": no
+    =LD_PRELOAD= scrub inside the session helps.
+  - *A second-order effect: a hang instead of a failure.* When Chrome
+    aborted during a test's set-up, the hosted-webmail test file left the
+    loopback servers it had started listening, and Node's test runner then
+    waited for its one-hour file timeout without reporting. One run was
+    killed after 31 minutes, and another held 120 listening sockets after
+    its last test. isonim-email has fixed its side: the set-up now stops
+    what it started, and a file-level hook fails the file when a server is
+    left running. Other suites that start servers before a sandboxed
+    browser may still hang the same way under the shim rather than fail.

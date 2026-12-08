@@ -219,7 +219,7 @@ impl WatchService {
 
         // Also update in registrations for backward compatibility
         let mut watches = self.kqueue_watches.lock().unwrap();
-        for (_, registration) in watches.iter_mut() {
+        for registration in watches.values_mut() {
             if registration.pid == pid && registration.kq_fd == kq_fd {
                 registration.doorbell_ident = Some(doorbell_ident);
             }
@@ -308,7 +308,7 @@ impl WatchService {
     /// Get the current doorbell ident for a given pid (legacy method, finds first match)
     pub fn get_doorbell_ident_legacy(&self, pid: u32) -> u64 {
         let watches = self.kqueue_watches.lock().unwrap();
-        for (_, registration) in watches.iter() {
+        for registration in watches.values() {
             if registration.pid == pid {
                 return registration.doorbell_ident.unwrap_or(0);
             }
@@ -319,7 +319,7 @@ impl WatchService {
     /// Find kqueue fd for a given pid (returns the first match)
     pub fn find_kqueue_fd_for_pid(&self, pid: u32) -> Option<u32> {
         let watches = self.kqueue_watches.lock().unwrap();
-        for (_, registration) in watches.iter() {
+        for registration in watches.values() {
             if registration.pid == pid {
                 return Some(registration.kq_fd);
             }

@@ -7,10 +7,11 @@
  * Derives the two session-health chips shown on the Task Details header
  * (`specs/WebUI-PRD.md` §Task Details Header) from session data:
  *
- * - **N halts prevented** — the running count of prevented halts for the
- *   session (`specs/Prevented-Halts-Metric.md`). Clicking it deep-links
- *   into the Session Analytics session view (the destination screen lands in
- *   SA M5 — this module only produces the navigation intent / route seam).
+ * - **N halts prevented** — the count of prevented halts the session's host
+ *   published (`specs/Prevented-Halts-Metric.md` PHM-AREQ1: computed once, in
+ *   the daemon or the session's host, and displayed here). Clicking it opens
+ *   the halts popup (SVSB-AREQ19): the published leaves by name, whose last
+ *   row, `Open analytics`, deep-links into the Session Analytics session view.
  * - **N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
  *   consume (`specs/Session-Analytics.md`). Clicking it opens the
@@ -25,101 +26,86 @@
  * and styling belong in the View layer.
  */
 
+import type { PreventedHaltLeafTable } from '@agent-harbor/rest-client';
+
+import { haltsPopupRows, type HaltsPopupRow, type PublishedLeaf } from './halts-popup-vm.js';
 import { formatSnapshotSize } from './snapshot-vm.js';
 
 // =============================================================================
-// Prevented-halts derivation from the session event stream
+// Prevented halts: a published number, never counted here
 // =============================================================================
 
-/**
- * The `type` discriminators (snake_case, matching the Rust `SessionEvent`
- * `#[serde(tag = "type", rename_all = "snake_case")]`) of the events the
- * Prevented-Halts metric counts. Mirrors
- * `crates/ah-analytics/src/prevented_halts.rs`.
- */
-export const PREVENTED_HALT_EVENT_TYPES = [
-  'proxy_credential_rotated',
-  'proxy_rate_limit_absorbed',
-  'dispatcher_restarted',
-  'anti_halting_resume_confirmed',
-  'session_resumed',
-] as const;
+// The prevented-halts count is NOT derived in the WebUI. It is computed once,
+// by `ah_analytics::SessionPreventedHalts` (which applies the selection and
+// per-episode dedup rule of `crates/ah-analytics/src/prevented_halts.rs`), in
+// the Agent Harbor daemon or in the process that hosts the session, and
+// published live on the session event stream as a
+// `SessionPreventedHaltsEvent` (`type: 'prevented_halts'`). This ViewModel's
+// `preventedHalts` input is that published number.
+//
+// `specs/Prevented-Halts-Metric.md` PHM-AREQ1 (operator, 2026-11-25) removed
+// the client-side `countPreventedHaltEvents` that used to live here rather
+// than keeping a second rule: a rule written in another language drifts from
+// the Rust one, and a rule applied to whichever events a page had loaded could
+// not agree with it even while the two rules matched (the chip counted the
+// initially-loaded activity events only, so it missed every qualifying event
+// that arrived afterwards).
+//
+// What stays here is display logic: the clamping and formatting below.
+
+/** The SSE/stream `type` discriminator of a prevented-halts publication. */
+const PREVENTED_HALTS_PUBLICATION_TYPE = 'prevented_halts';
 
 /**
- * A loosely-typed session event. The prevented-halt source events are not yet
- * part of the generated rest-client `SessionEvent` union, so the helper reads
- * the fields it needs defensively from a record shape. This keeps the WebUI
- * derivation faithful to the metric while the typed events land.
- */
-export interface PreventedHaltSourceEvent {
-  type?: string;
-  timestamp?: number;
-  deliverer?: string;
-  upstreamRequestId?: string;
-  accountRotatedTo?: string;
-  campaignId?: string;
-  restartSeq?: number;
-  interventionId?: string;
-  [key: string]: unknown;
-}
-
-const UNIT_SEP = '\u001f';
-
-/**
- * Computes the per-episode dedup identity for a prevented-halt source event,
- * mirroring the dedup keys the Rust metric uses. Returns `null` for events that
- * are not prevented-halt sources (or a `session_resumed` whose deliverer is not
- * the Manager — a human/system resume is not a prevented halt).
- */
-function preventedHaltEpisodeKey(event: PreventedHaltSourceEvent): string | null {
-  switch (event.type) {
-    case 'proxy_credential_rotated':
-      // Dedup (upstream_request_id, account_rotated_to).
-      return `proxy_credential_rotated${UNIT_SEP}${event.upstreamRequestId ?? ''}${UNIT_SEP}${
-        event.accountRotatedTo ?? ''
-      }`;
-    case 'proxy_rate_limit_absorbed':
-      // Dedup (upstream_request_id).
-      return `proxy_rate_limit_absorbed${UNIT_SEP}${event.upstreamRequestId ?? ''}`;
-    case 'dispatcher_restarted':
-      // Dedup (campaign_id, restart_seq).
-      return `dispatcher_restarted${UNIT_SEP}${event.campaignId ?? ''}${UNIT_SEP}${
-        event.restartSeq ?? ''
-      }`;
-    case 'anti_halting_resume_confirmed':
-      // Dedup (intervention_id).
-      return `anti_halting_resume_confirmed${UNIT_SEP}${event.interventionId ?? ''}`;
-    case 'session_resumed':
-      // Only Manager-delivered resumes are prevented halts; dedup (resume_seq =
-      // the resume event's timestamp).
-      if (event.deliverer !== 'manager') return null;
-      return `session_resumed${UNIT_SEP}${event.timestamp ?? ''}`;
-    default:
-      return null;
-  }
-}
-
-/**
- * Counts the prevented halts represented by a session's event stream, applying
- * the same per-episode dedup the analytics metric applies so redundant
- * re-records of one episode fold into a single count.
+ * The count a session event publishes, or `undefined` when the event is not a
+ * prevented-halts publication.
  *
- * @param events - The session events (as delivered by the event stream / SSR
- *   `recent_events`). Non-source events are ignored.
- * @returns The number of distinct prevented-halt episodes.
+ * This is the WHOLE of the WebUI's prevented-halts logic: read the number the
+ * session's host published. Every display surface (the Task Details page and
+ * its tests) reads a publication through this one function, so there is a
+ * single place the shape of the publication is known and no place at all where
+ * events are selected or deduplicated.
+ *
+ * A publication whose `count` is not a finite non-negative number is ignored
+ * (`undefined`), so a malformed frame leaves the last known count standing
+ * rather than blanking the chip.
+ *
+ * `unknown` rather than a typed session event: the same reader serves the
+ * typed `SessionEvent` union the live stream delivers and the plain frames a
+ * test or a stand-in hands it, and a frame from an unknown producer is data to
+ * be checked, not a shape to be trusted. Everything it needs is narrowed here.
  */
-export function countPreventedHaltEvents(
-  events: ReadonlyArray<PreventedHaltSourceEvent> | null | undefined,
-): number {
-  if (!events || events.length === 0) return 0;
-  const episodes = new Set<string>();
-  for (const event of events) {
-    const key = preventedHaltEpisodeKey(event);
-    if (key !== null) {
-      episodes.add(key);
-    }
-  }
-  return episodes.size;
+export function readPreventedHaltsPublication(event: unknown): number | undefined {
+  if (event === null || typeof event !== 'object') return undefined;
+  if (!('type' in event) || event.type !== PREVENTED_HALTS_PUBLICATION_TYPE) return undefined;
+  if (!('count' in event)) return undefined;
+  const count: unknown = event.count;
+  if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) return undefined;
+  return count;
+}
+
+/**
+ * The leaves a session event publishes (`SessionPreventedHaltsEvent.leaves`:
+ * keys and counts), or `undefined` when the event is not a prevented-halts
+ * publication. A publication without the field (written before the leaves)
+ * publishes none. An entry whose key is not a string or whose count is not a
+ * finite positive number is dropped, so a malformed entry never shows as a
+ * row.
+ *
+ * Like {@link readPreventedHaltsPublication}, it only reads what the host
+ * published: the popup's rows come from these and the server's leaf table.
+ */
+export function readPreventedHaltsLeaves(event: unknown): PublishedLeaf[] | undefined {
+  if (readPreventedHaltsPublication(event) === undefined) return undefined;
+  const leaves: unknown = (event as { leaves?: unknown }).leaves;
+  if (!Array.isArray(leaves)) return [];
+  return leaves.flatMap((entry: unknown): PublishedLeaf[] => {
+    if (entry === null || typeof entry !== 'object') return [];
+    const { leaf, count } = entry as { leaf?: unknown; count?: unknown };
+    if (typeof leaf !== 'string' || typeof count !== 'number') return [];
+    if (!Number.isFinite(count) || count <= 0) return [];
+    return [{ leaf, count }];
+  });
 }
 
 // =============================================================================
@@ -205,9 +191,22 @@ export interface ChangesRecordedChipVM extends HealthChipVM {
   diskLabel: string;
 }
 
+/**
+ * The halts chip additionally carries the halts popup it opens
+ * (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ19, § Halts popup).
+ */
+export interface HaltsPreventedChipVM extends HealthChipVM {
+  /**
+   * The popup's rows (`halts-popup-vm`): the published leaves named from the
+   * server's leaf table, `Open analytics` last. Its `Open analytics` row
+   * activates {@link HealthChipVM.nav}, where the chip itself used to go.
+   */
+  popupRows: HaltsPopupRow[];
+}
+
 /** The full set of Task Details header health chips. */
 export interface TaskHealthChips {
-  haltsPrevented: HealthChipVM;
+  haltsPrevented: HaltsPreventedChipVM;
   changesRecorded: ChangesRecordedChipVM;
 }
 
@@ -215,8 +214,22 @@ export interface TaskHealthChips {
 export interface TaskHealthChipsInput {
   /** The session the chips are scoped to. */
   sessionId: string;
-  /** Prevented-halts count for the session (see `countPreventedHaltEvents`). */
+  /**
+   * The prevented-halts count the session's host published
+   * (`SessionPreventedHaltsEvent.count`), held as received. Never counted
+   * here: PHM-AREQ1 keeps the one computation in the daemon / session host.
+   */
   preventedHalts: number;
+  /**
+   * The non-zero leaves the same publication carried
+   * (`SessionPreventedHaltsEvent.leaves`), held as received; none when absent.
+   */
+  preventedHaltLeaves?: readonly PublishedLeaf[];
+  /**
+   * The leaf names `GET /api/v1/analytics/prevented-halt-leaves` served;
+   * absent while it has not arrived (the popup then lists keys).
+   */
+  leafTable?: PreventedHaltLeafTable;
   /** Number of recorded changes (filesystem snapshots) the session holds. */
   changesRecorded: number;
   /** On-disk bytes the recorded changes consume (nominal footprint). */
@@ -261,6 +274,7 @@ export function deriveTaskHealthChips(input: TaskHealthChipsInput): TaskHealthCh
       label: formatHaltsPreventedLabel(halts),
       nav: haltsPreventedNavIntent(input.sessionId),
       testId: 'task-health-chip-halts-prevented',
+      popupRows: haltsPopupRows(input.preventedHaltLeaves ?? [], input.leafTable),
     },
     changesRecorded: {
       icon: 'changes-recorded',

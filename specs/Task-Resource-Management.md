@@ -187,7 +187,14 @@ _undiscoverable_ resource.
   1. its **owning branch/lease id** (so a discovered resource can be matched
      back to its intent row even if R2's write-back never happened), and
   2. an **`ah-owner=<deployment-id>`** marker (so inventory can enumerate
-     "everything this AH deployment owns" independent of any DB row).
+     "everything this AH deployment owns" independent of any DB row), and
+  3. on a multi-tenant deployment, its **owning organization and allocation
+     incarnation** (`ah-org=<org-id>`, `ah-alloc=<intent id>`), written by the
+     server when it creates the resource, so a resource created after the
+     restore point of a restored database can be given its hosted ledger row.
+     A discovered resource whose tags name no organization, or one the ledger
+     does not know, is held as **unassignable** for the operator: it is neither
+     deleted nor assigned to an owner inferred from its name.
 
   The mechanism is provider-specific — a cloud tag, a k8s label, a ZFS dataset
   naming convention (`…-ah_branch_<id>`, `ah_snapshot_<id>`), an FSKit backing
@@ -396,10 +403,19 @@ deleted branch's origin snapshot, which the promoted clone now depends on, is
 and `ah:lease-id` to the promoted branch's and records the former owner as
 `ah:charged-from=<branch>/<lease-id>`. The former owner's exact delete and
 absence check then find it no longer its own and treat it as gone from that
-obligation; the promoted branch's teardown deletes it after its clone. Before
-promoting, the daemon deletes the deleted branch's own snapshots that nothing
-depends on, so none is moved where no obligation would delete it. (WA3b D1,
-2026-11-25.)
+obligation; the promoted branch's teardown deletes it after its clone. A
+snapshot the promote moves that is a retained snapshot (one a branch was made
+from) or was charged to the deleted branch is charged to the promoted branch
+the same way, with lifecycle `ephemeral-workspace`, so it goes with the
+promoted branch's clone once nothing depends on it. Before promoting, the
+daemon deletes the deleted branch's own snapshots that nothing depends on, and
+reports its retained snapshots that nothing depends on and that the promote
+would move; the teardown deletes those through their own obligations, as it
+deletes every retained snapshot of a branch it deletes, and asks again. So
+none is moved where no obligation would delete it. The request is
+`PrepareZfsCloneTeardownExact`, authorized like the exact delete of the
+deleted branch's clone; it addresses snapshots by name, and no ledger locator
+is rewritten. (WA3b D1, 2026-11-25.)
 
 1. **Attributed** — a record in **this user's** registry names that exact
    object, with the same `ah:branch` and a kind matching its lifecycle (exactly
@@ -716,9 +732,12 @@ snapshot.
   §4. Every _authoritative side effect_ an agent performs through AH (publishing
   a result/commit, taking a branch snapshot, pushing to the canonical git
   remote, writing the session's durable outputs) flows through an AH-mediated
-  sink that stamps and checks the epoch and **rejects any effect carrying an
-  epoch lower than the highest accepted for that session** (the same
-  executor-side epoch validation of §4, applied to session outputs). Restarting
+  sink that stamps and checks the epoch and **commits an effect only if its
+  epoch is the session's current epoch**, compared in the same transaction or
+  conditional write that commits the effect against the authority's current
+  value, not against the highest epoch the sink has seen
+  ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) §4 step 5: only
+  the current claim and epoch may publish). Restarting
   begins by **bumping the epoch**; the old instance, even if alive, becomes a
   no-op at every sink — its work is harmless.
 
@@ -751,7 +770,11 @@ snapshot.
 - **8.6 Never a naked replacement (the hard rule).** No second instance is
   launched until **either** (a) the substrate confirms the first is gone, **or**
   (b) the epoch fence provably rejects the first's outputs **and** the resume is
-  from a fenced snapshot so it cannot corrupt shared mutable state. "Looks
+  from a fenced snapshot so it cannot corrupt shared mutable state. (b) holds only
+  when every effect the first instance can make passes an AH sink: if it holds a
+  writable shared mount or a credential that reaches a canonical remote
+  directly, that credential is revoked (and the revocation confirmed) before the
+  replacement launches, or (a) is required. "Looks
   unreachable" authorizes fencing + STONITH; it never authorizes a bare spawn.
 
 ## 9. Server-crash recovery (the non-cooperative handoff)

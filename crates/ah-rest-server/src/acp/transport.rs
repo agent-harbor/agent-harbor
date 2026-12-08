@@ -1416,11 +1416,18 @@ async fn create_acp_session(
                 crate::models::creation_priority(app_state.session_store.as_ref(), &request)
                     .await
                     .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+            let origin_front_end = crate::models::creation_origin_front_end(
+                app_state.session_store.as_ref(),
+                &request,
+            )
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
             let internal = crate::handlers::tasks::hosted_task_session(
                 &session_id,
                 &request,
                 &agent,
                 priority,
+                &origin_front_end,
             );
             let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
                 .map_err(|err| {
@@ -2916,7 +2923,11 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::SessionControlAck(_)
         | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
         | TaskManagerMessage::NativeWatchVerdict(_)
-        | TaskManagerMessage::NativeFilesChanged(_) => false,
+        | TaskManagerMessage::NativeFilesChanged(_)
+        | TaskManagerMessage::EventsAcknowledged(_)
+        | TaskManagerMessage::InterruptTurn(_)
+        | TaskManagerMessage::RegisterTurnControl(_)
+        | TaskManagerMessage::GateDecision(_) => false,
     }
 }
 
@@ -2987,7 +2998,11 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::SessionControlAck(_)
         | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
         | TaskManagerMessage::NativeWatchVerdict(_)
-        | TaskManagerMessage::NativeFilesChanged(_) => json!({}),
+        | TaskManagerMessage::NativeFilesChanged(_)
+        | TaskManagerMessage::EventsAcknowledged(_)
+        | TaskManagerMessage::InterruptTurn(_)
+        | TaskManagerMessage::RegisterTurnControl(_)
+        | TaskManagerMessage::GateDecision(_) => json!({}),
     }
 }
 
@@ -3259,7 +3274,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels,
         webhooks: Vec::new(),
@@ -3274,7 +3289,9 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

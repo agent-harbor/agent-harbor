@@ -1,0 +1,33 @@
+#+TITLE: The Bulgarian test's TTS fetch loads WavLM through torchaudio's downloader, which unpickles with weights_only=False
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/bulgarian/tts.py= (=fetch=, line 179)
+  :area: PoC/voice-mode/bulgarian/tts.py
+  :END:
+
+* Observed
+
+  =tts.py fetch= gets MioCodec's WavLM base+ encoder by calling
+  =torchaudio.pipelines.WAVLM_BASE_PLUS.get_model()=. That goes through
+  =torch.hub.load_state_dict_from_url=, which unpickles the downloaded file
+  with =weights_only=False=, so a tampered download would run code. The same
+  module takes care to load BgTTS's own checkpoint with =weights_only=True=
+  (=tts.py= line 252), so the WavLM path is the one unsafe load it kept.
+
+  The Bulgarian cascades' service (=PoC/voice-mode/bg-tts/=, branch
+  =vuc-bgcascade=) pins the WavLM file by sha256 and loads it with an
+  allow-list scan, =weights_only=True= and =TORCH_FORCE_WEIGHTS_ONLY_LOAD=1=.
+
+* Expected
+
+  No checkpoint in the voice PoC is unpickled with code allowed: =tts.py=
+  fetches WavLM by its pinned URL and sha256 and loads it as =bg-tts/= does,
+  or reuses =bg-tts/safe_load.py=.
+
+* Evidence
+
+  - =tts.py= lines 176-182 (the fetch) against 238-252 (the safe BgTTS load).
+  - Found by the bgcascade track, 2026-11-27.

@@ -34,7 +34,7 @@ use ah_domain_types::scheduled_task::ScheduledTaskSpec;
 use ah_rest_api_contract::fleet::FleetConfig;
 use ah_rest_api_contract::{
     AgentChoice, BudgetUnit, ChannelOrigin, ContextFile, CreateTaskRequest, DeliveryConfig,
-    DeliveryMode, DiagnosticCode, ExtrasRequest, FieldDiagnostic, FieldOrigin,
+    DeliveryMode, DiagnosticCode, ExtensionsRequest, FieldDiagnostic, FieldOrigin,
     LaunchExecutionProfile, LlmProviderConfig, ManagerRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, StatisticsConfig, SubSessionLaunchEnvelope, SubSessionSupervisor,
     TaskBudget, TaskExecutorRequest, WebhookConfig, WorkspaceConfig,
@@ -127,6 +127,9 @@ pub struct TaskLaunchInput {
     /// (`specs/Inbox-Prioritization.md`, Session Priority): how the caller
     /// ranks the work, not how it executes.
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The front-end that creates the task (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10): who asked, not how the work executes.
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// The supervisor of the sub-session envelope: bound at launch.
     pub sub_session_supervisor: Option<SubSessionSupervisor>,
     /// The execution profile the launch names and its explicit overrides: the
@@ -142,6 +145,15 @@ pub struct TaskLaunchInput {
     /// rebuilt from its contract keeps it; dropping it would hand the agent
     /// every tool of its CLI while the caller believed it had bounded them.
     pub allowed_tools: Option<Vec<String>>,
+    /// What completes the task's sessions
+    /// (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md`).
+    ///
+    /// Launch input rather than a profile field: the task creator's statement
+    /// of what "done" means for this one task, decided when it starts the task
+    /// (TCC-AREQ1). Carried so a request rebuilt from its contract keeps it;
+    /// dropping it would settle the task's sessions as if none were declared.
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The inline sandbox's read-only carve-outs (`sandbox.ro-paths`).
     ///
     /// Launch input rather than a profile field: below a hidden path a
@@ -235,7 +247,7 @@ pub fn normalize_create_task_request(
         output,
         task_executor,
         manager,
-        extras,
+        extensions: extras,
         labels,
         sub_session_launch,
         origin,
@@ -250,7 +262,9 @@ pub fn normalize_create_task_request(
         parent_session_id,
         execution_profile,
         priority,
+        origin_front_end,
         allowed_tools,
+        completion_criteria,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -356,8 +370,8 @@ pub fn normalize_create_task_request(
         sources.push(("auto-answer", "manager.autoAnswer"));
     }
     if let Some(extras) = extras {
-        body.extras = Some(to_object(extras));
-        sources.push(("extras", "extras"));
+        body.extensions = Some(to_object(extras));
+        sources.push(("extensions", "extensions"));
     }
     let mut supervisor = None;
     if let Some(envelope) = sub_session_launch {
@@ -440,9 +454,11 @@ pub fn normalize_create_task_request(
             allow_desktop_sharing: *allow_desktop_sharing,
             parent_session_id: parent_session_id.clone(),
             priority: *priority,
+            origin_front_end: origin_front_end.clone(),
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
             allowed_tools: allowed_tools.clone(),
+            completion_criteria: completion_criteria.clone(),
             sandbox_ro_paths,
         },
     })
@@ -597,10 +613,12 @@ pub fn launch_request(
         question_automation: None,
         auto_answer_timing: None,
     });
-    let extras = profile
-        .extras
-        .as_ref()
-        .and_then(|object| keep(d, from_object::<ExtrasRequest>("extras", "extras", object)));
+    let extras = profile.extensions.as_ref().and_then(|object| {
+        keep(
+            d,
+            from_object::<ExtensionsRequest>("extensions", "extensions", object),
+        )
+    });
     let sub_session_launch = profile.sub_sessions.as_ref().and_then(|object| {
         keep(
             d,
@@ -659,7 +677,7 @@ pub fn launch_request(
         output: input.output,
         task_executor,
         manager,
-        extras,
+        extensions: extras,
         labels: input.labels.clone(),
         sub_session_launch,
         origin: input.origin.clone(),
@@ -674,7 +692,9 @@ pub fn launch_request(
         parent_session_id: input.parent_session_id.clone(),
         execution_profile: input.execution_profile.clone(),
         priority: input.priority,
+        origin_front_end: input.origin_front_end.clone(),
         allowed_tools: input.allowed_tools.clone(),
+        completion_criteria: input.completion_criteria.clone(),
     };
     if diagnostics.is_empty() {
         Ok(request)

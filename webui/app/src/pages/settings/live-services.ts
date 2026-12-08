@@ -6,7 +6,9 @@
  * voice capture and audio playback.
  */
 
-import { apiClient } from '../../lib/api';
+import { apiClient, telemetryBadgeClient, telemetryHealthClient } from '../../lib/api';
+import { browserDeviceId, createBrowserPush } from '../../lib/push/browser-push';
+import { createPushApi, devicePlatform } from '../../lib/push/push-devices';
 import { createAssistantAudioPlayback } from '../../lib/voice/assistant-audio-playback';
 import { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { SettingsServices } from './services';
@@ -14,6 +16,14 @@ import type { SettingsServices } from './services';
 export function createLiveSettingsServices(): SettingsServices {
   return {
     api: apiClient,
+    telemetryHealth: telemetryHealthClient,
+    telemetryBadge: telemetryBadgeClient,
+    push: {
+      api: createPushApi(),
+      browser: createBrowserPush(),
+      deviceId: browserDeviceId(),
+      platform: devicePlatform(navigator.userAgent, navigator.maxTouchPoints),
+    },
     voice: {
       startCapture: options => startBrowserVoiceCapture(options),
       createPlayback: () => createAssistantAudioPlayback(),

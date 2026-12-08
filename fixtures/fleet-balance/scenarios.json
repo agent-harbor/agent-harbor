@@ -1,0 +1,139 @@
+{
+  "scenarios": [
+    {
+      "name": "backlog-binding",
+      "description": "Backlog binds in the pool any (6 of 14); compute binds in macOS (2 of 5), the other-pools line. Balance-Model.md's example without its perishable entry.",
+      "snapshot": "snapshots/backlog-binding.json",
+      "remedies": "remedies/backlog.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "compute-binding",
+      "description": "Compute binds (14 of 24): every online executor is full; twelve executors, so fleet.machines.executors is null.",
+      "snapshot": "snapshots/compute-binding.json",
+      "remedies": "remedies/compute.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "inference-binding",
+      "description": "Inference binds (3.5 of 11); three of four accounts exhausted, one needs a login.",
+      "snapshot": "snapshots/inference-binding.json",
+      "remedies": "remedies/inference.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "operator-binding",
+      "description": "The operator binds while present (verdict overwhelmed, 2 of 9).",
+      "snapshot": "snapshots/operator-binding.json",
+      "remedies": "remedies/operator.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "operator-away-binding",
+      "description": "The operator binds while away (verdict away): no operator deficit is raised, so no remedy. operator.away_until gives the headline's time (back at 14:00 UTC).",
+      "snapshot": "snapshots/operator-away-binding.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "two-binding",
+      "description": "Compute and inference bind together (state compute+inference, 5 of 12).",
+      "snapshot": "snapshots/two-binding.json",
+      "remedies": "remedies/compute.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "three-binding",
+      "description": "Backlog, compute and inference bind together (6 of 20); the operator alone has slack.",
+      "snapshot": "snapshots/three-binding.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "balanced",
+      "description": "Balanced: 9 sessions; no resource has meaningful slack.",
+      "snapshot": "snapshots/balanced.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "unknown",
+      "description": "Balance unknown: 3 of 5 accounts not checked (above the 30% unknown limit); no deficit, one probe offered.",
+      "snapshot": "snapshots/unknown.json",
+      "remedies": "remedies/unknown.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "backlog-unknown",
+      "description": "Balance unknown because the server has no source of ready work (unknown.backlog 1): every pool's backlog and fleet.work.ready are null, never 0; running work is still counted. No remedy is offered for it.",
+      "snapshot": "snapshots/backlog-unknown.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "perishable-surplus",
+      "description": "Backlog binds with perishable surplus: the largest quota entry resets in 3 days and does not qualify, so the popup shows the second (31.5 session-hours resetting in 21 h).",
+      "snapshot": "snapshots/perishable-surplus.json",
+      "remedies": "remedies/backlog.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "no-remedies",
+      "description": "Backlog binds and no remedy is offered: the popup omits its remedies section.",
+      "snapshot": "snapshots/backlog-binding.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "awake",
+      "stale": false
+    },
+    {
+      "name": "stale",
+      "description": "The snapshot is 2 h old at render time, older than one sample interval: the header shows its age.",
+      "snapshot": "snapshots/backlog-binding.json",
+      "remedies": "remedies/backlog.json",
+      "now": "2026-11-09T12:15:00Z",
+      "daemon": "awake",
+      "stale": true
+    },
+    {
+      "name": "daemon-asleep",
+      "description": "The daemon is asleep: the last snapshot with its age and the Wake Agent Harbor button.",
+      "snapshot": "snapshots/backlog-binding.json",
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T12:15:00Z",
+      "daemon": "asleep",
+      "stale": true
+    },
+    {
+      "name": "daemon-asleep-no-snapshot",
+      "description": "The daemon is asleep and no snapshot was ever received: only the Wake button and the footer.",
+      "snapshot": null,
+      "remedies": "remedies/none.json",
+      "now": "2026-11-09T10:16:00Z",
+      "daemon": "asleep",
+      "stale": false
+    }
+  ]
+}

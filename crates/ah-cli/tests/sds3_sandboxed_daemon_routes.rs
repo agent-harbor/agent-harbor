@@ -8,7 +8,7 @@
 //!
 //! - `ah agent notification-hook` drains its session's queue through the
 //!   daemon's session-queue route (`POST /api/v1/session-queue/native-hook`).
-//! - `ah agent monitor` streams its own session's queue, records its presence
+//! - `ah agent notifications` streams its own session's queue, records its presence
 //!   and its deliveries, and withdraws, through the same route's `monitor`
 //!   reader.
 //! - A retained snapshot's resource intent is committed, allocated and closed
@@ -534,6 +534,115 @@ fn a_sandboxed_monitor_streams_and_reports_presence_through_the_daemon() {
     assert!(!ah_local_db::sqlite_file_is_plaintext(&daemon.database).expect("header"));
 }
 
+/// RA-M7a, 3a: the recorder's injection waits on the daemon for its
+/// session's queue to change (`tui-inject`, its wait alone). The wait wakes
+/// on a write to its own session's queue and not on another session's; it
+/// ends unchanged at its bound when nothing is written; and it records
+/// nothing, so no monitor is ever marked attached by it (a monitor's
+/// presence would make the injector's own claims refused). The reader's
+/// other requests, a wait naming a position, and the monitor's wait without
+/// one are all refused.
+#[test]
+fn a_tui_inject_wait_wakes_on_its_sessions_queue_and_records_no_presence() {
+    use ah_notification_routing::drain_endpoint::{DrainOp, DrainRequest, DrainResponse};
+    let daemon = Daemon::start();
+    let (session, token) = daemon.session();
+    let (other, _) = daemon.session();
+    let root = ah_rest_server::data_auth::session_listener_root(&daemon.session_url).expect("root");
+    let http = reqwest::Client::builder().no_proxy().build().expect("client");
+    let post = |reader: &'static str, request: DrainRequest| {
+        let http = http.clone();
+        let url = format!("{root}api/v1/session-queue/{reader}");
+        let token = token.clone();
+        async move {
+            let response = http
+                .post(url)
+                .header("Authorization", format!("AhSessionToken {token}"))
+                .json(&request)
+                .send()
+                .await
+                .expect("send");
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<DrainResponse>().await.expect("a drain response")
+        }
+    };
+    let version = |answer: &DrainResponse| match answer {
+        DrainResponse::Waited { version, .. } => *version,
+        other => panic!("not a wait's answer: {other:?}"),
+    };
+    let queue = daemon.queue();
+    daemon.runtime.block_on(async {
+        // Where the queue stands, without holding.
+        let seen = version(&post("tui-inject", DrainRequest::watch(0, Duration::ZERO)).await);
+
+        // Nothing written: the wait ends at its bound, unchanged.
+        let started = Instant::now();
+        let quiet = post(
+            "tui-inject",
+            DrainRequest::watch(seen, Duration::from_millis(400)),
+        )
+        .await;
+        assert!(
+            matches!(quiet, DrainResponse::Waited { changed: false, .. }),
+            "{quiet:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(350), "it held");
+
+        // Another session's write does not wake it; its own session's does.
+        let held = tokio::spawn(post(
+            "tui-inject",
+            DrainRequest::watch(seen, Duration::from_secs(8)),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        queue.append(ORG, &other, event("another session's")).await.expect("append");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!held.is_finished(), "another session's write woke the wait");
+        let written = Instant::now();
+        queue.append(ORG, &session, event("its own session's")).await.expect("append");
+        let woken = tokio::time::timeout(Duration::from_secs(2), held)
+            .await
+            .expect("the wait woke")
+            .expect("join");
+        assert!(
+            matches!(woken, DrainResponse::Waited { changed: true, .. }),
+            "{woken:?}"
+        );
+        assert!(
+            written.elapsed() < Duration::from_millis(500),
+            "woken {:?} after the write",
+            written.elapsed()
+        );
+
+        // The reader only waits here, and only without a position.
+        let refused = |answer: DrainResponse| {
+            assert!(
+                matches!(answer, DrainResponse::Refused { .. }),
+                "{answer:?}"
+            );
+        };
+        refused(post("tui-inject", DrainRequest::wait(0, seen, Duration::ZERO)).await);
+        refused(post("tui-inject", DrainRequest::monitor(DrainOp::Read, Some(0))).await);
+        refused(
+            post(
+                "tui-inject",
+                DrainRequest::monitor(DrainOp::Heartbeat, Some(0)),
+            )
+            .await,
+        );
+        // And the monitor's wait names its position.
+        refused(post("monitor", DrainRequest::watch(seen, Duration::ZERO)).await);
+    });
+    assert!(
+        !daemon.monitor_attached(&session),
+        "the injector's waits marked a monitor attached"
+    );
+    assert_eq!(
+        daemon.position(&session, "monitor"),
+        0,
+        "no monitor position recorded"
+    );
+}
+
 /// The old in-sandbox file fallback is gone. Against a **plaintext**
 /// `daemon.sqlite` the readers could open, with no endpoint and no daemon
 /// route: the sandboxed hook delivers nothing and moves no cursor, and the
@@ -841,7 +950,7 @@ fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -856,6 +965,8 @@ fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }

@@ -6,8 +6,9 @@
 //! Exposes the local/daemon [`EncryptedChatHistoryStore`] over REST so the
 //! WebUI, Slint UI, TUI, and CLI can browse and search both **coding sessions**
 //! (`session_kind = "coding"`) and **chat sessions** (`session_kind = "chat"`)
-//! through a single encrypted store and HMAC-SHA-256 blind index + BM25 ranker
-//! (see `specs/Encrypted-Chat-History-Database.md` §7).
+//! through a single encrypted store, searched by FTS5 inside the encrypted
+//! database and ranked by BM25 (see `specs/Encrypted-Chat-History-Database.md`
+//! §7).
 //!
 //! # Endpoints
 //!
@@ -32,7 +33,7 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_local_db::history::{
     ChatSessionStore, CodingSessionGate, HistoryBackend, NoCodingSessions, PgContentStore,
-    open_history_backend,
+    open_history_backend_with,
 };
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
@@ -362,7 +363,9 @@ pub(crate) async fn open_backend_for_tenant(
             ));
         }
         let store = open_store_for_tenant(state, tenant, principal).await?;
-        return open_history_backend(store).await.map_err(map_chat_history_err);
+        return open_history_backend_with(store, state.config.history_index_features)
+            .await
+            .map_err(map_chat_history_err);
     }
     // No master key: on PostgreSQL the history is protected at rest by the
     // database's own encryption, and nothing in the content store is sealed
@@ -948,7 +951,8 @@ mod tests {
     /// (`20261028000100_chat_history_session_index`) and the sync-state
     /// tables (`20261117000100_chat_history_sync_state_tenancy`), so their
     /// presence says nothing; an open creates the store's salt and the tables
-    /// only the store creates (`chat_fts_snapshots`).
+    /// only the store creates on SQLite (`history_conversations`, of
+    /// `ah_local_db::history::HISTORY_SCHEMA_STATEMENTS`).
     async fn history_tables_exist(state: &AppState) -> bool {
         let salt = sqlx::query("SELECT key FROM chat_history_meta WHERE key = 'db_salt'")
             .fetch_optional(state.db.pool())
@@ -956,7 +960,7 @@ mod tests {
             .expect("query chat_history_meta")
             .is_some();
         let opened = sqlx::query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_fts_snapshots'",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'history_conversations'",
         )
         .fetch_optional(state.db.pool())
         .await

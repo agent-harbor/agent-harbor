@@ -15,8 +15,8 @@
  *  - The rail (FST-B-34/36/37): no column across entries. An avatar is
  *    drawn only where the author or model changes, floated at the entry's
  *    top-right (the text wraps around it); continuation entries run to the
- *    column's edge. Times take no width; `timeVariant` picks how they show
- *    (t1 hover chip + run header, t2 avatar slot, t3 dividers, t4 inline).
+ *    column's edge. Times take no width: a hover chip, pinned on a run's
+ *    header and the newest entry (FST-B-37).
  *    Open in LLM is in the row's context menu only.
  *  - The ladder (FST-24..26, FST-B-9): the rail's disclosure steps every
  *    row rest → open → details → raw (a click on a work line's header does
@@ -47,6 +47,7 @@ import {
 
 import { CommandLine } from '../task-details/cards/CommandLine.js';
 
+import { CitationChips } from '../markdown/CitationChips.js';
 import { Markdown } from '../markdown/Markdown.js';
 import { LinkifiedText, type OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
 import type { LinkSpan } from '../../lib/hit-test.js';
@@ -80,7 +81,7 @@ import {
   reserveHeaderSpace,
   toDisplayStages,
 } from './StagePanel.js';
-import type { ActivityFeedViewProps, TimeVariant } from './types.js';
+import type { ActivityFeedViewProps } from './types.js';
 import { shownLines, type Expansion } from './expansion.js';
 
 interface Ctx {
@@ -113,8 +114,6 @@ interface Ctx {
    * only (no line of its own: the group's line is its line).
    */
   headless?: boolean;
-  /** FST-B-36/37: the time / avatar treatment (`t1` unless a story picks another). */
-  timeVariant: TimeVariant;
   /** A row the page draws as its production card (an open question, a plan…). */
   renderCard?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
   /** Before a top-level row (the branch insertion points). */
@@ -264,47 +263,42 @@ function Mark(props: { item: FeedItem }) {
  * Whether a row's rail is laid out in the flow (FST-B-34/36/37): a float at
  * the row's top-right (prose, bubbles) or the last cell of its header line
  * (work lines). Otherwise it takes no width at all (absolutely placed, its
- * time an overlay chip). In flow: a drawn avatar (the first entry of a run,
- * every variant but `t2`, whose slot is a column); the newest entry's
- * always-shown time (`t1`, `t3`); every row's inline time (`t4`).
+ * time an overlay chip). In flow: a drawn avatar (the first entry of a run)
+ * and the newest entry's always-shown time.
  */
 function railInFlow(ctx: Ctx, item: FeedItem, marked: boolean, noTime = false): boolean {
-  if (ctx.timeVariant === 't2') return false;
   if (marked) return true;
   if (noTime) return false;
-  return ctx.timeVariant === 't4' || item.id === ctx.newestId;
+  return item.id === ctx.newestId;
 }
 
-/** Whether a row's time is always shown (FST-21, FST-B-37): the newest; `t1` run headers; `t4` all. */
+/** Whether a row's time is always shown (FST-21, FST-B-37): the newest and run headers. */
 function timePinned(ctx: Ctx, item: FeedItem, marked: boolean): boolean {
   if (item.id === ctx.newestId) return true;
-  if (ctx.timeVariant === 't4') return true;
   // FST-B-41: the first agent entry after a human message shows its time on hover only.
-  return ctx.timeVariant === 't1' && marked && !ctx.quietTime(item);
+  return marked && !ctx.quietTime(item);
 }
 
 /**
  * The rail (FST-B-13, FST-B-34/36/37): the avatar and the time, never a
- * column across entries (but `t2`'s slot). The avatar is drawn only where
- * the author or model changes (`ctx.marked`), at the column's right edge;
- * the time sits left of it (`t1` run headers, the newest, `t4`) or, on
- * hover and keyboard focus, as an opaque chip over the row's top-right
- * corner (`t1`) or in the slot (`t2`). `t3` has no row times (dividers and
- * tooltips) but the newest's. Revealing a time is an opacity change only.
+ * column across entries. The avatar is drawn only where the author or model
+ * changes (`ctx.marked`), at the column's right edge; the time sits left of
+ * it (run headers, the newest) or, on hover and keyboard focus, as an
+ * opaque chip over the row's top-right corner. Revealing a time is an
+ * opacity change only.
  */
 function Rail(props: {
   item: FeedItem;
   ctx: Ctx;
   noMark?: boolean;
-  /** No time here (`t4` bubbles show it after the author's name). */
+  /** No time here. */
   noTime?: boolean;
   /** Where the rail sits beside a prose row or a bubble (avatar on the first text line). */
   at?: 'prose' | 'bubble';
 }) {
   const marked = () => props.ctx.marked(props.item) && !props.noMark;
   const pinned = () => timePinned(props.ctx, props.item, marked());
-  const timed = () =>
-    !props.noTime && (props.ctx.timeVariant !== 't3' || props.item.id === props.ctx.newestId);
+  const timed = () => !props.noTime;
   const flow = () => railInFlow(props.ctx, props.item, marked(), props.noTime);
   return (
     <div
@@ -321,11 +315,9 @@ function Rail(props: {
           <FeedTime item={props.item} newest={pinned()} short />
         </span>
       </Show>
-      <Show when={marked() || props.ctx.timeVariant === 't2'}>
+      <Show when={marked()}>
         <span class="af-corner" data-avatar-slot>
-          <Show when={marked()}>
-            <Mark item={props.item} />
-          </Show>
+          <Mark item={props.item} />
         </span>
       </Show>
     </div>
@@ -728,7 +720,6 @@ function Row(props: RowProps) {
       data-card={card !== undefined ? '' : undefined}
       data-dimmed={props.ctx.isDimmed?.(item()) ? '' : undefined}
       data-card-id={props.nested ? undefined : props.ctx.cardIdOf?.(item())}
-      title={props.ctx.timeVariant === 't3' ? item().timeTitle : undefined}
       tabindex={canOpen(item(), props.ctx) ? undefined : 0}
       class="af"
       style={{
@@ -826,7 +817,6 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   const self = () => props.item.author.role === 'self';
   const shown = () => shownLines(props.item, props.ctx.expansion);
   const source = () => (shown().more > 0 ? shown().lines.join('\n') : props.item.text);
-  const inlineTime = () => props.ctx.timeVariant === 't4';
   /**
    * FST-B-14/15: every human bubble ends at the avatar column, as wide as
    * its text needs up to the whole column; FST-B-40: no name leads it.
@@ -834,19 +824,16 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
   return (
     <div class="af-grid">
       {/* First, so that as a float (FST-B-34) the bubble sits beside it. */}
-      <Rail item={props.item} ctx={props.ctx} at="bubble" noTime={inlineTime()} />
+      <Rail item={props.item} ctx={props.ctx} at="bubble" />
       <div class="af-bubble-row" data-self={self() ? '' : undefined}>
         <div class="af-bubble" aria-label={self() ? 'You' : props.item.author.name}>
-          <Show when={inlineTime()}>
-            {/* `t4`: the time leads the first line, part of the text flow. */}
-            <FeedTime item={props.item} newest short class="af-time-inline" />
-          </Show>
           <Prose source={source()} />
           <Show when={props.item.moreLines > 0}>
             <div class="flex h-6 items-center">
               <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
             </div>
           </Show>
+          <CitationChips citations={props.item.citations} links={props.item.links} />
         </div>
       </div>
     </div>
@@ -940,6 +927,7 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
             <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
           </div>
         </Show>
+        <CitationChips citations={props.item.citations} links={props.item.links} />
       </div>
     </div>
   );
@@ -1657,13 +1645,11 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
           data-marked={who() ? '' : undefined}
           data-flow={railInFlow(props.ctx, answer() ?? props.question, !!who()) ? '' : undefined}
         >
-          <Show when={props.ctx.timeVariant !== 't3' || answer()?.id === props.ctx.newestId}>
-            <span class="af-time">
-              <Show when={answer()}>
-                {a => <FeedTime item={a()} newest={timePinned(props.ctx, a(), !!who())} short />}
-              </Show>
-            </span>
-          </Show>
+          <span class="af-time">
+            <Show when={answer()}>
+              {a => <FeedTime item={a()} newest={timePinned(props.ctx, a(), !!who())} short />}
+            </Show>
+          </span>
           <span class="af-corner">
             <Show when={who()}>
               {author => (
@@ -1834,26 +1820,6 @@ function SystemDivider(props: { item: FeedItem; ctx: Ctx }) {
 // Lists
 // =============================================================================
 
-/** `t3` (FST-B-37): a time divider where more than this passes between two entries. */
-const DIVIDER_GAP_MS = 5 * 60 * 1000;
-
-/** `t3`: a centred quiet divider, `HH:MM` (the gap and the full date in its tooltip). */
-function TimeDivider(props: { item: FeedItem; previous: FeedItem | undefined }) {
-  const minutes = () =>
-    props.previous ? Math.round((props.item.startMs - props.previous.startMs) / 60000) : 0;
-  return (
-    <div
-      class="af-time-divider"
-      data-time-divider
-      title={`${props.item.timeTitle}${minutes() > 0 ? ` (${minutes()} min later)` : ''}`}
-    >
-      <time dateTime={new Date(props.item.startMs).toISOString()}>
-        {props.item.timeLabel.replace(/^(\d+:\d\d):\d\d$/, '$1')}
-      </time>
-    </div>
-  );
-}
-
 /** A user message that answers a question is shown inside that question (once). */
 const foldedIn = (ctx: Ctx, item: FeedItem) =>
   item.answerOf !== undefined && ctx.byId.get(item.answerOf)?.question?.answerItemId === item.id;
@@ -1866,8 +1832,6 @@ function RowList(props: {
   items: FeedItem[];
   ctx: Ctx;
   nested?: boolean;
-  /** `t3` time dividers between entries (the top-level list only). */
-  dividers?: boolean;
   /** The virtual list's window over the visible rows (the top-level list only). */
   window?: { start: number; end: number } | undefined;
   /** A rendered row's element, for the virtual list's measurement. */
@@ -1883,18 +1847,10 @@ function RowList(props: {
       {(item, shownIndex) => {
         const i = () => shownIndex() + start();
         const previous = () => (i() > 0 ? visible()[i() - 1] : undefined);
-        const divided = () => {
-          if (!props.dividers || !item.timeLabel) return false;
-          const before = previous();
-          return !before || item.startMs - before.startMs > DIVIDER_GAP_MS;
-        };
         return (
           <>
             <Show when={!props.nested && i() > 0 && props.ctx.beforeRow}>
               {before => before()(item, i())}
-            </Show>
-            <Show when={divided()}>
-              <TimeDivider item={item} previous={previous()} />
             </Show>
             <Row
               item={item}
@@ -2144,9 +2100,6 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     get detailed() {
       return props.verbosity >= 2 || guiStyle() === 'detailed' || guiStyle() === 'full';
     },
-    get timeVariant() {
-      return props.timeVariant ?? 't1';
-    },
     get renderCard() {
       return props.renderCard;
     },
@@ -2245,7 +2198,6 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
       class="af-feed"
       data-testid="activity-feed-rows"
       data-gui-style={guiStyle() ?? 'compact'}
-      data-time-variant={ctx.timeVariant}
       data-spacing={(props as { spacing?: string }).spacing ?? 'comfortable'}
     >
       <div
@@ -2257,7 +2209,6 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
         <RowList
           items={rows()}
           ctx={ctx}
-          dividers={ctx.timeVariant === 't3'}
           window={virtualized() ? virtual.range() : undefined}
           measure={virtualized() ? virtual.measure : undefined}
         />

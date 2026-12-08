@@ -16,6 +16,7 @@ mod platform {
     use tokio_util::sync::CancellationToken;
     use tracing::{debug, info, warn};
 
+    use crate::helper_bin::{INTERPOSE_DAEMON, is_terminal_spawn_error};
     use crate::supervisor_process::{
         OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
         terminate_and_reap,
@@ -26,7 +27,6 @@ mod platform {
     };
 
     const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentharborfs-interpose";
-    const DEFAULT_DAEMON_BIN: &str = "agentharborfs-daemon";
     const DEFAULT_TIMEOUT_MS: u32 = 5_000;
     const BACKOFF_MIN: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -40,6 +40,10 @@ mod platform {
         Runtime(String),
         #[error("failed to spawn agentharborfs-daemon: {0}")]
         Spawn(String),
+        /// `agentharborfs-daemon` cannot be resolved, or its resolved path
+        /// cannot be executed. Terminal: retrying cannot succeed.
+        #[error("{0}")]
+        HelperUnavailable(String),
         #[error("daemon did not become ready within {0:?}")]
         ReadyTimeout(Duration),
         #[error("operation cancelled")]
@@ -54,21 +58,51 @@ mod platform {
         }
     }
 
+    /// The snapshots daemon's AgentHarborFS interpose supervisor: any number
+    /// of interpose sessions, each an `agentharborfs-daemon` serving one
+    /// repository from its own runtime directory and socket.
+    ///
+    /// Sessions are independent. A mount that matches a running session
+    /// (same repository, same runtime hints) reuses it; one whose runtime
+    /// directory or socket aliases a live session is refused; any other
+    /// starts a session beside the others. Nothing is replaced: a session
+    /// ends only when it is unmounted by its socket, or with every other one
+    /// when the daemon shuts down (`specs/CLI/snapshot.md` § `ah branch
+    /// exec`, "The binding belongs to the branch": the daemon "stops when
+    /// `ah branch delete` reclaims the branch";
+    /// `issues/2026-11-26-the-interpose-supervisor-serves-one-session-so-a-second-interpose-branch-ends-the-first.org`).
     pub struct AgentHarborFsInterposeManager {
         /// Serializes lifecycle transitions without making status calls wait for
         /// a transport to start or stop.
         lifecycle: Mutex<()>,
         state: Mutex<InterposeState>,
+        /// Where helper resolution looks for `agentharborfs-daemon` instead
+        /// of the daemon's own `current_exe()` directory. `None` (the only
+        /// value outside tests) means the real `current_exe()` directory; the
+        /// test constructor sets it so "absent everywhere" is deterministic
+        /// even when a built helper sits beside the test binary.
+        helper_exe_dir_override: Option<PathBuf>,
     }
 
     struct InterposeState {
-        /// The session callers may use. It remains committed while a
-        /// replacement candidate is starting.
-        current: Option<Arc<ManagedInterposeSession>>,
-        /// A synchronously registered candidate, rejected candidate, or
-        /// retiring session. Any lifecycle operation must finish cleaning this
-        /// slot before it starts another supervisor.
-        pending: Option<Arc<ManagedInterposeSession>>,
+        /// The sessions callers may use, oldest first.
+        sessions: Vec<Arc<ManagedInterposeSession>>,
+        /// Candidates still starting, rejected candidates, and sessions being
+        /// shut down. Every lifecycle operation finishes cleaning these
+        /// before it starts another supervisor, and each stays owned (so a
+        /// later unmount reaps it) until its cleanup succeeds.
+        pending: Vec<Arc<ManagedInterposeSession>>,
+    }
+
+    impl InterposeState {
+        fn all(&self) -> impl Iterator<Item = &Arc<ManagedInterposeSession>> {
+            self.sessions.iter().chain(self.pending.iter())
+        }
+
+        fn forget(&mut self, finished: &Arc<ManagedInterposeSession>) {
+            self.sessions.retain(|owned| !Arc::ptr_eq(owned, finished));
+            self.pending.retain(|owned| !Arc::ptr_eq(owned, finished));
+        }
     }
 
     impl AgentHarborFsInterposeManager {
@@ -77,18 +111,24 @@ mod platform {
                 operation = "interpose_manager_new",
                 "Creating new AgentHarborFsInterposeManager"
             );
-            let manager = Self {
+            Self {
                 lifecycle: Mutex::new(()),
                 state: Mutex::new(InterposeState {
-                    current: None,
-                    pending: None,
+                    sessions: Vec::new(),
+                    pending: Vec::new(),
                 }),
-            };
-            debug!(
-                operation = "interpose_manager_created",
-                "AgentHarborFsInterposeManager created successfully"
-            );
-            manager
+                helper_exe_dir_override: None,
+            }
+        }
+
+        /// A manager that resolves its helper as if the daemon ran from
+        /// `exe_dir` (see [`Self::helper_exe_dir_override`]).
+        #[cfg(test)]
+        fn with_helper_exe_dir(exe_dir: PathBuf) -> Self {
+            Self {
+                helper_exe_dir_override: Some(exe_dir),
+                ..Self::new()
+            }
         }
 
         pub async fn mount(
@@ -103,11 +143,9 @@ mod platform {
             debug!(operation = "interpose_mount_start", repo_root_len = %request.repo_root.len(), has_hints = %hints.is_some(), "Starting interpose mount operation");
 
             if request.mount_timeout_ms == 0 {
-                debug!(operation = "interpose_mount_timeout_default", original_timeout = %request.mount_timeout_ms, default_timeout = %DEFAULT_TIMEOUT_MS, "Setting default mount timeout");
                 request.mount_timeout_ms = DEFAULT_TIMEOUT_MS;
             }
 
-            debug!(operation = "interpose_mount_normalize_repo", repo_root_bytes = %request.repo_root.len(), "Normalizing repository root path");
             let repo_path = path_from_bytes(&request.repo_root)?;
             let normalized_root = normalize_repo_root(&repo_path);
             if !normalized_root.exists() {
@@ -122,66 +160,74 @@ mod platform {
                     normalized_root.display()
                 )));
             }
-            debug!(operation = "interpose_mount_repo_normalized", normalized_root = %normalized_root.display(), "Repository root path normalized");
             request.repo_root = normalized_root.to_string_lossy().into_owned().into_bytes();
             let hint_paths = MountHintPaths::from_option(hints.as_ref())?;
             let hint_signature = MountHintSignature::from_paths(&hint_paths);
 
             let _lifecycle = self.lifecycle.lock().await;
 
-            // A cancelled mount or a previous retirement may have left an
-            // already-cancelled supervisor in the pending slot. Keep ownership
-            // and finish that cleanup before creating another candidate.
+            // A cancelled mount or an earlier shutdown may have left
+            // supervisors in the pending list. Finish that cleanup before
+            // creating another candidate.
             self.cleanup_pending().await.map_err(|error| {
                 InterposeError::runtime(format!(
                     "previous interpose transport cleanup is unresolved: {error}"
                 ))
             })?;
-            self.cleanup_cancelled_current().await?;
+            self.cleanup_cancelled_sessions().await?;
 
-            let current = self.state.lock().await.current.clone();
-            if let Some(existing) = current.as_ref() {
-                if existing.matches(&request, &hint_signature) {
-                    // Ensure callers only observe a ready session; wait for the
-                    // supervisor to expose its socket rather than returning a
-                    // stale Starting snapshot.
-                    let timeout = Duration::from_millis(request.mount_timeout_ms as u64);
-                    return existing.wait_until_ready(timeout).await;
-                }
+            let existing = {
+                let state = self.state.lock().await;
+                state.sessions.iter().find(|s| s.matches(&request, &hint_signature)).cloned()
+            };
+            if let Some(existing) = existing {
+                // Callers only observe a ready session.
+                let timeout = Duration::from_millis(request.mount_timeout_ms as u64);
+                return existing.wait_until_ready(timeout).await;
             }
 
-            // Resolve the candidate's shared paths without creating or
-            // unlinking anything. Two live sessions cannot safely share a
-            // runtime root (PID/status files) or socket, so reject an aliasing
-            // replacement while the committed session is still untouched.
+            // Two live sessions cannot share a runtime root (PID/status
+            // files) or socket: refuse an aliasing request while every
+            // running session is still untouched.
             let layout = InterposeRuntimeLayout::resolve(
                 hint_paths.runtime_dir.as_deref(),
                 hint_paths.socket_path.as_deref(),
             );
-            if let Some(existing) = current.as_ref() {
-                if existing.runtime.conflicts_with(&layout) {
+            {
+                let state = self.state.lock().await;
+                let aliased = state.all().find(|s| s.runtime.conflicts_with(&layout)).cloned();
+                if let Some(existing) = aliased {
                     return Err(InterposeError::runtime(format!(
-                        "cannot transactionally replace interpose session for {}: candidate \
-                         runtime {} or socket {} aliases the active session; unmount it first or \
-                         provide disjoint runtime/socket hints",
-                        existing.repo_root_string(),
+                        "cannot start an interpose session for {}: its runtime {} or socket {} \
+                         aliases the active session for {}; unmount it first or provide \
+                         disjoint runtime/socket hints",
+                        normalized_root.display(),
                         layout.root.display(),
                         layout.socket_path.display(),
+                        existing.repo_root_string(),
                     )));
                 }
-                info!(
-                    old_repo = %existing.repo_root_string(),
-                    new_repo = %normalized_root.display(),
-                    "AgentHarborFS interpose mount request differs; preparing transactional replacement"
-                );
             }
+
+            // Resolve the helper before provisioning any runtime state. A
+            // missing `agentharborfs-daemon` is terminal and
+            // operator-actionable: the caller gets the searched candidates
+            // now, not the readiness timeout after the supervisor has retried
+            // the spawn `ENOENT` for 5 s (FS-Snapshots-Overview.md § "How the
+            // daemon resolves its helper binaries"). The supervisor spawns
+            // this resolved path and never re-resolves by `PATH`.
+            let daemon_bin = match &self.helper_exe_dir_override {
+                Some(dir) => INTERPOSE_DAEMON.locate_from(Some(dir)),
+                None => INTERPOSE_DAEMON.locate(),
+            }
+            .map_err(InterposeError::HelperUnavailable)?;
+            debug!(operation = "interpose_mount_daemon_bin_resolved", daemon_bin = %daemon_bin.display(), "Resolved agentharborfs-daemon binary");
 
             // Hold the state lock through synchronous preparation, supervisor
             // creation, and registration. Once the task exists there is no
             // await before `pending` owns it.
             let session = {
                 let mut state = self.state.lock().await;
-                debug_assert!(state.pending.is_none());
                 let runtime = Arc::new(InterposeRuntimePaths::prepare(
                     &normalized_root,
                     request.uid,
@@ -190,12 +236,13 @@ mod platform {
                 )?);
                 let session = Arc::new(ManagedInterposeSession::start(
                     request.clone(),
+                    daemon_bin,
                     runtime,
                     hint_signature,
                     LogConfig::new(log_level, log_to_file, log_dir),
                     session_id,
                 ));
-                state.pending = Some(session.clone());
+                state.pending.push(session.clone());
                 session
             };
             let mut candidate_guard = CandidateShutdownGuard::new(session.clone());
@@ -203,39 +250,26 @@ mod platform {
             let timeout = Duration::from_millis(request.mount_timeout_ms as u64);
             match session.wait_until_ready(timeout).await {
                 Ok(status) => {
-                    // The candidate becomes committed in one non-awaiting state
-                    // transition. The previous session moves to `pending` and
-                    // remains owned until its process tree and backstore are gone.
+                    // The candidate joins the running sessions in one
+                    // non-awaiting state transition.
                     {
                         let mut state = self.state.lock().await;
-                        let candidate = state.pending.take().ok_or_else(|| {
-                            InterposeError::runtime(
-                                "interpose replacement candidate lost manager ownership",
-                            )
-                        })?;
-                        if !Arc::ptr_eq(&candidate, &session) {
-                            state.pending = Some(candidate);
+                        let before = state.pending.len();
+                        state.pending.retain(|owned| !Arc::ptr_eq(owned, &session));
+                        if state.pending.len() == before {
                             return Err(InterposeError::runtime(
-                                "interpose replacement candidate ownership changed unexpectedly",
+                                "interpose session candidate lost manager ownership",
                             ));
                         }
-                        state.pending = state.current.replace(candidate);
+                        state.sessions.push(session.clone());
                     }
                     candidate_guard.disarm();
-
-                    self.cleanup_pending().await.map_err(|error| {
-                        InterposeError::runtime(format!(
-                            "replacement interpose session is ready, but the previous session \
-                             cleanup is unresolved: {error}"
-                        ))
-                    })?;
                     Ok(status)
                 }
                 Err(err) => {
                     session.request_shutdown();
                     candidate_guard.disarm();
-                    let cleanup_result = self.cleanup_pending().await;
-                    match cleanup_result {
+                    match self.cleanup_pending().await {
                         Ok(()) => Err(err),
                         Err(cleanup_error) => Err(InterposeError::runtime(format!(
                             "{err}; failed to clean up rejected interpose session: \
@@ -246,125 +280,122 @@ mod platform {
             }
         }
 
+        /// Unmount every session, running or pending: the daemon's own
+        /// shutdown, and an unaddressed unmount request from an older client.
         pub async fn unmount(&self) -> Result<(), InterposeError> {
             let _lifecycle = self.lifecycle.lock().await;
-            let (current, pending) = {
-                let state = self.state.lock().await;
-                (state.current.clone(), state.pending.clone())
-            };
-
-            // Cancellation is synchronous and happens before the first cleanup
-            // await, so dropping this unmount future cannot leave either owned
-            // supervisor running normally.
-            if let Some(session) = current.as_ref() {
-                session.request_shutdown();
-            }
-            if let Some(session) = pending.as_ref() {
-                session.request_shutdown();
-            }
-
-            let (current_result, pending_result) = tokio::join!(
-                shutdown_optional_session(current.as_ref()),
-                shutdown_optional_session(pending.as_ref()),
-            );
-
-            {
-                let mut state = self.state.lock().await;
-                if current_result.is_ok()
-                    && current.as_ref().is_some_and(|finished| {
-                        state.current.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, finished))
-                    })
-                {
-                    state.current = None;
-                }
-                if pending_result.is_ok()
-                    && pending.as_ref().is_some_and(|finished| {
-                        state.pending.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, finished))
-                    })
-                {
-                    state.pending = None;
-                }
-            }
-
-            combine_cleanup_results(current_result, pending_result)
+            let owned: Vec<Arc<ManagedInterposeSession>> =
+                self.state.lock().await.all().cloned().collect();
+            self.shut_down(owned).await
         }
 
-        /// Whether a supervisor is registered in either slot: the committed
-        /// session, or a candidate or retiring one still being cleaned up.
-        /// Both are live work for the idle-exit predicate.
+        /// Unmount the session whose socket is `socket`, leaving every other
+        /// one running. Unmounting a session that is not running is no
+        /// error: it is already gone.
+        pub async fn unmount_session(&self, socket: &Path) -> Result<(), InterposeError> {
+            let _lifecycle = self.lifecycle.lock().await;
+            let owned: Vec<Arc<ManagedInterposeSession>> = self
+                .state
+                .lock()
+                .await
+                .all()
+                .filter(|session| paths_alias(&session.runtime.socket_path, socket))
+                .cloned()
+                .collect();
+            self.shut_down(owned).await
+        }
+
+        /// Shut `sessions` down together and forget each that finished.
+        /// Cancellation is synchronous and happens before the first cleanup
+        /// await, so dropping this future cannot leave any of them running
+        /// normally; one whose cleanup failed stays owned.
+        async fn shut_down(
+            &self,
+            sessions: Vec<Arc<ManagedInterposeSession>>,
+        ) -> Result<(), InterposeError> {
+            for session in &sessions {
+                session.request_shutdown();
+            }
+            let results =
+                futures::future::join_all(sessions.iter().map(|session| session.shutdown())).await;
+            let mut errors = Vec::new();
+            {
+                let mut state = self.state.lock().await;
+                for (session, result) in sessions.iter().zip(results) {
+                    match result {
+                        Ok(()) => state.forget(session),
+                        Err(error) => errors.push(error.to_string()),
+                    }
+                }
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(InterposeError::runtime(errors.join("; ")))
+            }
+        }
+
+        /// Whether a supervisor is registered: a running session, or a
+        /// candidate or retiring one still being cleaned up. All are live
+        /// work for the idle-exit predicate.
         pub async fn has_live_session(&self) -> bool {
             self.live_session_count().await > 0
         }
 
-        /// How many supervisors are registered (0 to 2: the committed one
-        /// and a candidate or retiring one), for the reports that name what
-        /// holds a replacement.
+        /// How many supervisors are registered, running or pending, for the
+        /// reports that name what holds the daemon.
         pub async fn live_session_count(&self) -> usize {
             let state = self.state.lock().await;
-            usize::from(state.current.is_some()) + usize::from(state.pending.is_some())
+            state.sessions.len() + state.pending.len()
         }
 
+        /// The status of the newest session (an unaddressed status request
+        /// from an older client), or `Unmounted` when none runs.
         pub async fn status(&self) -> AgentHarborFsInterposeStatusData {
             let session = {
                 let state = self.state.lock().await;
-                state.current.clone().or_else(|| state.pending.clone())
+                state.sessions.last().cloned().or_else(|| state.pending.last().cloned())
             };
-            if let Some(session) = session {
-                session.snapshot().await
-            } else {
-                AgentHarborFsInterposeStatusData {
-                    state: AgentHarborFsFuseState::Unmounted.as_code(),
-                    socket_path: Vec::new(),
-                    pid: 0,
-                    restart_count: 0,
-                    log_path: runtime_dir_from_env()
-                        .join("agentharborfs-daemon.log")
-                        .to_string_lossy()
-                        .into_owned()
-                        .into_bytes(),
-                    runtime_dir: runtime_dir_from_env().to_string_lossy().into_owned().into_bytes(),
-                    last_error: Vec::new(),
-                    repo_root: Vec::new(),
-                    backstore_root: Vec::new(),
-                    branch_view_root: Vec::new(),
-                }
+            match session {
+                Some(session) => session.snapshot().await,
+                None => unmounted_status(),
+            }
+        }
+
+        /// The status of the session whose socket is `socket`, or
+        /// `Unmounted` when no such session runs.
+        pub async fn status_of(&self, socket: &Path) -> AgentHarborFsInterposeStatusData {
+            let session = {
+                let state = self.state.lock().await;
+                let found = state
+                    .all()
+                    .find(|session| paths_alias(&session.runtime.socket_path, socket))
+                    .cloned();
+                found
+            };
+            match session {
+                Some(session) => session.snapshot().await,
+                None => unmounted_status(),
             }
         }
 
         async fn cleanup_pending(&self) -> Result<(), InterposeError> {
-            let pending = self.state.lock().await.pending.clone();
-            let Some(session) = pending else {
-                return Ok(());
-            };
-
-            session.request_shutdown();
-            let result = session.shutdown().await;
-            if result.is_ok() {
-                let mut state = self.state.lock().await;
-                if state.pending.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, &session)) {
-                    state.pending = None;
-                }
-            }
-            result
+            let pending: Vec<Arc<ManagedInterposeSession>> =
+                self.state.lock().await.pending.clone();
+            self.shut_down(pending).await
         }
 
-        async fn cleanup_cancelled_current(&self) -> Result<(), InterposeError> {
-            let current = self.state.lock().await.current.clone();
-            let Some(session) = current else {
-                return Ok(());
-            };
-            if !session.shutdown_requested() {
-                return Ok(());
-            }
-
-            let result = session.shutdown().await;
-            if result.is_ok() {
-                let mut state = self.state.lock().await;
-                if state.current.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, &session)) {
-                    state.current = None;
-                }
-            }
-            result.map_err(|error| {
+        async fn cleanup_cancelled_sessions(&self) -> Result<(), InterposeError> {
+            let cancelled: Vec<Arc<ManagedInterposeSession>> = self
+                .state
+                .lock()
+                .await
+                .sessions
+                .iter()
+                .filter(|session| session.shutdown_requested())
+                .cloned()
+                .collect();
+            self.shut_down(cancelled).await.map_err(|error| {
                 InterposeError::runtime(format!(
                     "previously requested interpose shutdown is unresolved: {error}"
                 ))
@@ -372,36 +403,28 @@ mod platform {
         }
     }
 
+    fn unmounted_status() -> AgentHarborFsInterposeStatusData {
+        AgentHarborFsInterposeStatusData {
+            state: AgentHarborFsFuseState::Unmounted.as_code(),
+            socket_path: Vec::new(),
+            pid: 0,
+            restart_count: 0,
+            log_path: runtime_dir_from_env()
+                .join("agentharborfs-daemon.log")
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes(),
+            runtime_dir: runtime_dir_from_env().to_string_lossy().into_owned().into_bytes(),
+            last_error: Vec::new(),
+            repo_root: Vec::new(),
+            backstore_root: Vec::new(),
+            branch_view_root: Vec::new(),
+        }
+    }
+
     impl Default for AgentHarborFsInterposeManager {
         fn default() -> Self {
             Self::new()
-        }
-    }
-
-    async fn shutdown_optional_session(
-        session: Option<&Arc<ManagedInterposeSession>>,
-    ) -> Result<(), InterposeError> {
-        match session {
-            Some(session) => session.shutdown().await,
-            None => Ok(()),
-        }
-    }
-
-    fn combine_cleanup_results(
-        current: Result<(), InterposeError>,
-        pending: Result<(), InterposeError>,
-    ) -> Result<(), InterposeError> {
-        let mut errors = Vec::new();
-        if let Err(error) = current {
-            errors.push(format!("current interpose session: {error}"));
-        }
-        if let Err(error) = pending {
-            errors.push(format!("pending interpose session: {error}"));
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(InterposeError::runtime(errors.join("; ")))
         }
     }
 
@@ -446,6 +469,7 @@ mod platform {
     impl ManagedInterposeSession {
         fn start(
             spec: AgentHarborFsInterposeMountRequest,
+            daemon_bin: PathBuf,
             runtime: Arc<InterposeRuntimePaths>,
             hint_signature: MountHintSignature,
             log_config: LogConfig,
@@ -455,6 +479,7 @@ mod platform {
             let shutdown = CancellationToken::new();
             let supervisor = tokio::spawn(supervisor_loop(
                 spec.clone(),
+                daemon_bin,
                 runtime.clone(),
                 status.clone(),
                 shutdown.clone(),
@@ -711,6 +736,38 @@ mod platform {
             remove_file_if_exists(&self.socket_path)
         }
 
+        /// Reclaim the session's runtime directory once its daemon, socket,
+        /// PID file and backstore are gone: the files this supervisor wrote
+        /// there (status, repository record, daemon log) and then the
+        /// directory itself, which is removed only when nothing else is left
+        /// in it (a runtime directory a caller named holds nothing of
+        /// anyone else's after this, or it stays). A session's runtime
+        /// directory goes with the session
+        /// (`specs/CLI/snapshot.md` § `ah branch exec`, "The binding belongs
+        /// to the branch").
+        fn reclaim_root(&self) {
+            for path in [
+                &self.status_path,
+                &self.root.join("repo.json"),
+                &self.log_path,
+            ] {
+                if let Err(error) = remove_file_if_exists(path) {
+                    warn!(error = %error, path = %path.display(), "failed to remove an interpose runtime file");
+                }
+            }
+            match std::fs::remove_dir(&self.root) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => {
+                    warn!(error = %error, path = %self.root.display(), "failed to remove the interpose runtime directory");
+                }
+            }
+        }
+
         fn ensure_runtime_perms(&self) {
             self.fix_path_perms(&self.root);
             self.fix_path_perms(&self.backstore_root);
@@ -808,13 +865,13 @@ mod platform {
 
     async fn supervisor_loop(
         spec: AgentHarborFsInterposeMountRequest,
+        daemon_bin: PathBuf,
         runtime: Arc<InterposeRuntimePaths>,
         status: Arc<Mutex<InterposeSupervisorSnapshot>>,
         shutdown: CancellationToken,
         log_config: LogConfig,
         _session_id: String,
     ) {
-        let daemon_bin = daemon_bin_from_env();
         let repo_root = match path_from_bytes(&spec.repo_root) {
             Ok(path) => normalize_repo_root(&path),
             Err(err) => {
@@ -836,6 +893,9 @@ mod platform {
 
         let mut backoff = BACKOFF_MIN;
         let mut restart_count = 0;
+        // Set when the session failed for a reason retrying cannot fix; the
+        // session then ends `Failed` with it instead of `Unmounted`.
+        let mut terminal_error: Option<String> = None;
 
         loop {
             if shutdown.is_cancelled() {
@@ -957,6 +1017,23 @@ mod platform {
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
+                Err(InterposeError::HelperUnavailable(message)) => {
+                    // A missing or unexecutable helper: report it at once
+                    // rather than retrying it with backoff until the mount's
+                    // readiness wait gives up with a blind timeout.
+                    warn!(error = %message, "agentharborfs-daemon cannot be executed; failing the session");
+                    update_status(
+                        &status,
+                        &runtime,
+                        AgentHarborFsFuseState::Failed,
+                        0,
+                        restart_count,
+                        Some(message.clone()),
+                    )
+                    .await;
+                    terminal_error = Some(message);
+                    break;
+                }
                 Err(err) => {
                     warn!(error = %err, "failed to spawn agentharborfs-daemon");
                     restart_count += 1;
@@ -979,15 +1056,21 @@ mod platform {
 
         cleanup_transient_paths_until_done(&runtime, &status, restart_count).await;
         cleanup_backstore_until_done(&runtime, &status, restart_count).await;
+        let final_state = if terminal_error.is_some() {
+            AgentHarborFsFuseState::Failed
+        } else {
+            AgentHarborFsFuseState::Unmounted
+        };
         update_status(
             &status,
             &runtime,
-            AgentHarborFsFuseState::Unmounted,
+            final_state,
             0,
             restart_count,
-            None,
+            terminal_error,
         )
         .await;
+        runtime.reclaim_root();
     }
 
     struct SupervisedInterposeChild {
@@ -1200,9 +1283,18 @@ mod platform {
                     .arg("--branch-view")
                     .arg(&view);
             }
+            // macOS: the same store, with no branch view (there is no FUSE
+            // mount to bind; everything reaches the core through the shim).
+            // A scratch `HostFs` core served interposed content from one
+            // path-mirrored upper that every branch of the session shared,
+            // so a write in one branch showed in its siblings and in a
+            // branch made from an earlier snapshot
+            // (`AgentHarborFS-Persistence.md` § The interpose transport,
+            // item 6 and "Order of work" step 3;
+            // issues/2026-11-26-macos-interpose-branches-leak-between-siblings-and-a-nested-ah-crashes-under-the-shim.org).
             None => {
                 cmd.arg("--backstore-mode")
-                    .arg("HostFs")
+                    .arg("Persistent")
                     .arg("--backstore-root")
                     .arg(&runtime.backstore_root);
             }
@@ -1233,7 +1325,16 @@ mod platform {
             "spawning agentharborfs-daemon via supervisor",
         );
 
-        let child = cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))?;
+        let child = cmd.spawn().map_err(|err| {
+            let message = format!("{}: {err}", binary.display());
+            if is_terminal_spawn_error(&err) {
+                InterposeError::HelperUnavailable(format!(
+                    "cannot execute agentharborfs-daemon at {message}"
+                ))
+            } else {
+                InterposeError::Spawn(message)
+            }
+        })?;
         let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
             InterposeError::runtime(format!(
                 "failed to retain spawned agentharborfs-daemon process group: {error}"
@@ -1284,12 +1385,6 @@ mod platform {
         std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_RUNTIME_DIR))
-    }
-
-    fn daemon_bin_from_env() -> PathBuf {
-        std::env::var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_DAEMON_BIN))
     }
 
     fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, InterposeError> {
@@ -1453,8 +1548,9 @@ if [[ "$(uname -s)" == Linux ]]; then
     echo "expected --backstore-mode Persistent with a --branch-view directory, got '$backstore_mode' '$branch_view'" >&2
     exit 42
   fi
-elif [[ "$backstore_mode" != "HostFs" ]]; then
-  echo "expected --backstore-mode HostFs, got '$backstore_mode'" >&2
+elif [[ "$backstore_mode" != "Persistent" || -n "$branch_view" ]]; then
+  # macOS: a store of its own and no branch view (no FUSE mount there).
+  echo "expected --backstore-mode Persistent without --branch-view, got '$backstore_mode' '$branch_view'" >&2
   exit 42
 fi
 if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
@@ -1537,6 +1633,213 @@ while true; do sleep 1; done
             })
         }
 
+        /// Restores an environment variable when the test ends, so a test
+        /// run in one process (`cargo test`) does not leak its setting.
+        struct ScopedEnv {
+            key: &'static str,
+            old: Option<std::ffi::OsString>,
+        }
+
+        impl ScopedEnv {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let old = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, old }
+            }
+
+            fn remove(key: &'static str) -> Self {
+                let old = std::env::var_os(key);
+                std::env::remove_var(key);
+                Self { key, old }
+            }
+        }
+
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                match self.old.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        /// The interpose daemon is searched exactly like the FUSE host
+        /// (`fuse_manager`'s `host_bin_candidates_*`): beside the snapshots
+        /// daemon first, then a sibling `libexec/`, and never by bare name
+        /// on the ambient `PATH` (FS-Snapshots-Overview.md § "How the daemon
+        /// resolves its helper binaries").
+        #[test]
+        fn daemon_bin_candidates_search_sibling_then_libexec() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            let exe_dir = PathBuf::from("/opt/agent-harbor/bin");
+            let candidates = INTERPOSE_DAEMON.candidates(Some(&exe_dir));
+            assert_eq!(
+                candidates.first(),
+                Some(&exe_dir.join("agentharborfs-daemon")),
+                "the daemon's own directory must come first: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&PathBuf::from(
+                    "/opt/agent-harbor/libexec/agentharborfs-daemon"
+                )),
+                "libexec sibling missing: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&PathBuf::from(
+                    "/opt/agent-harbor/libexec/agent-harbor/agentharborfs-daemon"
+                )),
+                "libexec/agent-harbor sibling missing: {candidates:?}"
+            );
+            assert!(
+                candidates.iter().all(|c| c.is_absolute()),
+                "resolution must not fall back to a bare PATH name: {candidates:?}"
+            );
+        }
+
+        #[test]
+        fn daemon_bin_candidates_adds_profile_dir_for_test_binary() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            let exe_dir = PathBuf::from("/work/target/debug/deps");
+            let candidates = INTERPOSE_DAEMON.candidates(Some(&exe_dir));
+            assert!(
+                candidates.contains(&PathBuf::from("/work/target/debug/agentharborfs-daemon")),
+                "profile-dir fallback missing for a deps/ test binary: {candidates:?}"
+            );
+        }
+
+        #[test]
+        fn daemon_bin_candidates_empty_without_exe_dir() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            assert!(
+                INTERPOSE_DAEMON.candidates(None).is_empty(),
+                "no exe dir must mean no candidates, never a bare PATH name"
+            );
+        }
+
+        /// With `agentharborfs-daemon` nowhere (no override, nothing beside
+        /// the daemon or in a sibling `libexec/`, and not on `PATH` either),
+        /// a mount request fails at once with the searched candidates, well
+        /// under the 5 s readiness wait, and provisions nothing (issue
+        /// 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn mount_fails_at_once_when_the_daemon_binary_is_absent_everywhere() {
+            let _lock = GUARD.lock().await;
+            let runtime_dir = tempdir().unwrap();
+            let repo_dir = tempdir().unwrap();
+            let prefix = tempdir().unwrap();
+            let bin_dir = prefix.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let _runtime =
+                ScopedEnv::set("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
+            let _bin = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            // An empty PATH: a bare-name spawn cannot find a host-installed
+            // helper either, so the outcome does not depend on this machine.
+            let _path = ScopedEnv::set("PATH", prefix.path());
+
+            let manager = AgentHarborFsInterposeManager::with_helper_exe_dir(bin_dir.clone());
+            let mut request = sample_request(repo_dir.path());
+            request.mount_timeout_ms = 0; // the production default: 5 s
+            let started = Instant::now();
+            let result = manager
+                .mount(
+                    request,
+                    Some(hints_for(runtime_dir.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "test-session",
+                )
+                .await;
+            let elapsed = started.elapsed();
+            let error = match result {
+                Ok(status) => panic!("mount without a daemon binary succeeded: {status:?}"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "an unresolvable helper must fail at once, took {elapsed:?}: {message}"
+            );
+            assert!(
+                !matches!(error, InterposeError::ReadyTimeout(_)),
+                "the real cause must not surface as a readiness timeout: {message}"
+            );
+            for needle in [
+                "agentharborfs-daemon not found".to_string(),
+                "AGENTHARBORFS_INTERPOSE_DAEMON_BIN".to_string(),
+                bin_dir.join("agentharborfs-daemon").display().to_string(),
+                prefix.path().join("libexec/agentharborfs-daemon").display().to_string(),
+            ] {
+                assert!(
+                    message.contains(&needle),
+                    "error lacks {needle:?}: {message}"
+                );
+            }
+            assert!(
+                backstore_entries(runtime_dir.path()).is_empty(),
+                "a refused mount must provision no backstore"
+            );
+            assert_eq!(
+                AgentHarborFsFuseState::from_code(manager.status().await.state),
+                AgentHarborFsFuseState::Unmounted
+            );
+        }
+
+        /// A helper that resolves but cannot be executed (here its
+        /// interpreter is missing, so `execve` fails with `ENOENT`) is
+        /// terminal: the supervisor reports it instead of retrying the spawn
+        /// with backoff until the readiness wait expires.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_daemon_binary_that_cannot_execute_fails_the_mount_at_once() {
+            let _lock = GUARD.lock().await;
+            let runtime_dir = tempdir().unwrap();
+            let repo_dir = tempdir().unwrap();
+            let stub_dir = tempdir().unwrap();
+            let broken = stub_dir.path().join("agentharborfs-daemon");
+            std::fs::write(&broken, "#!/nonexistent/agentharborfs-test-interpreter\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _runtime =
+                ScopedEnv::set("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
+            let _bin = ScopedEnv::set("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &broken);
+
+            let manager = AgentHarborFsInterposeManager::new();
+            let mut request = sample_request(repo_dir.path());
+            request.mount_timeout_ms = 0;
+            let started = Instant::now();
+            let result = manager
+                .mount(
+                    request,
+                    Some(hints_for(runtime_dir.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "test-session",
+                )
+                .await;
+            let elapsed = started.elapsed();
+            let error = match result {
+                Ok(status) => panic!("mount with an unexecutable daemon succeeded: {status:?}"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "an unexecutable helper must fail at once, took {elapsed:?}: {message}"
+            );
+            assert!(
+                !matches!(error, InterposeError::ReadyTimeout(_)),
+                "the real cause must not surface as a readiness timeout: {message}"
+            );
+            assert!(
+                message.contains(&broken.display().to_string()),
+                "error must name the binary: {message}"
+            );
+            manager.unmount().await.expect("the failed session must still clean up");
+        }
+
         /// Verifies that interpose manager can mount and unmount a stub daemon.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn mount_and_unmount_stub_daemon() {
@@ -1616,6 +1919,148 @@ while true; do sleep 1; done
             );
 
             manager.unmount().await.expect("unmounted");
+        }
+
+        /// Sessions are independent: a mount for another repository, or for
+        /// the same repository with another runtime directory, starts a
+        /// session beside the running ones and ends none of them
+        /// (`specs/CLI/snapshot.md` § `ah branch exec`, "The binding belongs
+        /// to the branch": the daemon "stops when `ah branch delete` reclaims
+        /// the branch";
+        /// `issues/2026-11-26-the-interpose-supervisor-serves-one-session-so-a-second-interpose-branch-ends-the-first.org`).
+        /// Red before: the second mount replaced the first session, whose
+        /// daemon was terminated.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_session_leaves_the_first_running() {
+            let _lock = GUARD.lock().await;
+            let stub_dir = tempdir().expect("create stub directory");
+            let runtimes = [
+                tempdir().expect("runtime a"),
+                tempdir().expect("runtime b"),
+                tempdir().expect("runtime a2"),
+            ];
+            let repo_a = tempdir().expect("repository a");
+            let repo_b = tempdir().expect("repository b");
+            let stub = make_stub_daemon(stub_dir.path());
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
+
+            let manager = AgentHarborFsInterposeManager::new();
+            let mut started = Vec::new();
+            for (repo, runtime, tag) in [
+                (repo_a.path(), runtimes[0].path(), "a"),
+                (repo_b.path(), runtimes[1].path(), "b"),
+                (repo_a.path(), runtimes[2].path(), "a2"),
+            ] {
+                let status = manager
+                    .mount(
+                        sample_request(repo),
+                        Some(hints_for(runtime)),
+                        "info",
+                        false,
+                        Path::new("/tmp"),
+                        tag,
+                    )
+                    .await
+                    .unwrap_or_else(|err| panic!("mount {tag}: {err}"));
+                started.push((tag, status));
+            }
+            for (tag, status) in &started {
+                assert!(
+                    process_exists(status.pid as u32),
+                    "session {tag} (pid {}) was ended by a later mount",
+                    status.pid
+                );
+            }
+            assert_eq!(manager.live_session_count().await, 3);
+
+            // Status and unmount address one session by its socket.
+            let socket_of = |tag: &str| {
+                let (_, status) = started.iter().find(|(t, _)| *t == tag).unwrap();
+                PathBuf::from(String::from_utf8(status.socket_path.clone()).unwrap())
+            };
+            assert_eq!(
+                manager.status_of(&socket_of("b")).await.pid,
+                started[1].1.pid,
+                "status names session b"
+            );
+            manager.unmount_session(&socket_of("a")).await.expect("unmount session a");
+            assert!(!process_exists(started[0].1.pid as u32), "session a ended");
+            for (tag, status) in &started[1..] {
+                assert!(
+                    process_exists(status.pid as u32),
+                    "session {tag} survived the unmount of session a"
+                );
+            }
+            assert_eq!(
+                AgentHarborFsFuseState::from_code(manager.status_of(&socket_of("a")).await.state),
+                AgentHarborFsFuseState::Unmounted
+            );
+            manager
+                .unmount_session(&socket_of("a"))
+                .await
+                .expect("unmounting a session that is gone is no error");
+            assert_eq!(manager.live_session_count().await, 2);
+
+            manager.unmount().await.expect("unmount every session");
+            for (tag, status) in &started {
+                assert!(
+                    !process_exists(status.pid as u32),
+                    "session {tag} survived the unmount of every session"
+                );
+            }
+        }
+
+        /// A session's runtime directory goes with it: once the session is
+        /// unmounted, the directory it was given holds nothing of the
+        /// supervisor's (socket, PID, status, repository record, log,
+        /// backstore) and is removed; a directory that still holds someone
+        /// else's file stays, with that file. Red before: the status file,
+        /// the repository record and the log stayed, and so did the
+        /// directory.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_unmounted_sessions_runtime_directory_is_reclaimed() {
+            let _lock = GUARD.lock().await;
+            let stub_dir = tempdir().expect("create stub directory");
+            let parent = tempdir().expect("runtime parent");
+            let repo = tempdir().expect("repository");
+            let stub = make_stub_daemon(stub_dir.path());
+            std::env::set_var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
+            let own = parent.path().join("agentharborfs-driver-own");
+            let shared = parent.path().join("agentharborfs-driver-shared");
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(shared.join("someone-else.txt"), b"keep\n").unwrap();
+
+            let manager = AgentHarborFsInterposeManager::new();
+            for (runtime, tag) in [(&own, "own"), (&shared, "shared")] {
+                manager
+                    .mount(
+                        sample_request(repo.path()),
+                        Some(hints_for(runtime)),
+                        "info",
+                        false,
+                        Path::new("/tmp"),
+                        tag,
+                    )
+                    .await
+                    .unwrap_or_else(|err| panic!("mount {tag}: {err}"));
+            }
+            manager
+                .unmount_session(&own.join("agentharborfs.sock"))
+                .await
+                .expect("unmount the own session");
+            assert!(
+                !own.exists(),
+                "the session's runtime directory is removed: {:?}",
+                std::fs::read_dir(&own).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+            );
+            manager.unmount().await.expect("unmount the rest");
+            let left: Vec<PathBuf> =
+                std::fs::read_dir(&shared).unwrap().flatten().map(|e| e.path()).collect();
+            assert_eq!(
+                left,
+                vec![shared.join("someone-else.txt")],
+                "only the foreign file stays"
+            );
         }
 
         /// A candidate that never becomes ready must not stop or replace the

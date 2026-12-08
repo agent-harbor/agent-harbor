@@ -477,7 +477,7 @@ fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRe
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         origin,
@@ -492,7 +492,9 @@ fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRe
         requires: Vec::new(),
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -1798,6 +1800,7 @@ async fn commit_undelivered_request(
     let tenant = TenantContext::default();
     let store = ah_local_db::FeedbackRequestStore::for_database(db, &tenant);
     let params = ah_local_db::CreateFeedbackRequestParams {
+        questions: None,
         task_id: task_id.to_string(),
         feedback_type: ah_local_db::FeedbackType::Question,
         question: question.to_string(),

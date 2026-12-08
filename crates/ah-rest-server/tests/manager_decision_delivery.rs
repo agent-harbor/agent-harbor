@@ -165,7 +165,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -180,7 +180,9 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -237,6 +239,7 @@ async fn create_pending_feedback(
     let store = FeedbackRequestStore::new(db.pool(), &tenant);
     let record = store
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),

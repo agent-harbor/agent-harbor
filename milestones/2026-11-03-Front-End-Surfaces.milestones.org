@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. Before FES-M5 the operator schedules UI-Broker M1, or approves this campaign's hosts to execute it in its own file. FES-M9 waits for Self-Hosted-Fleet M11.
+  :next_steps: FES-M0: land the proposed specs, settle RTX D1-D5 and the trace-URL handler rule with the operator, and get each Spec Changes entry approved. FES-M5 needs UI-Broker M1a only (client attention reports, built by notif-routing for Notification-Routing A.10a; operator, 2026-11-27), not all of M1. FES-M9 waits for Self-Hosted-Fleet M11.
   :last_updated: 2026-11-03
   :current_milestone: FES-M0
   :executive_summary: Planned. AH surfaces for GUI front-ends: live direct sessions, initiatives, review record, inbox cursors, front-end presence, trace URLs, remote test runs.
@@ -37,8 +37,14 @@
   - *Used as is.* =GET /api/v1/inbox= is Inbox-Prioritization M4 (depends
     only on completed M0 and M2). Inbox M5's client-side "Prev walks visited
     items" is superseded by FES-M13's server-side stack.
-  - *Prerequisite.* Presence ingestion (=UserPresenceState=,
-    =/api/v1/ui/stream=) is UI-Broker M1; none of it exists in code. FES-M5
+  - *Prerequisite.* Presence ingestion is UI-Broker M1, split on
+    2026-11-27 (operator): M1a, the client attention reports
+    (=PUT/DELETE /api/v1/ui/clients/{client_id}=, carrying =front_end_id=),
+    is the only part FES-M5 needs; M1b (=UserPresenceState=,
+    =/api/v1/ui/stream=) is not a prerequisite. =front_end_id= is an FES-M0
+    descriptor id (=ah-webui=, =ah-tui=, =ah-gui=, =telegram= or an
+    extension's id), separate from =client_id=, and does not reuse FES-AREQ10
+    =originFrontEnd=. FES-M5
     adds the small part of UI-Broker M4 it needs (=ah agent ui presence
     --json=) and records that in the UI-Broker file.
   - *Prerequisite.* A Windows executor that accepts remote tasks is
@@ -111,8 +117,8 @@
   - The operator approves every =*** Spec Changes= entry (asked in the
     host's window under the old-school process). Dependent milestones do not
     start on =approval: pending=.
-  - The operator schedules UI-Broker M1, or approves this campaign's hosts to
-    execute it in its own file, before FES-M5; likewise Self-Hosted-Fleet
+  - UI-Broker M1a lands before FES-M5 (scheduled 2026-11-27: notif-routing
+    builds it in the UI-Broker file); likewise Self-Hosted-Fleet
     M11 before FES-M9, and the RTR plan before FES-M10.
   - FES-M0's edits to the FCM and UI-Broker files (the moves above) are
     approved by the operator with FES-M0's specs.
@@ -169,32 +175,35 @@
 
 ** FES-M1: Fleet scenarios played by the mock server
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FES-M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-scenario-format=: parse fleet scenarios per FES-M0, keeping every existing scenario valid.
-    - [ ] The scenario-backed mock store gets a lifecycle journal, so =/api/v1/session-lifecycle/events= works under =--scenario=; a fleet scenario's sessions appear in =GET /api/v1/sessions= and on the feed as the timeline reaches them. A =GET /__mock__/state= reports the fleet clock.
-    - [ ] Fleet scenarios under =tests/scenarios/fleet/=: three sessions started from different front-ends (one direct), one ending idle and one needing input.
-    - [ ] The AH flake exposes the mock server as a package (=packages.<system>.ah-mock-server=), so front-end repositories' tests run it without building AH.
+    - [X] =crates/ah-scenario-format=: parse fleet scenarios per FES-M0, keeping every existing scenario valid.
+    - [X] The scenario-backed mock store gets a lifecycle journal, so =/api/v1/session-lifecycle/events= works under =--scenario=; a fleet scenario's sessions appear in =GET /api/v1/sessions= and on the feed as the timeline reaches them. A =GET /__mock__/state= reports the fleet clock.
+    - [X] Fleet scenarios under =tests/scenarios/fleet/=: three sessions started from different front-ends (one direct), one ending idle and one needing input.
+    - [ ] The AH flake exposes the mock server as a package (=packages.<system>.ah-mock-server=), so front-end repositories' tests run it without building AH. (Written: =nix eval= names =agent-harbor-mock-server-0.6.17=; the =nix build= check below has not run on home-pc, whose disk is too tight for it.)
     - [ ] Later milestones here add their endpoints to the mock and extend these scenarios.
 
 *** Verification
     - test_name: test_fleet_scenario_parses_sessions_and_fleet_events
       file: crates/ah-scenario-format/tests/fleet_scenarios.rs
       description: A fleet scenario parses into its sessions and fleet events; every existing scenario under tests/scenarios parses unchanged.
-      status: pending
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-scenario-format --test fleet_scenarios)
       negative_control: A single-session scenario yields one session and no fleet events.
     - test_name: test_mock_server_plays_fleet_scenario_onto_lifecycle_feed
       file: crates/ah-rest-server/tests/mock_fleet_scenario.rs
       description: The mock server, given a fleet scenario, emits session_created for each session on the lifecycle feed in timeline order and lists them in GET /api/v1/sessions.
-      status: pending
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test mock_fleet_scenario)
       vacuity_guard: Asserts the exact number and order of session_created events.
     - test_name: bash -c 'nix build .#ah-mock-server && ./result/bin/mock_server --help'
       description: The mock server builds as a flake package and starts.
       status: pending
+
+*** Implementation Details
+    - 2026-11-27, as built (driver =fes-m2@ctf-proto=). =ah-scenario-format/src/fleet.rs= is a file kind of its own, recognised by a top-level =sessions:= list, so every other scenario keeps loading as a =Scenario=. The =ScenarioLoader= routes such files to =fleets()=. The mock store (=ScenarioSessionStore=) keeps a =SessionLifecycleJournal= and plays each fleet on one clock (=mock_fleet.rs= =FleetClock=). A session appears at its =startAtMs= or its =sessionStarted= event, and its own timeline then plays as an ordinary scenario. The fleet events change, question and remove sessions. =GET /__mock__/state= reports the clock. =nix/packages.nix= adds =ah-mock-server=.
 
 *** Modules to Study & Entry Points
     - =crates/ah-scenario-format/src/loader.rs= =ScenarioLoader=; =playback.rs= =PlaybackIterator=.
@@ -203,29 +212,140 @@
 
 ** FES-M2: Direct sessions on the lifecycle feed
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FES-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =register_direct_session= publishes =session_created= on first registration, and =update_registered= publishes =status_changed= / =completed= when the status changes, by writing to the =SessionLifecycleJournal= of =state.session_store.session_lifecycle()= directly, never through the store's lifecycle write: nothing is added to the origin's recording and no sequence number is taken.
-    - [ ] Removal of a direct session as FES-M0 defines it, publishing =removed=.
-    - [ ] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
+    - [X] =register_direct_session= publishes =session_created= on first registration, and =update_registered= publishes =status_changed= / =completed= when the status changes, by writing to the =SessionLifecycleJournal= of =state.session_store.session_lifecycle()= directly, never through the store's lifecycle write: nothing is added to the origin's recording and no sequence number is taken.
+    - [X] Removal of a direct session as FES-M0 defines it, publishing =removed=.
+    - [X] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
     - [ ] A front-end subscribed to the hub's feed sees an =ai --ah-lite= session appear within one registration round trip.
-    - [ ] A fleet scenario with a direct session starting mid-scenario.
+    - [X] A fleet scenario with a direct session starting mid-scenario (=tests/scenarios/fleet/three_front_ends_one_waits.yaml=, =s-lite= at 1500 ms).
+    - [X] OPERATOR DIRECTION 2026-11-27 (Note 373): the local daemon is properly federated. Its own lifecycle feed carries its fleet index's sessions (=fleet_lifecycle_relay.rs=), every frame names the session's host, a fleet session lists its real host rather than its server's catalog name, the daemon's own sessions name this machine, and =GET /api/v1/sessions/{id}= of a session the index does not list yet asks the connected servers. The cause of m1-mini's stale or empty index is tracked in =issues/2026-11-27-the-local-daemon-lists-no-other-hosts-sessions-so-the-operators-default-server-is-not-federated.org=.
+
+*** Spec Changes
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Says how a session learns its origin: the value's spelling, the creation requests that name it (inherited from the parent when absent), AH_ORIGIN_FRONT_END for the ah launchers, taken out of the agent's environment unless it is manager, and ah-background's extension-id form.
+      commits: a2d157a482
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Adds the optional originFrontEnd field to POST /api/v1/tasks, POST /api/v1/sessions and PUT /api/v1/sessions/{id}/direct, and says that frames and session objects always carry it, with a missing field read as unknown.
+      commits: a2d157a482
+      approval: pending
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Records the operator direction of 2026-11-27 (Note 373) verbatim. Adds "Through the local daemon": the daemon journals its fleet index's changes on its own feed, announces a session it holds itself once, and treats relayed sessions as org-level.
+      commits: 230c9f3cf8
+      approval: pending (the operator direction itself is the operator's words; the design paragraph is proposed)
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Adds the optional host field to lifecycle frames, the daemon's use of it for fleet sessions (the catalog name only as a fallback), and the daemon's lookup of an unindexed session id across its connected servers before answering 404.
+      commits: 230c9f3cf8
+      approval: pending
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Origins and front-end descriptors (Note 418). originFrontEnd values are origin kinds and descriptor ids name front-ends with presence. One mapping joins them: webui is ah-webui, tui is ah-tui, an extension's origin is its descriptor id, and cli, ah-lite, manager and unknown name none. ah-webui and ah-tui read as webui and tui.
+      commits: 16bdb6b6cd
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: status takes one session status or several separated by commas, and an unknown value is refused with 400 rather than answered with an empty list. nextPage is a path with its query, the request's filters repeated (issue 2026-11-27-the-session-list-cannot-serve-a-large-fleet, defect 2).
+      commits: 9f4a65e490
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Lifecycle frames carry title (the prompt's first line, at most 160 characters, absent when withheld), description, handle, branch and withheld. The daemon keeps them in its fleet index and lists fleet sessions with them, not as a host and an id (Note 437).
+      commits: c52caf2ac5
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Event hub, "Late joiners"
+      summary: On a session's event stream every timeline frame carries its sequence number as its id, the same live and in replay. The replay is in event order (store order), not sorted by timestamp. Derived publications stay unnumbered, and a resume after n starts at n+1 (manager Notes 538 and 539).
+      commits: ed335158fe
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: total counts the whole list, the same on every page: the stored sessions plus the newest 1,000 recording-only sessions, not what one page read.
+      commits: this commit
+      approval: pending
 
 *** Verification
     - test_name: test_direct_session_registration_emits_lifecycle_created_without_recording_event
       file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
       description: PUT /sessions/{id}/direct emits session_created on the lifecycle feed; re-registration with a new status emits status_changed; the origin's recording gains no event and its next upload sequence is unchanged.
-      status: pending
+      status: passing 2026-11-26 (home-pc, just test-rust-package-focused ah-rest-server)
       falsifying_mutation: Routing the write through SessionStore::insert_session makes the recording assertion fail.
       negative_control: Re-registration with an unchanged status emits nothing.
     - test_name: test_direct_session_removal_emits_lifecycle_removed
       file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
       description: Removing a direct session emits removed with the session id.
-      status: pending
+      status: passing 2026-11-26
+    - test_name: a_direct_session_deleted_after_a_restart_is_announced_with_its_origin
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: A completed direct session the restarted server never published is announced as removed, with its last status and origin, when it is deleted.
+      status: passing 2026-11-26
+    - test_name: every_session_carries_the_front_end_it_was_started_from
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: A created session records its request's originFrontEnd on its first frame and its GET /api/v1/sessions row; a child that names none records its parent's; a direct session from a daemon predating the field reads unknown.
+      status: passing 2026-11-26
+      vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
+    - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
+      file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query. Its GET /events is the hub's own stream, resumed after the follower's Last-Event-ID, each frame with the hub's id.
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
+      vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
+      negative_control: An id no server holds is still answered 404.
+    - test_name: display_fields_survive_changes_and_resyncs_that_omit_them
+      file: crates/ah-server/src/session_index.rs
+      description: A fleet session's title, description, branch and withheld list come from its frames, and survive a later frame and a resync entry that leave them out. The daemon lists a fleet session with them (checked in test_daemon_lifecycle_feed_carries_its_federated_fleet).
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-server --lib session_index)
+      negative_control: A frame naming a new title replaces the old one.
+    - test_name: the_legacy_stream_numbers_live_frames_as_its_replay_does
+      file: crates/ah-rest-server/tests/session_event_ids.rs
+      description: On the mock server's legacy stream, every live timeline frame carries an id, counting up by one; the replay gives the same events the same ids in event order, though one has a whole-second timestamp earlier than the two before it; a resume after an id is exact. The same checks on the real store's topic stream are live_and_replayed_frames_carry_the_same_ids_in_event_order.
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-rest-server --test session_event_ids)
+      falsifying_mutation: Without this commit's sessions.rs change it fails with "live frame "first" carries no id".
+      negative_control: A resume after the last id sends none of the four events again.
+    - test_name: every_page_of_a_session_list_reports_the_same_total
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
+    - test_name: a_terminal_status_reported_three_times_is_written_once
+      file: crates/ah-rest-server/src/models.rs
+      description: A failed status reported by a REST transition, by the recorder and by a second transition is written once; after a resume, a later failed is written again.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      negative_control: running then failed after the first failed are both written.
+    - test_name: test_origin_front_end_descriptor_mapping
+      file: crates/ah-domain-types/src/session_origin.rs
+      description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-domain-types --lib session_origin)
+      negative_control: telegram, ah-gui and ah-background stay their own origins, unchanged.
+
+*** Implementation Details
+    - 2026-11-26, plan (driver =fes-m2@ctf-proto=). The operator started FES-M2 ahead of FES-M1 ("yes, do all three", 2026-11-26), so FES-M2 does not wait for its =depends_on=. Its last deliverable, the fleet scenario with a direct session, lands with FES-M1.
+      What exists on =origin/agents= 46c8fec28e: =publish_lifecycle= in =handlers/direct_sessions.rs= already writes a direct session's first registration (=session_created=) and status changes to the journal without touching its recording (=tests/session_lifecycle_feed.rs=), and =DatabaseSessionStore::delete_session= already emits =session_removed=. That removal falls back to the last published status, and announces nothing for a direct session this process never published, for example a completed one after a restart. Nothing carries the originating front-end.
+      Steps, tests first:
+      1. =crates/ah-rest-server/tests/direct_session_lifecycle.rs=, with the two named tests. The recording assertion compares the origin's upload sequence before and after.
+      2. =originFrontEnd=: a validated string type in =ah-domain-types= (=cli=, =ah-lite=, =webui=, =tui=, =manager=, an extension id, =unknown=). It goes on =Session= and on =SessionLifecycleEvent=, both always serialized, and on the =sessions= row (SQLite and Postgres migrations, =NOT NULL DEFAULT 'unknown'=). A creation request (=POST /api/v1/tasks=, =POST /api/v1/sessions=, =PUT /sessions/{id}/direct=) names it, and only the first registration's value is kept. A child or continuation without one inherits its parent's, as =priority= does.
+      3. Removal reads the row before deleting it, so =session_removed= always carries the session's last state and origin.
+      4. The clients say who they are. =ah= launchers record =AH_ORIGIN_FRONT_END=, else =cli=. The server puts each session's own origin into its agent's environment (=manager= for a Manager-host session), so a session started from inside another inherits its origin, which is the same rule requests follow. This replaces the =--origin-front-end= flag this entry first planned, which would have meant threading a flag through the launch chain. The WebUI's client sends =webui=, the TUI sends =tui=, and =ai --ah-lite= (dotfiles) sets =AH_ORIGIN_FRONT_END=ah-lite=.
+      5. 2026-11-26, after Note 368 (manager): =ai --ah-lite='s value must not reach sessions its agent starts. =ah='s =main= takes =AH_ORIGIN_FRONT_END= out of the environment unless it says =manager= (=origin_front_end::take_at_process_start=, beside =launch_secrets::take_at_process_start=). The executor now sets only =manager=. The =ah-background= launcher names =ah-background=, the extension-id form (a provisional manager decision, proposed in the spec).
+      6. 2026-11-27, after Notes 373, 377 and 378 (manager; OPERATOR DIRECTION in Note 373): the local daemon is federated for front-ends.
+         - What already worked: the daemon's index (=session_index.rs=) and merged =GET /api/v1/sessions= already carried =originFrontEnd=, and a =session_removed= frame dropped the session from the index.
+         - What was missing:
+           - The daemon's own lifecycle feed journalled only local sessions.
+           - Frames and the index had no host, so =session_from_fleet= named the server's catalog name as =workspace.host=. That is why every fleet session on m1-mini read =macbook-2012=.
+           - An id missing from the index was refused with =404= by the session-route authorizer (=caller_may_address_session=) before any handler ran.
+         - What was added:
+           - =fleet_lifecycle_relay.rs=, started by the daemon runtime right after it installs its =FleetUpstream=.
+           - =host= on =SessionLifecycleEvent=, =RemoteSessionEntry= and =FleetSession=, kept across frames that omit it.
+           - =local_host= / =stamp_local_host=, used by the daemon's list, single-session view and feed.
+           - =unindexed_fleet_session=, admitted by the authorizer for the plain =GET /api/v1/sessions/{id}= on the daemon only.
+         - Not done: step 3 of the reported plan (what to change if the index is stale: resync only active and recent sessions). That changes behaviour and waits for the operator's approval.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/handlers/direct_sessions.rs= =register_direct_session=, =update_registered= (read the comment there first).
@@ -321,7 +441,7 @@
 
 ** FES-M13: Inbox events and server cursors
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FES-M1
    :external_prereqs: Inbox-M4
    :complexity: medium
@@ -331,20 +451,57 @@
    Inbox-Prioritization M4's =GET /api/v1/inbox=.
 
 *** Deliverables
-    - [ ] =GET /api/v1/inbox/events= (SSE): item added, changed, removed, reordered.
-    - [ ] Named server cursors: =POST /api/v1/inbox/cursors/{name}/next= and =/prev=, with the visited stack on the server, so any front-end continues where another left off.
-    - [ ] The mock server serves both from fleet scenarios.
+    - [X] =GET /api/v1/inbox/events= (SSE): item added, changed, removed, reordered. The stream landed with HHP-M3; FES-M13 adds its =cursor= frames.
+    - [X] Named server cursors: =POST /api/v1/inbox/cursors/{name}/next= and =/prev=, with the visited stack on the server, so any front-end continues where another left off.
+    - [X] The mock server serves both from fleet scenarios. =tests/scenarios/fleet/inbox_walk.yaml= is a fleet for walking the inbox. Its item leaves by =sessionRemoved=, because the mock's =inboxItemAnswered= leaves the question waiting (=issues/2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.org=).
+
+*** Spec Changes
+    - spec: specs/REST-Service/API.md
+      sections: Inbox cursors; Fast Next and Prev
+      summary: Fixes the wire shapes the approved contract left open, each marked proposed. Next skips the items visited in the current lap and starts a new lap at the top once all are visited. With an empty stack, Prev steps one place back in the order. The optional request body is strict. A stale expectedVersion is answered 200 by the server's rules, never 409. GET /api/v1/inbox?cursor= is the only cursor read. Each cursors[] entry of a changed frame carries the whole position, ahead included, and is sent at once to the same user's streams. A multi-tenant server answers 404. The Fast section numbers a burst's presses and says how a front-end shifts ahead.
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
+    - spec: specs/Inbox-Prioritization.md
+      sections: CLI and Streaming
+      summary: "Default cursor per client device" becomes one walk per user across devices, as the operator directed on 2026-11-26, and the bullet links to the wire contract. The change follows that direction, so only its wording awaits approval.
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
 
 *** Verification
     - test_name: test_inbox_cursor_next_prev_walks_server_order_and_visited_stack
       file: crates/ah-rest-server/tests/inbox_cursors.rs
       description: With three items, next walks them in the selector's order and prev returns along the visited stack; a second client using the same cursor name continues from the same position.
-      status: pending
+      status: passing 2026-11-28 (high-mem-server, cargo nextest run -p ah-rest-server -E "binary(inbox_cursors)" under scripts/run-test-suite.sh)
       negative_control: With no items, next answers an empty result and leaves the cursor unchanged.
     - test_name: test_inbox_events_stream_item_changes
       file: crates/ah-rest-server/tests/inbox_cursors.rs
       description: A session becoming idle adds one item event; answering it removes it.
-      status: pending
+      status: passing 2026-11-28 (high-mem-server)
+    - test_name: inbox_cursors::tests (20 unit tests of the walk)
+      file: crates/ah-rest-server/src/inbox_cursors_tests.rs
+      description: The rules on the pure functions. Laps, Prev's wrap and backward steps, items that leave, the bounded stack, ahead (including that a burst it predicts lands where it says and that the local shift after a Next is exact), and the reconciliation of expectedVersion and landedOn.
+      status: passing 2026-11-28 (high-mem-server)
+    - test_name: the_cursor_wire_shapes, a_move_is_announced_at_once_on_the_movers_streams_only, a_press_lands_where_the_front_end_switched_while_its_version_is_current, a_cursor_outlives_the_server_that_moved_it, a_multi_tenant_server_keeps_no_cursors
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: The wire contract ctf-m7 builds against. The answer has exactly the spec's fields, and GET ?cursor= gives the position. Refusals are 400. The stream frame carries the mover's ahead, reaches only its user and arrives in under 900 ms. A current Fast press lands on the screen's item and a stale one follows the rules. A new server over the same database continues the walk. A multi-tenant server answers 404.
+      status: passing 2026-11-28 (high-mem-server)
+      vacuity_guard: The stream test makes the two users' moves land on different items (Prev from a cursor never moved goes to the last item, Next to the first), so a frame leaked to the wrong user could not pass for the right one.
+    - test_name: the_mock_serves_the_cursors_over_a_fleet_scenarios_inbox
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: The mock server plays tests/scenarios/fleet/inbox_walk.yaml. Next walks its three items in the inbox's order. Once the fleet removes the TUI session, Prev lands where the rules put it over the inbox as it is then, and ahead never names the removed item.
+      status: passing 2026-11-28 (high-mem-server, on b066c9cbf4, the merge of origin/agents with FES-M1)
+      vacuity_guard: The test reads the fleet clock and requires the presses to come before the removal, so a slow host cannot leave it checking an inbox that never changed under the cursor.
+
+*** Implementation Details
+    - 2026-11-27, plan (driver =fes-m13@ctf-proto=, branch =fes-m13= from =origin/agents= 2e926a3cec). The inbox stream already exists (HHP-M3, =handlers/inbox_events.rs=), so FES-M13 is the cursors, plus the cursor frames on that stream. FES-M1 has not landed (manager, Note 399), so the fleet-scenario deliverable and its tests follow once it is on =origin/agents=. Until then the cursors are tested against the REST server directly.
+      Steps, tests first:
+      1. The walk is a pure function in =crates/ah-rest-server/src/inbox_cursors.rs=. It takes a cursor (the item it is on, the visited stack, where the current lap starts, its version), the selector's current order and a direction, and returns the next cursor. =ahead= is the same function applied three times each way to a copy. Unit tests cover the approved rules (next in order, prev along the stack, prev at the first item wrapping to the last, items that left skipped and discarded, an empty inbox) and the proposed reconciliation of =expectedVersion= and =landedOn=.
+      2. Storage: an =inbox_cursors= table (SQLite and PostgreSQL migrations) keyed by (=org_id=, =owner_user_id=, =name=). A move is a compare-and-swap on =version=, so two devices pressing at once both apply, in some order. On hosted PostgreSQL the table is unserved, like =session_wait_state= which the inbox reads (=UNSERVED_TENANT_TABLES=, and the boot check's twin), and the routes answer =404= on a multi-tenant server.
+      3. Routes: =POST /api/v1/inbox/cursors/{name}/next= and =/prev= read the inbox exactly as =GET /api/v1/inbox= does (a shared read, factored out of =get_inbox=). =GET /api/v1/inbox?cursor=<name>= adds the cursor's position and =ahead=. The contract types live in =ah-rest-api-contract=, and the OpenAPI document is regenerated.
+      4. Announcing moves: a broadcast of cursor moves in =AppState=. Each =GET /api/v1/inbox/events= connection of the same caller (organization and user) sends a =changed= frame with =reasons: ["cursor"]= and =cursors=, at once, without the inbox read's coalescing.
+      5. =tests/inbox_cursors.rs= holds the two named tests and the wire tests: the request and answer JSON, two clients sharing =default=, a restart keeping the cursor, the stream frame, and =404= in multi-tenant mode.
+      6. Spec: § Inbox cursors gains the request body, the =GET ?cursor== object, the frame's =cursors= entry and the multi-tenant =404=. "Not visited in this lap" for =next= is written in as a proposed clarification, because the approved wording read literally walks A, B, A. § Fast Next and Prev stays proposed. Inbox-Prioritization.md § CLI and Streaming changes "default cursor per client device" to one walk per user, per the operator's direction of 2026-11-26.
+    - 2026-12-03, landed (driver =fes-m13@ctf-proto=). =fes-m13= at 2a5aea060a merged into =agents= as 764462e463 through the landing queue. On the landed merge: the migration policy tests 6/6, the cursor tests 28/28 and the PostgreSQL =ah-migrate= tests 7/7 pass on high-mem-server. The operator approved both spec changes on 2026-12-04, relayed by the ctf-proto manager.
 
 *** Modules to Study & Entry Points
     - Inbox-Prioritization M4 as landed (the selector); =specs/Inbox-Prioritization.md=; FCM FM9's deliverables (the cursor contract).
@@ -353,7 +510,7 @@
    :PROPERTIES:
    :status: planned
    :depends_on: FES-M0
-   :external_prereqs: UI-Broker-M1
+   :external_prereqs: UI-Broker-M1a
    :complexity: large
    :END:
 
@@ -376,7 +533,7 @@
       status: pending
 
 *** Modules to Study & Entry Points
-    - UI-Broker M1 as landed (presence ingestion); it does not exist on 2026-11-03.
+    - UI-Broker M1a as landed (client attention reports): =crates/ah-notification-routing/src/attention_handlers.rs=, =crates/ah-rest-api-contract= =client_attention.rs=, and the reporters in =crates/ah-tui/src/attention.rs=, =electron-app/src/main/attention.ts= and =webui/app/src/lib/attention-reporter.ts=.
     - =crates/ah-core/src/communication.rs= =ChannelCapabilities=; =ah-lib/skills/=; =crates/ah-cli/src/lib.rs= =AgentCommands= (no =Ui= variant yet).
     - =specs/Extensions.md= (=extension.toml=).
 
@@ -427,8 +584,17 @@
     - [ ] Trace publication to the store FES-M0 chose (RTX D5), before =trace-created= is emitted; the event carries the FES-M6 URL.
     - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
     - [ ] The mock server serves test runs from fleet scenarios.
+    - [ ] Run state per RTX § Backend Contract (Run state) and § Events: per-run event ids, events stored with the run before they are relayed, the platform run states with =lost=, =resume= on every backend, reattach after a server restart, idempotent =cancel=.
 
 *** Verification
+    - test_name: test_test_run_events_resume_after_server_restart
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A run on an enrolled executor outlives a server restart; a client reconnecting with Last-Event-ID receives every later event once, the run ends with its real outcome, and a run its backend no longer knows ends lost with no rerun.
+      status: pending
+    - test_name: test_cancel_of_an_ended_run_changes_nothing
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: DELETE on a finished run, and a cancel racing the run's own end, leave the outcome the run reported first.
+      status: pending
     - test_name: test_test_run_on_linux_executor_streams_test_run_events
       file: crates/ah-rest-server/tests/test_runs.rs
       description: POST /api/v1/test-runs for two tests on os.linux runs them on an enrolled Linux executor other than the server's host and streams test-started and test-finished for each, with testRunId, platform and backend set.

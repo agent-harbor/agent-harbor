@@ -35,6 +35,30 @@ function setup() {
 }
 
 describe('createCallDemoPageVM', () => {
+  it('offers the inbox call only when the server has several briefs, and stages it with the arm', () => {
+    const { vm, client, emit } = setup();
+    expect(vm.itemsAvailable()).toBe(0);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], items: 3, arms: ['reset', 'long'] });
+    expect(vm.itemsAvailable()).toBe(3);
+    expect(vm.arm()).toBe('reset');
+    vm.setArm('long');
+    vm.stage();
+    expect(client.stage).toHaveBeenCalledWith({
+      kind: 'urgent',
+      delaySeconds: 0,
+      // The cascade is the default (the operator after window 4b, 2026-11-28).
+      talker: 'cascade',
+      arm: 'long',
+    });
+  });
+
+  it('shows which item of the inbox call is being discussed', () => {
+    const { vm, emit } = setup();
+    expect(vm.item()).toBeNull();
+    emit({ type: 'item', n: 2, of: 3, title: 'Compiler ticks' });
+    expect(vm.item()).toEqual({ n: 2, of: 3, title: 'Compiler ticks' });
+  });
+
   it('stages with the chosen kind, delay and talker', () => {
     const { vm, client } = setup();
     vm.setKind('call_request');
@@ -79,6 +103,90 @@ describe('createCallDemoPageVM', () => {
     expect(vm.endedReason()).toBe('user_requested');
   });
 
+  it("follows the thinking assistant's activity per turn: asked, then its outcome", () => {
+    const { vm, emit } = setup();
+    emit({ type: 'brain', turn: 2, state: 'asked', question: "What's this PR about?" });
+    expect(vm.brain()).toEqual([{ turn: 2, state: 'asked', question: "What's this PR about?" }]);
+    emit({
+      type: 'brain',
+      turn: 2,
+      state: 'finding',
+      text: 'It pins the talker image.',
+      secs: 11.9,
+    });
+    emit({ type: 'brain', turn: 3, state: 'asked', question: 'Okay.' });
+    emit({ type: 'brain', turn: 3, state: 'nothing', secs: 4.2 });
+    expect(vm.brain()).toEqual([
+      {
+        turn: 2,
+        state: 'finding',
+        question: "What's this PR about?",
+        text: 'It pins the talker image.',
+        secs: 11.9,
+      },
+      { turn: 3, state: 'nothing', question: 'Okay.', secs: 4.2 },
+    ]);
+  });
+
+  it('knows how many pages are open, so a second tab can say it rings too', () => {
+    const { vm, emit } = setup();
+    expect(vm.pagesOpen()).toBe(1);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], pages: 2 });
+    expect(vm.pagesOpen()).toBe(2);
+    emit({ type: 'pages', count: 1 });
+    expect(vm.pagesOpen()).toBe(1);
+  });
+
+  it('shows the call being prepared, so an early answer is not a surprise', () => {
+    const { vm, emit } = setup();
+    expect(vm.warming()).toBeNull();
+    emit({ type: 'warming', state: 'preparing', talker: 'cascade' });
+    expect(vm.warming()).toEqual({ state: 'preparing', talker: 'cascade' });
+    emit({ type: 'warming', state: 'ready', talker: 'cascade', secs: 26.4 });
+    expect(vm.warming()).toEqual({ state: 'ready', talker: 'cascade', secs: 26.4 });
+    // Question 17, A (approved 2026-11-28): the opening's own state, made while it rings.
+    emit({
+      type: 'warming',
+      state: 'ready',
+      talker: 'cascade',
+      secs: 2.1,
+      opening: 'ready',
+      opening_secs: 5.4,
+    });
+    expect(vm.warming()?.opening).toBe('ready');
+    expect(vm.warming()?.opening_secs).toBe(5.4);
+  });
+
+  it('offers the talkers the server is configured with, and labels the one in the call', () => {
+    const { vm, emit } = setup();
+    expect(vm.talkers().map(t => t.id)).toEqual(['cascade', 'minicpm']);
+    expect(vm.talker()).toBe('cascade');
+    emit({
+      type: 'hello',
+      kinds: ['urgent', 'call_request'],
+      talkers: [
+        { id: 'minicpm', label: 'MiniCPM-o speech-to-speech' },
+        { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
+        { id: 'cascade-bg-piper', label: 'Cascade (bg, Piper)' },
+      ],
+    });
+    expect(vm.talkers().map(t => t.label)).toContain('Cascade (bg, Piper)');
+    vm.setTalker('cascade-bg-piper');
+    expect(vm.talker()).toBe('cascade-bg-piper');
+    emit({
+      type: 'ring',
+      call_id: 'b',
+      kind: 'urgent',
+      talker: 'cascade-bg-piper',
+      talker_label: 'Cascade (bg, Piper)',
+      title: 'T',
+      situation: 'S',
+      questions: [],
+      brief: 'B',
+    });
+    expect(vm.talkerLabel()).toBe('Cascade (bg, Piper)');
+  });
+
   it('a new ring starts a clean call view', () => {
     const { vm, emit } = setup();
     emit({ type: 'transcript', role: 'user', turn: 1, text: 'old' });
@@ -94,6 +202,7 @@ describe('createCallDemoPageVM', () => {
       brief: 'B2',
     });
     expect(vm.entries()).toEqual([]);
+    expect(vm.brain()).toEqual([]);
     expect(vm.endedReason()).toBeUndefined();
     expect(vm.talkerInCall()).toBe('cascade');
   });

@@ -84,7 +84,7 @@ pub fn register_plugin_db(db: &Arc<Database>) {
 }
 
 /// Upgrade the registered database handle, if a server registered one.
-fn current_plugin_db() -> Option<Arc<Database>> {
+pub(crate) fn current_plugin_db() -> Option<Arc<Database>> {
     PLUGIN_DB.read().ok()?.as_ref()?.upgrade()
 }
 
@@ -139,6 +139,19 @@ fn update_host_file<T>(edit: impl FnOnce(&mut EnablementFile) -> T) -> std::io::
 /// Resolve the enablement file the host reads from (`AH_PLUGIN_HOST_ENABLEMENT_FILE`).
 fn enablement_file_path() -> Option<PathBuf> {
     std::env::var_os("AH_PLUGIN_HOST_ENABLEMENT_FILE").map(PathBuf::from)
+}
+
+/// The option values the host enablement file holds for `plugin` of
+/// `tenant`: what the supervised host last read (its projection of
+/// `extensions.<plugin>.options`, plus every `plugin/options` sent since),
+/// unresolved; `None` without a configured file, or when the file names no
+/// options for that pair (the plugin then has only its declared defaults).
+/// `repositories.read` checks a plugin's interest against these
+/// (`crate::plugin_repositories`).
+pub fn host_file_options(tenant: &str, plugin: &str) -> Option<Map<String, Value>> {
+    let path = enablement_file_path()?;
+    let _guard = HOST_FILE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    read_host_file(&path).options.get(tenant)?.get(plugin).cloned()
 }
 
 /// Serialize the current registry to the host enablement file (if one is
@@ -208,7 +221,7 @@ pub fn reset() -> std::io::Result<()> {
 /// re-plans its per-tenant executions. Awaits until a fresh host is observed up, so
 /// on return the new enablement is LIVE. No-op when no host is registered.
 pub async fn reload_host() {
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         sup.reload().await;
     }
 }
@@ -308,7 +321,7 @@ pub async fn set_plugin_enabled_in_config(
             org_id,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await?;
     let (mut document, enforced) = existing
@@ -321,7 +334,7 @@ pub async fn set_plugin_enabled_in_config(
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced,
                 updated_by: None,
@@ -399,8 +412,9 @@ async fn project_config(
             repo_key: None,
         };
         let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
-        let enabled: Vec<String> =
-            ah_extras::fragment::effective_enabled_set(&resolved.json).into_iter().collect();
+        let enabled: Vec<String> = ah_extensions::fragment::effective_enabled_set(&resolved.json)
+            .into_iter()
+            .collect();
         let options = plugin_options_of(&resolved.json, &enabled);
         if !options.is_empty() {
             options_out.insert(org_id.clone(), options);
@@ -472,7 +486,12 @@ pub async fn reload_plugin_options(
         changes
     })?
     .unwrap_or_default();
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if !changes.is_empty() {
+        // RSF-M3: a plugin's interests follow its options; release those the
+        // new options no longer name (`crate::plugin_repositories`).
+        tokio::spawn(crate::plugin_repositories::reconcile_plugin_interests());
+    }
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         for change in &changes {
             info!(
                 tenant = %change.tenant,

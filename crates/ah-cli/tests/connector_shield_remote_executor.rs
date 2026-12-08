@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Department SaaS Connectors **M7f** (operator decision E): a launch on a
-//! remote executor (`--sandbox-type devcontainer` or `vm`) whose connectors
+//! remote executor (`--sandbox-profile devcontainer` or `vm`) whose connectors
 //! declare `shield_patterns` is refused before any side effect. So is (M7d,
 //! operator decision F3) one under a third-party grant whose connectors
-//! declare credentials.
+//! declare credentials, `[[executor_credentials]]` included (the platform's
+//! Third-Party-Web-Integration.md § "Department SaaS connector hosts through
+//! the out-of-uid broker", rule 9), which the built-in `quickbooks-accounting`
+//! is checked for.
 //!
 //! The patterns run only in the session's `llm-api-proxy`, which only the
 //! local launch hands them to. A remote executor receives the Extension set as
@@ -91,9 +94,10 @@ fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
              categories = [\"saas-connector\"]\n\n[[skills]]\npath = \"SKILL.md\"\n\n\
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.{name}.example\"]\n\
-             read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
+             read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
              shield_patterns = [{}]\n",
-            list.join(", ")
+            list.join(", "),
+            tool = name.replace('-', "_"),
         ),
     )
     .expect("write the manifest");
@@ -104,7 +108,7 @@ fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
     .expect("write the skill");
 }
 
-/// Run `ah agent start --non-interactive --sandbox --sandbox-type <kind>
+/// Run `ah agent start --non-interactive --sandbox-profile <kind>
 /// --with <connector>` with no prompt, returning (success, stderr).
 fn launch(
     log: &mut TestLog,
@@ -133,8 +137,7 @@ fn launch_with_grant(
         "--agent",
         "gemini",
         "--non-interactive",
-        "--sandbox",
-        "--sandbox-type",
+        "--sandbox-profile",
         kind,
         "--with",
         connector,
@@ -194,7 +197,7 @@ fn a_remote_executor_launch_with_a_shield_pattern_connector_is_refused() {
         assert!(!ok, "{kind}: the launch is refused");
         for needle in [
             "connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\", \"routing_number\"]",
-            &format!("the agent runs in a remote executor (--sandbox-type {kind})"),
+            &format!("the agent runs in a remote executor (--sandbox-profile {kind})"),
             "would reach the provider untokenized",
         ] {
             assert!(
@@ -219,11 +222,19 @@ fn a_remote_executor_launch_with_a_shield_pattern_connector_is_refused() {
 }
 
 /// Operator decision F3 on the remote-executor route (Department SaaS
-/// Connectors M7d): under a third-party grant a connector declaring a
-/// credential (read-only, no shield patterns) is refused on both remote
-/// executor kinds before argument validation, naming the connector and M8.
-/// Controls: the same connector without the grant, and a connector without a
-/// credential under the grant, both pass the check and stop at argument
+/// Connectors M7d): under a third-party grant a launch of a connector
+/// declaring a credential (read-only, no shield patterns) on a remote executor
+/// never starts.
+///
+/// Since Sandbox Profiles SBP-M3 every launch reduces its selection through
+/// the policy floor first, and under a third-party grant the floor pins the
+/// sandbox profile to `third_party_native_minimal_v1`: selecting `vm` or
+/// `devcontainer` there is refused with `third_party_sandbox_profile_required`
+/// before the connector check, which is therefore unreachable on this route
+/// until SBP-M10 routes grant sessions (the check itself is unit-tested in
+/// `agent::extensions_launch`). So the grant rows assert that refusal, for the
+/// credentialed connector and for one without a credential alike; the control
+/// without the grant still passes the connector check and stops at argument
 /// validation.
 #[test]
 fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session() {
@@ -243,24 +254,23 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
     install_connector(&home.join("extensions"), "ledger-plain", &[]);
 
     for kind in ["vm", "devcontainer"] {
-        let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, "ledger-keyed", true);
-        assert!(!ok, "{kind}: the launch is refused");
-        for needle in [
-            "this is a third_party_no_store session",
-            "connector(s) [\"ledger-keyed\"] declare credentials",
-            "(Department SaaS Connectors M8)",
-        ] {
+        for connector in ["ledger-keyed", "ledger-plain"] {
+            let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, connector, true);
+            assert!(!ok, "{kind} {connector}: the launch is refused");
             assert!(
-                stderr.contains(needle),
-                "{kind}: missing {needle:?} in:\n{stderr}"
+                stderr.contains("third_party_sandbox_profile_required"),
+                "{kind} {connector}: the policy floor refuses the selection:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains(PAST_THE_CHECK),
+                "{kind} {connector}: refused before argument validation:\n{stderr}"
             );
         }
-        assert!(
-            !stderr.contains(PAST_THE_CHECK),
-            "{kind}: refused before argument validation:\n{stderr}"
-        );
 
-        for (connector, grant) in [("ledger-keyed", false), ("ledger-plain", true)] {
+        // Control: without the grant the credentialed connector passes the
+        // check and stops at argument validation.
+        {
+            let (connector, grant) = ("ledger-keyed", false);
             let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, connector, grant);
             assert!(
                 !ok,
@@ -275,5 +285,67 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
                 "{kind} {connector} (grant {grant}): past the check:\n{stderr}"
             );
         }
+    }
+}
+
+/// The platform's Third-Party-Web-Integration.md § "Department SaaS connector
+/// hosts through the out-of-uid broker", rule 9 (last bullet) and decision 5,
+/// on the remote-executor route: under a third-party grant the built-in
+/// `quickbooks-accounting`, which declares only `[[executor_credentials]]`,
+/// never starts on either remote executor kind.
+///
+/// Since Sandbox Profiles SBP-M3 the policy floor refuses a `vm` or
+/// `devcontainer` selection under a third-party grant
+/// (`third_party_sandbox_profile_required`) before the connector checks, as
+/// in `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session`,
+/// so the executor-only credential refusal is unreachable on this route until
+/// SBP-M10 routes grant sessions; it is unit-tested in `agent::extensions_launch`
+/// (`an_executor_only_connector_is_refused_in_a_third_party_no_store_session`).
+/// The grant row asserts the floor's refusal and that neither connector check
+/// fired. Control: without the grant the same launch is refused by the
+/// shield-pattern check only, not as a third-party session, which shows the
+/// built-in connector resolves and reaches the connector checks.
+#[test]
+fn a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session() {
+    let mut log = TestLog::new("remote-executor-third-party-executor-only");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".agents")).expect("create the repository");
+
+    for kind in ["vm", "devcontainer"] {
+        let (ok, stderr) =
+            launch_with_grant(&mut log, &home, &repo, kind, "quickbooks-accounting", true);
+        assert!(!ok, "{kind}: the launch is refused");
+        assert!(
+            stderr.contains("third_party_sandbox_profile_required"),
+            "{kind}: the policy floor refuses the selection:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(REFUSAL),
+            "{kind}: the floor fires before the shield-pattern check:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("third_party_no_store session"),
+            "{kind}: the floor fires before the credential check:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(PAST_THE_CHECK),
+            "{kind}: refused before argument validation:\n{stderr}"
+        );
+
+        let (ok, stderr) = launch(&mut log, &home, &repo, kind, "quickbooks-accounting");
+        assert!(
+            !ok,
+            "{kind}: the control is refused by the shield-pattern check"
+        );
+        assert!(
+            !stderr.contains("third_party_no_store session"),
+            "{kind}: not refused as a third-party session:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("connector(s) [\"quickbooks-accounting\"] declare shield_patterns"),
+            "{kind}: refused by the shield-pattern check:\n{stderr}"
+        );
     }
 }

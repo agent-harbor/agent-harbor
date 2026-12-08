@@ -63,6 +63,13 @@ pub struct RecordingSummaryRecord {
     /// counts a usage record). [`RecordingSummaries::get`] never reads it
     /// (`None`); [`RecordingSummaries::usage_window`] does.
     pub usage_window: Option<String>,
+    /// When the recording last grew: the newest AHR record header time the
+    /// fold has read, RFC 3339 (the session's `updatedAt`). A fold resumed
+    /// from the row carries it on; one that starts the file again starts it
+    /// again. `None` for a row folded before this column, which the backfill
+    /// fills with the row's `recording_modified_ms`
+    /// ([`RecordingSummaries::missing_latest_record_at`]).
+    pub latest_record_at: Option<String>,
 }
 
 impl RecordingSummaryRecord {
@@ -100,7 +107,15 @@ pub struct RecordingUsageFold {
 const COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, boundary_bytes, \
      folded_offset, stalled, recording_len, recording_modified_ms, agent_event_count, status, \
      status_at, started_at, latest_event_at, task_prompt, first_prompt_title, fold_state, \
-     usage_fold";
+     usage_fold, latest_record_at";
+
+/// The columns [`RecordingSummaries::listed`] reads: [`COLUMNS`] without the
+/// usage fold, which a session list never reads (its cost comes from
+/// `usage_folds`, for the page only).
+const LISTED_COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, \
+     boundary_bytes, folded_offset, stalled, recording_len, recording_modified_ms, \
+     agent_event_count, status, status_at, started_at, latest_event_at, task_prompt, \
+     first_prompt_title, fold_state, latest_record_at";
 
 /// The listable rows: [`RecordingSummaryRecord::is_listable`].
 const LISTABLE: &str = "stalled = 0 AND agent_event_count > 0";
@@ -110,6 +125,14 @@ const IDS_PER_STATEMENT: usize = 500;
 
 impl RecordingSummaries {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<RecordingSummaryRecord> {
+        Self::map_columns(row, true)
+    }
+
+    /// [`Self::map`] of a row read with or without its `usage_fold` column.
+    fn map_columns(
+        row: &sqlx::any::AnyRow,
+        with_usage_fold: bool,
+    ) -> crate::Result<RecordingSummaryRecord> {
         Ok(RecordingSummaryRecord {
             session_id: row.try_get("session_id")?,
             fold_version: row.try_get("fold_version")?,
@@ -128,8 +151,13 @@ impl RecordingSummaries {
             task_prompt: row.try_get("task_prompt")?,
             first_prompt_title: row.try_get("first_prompt_title")?,
             fold_state: row.try_get("fold_state")?,
-            usage_fold: row.try_get("usage_fold")?,
+            usage_fold: if with_usage_fold {
+                row.try_get("usage_fold")?
+            } else {
+                None
+            },
             usage_window: None,
+            latest_record_at: row.try_get("latest_record_at")?,
         })
     }
 
@@ -147,10 +175,90 @@ impl RecordingSummaries {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// Up to `limit` rows without a `latest_record_at` yet (folded before
+    /// the column), each with its `recording_modified_ms`: when its file was
+    /// last written, which the backfill fills it with
+    /// ([`Self::fill_latest_record_at`]). Newest recordings first.
+    pub async fn missing_latest_record_at(
+        pool: &sqlx::AnyPool,
+        limit: i64,
+    ) -> crate::Result<Vec<(String, i64)>> {
+        let sql = portable(
+            pool,
+            "SELECT session_id, recording_modified_ms FROM recording_summaries \
+             WHERE latest_record_at IS NULL ORDER BY recording_modified_ms DESC LIMIT ?",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("session_id")?,
+                    row.try_get::<i64, _>("recording_modified_ms")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The row's `latest_record_at` alone (a show reads only it), `None`
+    /// without a row or a value.
+    pub async fn latest_record_at_of(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let sql = portable(
+            pool,
+            "SELECT latest_record_at FROM recording_summaries WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(match row {
+            Some(row) => row.try_get::<Option<String>, _>("latest_record_at")?,
+            None => None,
+        })
+    }
+
+    /// Set the row's `latest_record_at` to `at` (RFC 3339) while it has none:
+    /// a fold that wrote one since is newer and is kept. Returns whether it
+    /// was set.
+    pub async fn fill_latest_record_at(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+        at: &str,
+    ) -> crate::Result<bool> {
+        let sql = portable(
+            pool,
+            "UPDATE recording_summaries SET latest_record_at = ? \
+             WHERE session_id = ? AND latest_record_at IS NULL",
+        )
+        .await?;
+        let done = sqlx::query(&sql).bind(at).bind(session_id).execute(pool).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// The listable rows of `session_ids`, in no particular order.
     pub async fn listable(
         pool: &sqlx::AnyPool,
         session_ids: &[String],
+    ) -> crate::Result<Vec<RecordingSummaryRecord>> {
+        Self::listable_columns(pool, session_ids, COLUMNS, true).await
+    }
+
+    /// [`Self::listable`] for a session list: the same rows, without their
+    /// usage folds (`usage_fold` is `None`), which a list never reads and which
+    /// it would otherwise copy for every row (25.3 / 0.6.18, 2026-11-30).
+    pub async fn listed(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<RecordingSummaryRecord>> {
+        Self::listable_columns(pool, session_ids, LISTED_COLUMNS, false).await
+    }
+
+    async fn listable_columns(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+        columns: &str,
+        with_usage_fold: bool,
     ) -> crate::Result<Vec<RecordingSummaryRecord>> {
         let mut records = Vec::new();
         for chunk in session_ids.chunks(IDS_PER_STATEMENT) {
@@ -158,7 +266,7 @@ impl RecordingSummaries {
             let sql = portable(
                 pool,
                 &format!(
-                    "SELECT {COLUMNS} FROM recording_summaries \
+                    "SELECT {columns} FROM recording_summaries \
                      WHERE {LISTABLE} AND session_id IN ({placeholders})"
                 ),
             )
@@ -168,7 +276,7 @@ impl RecordingSummaries {
                 query = query.bind(session_id);
             }
             for row in query.fetch_all(pool).await? {
-                records.push(Self::map(&row)?);
+                records.push(Self::map_columns(&row, with_usage_fold)?);
             }
         }
         Ok(records)
@@ -257,7 +365,7 @@ impl RecordingSummaries {
             conn,
             &format!(
                 "INSERT INTO recording_summaries ({COLUMNS}, usage_window, org_id, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (session_id) DO UPDATE SET \
                  fold_version = excluded.fold_version, \
                  file_identity = excluded.file_identity, \
@@ -276,6 +384,7 @@ impl RecordingSummaries {
                  first_prompt_title = excluded.first_prompt_title, \
                  fold_state = excluded.fold_state, \
                  usage_fold = excluded.usage_fold, \
+                 latest_record_at = excluded.latest_record_at, \
                  usage_window = COALESCE(excluded.usage_window, recording_summaries.usage_window), \
                  org_id = excluded.org_id, \
                  updated_at = excluded.updated_at"
@@ -300,6 +409,7 @@ impl RecordingSummaries {
             .bind(&record.first_prompt_title)
             .bind(&record.fold_state)
             .bind(&record.usage_fold)
+            .bind(&record.latest_record_at)
             .bind(&record.usage_window)
             .bind(org_id)
             .bind(&now)
@@ -403,6 +513,7 @@ mod tests {
             fold_state: "{}".to_string(),
             usage_fold: None,
             usage_window: None,
+            latest_record_at: None,
         }
     }
 
@@ -458,6 +569,28 @@ mod tests {
         assert_eq!(
             listable.iter().map(|row| row.session_id.as_str()).collect::<Vec<_>>(),
             ["s-1"]
+        );
+        // A list's read: the same rows, without the usage fold it never reads.
+        let with_usage = RecordingSummaryRecord {
+            usage_fold: Some(r#"{"offset":1}"#.to_string()),
+            ..RecordingSummaries::get(pool, "s-1").await.expect("get").expect("s-1")
+        };
+        RecordingSummaries::upsert(pool, ORG, &with_usage).await.expect("usage fold");
+        let listable = RecordingSummaries::listable(pool, &ids).await.expect("listable");
+        assert!(
+            listable[0].usage_fold.is_some(),
+            "listable reads the usage fold"
+        );
+        let listed = RecordingSummaries::listed(pool, &ids).await.expect("listed");
+        assert_eq!(
+            listed,
+            listable
+                .iter()
+                .map(|row| RecordingSummaryRecord {
+                    usage_fold: None,
+                    ..row.clone()
+                })
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             RecordingSummaries::positions(pool).await.expect("positions").len(),

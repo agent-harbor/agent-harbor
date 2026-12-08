@@ -1,0 +1,73 @@
+#+TITLE: The server's plan parser drops annotated verification statuses, so served plans undercount passing tests
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (branch fes-plan-statuses)
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor =agents= (c52caf2ac5), =crates/ah-rest-server/src/milestone_parser.rs=; raised by the ctf-proto manager (Note 564) from nim-agents' =initiatives.parseMilestoneFile=, which mirrors it
+  :area: crates/ah-rest-server/src/milestone_parser.rs (verification counts), crates/ah-cli/src/lint/status_gate.rs (the rule it should share)
+  :spec: ah-lib/specs/Milestones-Files.md (Verification entries)
+  :END:
+
+* Observed
+
+  - =milestone_parser.rs= counts a Verification entry's =status:= only when
+    the whole value is exactly =passing=, =failing= or =pending=. Any other
+    value counts in none of the three, so it is silently dropped:
+    #+begin_src rust
+    match status_val {
+        "passing" => ms.verif_passing += 1,
+        "failing" => ms.verif_failing += 1,
+        "pending" => ms.verif_pending += 1,
+        _ => {}
+    }
+    #+end_src
+  - So an annotated status is not counted. Plans annotate statuses
+    routinely, for example
+    =status: passing 2026-11-28 (high-mem-server, targeted nextest ...)= in
+    =milestones/2026-11-03-Front-End-Surfaces.milestones.org=, or
+    =passing 2026-11-04 at 9b81d02=.
+  - The aliases =passed=, =completed= and =done= are not counted either.
+  - A served plan therefore shows fewer passing (and failing) tests than it
+    has.
+
+* Expected
+
+  The server counts a status the way the CLI's milestone status gate
+  (=crates/ah-cli/src/lint/status_gate.rs=) reads it:
+  - by the status's leading token (=verification_status_token=), with what
+    follows it (a date, a host, a commit, counts) ignored;
+  - =passing=, =passed=, =completed= and =done= all count as passing;
+  - =failing= and =failed= count as failing.
+
+  One rule, shared or at least tested to agree, so a plan's served counts
+  and its lint verdict never differ.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/milestone_parser.rs= lines 131 to 141 (the
+    match above) and =extract_yaml_value=, which returns the whole value
+    after =status:=.
+  - =crates/ah-cli/src/lint/status_gate.rs= =verification_status_token= and
+    =verification_is_passing= read the leading token and accept the
+    aliases.
+  - nim-agents' =initiatives.parseMilestoneFile= says it counts statuses "as
+    the server computes it" and does the same exact match, so it is faithful
+    to the server. Fixing the server fixes the rule both follow, and
+    nim-agents should then follow the leading-token rule too.
+
+* Fix
+
+  - =crates/ah-rest-server/src/milestone_parser.rs= now has the one rule:
+    =verification_status_token= reads the leading token, and
+    =verification_outcome= maps =passing=, =passed=, =completed= and =done=
+    to passing, =failing= and =failed= to failing, =pending= to pending,
+    and anything else to none. The parser counts by it.
+  - =crates/ah-cli/src/lint/status_gate.rs= =verification_is_passing= now
+    calls the same function, so a served plan's counts and the lint's
+    verdict cannot differ. The lint's =rules.rs= keeps its own copy of the
+    token reader for its vocabulary check, which also accepts =delivered=.
+  - Test: =milestone_parser::tests::test_annotated_and_aliased_verification_statuses_count=.
+  - nim-agents' =initiatives.parseMilestoneFile= mirrors the server and
+    should follow the leading-token rule too. That is outside this
+    repository.

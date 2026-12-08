@@ -12,6 +12,8 @@ repository.workspace = true
 [dependencies]
 ah-activation-store = { workspace = true }
 ah-background-proc = { workspace = true }
+# The duration syntax of the `[supervision]` keys (`runner_settings`).
+ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
 ah-process-output = { workspace = true }
@@ -25,6 +27,11 @@ rowan = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# `runner_adoption`'s refusals.
+thiserror = { workspace = true }
+# `replacement_stop` runs the blocking stop off the async caller's thread.
+tokio = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
@@ -46,3 +53,5 @@ path = "src/bin/capabilities.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
+# `session_oom` reads CLOCK_MONOTONIC and opens /dev/kmsg non-blocking.
+libc = { workspace = true }

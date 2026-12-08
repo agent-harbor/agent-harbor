@@ -24,10 +24,27 @@ ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
 # Layer 7: the wall-clock bound and the process-tree reaping.
 ah-proc-contain = { workspace = true }
-# Layer 3: `EnforcementSelfTest`, the canary the session's gate reads.
+# Layer 3: `EnforcementSelfTest`, the canary the session's gate reads — and,
+# on macOS, `agent_shell::route_agent_shell`, which is what picks a shell dyld
+# will inject the shim into (milestone S5).
 ah-recorder = { workspace = true }
 libc = { workspace = true }
 # Layer 6: the sentinel trees' content fingerprints.
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
+
+# Test-only: layer 2's profile test runs the real profile compiler, and
+# `Command::output` is disallowed in this repository (#681) because it can
+# lose output a child wrote just before exiting — which for a refused profile
+# is the whole diagnosis.
+[dev-dependencies]
+ah-process-output = { workspace = true }
+
+# Layer 7 on macOS signals a case's tree with the signal vocabulary
+# `ah_proc_contain::macos` uses. Layer 2's launcher (`ah-macos-launcher`) is
+# deliberately NOT a dependency: the harness runs its *binary*, which it
+# resolves or builds like `sbx-helper`, and linking the library would buy
+# nothing while making a test-support crate a dependent of a product one.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["signal"] }

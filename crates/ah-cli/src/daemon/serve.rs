@@ -186,12 +186,15 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let config = UnifiedServerConfig {
         pid_file_path,
+        startup_service: false,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
         rest_host,
         rest_port_pref,
         no_rest: args.no_rest,
+        rest_tls_dir: None,
+        rest_allow_plain_http: false,
         webui_pid_file: args.webui_pid_file.clone(),
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),
@@ -330,6 +333,37 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
 /// (`specs/Inbox-Prioritization.md` § "Configuration"). A section or value
 /// that cannot be used is reported, naming the key, and the defaults apply:
 /// a typo in an ordering preference must not keep the daemon from starting.
+/// The embedding provider the daemon's semantic searches rank with
+/// (`specs/Semantic-Index.md` § Configuration), from the host's own layers:
+/// the daemon serves every repository, so no repository's configuration
+/// decides where document text is sent (SI-AREQ6). `None`, with a warning,
+/// when it cannot be configured; searches then rank by keywords and say so.
+pub(super) fn configured_semantic_index_embedding() -> Option<ah_semantic_index::EmbeddingSettings>
+{
+    let config = match crate::config::load_host_config() {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; semantic search ranks by keywords");
+            return None;
+        }
+    };
+    match crate::search::search_settings(&config) {
+        Ok(settings) => {
+            for line in &settings.ignored {
+                warn!("{line}");
+            }
+            if let Some(why) = &settings.embedding_unavailable {
+                warn!("semantic search ranks by keywords: {why}");
+            }
+            settings.embedding
+        }
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "[semantic-index]: semantic search ranks by keywords");
+            None
+        }
+    }
+}
+
 pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSettings {
     // The host's own layers: the daemon's inbox orders every repository's
     // sessions, so the directory it was started in decides nothing.
@@ -349,6 +383,42 @@ pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSetting
         warn!(%error, "[inbox] ordering uses its defaults");
         ah_rest_server::inbox::InboxSettings::default()
     })
+}
+
+/// The `[fleet-balance]` burn priors the daemon's balance aggregator reads
+/// (`specs/Fleet-Balance/Balance-Model.md` § Inference supply `I`), from the
+/// host's own layers as [`configured_inbox_settings`] reads `[inbox]`: the
+/// daemon's balance covers every repository on the host. A section or value
+/// that cannot be used is reported, naming the key, and the defaults apply.
+pub(super) fn configured_fleet_balance_priors() -> ah_rest_server::fleet_balance::signal2::BurnPriors
+{
+    let resolved = match crate::config::load_host_config() {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; [fleet-balance] uses its defaults");
+            return ah_rest_server::fleet_balance::signal2::BurnPriors::default();
+        }
+    };
+    fleet_balance_priors_from(&resolved)
+}
+
+/// [`configured_fleet_balance_priors`] over an already resolved document.
+fn fleet_balance_priors_from(
+    resolved: &serde_json::Value,
+) -> ah_rest_server::fleet_balance::signal2::BurnPriors {
+    match ah_config_types::fleet_balance::FleetBalanceConfig::from_resolved(resolved) {
+        Ok(section) => {
+            let priors = section.burn_priors();
+            for refused in &priors.refused {
+                warn!(%refused, "[fleet-balance] value refused");
+            }
+            ah_rest_server::fleet_balance::signal2::BurnPriors::from_config(&priors)
+        }
+        Err(error) => {
+            warn!(%error, "[fleet-balance] uses its defaults");
+            ah_rest_server::fleet_balance::signal2::BurnPriors::default()
+        }
+    }
 }
 
 /// The daemon's Manager settings (`specs/Configuration.md` → `[manager]`
@@ -377,6 +447,10 @@ pub(super) struct HostManagerSettings {
     /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy`,
     /// `conversation-stickiness-secs`).
     pub event_forks: ah_rest_server::manager_event_forks::EventForkSettings,
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias`; a key no layer sets, or one whose value is
+    /// malformed, is left unset and the scheduler's default applies.
+    pub schedule: ah_rest_server::evaluation_scheduler::ManagerScheduleSettings,
 }
 
 pub(super) fn configured_manager(
@@ -414,6 +488,10 @@ pub(super) fn configured_manager(
 ///   ([`crate::manager_session_agent::resolve_event_forks`]); a malformed
 ///   value is logged and its default applies, as is every default when the
 ///   configuration did not load.
+/// - The evaluation scheduler's acting lifetime and acting bias
+///   (`manager.acting-lifetime`, `manager.acting-bias`). A malformed value
+///   is logged naming its layer and the scheduler's default applies, as for
+///   `manager.claim-lifetime`.
 fn manager_from_host_config(
     loaded: anyhow::Result<crate::config::ConfigResult>,
     is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
@@ -434,6 +512,7 @@ fn manager_from_host_config(
                 acp_command: None,
                 agent_ui_style: Default::default(),
                 event_forks: Default::default(),
+                schedule: Default::default(),
             };
         }
     };
@@ -490,6 +569,21 @@ fn manager_from_host_config(
         Default::default()
     });
     let event_forks = crate::manager_session_agent::resolve_event_forks(flags, &config);
+    let schedule = ah_rest_server::evaluation_scheduler::ManagerScheduleSettings {
+        acting_lifetime: crate::manager_session_agent::layered_acting_lifetime(&config.provenance)
+            .unwrap_or_else(|err| {
+                warn!(
+                    error = %format!("{err:#}"),
+                    "manager.acting-lifetime: the 1-hour default applies"
+                );
+                None
+            }),
+        acting_bias: crate::manager_session_agent::layered_acting_bias(&config.provenance)
+            .unwrap_or_else(|err| {
+                warn!(error = %format!("{err:#}"), "manager.acting-bias: the 0.5 default applies");
+                None
+            }),
+    };
     HostManagerSettings {
         agent,
         claims,
@@ -498,6 +592,7 @@ fn manager_from_host_config(
         acp_command,
         agent_ui_style,
         event_forks,
+        schedule,
     }
 }
 
@@ -621,6 +716,8 @@ mod manager_config_tests {
             crate::manager_session_agent::MANAGER_EVENT_FORKING_TTL_ENV_VAR,
             crate::manager_session_agent::MANAGER_MAX_TOKENS_IN_FORK_ENV_VAR,
             crate::manager_session_agent::MANAGER_BUSY_FORK_POLICY_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACTING_LIFETIME_ENV_VAR,
+            crate::manager_session_agent::MANAGER_ACTING_BIAS_ENV_VAR,
         ] {
             unsafe { std::env::remove_var(var) };
         }
@@ -634,8 +731,9 @@ mod manager_config_tests {
 
     /// The daemon reads `manager.agent`, `manager.model`,
     /// `manager.claim-lifetime`, `manager.account`, `manager.acp-command`,
-    /// the event-fork keys and the fleet manager's
-    /// `conversation-stickiness-secs` from the host's user layer.
+    /// the event-fork keys, `manager.acting-lifetime`, `manager.acting-bias`
+    /// and the fleet manager's `conversation-stickiness-secs` from the
+    /// host's user layer.
     ///
     /// @tag inbox-prioritization
     /// @spec specs/Configuration.md#manager-section
@@ -650,11 +748,12 @@ mod manager_config_tests {
             acp_command,
             agent_ui_style,
             event_forks,
+            schedule,
         } = from_user_file(
             "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n\
              account = \"work\"\nexecutor = \"box-1\"\nacp-command = \"claude-code-acp\"\n\
              event-forking-ttl = \"10m\"\nmax-tokens-in-fork = 30000\n\
-             busy-fork-policy = \"queue\"\n\
+             busy-fork-policy = \"queue\"\nacting-lifetime = \"30s\"\nacting-bias = 0.25\n\
              [fleet_manager]\nconversation-stickiness-secs = 600\n\
              [task]\nagent-ui-style = \"ah\"\n",
         );
@@ -675,6 +774,13 @@ mod manager_config_tests {
         assert_eq!(executor.as_deref(), Some("box-1"));
         assert_eq!(acp_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(agent_ui_style, ah_domain_types::AgentUiStyle::Ah);
+        assert_eq!(
+            schedule,
+            ah_rest_server::evaluation_scheduler::ManagerScheduleSettings {
+                acting_lifetime: Some(Duration::from_secs(30)),
+                acting_bias: Some(0.25),
+            }
+        );
 
         // A blank account or ACP command names none, and the server still
         // starts.
@@ -689,14 +795,24 @@ mod manager_config_tests {
             Default::default(),
             "unset: the defaults"
         );
+        assert!(
+            settings.schedule.is_empty(),
+            "unset: the scheduler's defaults"
+        );
 
         // A malformed or zero value is logged and its default applies.
         let settings = from_user_file(
             "[manager]\nagent = \"codex\"\nevent-forking-ttl = \"soon\"\n\
-             max-tokens-in-fork = 0\nbusy-fork-policy = \"wait\"\n",
+             max-tokens-in-fork = 0\nbusy-fork-policy = \"wait\"\n\
+             acting-lifetime = \"0s\"\nacting-bias = 2\n",
         );
         assert!(settings.agent.is_ok(), "{:?}", settings.agent);
         assert_eq!(settings.event_forks, Default::default());
+        assert!(
+            settings.schedule.is_empty(),
+            "a malformed acting key: the scheduler's default, {:?}",
+            settings.schedule
+        );
     }
 
     /// A `--manager-*` flag outranks the layers, and a malformed one is

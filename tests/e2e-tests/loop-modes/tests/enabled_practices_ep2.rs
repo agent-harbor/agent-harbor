@@ -19,7 +19,7 @@
 //! reviewer sessions (`EP2-FIXTURE-TASK`); `computed-guidance` contributes a
 //! prompt program's output (`EP2-FIXTURE-PROGRAM`). Local launches read them
 //! from the user configuration file; server sessions from the organization's
-//! `extensions` fragment, written through `PUT /api/v1/extras/defaults`. Cells
+//! `extensions` fragment, written through `PUT /api/v1/extensions/defaults`. Cells
 //! that need another practice write it at run time: a prompt program that
 //! counts its runs (assembly happens once per launch), and a fragment that
 //! names an admin `ah-db://` virtual file, written into the daemon's own
@@ -201,10 +201,12 @@ impl PracticeHarness {
         } else {
             json!({ "scope": "org", "remove": [name] })
         };
-        let (status, response) =
-            self.t.rest_put("/extras/defaults", body.clone()).expect("PUT /extras/defaults");
+        let (status, response) = self
+            .t
+            .rest_put("/extensions/defaults", body.clone())
+            .expect("PUT /extensions/defaults");
         self.log.append(&format!(
-            "PUT /extras/defaults {body} -> {status} {response}"
+            "PUT /extensions/defaults {body} -> {status} {response}"
         ));
         assert!(
             status < 300,
@@ -1024,10 +1026,12 @@ impl ExecutorHub {
     /// Enable `name` in the hub's organization fragment.
     fn enable(&self, h: &mut PracticeHarness, name: &str) {
         let body = json!({ "scope": "org", "add": [{ "name": name }] });
-        let result = ureq::put(&format!("{}/api/v1/extras/defaults", self.rest_base()))
+        let result = ureq::put(&format!("{}/api/v1/extensions/defaults", self.rest_base()))
             .set("Authorization", &format!("ApiKey {}", self.api_key))
             .send_json(body.clone());
-        h.log.append(&format!("hub PUT /extras/defaults {body} -> {result:?}"));
+        h.log.append(&format!(
+            "hub PUT /extensions/defaults {body} -> {result:?}"
+        ));
         assert!(
             result.is_ok(),
             "the hub refused the org fragment write; {}",

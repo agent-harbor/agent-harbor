@@ -41,7 +41,7 @@ const SummaryCard = (props: {
 }) => (
   <button
     type="button"
-    class="w-full rounded-lg border p-3 text-left transition-colors focus-visible:ring-2 focus-visible:ring-brand"
+    class="w-full rounded-lg border p-3 text-left transition-colors focus-ring"
     classList={{
       'border-brand bg-brand-primary/10': props.selected,
       'border-bdr-subtle hover:bg-surface-hover/50': !props.selected,
@@ -207,7 +207,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                           id={`template-tab-${tab}`}
                           aria-selected={state().tab === tab}
                           aria-controls={`template-panel-${tab}`}
-                          class="rounded-t border-b-2 px-3 py-1 text-sm focus-visible:ring-2 focus-visible:ring-brand"
+                          class="rounded-t border-b-2 px-3 py-1 text-sm focus-ring"
                           classList={{
                             'border-brand text-heading': state().tab === tab,
                             'border-transparent text-secondary hover:text-heading':
@@ -282,7 +282,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                 <li>
                                   <button
                                     type="button"
-                                    class="rounded-full border px-2 py-0.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-brand"
+                                    class="rounded-full border px-2 py-0.5 font-mono text-xs focus-ring"
                                     classList={{
                                       'border-brand bg-brand-primary/20 text-brand':
                                         state().connectors.includes(connector),
@@ -318,7 +318,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     fallback={
                                       <input
                                         type="text"
-                                        class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 font-mono text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand"
+                                        class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 font-mono text-xs text-heading focus-ring"
                                         placeholder={option.default ?? ''}
                                         value={state().overrides[option.key] ?? ''}
                                         data-testid={`option-${option.key}`}
@@ -329,7 +329,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
                                     }
                                   >
                                     <select
-                                      class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand"
+                                      class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
                                       value={state().overrides[option.key] ?? ''}
                                       data-testid={`option-${option.key}`}
                                       onChange={event =>
@@ -506,7 +506,7 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               Workspace name
               <input
                 type="text"
-                class="mt-0.5 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="mt-0.5 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-heading focus:border-brand-primary focus:outline-none focus-ring"
                 value={state().name}
                 data-testid="workspace-name"
                 onInput={event => vm.setName(event.currentTarget.value)}

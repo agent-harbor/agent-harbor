@@ -6,23 +6,23 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
 
 ## Preparation
 
-- **Sync first:** `git fetch origin` and note `origin/main` (or your target base). Check divergence with `git status -sb`.
+- **Sync first and pick the base:** `git fetch origin`. The base is `origin/agents`, the mainline every branch lands on (`AGENTS.md`, "Landing on `agents`"), unless the branch was cut from another branch such as `origin/dev`; then use that branch wherever this guide writes `origin/agents`. A branch registered with the landing queue is never rebased (rule R1 there): merge the base into it instead and resolve conflicts as below. Check divergence with `git status -sb`.
 - **Review history:** Skim `git log --oneline --decorate --graph` to understand what the branch adds and what the base recently changed.
 - **See the whole branch diff:** Before touching conflicts, inspect everything that will be replayed:  
-  `git diff "$(git merge-base HEAD origin/main)"..HEAD --stat` for an overview, and `git diff "$(git merge-base HEAD origin/main)"..HEAD` when you need full context. This keeps conflict decisions consistent with the branch’s intent.
+  `git diff "$(git merge-base HEAD origin/agents)"..HEAD --stat` for an overview, and `git diff "$(git merge-base HEAD origin/agents)"..HEAD` when you need full context. This keeps conflict decisions consistent with the branch’s intent.
 - **Workspace hygiene:** Ensure your working tree is clean before starting (`git status`). If not, stash or commit with `--gpg-no-sign`.
 - **Know policies:** Apply project rules—high code quality, defensive coding, thorough tests, no disabling lints, unique log files per test, and always prefer automated tests over ad‑hoc manual steps.
 
 ## Start the Rebase (agent-friendly)
 
 - Prefer non-interactive commands to avoid getting stuck in editors:  
-  `git rebase origin/main` (simple replay) or  
-  `git rebase --rebase-merges origin/main` (preserve merges).
+  `git rebase origin/agents` (simple replay) or  
+  `git rebase --rebase-merges origin/agents` (preserve merges).
 - Keep signing off: add `--gpg-no-sign` to any fixup commits if your setup signs by default.
 - Need to drop or move a commit without an editor? Use non-interactive patterns:
-  - **Skip one commit:** `git rebase --onto origin/main <commit-to-skip>^`
+  - **Drop one commit** (linear branch): `git rebase --onto <commit-to-drop>^ <commit-to-drop>` removes only that commit from the current branch; then rebase onto `origin/agents` as usual.
   - **Reorder/squash a few commits:** make a temporary branch and cherry-pick in the desired order:  
-    `git switch -c tmp-reorder origin/main && git cherry-pick <hash1> <hash2> ...` then fast‑forward your feature branch to `tmp-reorder`.
+    `git switch -c tmp-reorder origin/agents && git cherry-pick <hash1> <hash2> ...` then fast‑forward your feature branch to `tmp-reorder`.
 
 ## Navigating Conflicts
 
@@ -32,7 +32,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
   - `git show :2:path` (upstream)
   - `git show :3:path` (branch)  
     Understand _why_ each side changed—match design, tests, and specs, not just code shape.
-- **Prefer upstream invariants:** Keep fixes from main unless they contradict the branch’s feature; then reconcile by re‑applying the upstream fix on top of the branch logic.
+- **Prefer upstream invariants:** Keep fixes from the base unless they contradict the branch’s feature; then reconcile by re‑applying the upstream fix on top of the branch logic.
 - **Preserve integrations:** When new crates/packages were added on either side (e.g., new workspace members), ensure both membership and dependency entries are kept.
 - **Documentation conflicts:** Merge narrative carefully—never drop status updates, links, or checklists added in upstream docs.
 - **Resolve small conflicts quickly:** For simple additions, use `git checkout --theirs/--ours path` judiciously; but always re‑read the result.
@@ -46,7 +46,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
 ## Handling Large or Repeated Conflicts
 
 - **Use rerere:** Enable once per repo (`git config rerere.enabled true`) so Git remembers identical resolutions.
-- **Apply patches selectively:** Use `git checkout origin/main -- path` to re‑import a known-good version, then re‑apply branch changes manually.
+- **Apply patches selectively:** Use `git checkout origin/agents -- path` to re‑import a known-good version, then re‑apply branch changes manually.
 
 ## Testing Checklist (per AGENTS.md)
 

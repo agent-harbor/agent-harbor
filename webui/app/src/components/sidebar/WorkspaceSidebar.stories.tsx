@@ -17,16 +17,24 @@
  * edge, or double-click the toggle (or Shift+Enter on it) to maximize it in
  * place. Maximized, Escape or the toggle's click restores its normal width,
  * and the toggle's double click hides it completely.
+ *
+ * `LiveLifecycle` plays session-lifecycle frames (OBS-M16) through the
+ * stand-in feed, with no network: a session appears, runs and ends.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import { page as homePage } from '../../stories/pages/home-page';
-import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
+import { createFixtureHomeApi } from '../../stand-ins/home';
+import {
+  createStandInLifecycle,
+  createStandInWorkspaceSidebarServices,
+  type StandInLifecycle,
+} from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 import { createWorkspaceSidebarVM, type SidebarSelection } from './workspace-sidebar-vm';
 import type { WorkspaceTreeApi } from './workspace-sidebar-services';
@@ -59,6 +67,8 @@ function sidebar(
     historyOpen?: boolean;
     /** The clock the rows read (the History rows' relative dates). */
     now?: number;
+    /** The session-lifecycle feed's stand-in, which a story's play drives. */
+    lifecycle?: StandInLifecycle;
   } = {},
 ) {
   const expanded = () => (options.expanded ? 'left' : null);
@@ -67,6 +77,7 @@ function sidebar(
       ...(options.tree ? { tree: options.tree } : {}),
       ...(options.inboxPriorities ? { inboxPriorities: options.inboxPriorities } : {}),
       ...(options.now !== undefined ? { now: () => options.now! } : {}),
+      ...(options.lifecycle ? { lifecycle: options.lifecycle } : {}),
     }),
     {
       selection: () => selection,
@@ -167,6 +178,16 @@ export const Width320: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 320 }),
 };
 
+/** 560 px: just under the card breakpoint, still rows (LSB-30). */
+export const Width560: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 560 }),
+};
+
+/** 600 px: at the card breakpoint, the cards (LSB-30). */
+export const Width600: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 600 }),
+};
+
 /** 640 px: the dashboard's session cards, two columns. */
 export const Width640: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 640 }),
@@ -205,5 +226,53 @@ export const PiePopupOpen: Story = {
     await expect(
       await within(canvasElement.ownerDocument.body).findByTestId('task-progress-viewer'),
     ).toBeVisible();
+  },
+};
+
+/** `?` typed in the history filter: the keys it understands (LSB-5). */
+export const FilterKeyMenuOpen: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { historyOpen: true }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('sidebar-session-search-input'), '?');
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('history-completion-popup'),
+    ).toBeVisible();
+  },
+};
+
+let live: StandInLifecycle | undefined;
+
+/**
+ * The sessions follow the session-lifecycle feed (OBS-M16): the play starts a
+ * session on a new branch (its row appears once that one session is read),
+ * moves it to running in place, and ends it, when it leaves Active Branches
+ * for History. The stand-in feed answers with no network.
+ */
+export const LiveLifecycle: Story = {
+  render: () => {
+    live = createStandInLifecycle(createFixtureHomeApi());
+    return sidebar({ kind: 'new' }, { lifecycle: live, historyOpen: true, width: 320 });
+  },
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const feed = live!;
+    const status = () =>
+      canvasElement
+        .querySelector('[data-node="session"][data-id="sess-live-sse"]')
+        ?.getAttribute('data-status');
+    await within(canvasElement).findAllByText('agents');
+    feed.start({
+      id: 'sess-live-sse',
+      title: 'Follow the lifecycle feed',
+      status: 'queued',
+      inbox: 0,
+      branch: 'sidebar-sse',
+      repo: 'https://github.com/agent-harbor/agent-harbor.git',
+    });
+    await waitFor(() => expect(status()).toBe('queued'));
+    feed.setStatus('sess-live-sse', 'running');
+    await waitFor(() => expect(status()).toBe('running'));
+    feed.setStatus('sess-live-sse', 'completed');
+    await waitFor(() => expect(status()).toBe('completed'));
   },
 };

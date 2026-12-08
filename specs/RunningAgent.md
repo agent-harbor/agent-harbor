@@ -139,7 +139,8 @@ retry, at-least-once transport) applies at most once:
 ```rust
 pub struct InputIdempotency {
     pub idempotency_key: String, // client-generated, stable across retries of the SAME logical call
-    pub client_seq: u64,         // per-session monotonic input sequence from this client
+    pub client_id: String,       // client-generated, one per client instance; names the sequence below
+    pub client_seq: u64,         // monotonic within (session, client_id)
 }
 
 pub struct InputAck {
@@ -149,19 +150,42 @@ pub struct InputAck {
 }
 ```
 
-- **At-most-once application.** The session records applied `idempotency_key`s for
-  the session lifetime. A repeated key is **not re-applied**; the original
-  `InputAck` (same `input_seq`) is returned with `duplicate: true`, so a retry is
-  safe and observably a no-op rather than, e.g., sending a prompt twice or toggling a
-  permission back.
-- **Monotonic input ordering.** Each client stamps a monotonic `client_seq`; the
-  session assigns a monotonic `input_seq` and applies inputs in `input_seq` order.
-  A `client_seq` that regresses (arrives after a higher one already applied) is
-  rejected as a stale/duplicate rather than reordered.
+- **At-most-once application.** The session records each accepted
+  `idempotency_key` with a digest of its payload and the `InputAck` it returned,
+  for the session lifetime. A repeated key with the same payload is **not
+  re-applied**; the original `InputAck` (same `input_seq`) is returned with
+  `duplicate: true`, so a retry is safe and observably a no-op rather than, e.g.,
+  sending a prompt twice or toggling a permission back. A repeated key with a
+  different payload is rejected. The `InputAck` says the input was accepted, not
+  that it was applied: what became of it is the state of its delivery operation
+  ([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)),
+  which a duplicate is answered with as it stands.
+- **Per-client sequences.** `client_seq` is scoped to `(session, client_id)`.
+  Each client instance (a WebUI tab, a TUI, an SDK process, one participant's
+  connection in a [multi-participant session](Multi-Participant-Sessions.md))
+  generates its own `client_id` and starts its sequence where it likes; two
+  clients' sequences never compare. A client that restarts without its state
+  takes a new `client_id`. The session assigns a monotonic `input_seq` across all
+  clients and applies inputs in `input_seq` order. A `client_seq` that regresses
+  within its `client_id` (arrives after a higher one already applied) is rejected
+  as a stale/duplicate rather than reordered.
+- **Durability.** The idempotency ledger (accepted keys with their digests and
+  acks, and the last accepted `client_seq` of each `client_id`) is written with the
+  input's delivery operation in one durable write, before the input is dispatched,
+  and survives a process restart, a dormant/resume cycle and an executor
+  replacement: it lives with the session, not with the process serving it. A
+  crash between that write and the dispatch leaves the operation `pending`, and
+  it is dispatched once; a crash after the dispatch leaves it `uncertain`, and it
+  is reconciled, never dispatched again.
 - **Concurrent calls.** Concurrent `input`/`model`/`permissions` calls on one session
   are **serialized by `input_seq`** into a single deterministic order; the
   `respond_to_permission` for a given `req_id` is idempotent on `req_id` as well, so a
-  duplicated approval does not double-resolve the prompt.
+  duplicated approval does not double-resolve the prompt. A `req_id` is the agent
+  process's own and starts again in a resumed execution, so the ledger keys it with
+  the session's execution epoch
+  ([Agent-Session-Supervision.md § 3](Agent-Session-Supervision.md#3-durable-supervision-record)):
+  a response that names an earlier epoch's `req_id` is refused, never matched to the
+  current execution's prompt of the same id.
 
 ## How the hybrid ACP server consumes the trait
 
@@ -209,7 +233,7 @@ See:
 ## Wire schema for the new REST endpoints
 
 All three mutating endpoints carry the idempotency envelope
-(`Idempotency-Key` header + `clientSeq` body field) and echo the session-assigned
+(`Idempotency-Key` header + `clientId` and `clientSeq` body fields) and echo the session-assigned
 `inputSeq` and a `duplicate` flag (see
 [Input idempotency and ordering](#input-idempotency-and-ordering)):
 
@@ -218,9 +242,9 @@ POST /api/v1/sessions/{id}/input
 Content-Type: application/json
 Idempotency-Key: 5f2c…
 
-{ "kind": "prompt",     "payload": "...", "clientSeq": 7 }
-{ "kind": "keystrokes", "payload": [0x1b, 0x5b, 0x41], "clientSeq": 8 }
-{ "kind": "acp_request","payload": { "jsonrpc": "2.0", ... }, "clientSeq": 9 }
+{ "kind": "prompt",     "payload": "...", "clientId": "c-3e1a", "clientSeq": 7 }
+{ "kind": "keystrokes", "payload": [0x1b, 0x5b, 0x41], "clientId": "c-3e1a", "clientSeq": 8 }
+{ "kind": "acp_request","payload": { "jsonrpc": "2.0", ... }, "clientId": "c-3e1a", "clientSeq": 9 }
 
 200 { "session_id": "...", "accepted": true, "inputSeq": 42, "duplicate": false }
 ```
@@ -228,20 +252,21 @@ Idempotency-Key: 5f2c…
 ```http
 POST /api/v1/sessions/{id}/model
 Idempotency-Key: 91ab…
-{ "modelId": "...", "clientSeq": 10 }
+{ "modelId": "...", "clientId": "c-3e1a", "clientSeq": 10 }
 200 { "session_id": "...", "modelId": "...", "accepted": true, "inputSeq": 43, "duplicate": false }
 ```
 
 ```http
 POST /api/v1/sessions/{id}/permissions/{req_id}
 Idempotency-Key: c07d…
-{ "allow": true, "clientSeq": 11 }
+{ "allow": true, "clientId": "c-3e1a", "clientSeq": 11 }
 200 { "session_id": "...", "req_id": "...", "allow": true, "accepted": true, "inputSeq": 44, "duplicate": false }
 ```
 
 A replayed request with a previously-seen `Idempotency-Key` returns the original
-`inputSeq` with `"duplicate": true` and does **not** re-apply the effect. A request
-whose `clientSeq` regresses below one already applied is rejected as stale. The
+`inputSeq` with `"duplicate": true` and does **not** re-apply the effect; one that
+reuses a key with a different body is rejected. A request whose `clientSeq`
+regresses below one already applied for its `clientId` is rejected as stale. The
 `GET /api/v1/sessions/{id}/events` SSE stream carries the per-session `seq` and
 supports cursor replay via `Last-Event-ID` / a `from` query parameter, matching the
 [durable event stream](#durable-event-stream) contract.

@@ -32,14 +32,31 @@ quotes) and where they are. -->
 ## Agentic procedures
 
 <!-- When a review runs; what it produces and where it is filed; what research
-agents may do; the rental policy and why; what agents prepare for people;
-what agents must never do. -->
+agents may do, and which sources they prefer (an API or the sellers' mail
+first, then an installed site pack, then a Marketplace pack, then a tool of
+their own shaped as a site pack: the guide's "reuse before you write"); the
+rental policy and why; what agents prepare for people; what agents must never
+do. -->
 
 ## Human procedures
 
 <!-- Who decides and who is consulted; how decisions are recorded; who orders,
 receives, installs, enrolls and retires machines; how often this document is
 reviewed. -->
+
+## Delivery details
+
+<!-- Needed before Agent Harbor prepares a purchase. Where a bought machine is
+delivered, as `- Label: value` bullets the order form takes as they are (for
+example `- Recipient: …`, `- Address: …`); add the bullets only once the
+values are confirmed; a section with no bullets prepares no order. See the
+guide's "Delivery and hosting details". -->
+
+## Hosting details
+
+<!-- Needed before Agent Harbor prepares a colocation or a lease. Where the
+machine is hosted, as `- Label: value` bullets (for example `- Facility: …`);
+add the bullets only once the values are confirmed. -->
 
 ## Decision log
 

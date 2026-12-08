@@ -2420,6 +2420,21 @@ pub struct AccessPointArgs {
     #[arg(long = "rest-port")]
     pub rest_port: Option<u16>,
 
+    /// Serve the REST listener over HTTPS from `<DIR>/server-chain.crt` and
+    /// `<DIR>/server.key` (the layout `ah server tls-internal` writes).
+    /// Honors `AH_REST_TLS_DIR`. The files are re-read when their
+    /// modification time changes. Specified in `specs/CLI/server.md`
+    /// (M7, approved 2026-11-29 by operator, relayed by fm-mgr).
+    #[arg(long = "rest-tls-dir", value_name = "DIR", env = "AH_REST_TLS_DIR")]
+    pub rest_tls_dir: Option<PathBuf>,
+
+    /// Allow a non-loopback `--rest-host` without TLS on a hub serving the
+    /// bootstrap-token redemption (`AH_HUB_STATE_DIR` set); refused without
+    /// this flag because the token and the owner key would cross the wire in
+    /// the clear.
+    #[arg(long = "rest-allow-plain-http")]
+    pub rest_allow_plain_http: bool,
+
     /// Disable the REST listener. The process still binds the ACP UDS
     /// (and the fleet QUIC service when `--fleet-listen` is set). The
     /// daemon's legacy `webui.pid` shim is NOT written.
@@ -3115,6 +3130,7 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             // The access-point ACP UDS (`--acp-uds`) is bound separately
             // by `AccessPointArgs::run`; the daemon's ACP-bridge socket
@@ -3124,6 +3140,8 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
@@ -3246,12 +3264,15 @@ impl AccessPointArgs {
         let recording_upload_tokens = self.recording_upload_tokens(token_signing_key.as_deref());
         Ok(crate::daemon::runtime::UnifiedServerConfig {
             pid_file_path,
+            startup_service: self.at_startup,
             control_sock_path,
             acp_sock_path,
             task_manager_sock_path,
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
@@ -3591,8 +3612,16 @@ impl AccessPointArgs {
         // gateway-ownership claim succeeds.
         if let Some(db) = database.as_deref() {
             let node_id = gateway_node_id();
+            // Registered while the clients that waited for this start
+            // arrive: a busy database is waited out (retried with backoff,
+            // logged), never a reason to exit; another error still is.
             ah_local_db::ServerNodeStore::new(db.pool())
-                .register(&node_id, env!("CARGO_PKG_VERSION"), &local_addr.to_string())
+                .register_retrying_while_busy(
+                    &node_id,
+                    env!("CARGO_PKG_VERSION"),
+                    &local_addr.to_string(),
+                    ah_local_db::BusyBackoff::default(),
+                )
                 .await
                 .context("register executor-gateway node in durable state")?;
             let heartbeat_pool = db.pool().clone();
@@ -6436,9 +6465,26 @@ pub async fn handle_executor_connection(
 
     // Remove this connection's entry from the registry on disconnect; another
     // organization's executor under the same id is a different entry.
-    registry
+    let removed = registry
         .remove_if_connection_matches(&executor_id, &authoritative_tenant_id, &connection)
         .await;
+
+    // A newer connection of the same executor (a hand-over's successor, or a
+    // reconnect that beat this connection's timeout) already holds the
+    // executor: its registry entry, presence, feature inventory and session
+    // routes are the newer connection's, and this close must not undo them.
+    // The lease above is fenced by its epoch and the presence below by its
+    // connection; the registry entry decides for the rest
+    // (`specs/Auto-Daemonization.md` § Automatic fleet enrollment, step 4).
+    if removed.is_none() && registry.get_in(&executor_id, &authoritative_tenant_id).await.is_some()
+    {
+        info!(
+            executor_id = %executor_id,
+            remote = %remote_addr,
+            "Executor connection closed after a newer connection of the same executor took over; its registration stays"
+        );
+        return Ok(());
+    }
 
     // A disconnected executor is not a placement target. Leaving it registered
     // would let assignment pick a machine whose QUIC connection is gone, which
@@ -9107,6 +9153,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,
@@ -9168,6 +9216,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,

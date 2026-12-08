@@ -1,0 +1,23 @@
+#+TITLE: Node identity defaults assume one server per volume
+
+* Issue
+  :PROPERTIES:
+  :status: planned
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ b085e3cb023
+  :area: crates/ah-cli/src/agent/access_point.rs, crates/ah-cli/src/daemon/runtime.rs
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M8)
+  :END:
+
+* Observed
+
+  =AH_NODE_ID= defaults to hostname plus PID (=access_point.rs:4739=) and =AH_DEPLOYMENT_ID= to =ah-local= (=runtime.rs:3104=). The PID file and the volume check assume one server per volume.
+
+* Expected
+
+  Multi-replica mode refuses to start without an explicit node id and deployment id, and the PID file and volume check are per node.
+
+* Plan
+
+  [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M8; requirements in
+  =specs/Durable-Execution-State-and-HA.md= § 10.

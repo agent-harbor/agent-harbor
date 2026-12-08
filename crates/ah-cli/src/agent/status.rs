@@ -33,7 +33,7 @@
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
 use ah_rest_api_contract::{FleetInfo, FollowerInfo, SessionInfoResponse, SessionStatus};
-use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_client::RestClient;
 use anyhow::{Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
@@ -73,6 +73,9 @@ impl From<SessionInfoResponse> for StatusResult {
     }
 }
 
+/// The server `ah agent status` used before it honoured the environment.
+const DEFAULT_SERVER: &str = "http://localhost:3001";
+
 /// Agent status command arguments
 ///
 /// Displays the current status of a session, including fleet information
@@ -83,9 +86,11 @@ pub struct AgentStatusArgs {
     #[arg(long, required = true)]
     pub session: String,
 
-    /// Base URL of the REST server (defaults to http://localhost:3001)
-    #[arg(long, default_value = "http://localhost:3001")]
-    pub server: String,
+    /// Base URL of the REST server. Without it, `--api-base-url` /
+    /// `AH_API_BASE_URL` names the server (as for every REST-backed command),
+    /// and without that it is http://localhost:3001.
+    #[arg(long)]
+    pub server: Option<String>,
 
     /// Output results as JSON
     ///
@@ -102,12 +107,42 @@ pub struct AgentStatusArgs {
 }
 
 impl AgentStatusArgs {
+    /// The server this command talks to and the credential it presents.
+    ///
+    /// Server: an explicit `--server`, then the Direct API base URL
+    /// (`--api-base-url` / `AH_API_BASE_URL`), then [`DEFAULT_SERVER`]. The
+    /// credential (`rest_cli::resolve_auth_with`: `AH_API_KEY`, `AH_JWT`,
+    /// `AH_BEARER`, ...) goes only to a server the caller NAMED, as for every
+    /// other REST-backed command. The unnamed default is just whatever listens
+    /// on localhost:3001, and a bearer token must not be handed to it: it gets
+    /// no credential at all (what this command always did).
+    fn resolve_target(
+        &self,
+        rest: &crate::rest_cli::RestTargetArgs,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> (String, ah_rest_client::AuthConfig) {
+        let named = self
+            .server
+            .clone()
+            .filter(|server| !server.trim().is_empty())
+            .or_else(|| rest.api_base_url.clone().filter(|value| !value.is_empty()))
+            .or_else(|| env("AH_API_BASE_URL"));
+        match named {
+            Some(server) => (server, crate::rest_cli::resolve_auth_with(rest, env)),
+            None => (
+                DEFAULT_SERVER.to_string(),
+                ah_rest_client::AuthConfig::default(),
+            ),
+        }
+    }
+
     /// Run the status command
     pub async fn run(self) -> Result<()> {
-        // Create REST client with default (no-op) authentication
-        // In the future, this could be enhanced to support API key auth
-        let client = RestClient::from_url(&self.server, AuthConfig::default())
-            .context("Failed to create REST client")?;
+        let rest = crate::rest_cli::RestTargetArgs::default();
+        let (server, auth) = self.resolve_target(&rest, |name| {
+            std::env::var(name).ok().filter(|value| !value.is_empty())
+        });
+        let client = RestClient::from_url(&server, auth).context("Failed to create REST client")?;
 
         // Fetch initial session info
         let session_info = client
@@ -214,7 +249,7 @@ impl AgentStatusArgs {
         println!();
 
         let mut event_stream = client
-            .stream_session_events(&self.session)
+            .follow_session_events(&self.session, None)
             .await
             .context("Failed to connect to event stream")?;
 
@@ -633,6 +668,17 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] AWAITING INPUT KIND: {:?}", timestamp, e.kind);
             }
+            SessionEvent::ProxyRateLimitAbsorbedReason(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PROXY RATE-LIMIT ABSORBED REASON: {:?}",
+                    timestamp, e.reason
+                );
+            }
+            SessionEvent::SessionResumedKind(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] SESSION RESUMED KIND: {:?}", timestamp, e.kind);
+            }
             SessionEvent::SessionActivityObservation(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -717,6 +763,48 @@ impl AgentStatusArgs {
             }
             // A hop carrier, folded into its usage record before storage.
             SessionEvent::LlmUsageTiming(_) => {}
+            // The derived prevented-halts level (PHM-AREQ1): a display fact, not
+            // a timeline entry this listing prints.
+            SessionEvent::PreventedHalts(_) => {}
+            // A runner's report to its daemon, never stored (Agent Session
+            // Supervision §3.3).
+            SessionEvent::RunnerReport(_) => {}
+            // The account handoff a migration or a seed reads from the
+            // recording, not a timeline entry this listing prints.
+            SessionEvent::SessionAccountHandoff(_) => {}
+            // A command handed to a person and its return (ICH1 D0); `ts` is
+            // in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::CommandHandedToPerson(e) => {
+                println!(
+                    "[{}] COMMAND_HANDED_TO_PERSON {}: {}",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command.id),
+                    String::from_utf8_lossy(&e.command.reason)
+                );
+            }
+            // A supervision record (Agent Session Supervision §10.1); its
+            // timestamp is in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::SessionSupervision(e) => {
+                println!(
+                    "[{}] SUPERVISION {} {}",
+                    format_timestamp(e.timestamp),
+                    String::from_utf8_lossy(&e.phase),
+                    String::from_utf8_lossy(&e.subject)
+                );
+            }
+            SessionEvent::CommandReturned(e) => {
+                let outcome = match e.outcome {
+                    ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                    ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed_back",
+                    ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+                };
+                println!(
+                    "[{}] COMMAND_RETURNED {} ({})",
+                    format_timestamp(e.ts),
+                    String::from_utf8_lossy(&e.command_id),
+                    outcome
+                );
+            }
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(
@@ -864,7 +952,10 @@ mod tests {
         let cli = TestStatusCli::parse_from(["test", "--session", "abc-123"]);
 
         assert_eq!(cli.args.session, "abc-123");
-        assert_eq!(cli.args.server, "http://localhost:3001");
+        assert_eq!(
+            cli.args.server, None,
+            "no --server: the environment, then localhost:3001"
+        );
         assert!(!cli.args.json);
         assert!(!cli.args.follow);
     }
@@ -882,7 +973,39 @@ mod tests {
         ]);
 
         assert_eq!(cli.args.session, "session-456");
-        assert_eq!(cli.args.server, "http://example.com:8080");
+        assert_eq!(cli.args.server.as_deref(), Some("http://example.com:8080"));
+    }
+
+    /// The credential goes only to a server the caller named: the unnamed
+    /// localhost default gets none, whatever the environment holds.
+    #[test]
+    fn credential_is_sent_only_to_a_named_server() {
+        use ah_rest_client::AuthMethod;
+        let rest = crate::rest_cli::RestTargetArgs::default();
+        let jwt_only = |name: &str| (name == "AH_JWT").then(|| "secret".to_string());
+        let with_base = |name: &str| match name {
+            "AH_JWT" => Some("secret".to_string()),
+            "AH_API_BASE_URL" => Some("https://hub.example".to_string()),
+            _ => None,
+        };
+
+        let unnamed = TestStatusCli::parse_from(["test", "--session", "s"]);
+        let (server, auth) = unnamed.args.resolve_target(&rest, jwt_only);
+        assert_eq!(server, DEFAULT_SERVER);
+        assert!(
+            matches!(auth.method, AuthMethod::None),
+            "default target must get no credential"
+        );
+
+        let (server, auth) = unnamed.args.resolve_target(&rest, with_base);
+        assert_eq!(server, "https://hub.example");
+        assert!(matches!(auth.method, AuthMethod::Bearer(_)));
+
+        let flagged =
+            TestStatusCli::parse_from(["test", "--session", "s", "--server", "http://x:1"]);
+        let (server, auth) = flagged.args.resolve_target(&rest, with_base);
+        assert_eq!(server, "http://x:1", "--server beats the environment");
+        assert!(matches!(auth.method, AuthMethod::Bearer(_)));
     }
 
     /// Tests parsing with --json flag
@@ -918,7 +1041,7 @@ mod tests {
         ]);
 
         assert_eq!(cli.args.session, "full-session");
-        assert_eq!(cli.args.server, "https://api.example.com");
+        assert_eq!(cli.args.server.as_deref(), Some("https://api.example.com"));
         assert!(cli.args.json);
         assert!(cli.args.follow);
     }

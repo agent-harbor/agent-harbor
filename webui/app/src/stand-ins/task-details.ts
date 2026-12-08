@@ -24,6 +24,7 @@ import {
   createStandInComposerAutocomplete,
   type StandInComposerAutocompleteOptions,
 } from './composer-autocomplete';
+import { createStandInSessionSearch } from './session-search';
 import {
   keyframesFromFrames,
   type FetchKeyframes,
@@ -393,12 +394,19 @@ export const oauth2Milestones: MilestoneProgressResponse = {
 
 export { LOCAL_CAPABILITIES } from './capabilities';
 import { LOCAL_CAPABILITIES } from './capabilities';
+import { HALTS_POPUP_FIXTURE, STAND_IN_LEAF_TABLE } from './halts-popup';
 
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
 const BINARY_FIXTURE_DIFF = `Binary files /dev/null and b/${BINARY_FIXTURE_PATH} differ`;
 
-/** The events with two prevented halts appended (the halts the proxy absorbed). */
+/**
+ * The events with two prevented halts appended (the halts the proxy absorbed),
+ * each followed by the host's publication of the running count — the shape a
+ * real session's stream has (`specs/Prevented-Halts-Metric.md` PHM-AREQ1).
+ * The chip reads the publications; the source events are there so the stand-in
+ * timeline shows what was prevented.
+ */
 function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionEvent[] {
   return [
     ...events,
@@ -409,11 +417,26 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
       ts: '2026-01-26T10:24:10Z',
     } as unknown as SessionEvent,
     {
+      type: 'prevented_halts',
+      count: 1,
+      leaves: [{ leaf: 'proxy.rate_limit', count: 1 }],
+      timestamp: Date.parse('2026-01-26T10:24:10Z'),
+    } as unknown as SessionEvent,
+    {
       type: 'proxy_credential_rotated',
       sessionId,
       upstreamRequestId: 'req-rotate-1',
       accountRotatedTo: 'acct-2',
       ts: '2026-01-26T10:24:20Z',
+    } as unknown as SessionEvent,
+    {
+      type: 'prevented_halts',
+      count: 2,
+      leaves: [
+        { leaf: 'proxy.rate_limit', count: 1 },
+        { leaf: 'proxy.rotation', count: 1 },
+      ],
+      timestamp: Date.parse('2026-01-26T10:24:20Z'),
     } as unknown as SessionEvent,
   ];
 }
@@ -491,7 +514,10 @@ export function defaultTaskDetailsFixture(
     // The centre's three views serve a recorded run (WTA-AREQ13): its wire
     // events (GUI), its terminal (TUI, replayed over the live socket while the
     // session runs) and its LLM traffic (LLM). No hand-written events.
-    events: recordedEventsWithFileEdits(recording),
+    // The host's prevented-halts publications ride the same stream, as they do
+    // in a real session: the header chip reads them (PHM-AREQ1), it does not
+    // count the source events.
+    events: withPreventedHalts(recordedEventsWithFileEdits(recording), sessionId),
     ptyFrames: recording.ptyFrames,
     keyframes: recording.keyframes,
     terminalLines: recordedTerminalLines(recording),
@@ -515,6 +541,28 @@ export function defaultTaskDetailsFixture(
     // The spend and context indicators of the instructions card's bottom row.
     usageSummaries: [planSessionSummary()],
     ...overrides,
+  };
+}
+
+/**
+ * The default fixture whose stream ends with the halts popup fixture's
+ * publication (`stand-ins/halts-popup.ts`): the parity session's level, which
+ * the TUI popup's rows in that fixture were drawn from. The `HaltsPopup` story
+ * and `webui_halts_chip_opens_popup` open the chip over it.
+ */
+export function haltsPopupTaskDetailsFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  const publication = HALTS_POPUP_FIXTURE.publication as unknown as SessionEvent;
+  return {
+    ...base,
+    session: {
+      ...base.session,
+      recent_events: [
+        ...((base.session as { recent_events?: SessionEvent[] }).recent_events ?? []),
+        publication,
+      ],
+    } as Session,
+    events: [...base.events, publication],
   };
 }
 
@@ -615,6 +663,9 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
+    // The leaf names as the server serves them, generated from the Rust
+    // table (stand-ins/halts-popup.ts): the halts popup names its rows with them.
+    getPreventedHaltLeaves: async () => STAND_IN_LEAF_TABLE,
     listSessionFsSnapshots: async () => {
       const recorded = fixture.recordedChanges ?? { snapshots: [] };
       const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>
@@ -640,6 +691,24 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     diffSessionFile: async (_id: string, path: string) => ({
       diff: fixture.fileDiffs[path] ?? '',
     }),
+    // Smart links' `resolve-path` (TLINK-AREQ2): a token names the fixture's
+    // files whose path ends with it, so a path the fixture does not hold
+    // resolves to nothing and stays plain text.
+    resolveSessionPath: async (_id: string, request: { token: string }) => {
+      const token = request.token.replace(/^\.\//, '');
+      const paths = [
+        ...new Set([...Object.keys(fixture.fileDiffs), ...Object.keys(fixture.fileContents ?? {})]),
+      ].filter(path => path === token || path.endsWith(`/${token}`));
+      return {
+        candidates: paths.map(path => ({
+          path,
+          exists: true,
+          is_dir: false,
+          modified_in_session: path in fixture.fileDiffs,
+        })),
+        resolution: paths.length === 0 ? 'none' : paths.length === 1 ? 'unique' : 'ambiguous',
+      };
+    },
     // The Files view's Load Full File: the head's metadata, then its first bytes.
     getSessionFileMetadata: async (_id: string, path: string) => fileMetadata(fixture, path),
     readSessionFile: async (_id: string, path: string, options?: { range?: string }) =>
@@ -1323,6 +1392,8 @@ export function createMockTaskDetailsServices(
     voice: createStandInVoiceRecorder(),
     // The composer's completion: the stand-in session workspace (WAC-AREQ2).
     autocomplete: createStandInComposerAutocomplete(fixture.autocomplete),
+    // The top bar search box: the stand-in session index (HSS4).
+    search: createStandInSessionSearch(),
     // The main session's model: a catalog of three agent programs, switches
     // that succeed (or fail, `models.switchFails`) after a short wait, and the
     // spend per model (several, with sub-agents, `models.multiModelSpend`).

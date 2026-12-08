@@ -1,0 +1,172 @@
+#+TITLE: A token-only view join cannot check the signed-in or org-members scope that the share grant names
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf9436fee
+  :area: specs/Session-Sharing.md, crates/ah-rest-server/src/handlers/sharing.rs
+  :kind: contradiction
+  :severity: high
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the session-core cluster, batch r2bah-b10), checked 2026-11-29
+  :END:
+
+* Observed
+
+  A share grant carries a =scope= that names who may open it, and the
+  specification says that for two of the three scopes the viewer's identity
+  is established by login. The same specification makes the token the only
+  authorization of a =view= join, with no identity on the stream. Nothing
+  says where a =signed_in= or =org_members= scope is checked for such a join.
+
+  =specs/Session-Sharing.md= § "Token record":
+
+  #+begin_example
+  scope         anyone_with_link | signed_in | org_members
+  #+end_example
+
+  =specs/Session-Sharing.md= § "Permalink and Token Model":
+
+  #+begin_quote
+  For _Signed-in users_ / _People in {org}_ scopes, the token authorizes **which
+  session** the viewer may reach; **who** they are is still established by normal
+  login/SSO, so the audit trail names a real identity. For _Anyone with the link_,
+  the token alone authorizes an **anonymous viewer**
+  #+end_quote
+
+  =specs/Session-Sharing.md= § "CLI/TUI — =ah session join=", "Mode →
+  affordance":
+
+  #+begin_quote
+  **view** — read-only. A passive "viewing …" banner, no composer; the `st` token
+  is the sole authorization for the stream and no identity headers ride the SSE
+  route.
+  #+end_quote
+
+  Same section, "Grantee identity":
+
+  #+begin_quote
+  In every case resolution is
+  **executor/broker-side** and the capability **token is the authorization** — a
+  `view` join needs no bearer credential at all.
+  #+end_quote
+
+  =specs/Session-Sharing.md= § "Access Control" says the grant "composes
+  with, and never bypasses, the identity and authorization controls already
+  in force", and § "Hosted-platform and enterprise additions" applies the
+  front-door identity and enforced-SSO gate "for =signed_in=/=org_members=
+  scopes" to "the grantee's login". A view join that carries no identity has
+  no login for either to apply to. Under the token-only reading, anyone who
+  holds an =org_members= link, member or not, opens the stream; and
+  § "Access Control" says "Owner / =org_members= views are never redacted".
+
+* Expected
+
+  One rule for a =view= join under each scope, stated once. Which rule is the
+  owner's choice (see * Decision needed).
+
+* Evidence
+
+  Measured by a comparison over the document at agent-harbor =bf9436fee=
+  (branch =agents=; =specs/Session-Sharing.md= is unchanged since the review
+  snapshot =f75b7d7ab6=):
+
+  #+begin_example
+  $ grep -n -E 'sole authorization|needs no bearer|who\*\* they are|token alone authorizes|scope +anyone_with_link|never bypasses|Enforced SSO' specs/Session-Sharing.md
+  228:  is the sole authorization for the stream and no identity headers ride the SSE
+  265:`view` join needs no bearer credential at all.
+  313:  session** the viewer may reach; **who** they are is still established by normal
+  315:  the token alone authorizes an **anonymous viewer** (drive is never anonymous —
+  331:  scope         anyone_with_link | signed_in | org_members
+  590:granted scope. It composes with, and never bypasses, the identity and authorization
+  659:- **Enforced SSO / domain policy.** For `signed_in`/`org_members` scopes the
+  #+end_example
+
+  How the code reads it, from reading only (nothing was built or run).
+  =crates/ah-rest-server/src/handlers/sharing.rs=: =resolve_share_view_policy=
+  resolves the token at =ShareMode::View= and uses the scope only to choose
+  redaction (=grant_scope.is_external()=); its doc comment says "a valid token
+  of any mode authorizes it" and "the token is the authorization".
+  =resolve_shared= likewise uses the scope only for =redacted=, and its
+  identity check is =enforce_grantee_sso=, which "Permits on the OSS build
+  (=grantee_sso_gate= is =None=)". =stream_permalink= is mounted at
+  =/s/:session_id= (=crates/ah-rest-server/src/server.rs=). The hosted gate
+  lives in the platform package and was not read.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim, rated it =contradiction=, high, and found the
+  code above. It noted that an OSS server is one trust domain ("Single trust
+  domain only" in § "Deployment"), which narrows the reach there but leaves
+  =signed_in= and =org_members= distinct scopes.
+
+  Searched =issues/= at =bf9436fee= and its history (=git log origin/agents
+  -i -G= over =issues/= for =org_members=, =anyone_with_link|signed_in=,
+  =Session-Sharing|share token|share grant|permalink=, =session join=). The
+  hits are unrelated (ACP's organization claim, the hub WebUI password
+  prompt, webhook routing).
+
+  2026-12-04 (batch x001 of the spec-review campaign): a later deep-think
+  review of the session-core cluster reported the same contradiction
+  ("Token-only viewing contradicts authenticated audience scopes"). An
+  independent reader upheld it at =8ea00ef18=: the three quotes above are
+  unchanged, and it added that =milestones/Session-Sharing.milestones.org=
+  M11 gives the OSS server a =GranteeSsoGate= seam whose default permits,
+  with hosted enforcement for these scopes left to the platform package.
+  No new evidence on the decision; the specification is not edited while
+  * Decision needed is open.
+
+  2026-12-05 (batch y001 of the spec-review campaign): a third review
+  reported it again. Its independent reader, at =0d0a59c40a14=, added two
+  facts. =stream_permalink= takes no request principal; the actor it hands
+  the SSO gate is the client-supplied =HDR_USER_ID= header
+  (=let actor = header_str(&headers, HDR_USER_ID);=), so even the hosted
+  gate sees a self-asserted identity on that route. And while § "Access
+  Control" closes open streams when a grant is revoked, downgraded or
+  expires, nothing says what happens to an open =org_members= stream whose
+  viewer leaves the organization. The "Yes" answer below would need that
+  rule too.
+
+* Related
+
+  - [[file:../specs/Session-Sharing.md][Session-Sharing.md]] § "Permalink and Token Model", § "CLI/TUI — =ah session join=", § "Access Control".
+  - =crates/ah-rest-server/tests/session_sharing_viewer_m4.rs=, =session_sharing_platform_boundary_m11.rs= (the viewer and the SSO seam tests).
+
+* Confirmation
+
+  The contradiction is confirmed by the comparison under * Evidence; no
+  program check of the text is proposed beyond it.
+
+  Once the decision below is made, and if it is the proposed one, the code
+  claim needs an attack-shaped test in =crates/ah-rest-server/tests/= (next
+  to =session_sharing_viewer_m4.rs=). Mint an =org_members= view grant on a
+  session of org A. Open =GET /s/<id>?st=<token>= and
+  =GET /api/v1/shared/<id>?st=<token>= with (1) no credential and (2) a
+  signed-in principal of org B. Assert both are refused (401 or 403), and
+  that no event bytes arrive. Repeat for =signed_in= with no credential. The
+  control: the same requests on an =anyone_with_link= grant succeed, and so
+  does a member of org A on the =org_members= grant. The test demonstrates a
+  security weakness, so it stays out of any public repository until fixed.
+
+* Decision needed
+
+  For a =view= join, is a =signed_in= or =org_members= scope checked against
+  the viewer's identity?
+
+  - *Yes (proposed).* The token names the session and the mode; for
+    =signed_in= and =org_members= grants, resolution also requires the
+    viewer's authenticated identity on every route that serves the session
+    (descriptor, stream, seek, content) and refuses one the scope does not
+    admit. Only an =anyone_with_link= view is token-only. Document change:
+    the "view" bullet and the last sentence of "Grantee identity" in
+    § "CLI/TUI — =ah session join=". Code change: the view resolvers in
+    =handlers/sharing.rs=, and the CLI joiner sends its credential. Open
+    question within this answer: what "signed in" means on a single-user
+    server, where =DeploymentMode::SingleUser= has no principal.
+  - *No.* A view link is a bearer capability whatever its scope: the scope
+    only chooses redaction and the audit label. Document change: § "Permalink
+    and Token Model" stops saying that identity is established for those
+    scopes, and § "Access Control" says what an =org_members= view link
+    protects. No code change.
+
+  The project's order of authority does not settle it: none of the passages
+  is an authoritative requirement, and no dated decision is recorded.

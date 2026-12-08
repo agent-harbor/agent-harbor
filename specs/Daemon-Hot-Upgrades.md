@@ -236,6 +236,32 @@ that do read (the ACP runner waiting for `TerminalStatusPublished`), whose
 older builds end their wait on a frame they cannot decode. The numbering
 rule above makes the carrier safe for every combination without one.
 
+**The runner-report carrier (Agent Session Supervision M4 P3, 2026-11-25).**
+A runner's heartbeats and the end record of its execution
+([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports),
+operator decision 2026-11-25) travel the same way: a `SessionEvent::RunnerReport`
+(the report as JSON) inside a `SessionEventSeq` frame numbered 0
+(`RUNNER_REPORT_CARRIER_SEQ`, the same number as the usage-timing carrier).
+
+- It is sent on the runner's **recorder control connection**
+  (`RegisterRecorderControl`), not on the event-producer connection: only that
+  connection is attested by the kernel, and a report decides whether a runner
+  looks alive. This daemon ignores a report that arrives on an event-producer
+  connection, and drops a `RunnerReport` sent outside its carrier on any
+  connection (as an event of its own, or under a sequence number of its own).
+- A daemon that predates the usage-timing carrier drops the frame unread (its
+  number is at or below every cursor). A daemon that has the usage-timing
+  carrier and not this one decodes no `SessionEvent` from it (the variant is
+  unknown to it) and drops it. Neither writes, uploads or counts it.
+- This daemon never writes, uploads or publishes it either: it stores the
+  report in the session's obligation (`latest_heartbeat_json`) when the
+  report's epoch is the obligation's, and otherwise drops it.
+- The runner keeps its latest report and resends it after every registration
+  of the control connection (an `ended` report is never replaced by a
+  heartbeat), so a report written to a daemon that died before storing it
+  reaches the next one. The daemon stores a repeated report without change.
+  _Amendment (M4 P3, 2026-11-25)._
+
 ### Local Task-Manager Socket
 
 `GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has
@@ -591,6 +617,53 @@ writes the schema `agent-harbor.runner-manifest.v1`
 LU-M6 writes it, and the agent file, for every recorded session at the
 default path above.
 
+On Linux the manifest also carries `containment`, written by the runner
+(`crates/ah-tui/src/record/session_containment.rs`): `status` `unavailable`
+with the `reason` when the runner has no session cgroup; `prepared`, written
+before the agent starts, with the session `cgroup` and the OOM baseline of its
+`memory.events` (`oom_baseline`); `running`, once the agent's process is
+adopted, with its `execution` (session cgroup, root PID and start time, boot
+id, baseline); and `ended`, with the classified `end` of the execution. It
+holds no secret. It is what a supervisor that lost its memory reads to tell
+the execution, fence it, and collect its OOM evidence
+([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
+_Amendment (Agent Session Supervision M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
+
+The manifest also names the execution the runner serves and the boot it
+counts in, written before the agent starts: `host_boot_id`, and, for a
+runner of a supervised launch, `execution_epoch` and `execution_id` (from
+the runner's `--execution-epoch` and `--execution-id`, which the daemon's
+launch passes from the consumed launch fence and its allocation), with
+`substrate` `{"kind": "local_process"}` (a runner has no native or remote
+substrate identity of its own). The manifest is owner-only (`0600`, written
+through a temporary file renamed into place) and secret-free: the agent's
+arguments are redacted as a launch capsule's are
+(`ah_local_db::redact_launch_arguments`: an inline key, token or credential
+option is absent) and no environment value is written. For a supervised
+launch the daemon passes the manifest's path with `--runner-manifest` and
+records it as the obligation's `runner_manifest_id`: the default path
+above, keyed by the session, never a directory named after a daemon's
+process. The runner does not remove it when it exits; rehydration does. A
+daemon that restarts finds the runner through that record and validates it
+against the manifest
+([Agent-Session-Supervision.md §4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery),
+"Validating a reconnecting runner"). _Amendment (Agent Session Supervision
+M4 deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
+
+The runner's reports
+([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports))
+may also be spooled, in `{session_id}.reports.jsonl` beside the manifest or
+in `supervision.report-spool-dir` (the id encoded as in the manifest's file
+name; owner-only, one JSON report per line, capped by
+`supervision.report-spool-max-bytes`), when `supervision.report-spool` is
+true; it is off by default. The daemon passes these keys to the runner as its
+flags ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)).
+The manifest's `containment` also records the execution epoch the runner
+reports (`execution_epoch`), which the daemon's launch gives it as
+`--execution-epoch`. _Amendment (Agent Session Supervision M4 P3,
+2026-11-25; keys and flag in place of environment variables, M4 P3b,
+2026-11-26)._
+
 ### Runner Registration
 
 Runner to daemon registration should be a new opening handshake. It can live in
@@ -799,10 +872,15 @@ Otherwise the phases are ordered around that step:
    daemon process is terminated, never a process group: runners started
    outside the daemon (terminal launches) survive and reconnect to the
    successor. Sessions the predecessor launched itself through its REST
-   executor are bound to its lifetime (`ah agent record` with
-   `--task-manager-socket` stops its tree when its parent exits) and end with
-   it, as they do on a graceful exit; carrying them across a hand-over needs
-   runner adoption by the successor, which is not implemented. A predecessor
+   executor are bound to its lifetime while their runner is its child
+   (`ah agent record` with `--task-manager-socket` stops its tree when its
+   parent exits) and end with it, as they do on a graceful exit. A runner the
+   predecessor started as a transient user unit of its own (Linux with a user
+   manager, [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner))
+   has the user manager as its parent and survives; carrying either kind
+   across a hand-over as the successor's own needs runner adoption by the
+   successor, which is not implemented. _Amendment (Agent Session Supervision
+   M4, 2026-12-03)._ A predecessor
    that released everything but lingers is force-terminated at the same
    deadline in the background. Progress is logged and written to the record every 5 s.
 4. **Start.** The successor takes the instance lock the predecessor released
@@ -835,6 +913,11 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    the standard log directory, which the successor writes like an auto-spawned
    daemon), and that stopping it makes the next `ah` command start a fresh
    daemon.
+   The drained predecessor says nothing to the fleet servers it is enrolled
+   with: no `Goodbye`, and its enrollment connections stay open until it
+   exits, so the successor takes the executor over without the servers
+   dropping it ([Auto-Daemonization.md](Auto-Daemonization.md) § _Automatic
+   fleet enrollment_, step 4).
 6. **Activation pointer.** Commit makes the activation the successor's. The
    coordinator publishes the activation pointer (`current.json`) as soon as it
    sees `committed` (or a later phase), which the successor records only once
@@ -1123,27 +1206,47 @@ start --no-access-point-loop --at-startup`). So the first step of every
      databases without migrating them: it opens the file, converts a
      plaintext file under the daemon key and sets WAL (none of which the
      previous build refuses), and records the migrations it owes. Its
-     startup steps run against the schema as the previous build left it; a
-     step a new migration breaks fails there, and the previous build runs
-     again. The REST server does not serve and the accept loops do not start
-     before the commit, so no request reaches the schema; connections wait
-     in the listen queue.
+     startup steps before the commit run against the schema as the previous
+     build left it, so none of them may read or write the rows of a table a
+     migration of a later build can change: such a query fails on a column
+     the previous build lacks, the start falls back, and the build can never
+     be handed over in place (FES-M2's `sessions.origin_front_end`, which
+     0.6.17 lacks, failed every 0.6.17 → 0.6.20 hand-over this way). The start-up
+     reconciliation of the sessions the previous daemon left (settling the
+     `running` rows whose event log ended, marking active VM sessions failed
+     and the other running rows interrupted, and reconciling the image
+     artifacts) therefore runs at the commit point, below, not where a fresh
+     start runs it. The REST server does not serve and the accept loops do
+     not start before the commit, so no request reaches the schema;
+     connections wait in the listen queue.
    - **The commit point** is the last step of the new image's start before
      it serves: after every step that can fall back (the test fault of
      `AH_TEST_EXEC_HANDOVER_FAULT` included) and immediately before it
      spawns its accept loops and publishes its PID file. There it records
      `committed` in `<pid file>.exec-record`, disarms the readiness watchdog,
-     applies the owed migrations under each database's migration lock, and
-     then serves and records `serving`. From `committed` on nothing runs the
-     previous build: a failure of the image is not replaced by a fallback,
-     and a start after a crash finds no `exec-pending` record.
+     applies the owed migrations under each database's migration lock, runs
+     the start-up reconciliation of the persisted sessions against the
+     migrated schema, and then serves and records `serving`. From
+     `committed` on nothing runs the previous build: a failure of the image,
+     the reconciliation's included, is not replaced by a fallback (as a
+     fresh start's reconciliation failure is not), and a start after a crash
+     finds no `exec-pending` record.
    - A fresh start, and a fallback or restart image, migrate as they open,
-     as before.
+     and reconcile the persisted sessions right after, as before.
 
-   Test: `a_fallback_finds_the_database_as_the_previous_build_left_it`
+   Tests: `a_fallback_finds_the_database_as_the_previous_build_left_it`
    (`crates/ah-cli/tests/daemon_exec_in_place.rs`), with the test-only
    extra migration of `AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`, which only
-   the image started as the new build owes.
+   the image started as the new build owes; and
+   `a_new_build_that_adds_a_session_column_settles_the_previous_builds_sessions_after_its_commit`
+   (same file), which hands over in place a daemon whose database has the
+   schema before FES-M2 (its later migrations reverted by their own down
+   migrations) and holds a `running` session whose event log ended: the new
+   build serves, the column exists, and the session is settled. The previous
+   build there is the test's own build, so the test-only hook
+   `AH_TEST_EXEC_HANDOVER_HOLD_MIGRATIONS` (a file; while it exists, the
+   daemon's opens hold pending migrations back, as a build that does not know
+   them leaves them) keeps it from migrating the database before the exec.
 
 7. **State is private.** The request, the state and the record are this user's
    private files: written atomically with mode `0600`, honoured only as a
@@ -1528,6 +1631,22 @@ identity rather than a fresh command. This covers at least:
 - `InjectInput`
 - `Signal`
 - `PtyResize`
+- `LaunchSupervisedSession`
+
+`LaunchSupervisedSession` is the supervised launch
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decision 2026-11-26): a front-end asks the daemon to launch a
+session, and the daemon commits the obligation, starts and owns the runner,
+and answers once the agent has a verified process identity, with the session
+id and an attachable handle. It is appended to the request union, so an older
+daemon cannot decode it and closes the connection; the CLI then replaces that
+daemon through auto-daemonization, or refuses the launch, never launching
+unsupervised. While the daemon runs, its answers are kept per
+`control_command_id` (the latest 4096 ids); across a restart the launch's
+task carries `supervised-launch:<control_command_id>` as its idempotency key,
+so a retry finds the launch the first attempt made. _Amendment (Agent Session
+Supervision M4 P3b, 2026-11-26): the retention of the first form is bounded
+by the daemon's life, and the second stands in for it across a restart._
 
 The daemon stores completed `control_command_id` results with a dedupe
 retention **≥ the maximum drain + reconnect + retry window** (not a short TTL)
@@ -1701,6 +1820,24 @@ only arranges for it to run:
   (`daemon_runs_installed_version`), so a system must export the same
   `AH_*` activation variables to login shells as the Home Manager module's
   `home.sessionVariables` do, or every switch replaces a healthy daemon.
+  The same switch also starts the per-user startup service when it is wanted
+  and inactive (a daemon running outside the unit leaves it inactive). That
+  start never competes with the hand-over: a startup service that finds a
+  hand-over in progress exits at once (Auto-Daemonization.md § _Toggling
+  afterwards_). Recovery is the activation script's, and comes after the
+  hand-over has ended. When `ah server activate-installed-version` fails and
+  no daemon serves, the script starts the startup service once
+  (`systemctl --user start agent-harbor-daemon.service`), which starts a
+  daemon if run at startup is on, and waits for a daemon to publish its PID
+  file. If none does, the script fails and says that the hand-over and its
+  recovery both failed and no daemon serves, so `nixos-activation.service`
+  fails and the switch reports it. A failed hand-over that the startup
+  service recovered is logged as a warning, and the script succeeds. With run
+  at startup off, the script says that no daemon serves until the next `ah`
+  command, and succeeds: that is the configured behaviour.
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A)): the switch started the
+  unit while the hand-over ran, and nothing reported a hand-over that left no
+  daemon._
 - **nix-darwin.** `darwinModules.ah-user-daemon`
   (`services.agent-harbor.user-daemon`) does as root only what needs root: the
   activation-store and log directories and the daemon's indirect Nix GC root,

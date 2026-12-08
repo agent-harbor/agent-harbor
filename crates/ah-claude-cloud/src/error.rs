@@ -33,6 +33,18 @@ pub enum CloudError {
         /// What showed the expiry.
         detail: String,
     },
+    /// The API refused this host as an untrusted device of the account
+    /// (`untrusted_device`, `no_device_proof`; spec § Passkeys and trusted
+    /// devices). Not an expired login: a new login does not repair it, and
+    /// Agent Harbor enrolls no trusted device.
+    #[error(
+        "Claude refused this host as an untrusted device ({refusal}); this is not an expired \
+         login, and logging in again does not repair it"
+    )]
+    TrustedDeviceRequired {
+        /// The refusal code.
+        refusal: String,
+    },
     /// The session does not exist (404).
     #[error("cloud session not found: {session_id}")]
     NotFound {
@@ -86,10 +98,22 @@ pub enum CloudError {
 impl CloudError {
     /// The stable code of the error, as the CLI prints it in
     /// `{"error": {"code", "message"}}`.
+    /// Whether a later attempt of the same call may succeed: a transport
+    /// failure or a 5xx answer. Every other error (a 4xx, a refused login, a
+    /// malformed answer) would fail the same way again.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Api { status, .. } => *status >= 500,
+            _ => false,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::LoginMissing { .. } => "login_missing",
             Self::LoginExpired { .. } => "login_expired",
+            Self::TrustedDeviceRequired { .. } => "trusted_device_required",
             Self::NotFound { .. } => "not_found",
             Self::InvalidSessionId { .. } => "invalid_session_id",
             Self::DeviceBoundSession { .. } => "device_bound_session",
@@ -98,6 +122,33 @@ impl CloudError {
             Self::Api { .. } => "api",
             Self::Transport { .. } => "transport",
         }
+    }
+}
+
+/// Claude's refusal codes for a host that is not a trusted device of the
+/// account. `ah-credentials` (`claude::trusted_device_refusal`) applies the
+/// same rule to the OAuth endpoints; the two crates share no dependency.
+pub const TRUSTED_DEVICE_REFUSALS: [&str; 2] = ["untrusted_device", "no_device_proof"];
+
+/// The trusted-device refusal an error body carries: any JSON string value
+/// (at most four levels deep) or the whole plain-text body equal to a code of
+/// [`TRUSTED_DEVICE_REFUSALS`]. The live wire shape is not verified, so no
+/// field is assumed; a message that only mentions a code does not count.
+pub fn trusted_device_refusal(body: &str) -> Option<&'static str> {
+    fn find(value: &serde_json::Value, depth: u8) -> Option<&'static str> {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                TRUSTED_DEVICE_REFUSALS.iter().copied().find(|code| text.trim() == *code)
+            }
+            Value::Object(map) if depth > 0 => map.values().find_map(|v| find(v, depth - 1)),
+            Value::Array(items) if depth > 0 => items.iter().find_map(|v| find(v, depth - 1)),
+            _ => None,
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => find(&value, 4),
+        Err(_) => TRUSTED_DEVICE_REFUSALS.iter().copied().find(|code| body.trim() == *code),
     }
 }
 
@@ -115,6 +166,24 @@ pub(crate) fn truncate_message(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_device_refusals_are_recognised_in_any_field() {
+        for body in [
+            r#"{"error":"untrusted_device"}"#,
+            r#"{"type":"error","error":{"type":"permission_error","code":"no_device_proof"}}"#,
+            "untrusted_device",
+        ] {
+            assert!(trusted_device_refusal(body).is_some(), "{body}");
+        }
+        for body in [
+            r#"{"error":{"type":"authentication_error","message":"invalid token"}}"#,
+            r#"{"error":{"message":"see untrusted_device"}}"#,
+            "",
+        ] {
+            assert_eq!(trusted_device_refusal(body), None, "{body}");
+        }
+    }
 
     #[test]
     fn long_messages_are_truncated() {

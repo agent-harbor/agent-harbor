@@ -1,0 +1,18 @@
+== interactive
+program <bin>/opencode
+arg --model
+arg local/local-default
+arg <workspace>
+env OPENCODE_CONFIG_CONTENT={"provider":{"local":{"models":{"local-default":{}},"name":"Local (ah --llm-api)","npm":"@ai-sdk/openai-compatible","options":{"apiKey":"sk-sac-m6-test","baseURL":"http://127.0.0.1:9/v1"}}}}
+== prompt
+program <bin>/opencode
+arg run
+arg --dir
+arg <workspace>
+arg --title
+arg 
+arg --model
+arg local/local-default
+arg --
+arg say ok
+env OPENCODE_CONFIG_CONTENT={"provider":{"local":{"models":{"local-default":{}},"name":"Local (ah --llm-api)","npm":"@ai-sdk/openai-compatible","options":{"apiKey":"sk-sac-m6-test","baseURL":"http://127.0.0.1:9/v1"}}}}

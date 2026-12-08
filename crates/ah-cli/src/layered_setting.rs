@@ -52,6 +52,25 @@ pub struct LayeredSetting {
 }
 
 impl LayeredSetting {
+    /// A setting no environment variable maps, such as
+    /// `[notifications] monitor-rearm-max`: only the file layers (and the
+    /// `--config` file) set it, under `file_key`. Its environment spelling is
+    /// empty, and the environment layer is not read for it.
+    pub const fn file_only(
+        file_key: &'static str,
+        file_label: &'static str,
+        expected: &'static str,
+    ) -> Self {
+        Self {
+            env_var: "",
+            env_key: "",
+            env_label: "",
+            file_key,
+            file_label,
+            expected,
+        }
+    }
+
     /// The value the highest layer set, with that layer's scope; `None` when
     /// no layer set one.
     ///
@@ -83,7 +102,12 @@ impl LayeredSetting {
         T: FromStr,
         T::Err: Display,
     {
-        let mut set = self.validated(provenance, self.env_key, true, numbers)?;
+        // A file-only setting has no environment spelling to read.
+        let mut set = if self.env_key.is_empty() {
+            Vec::new()
+        } else {
+            self.validated(provenance, self.env_key, true, numbers)?
+        };
         set.extend(self.validated(provenance, self.file_key, false, numbers)?);
         // A stable sort keeps each scope's own order (`changes` lists layers
         // lowest precedence first), so the last entry is the effective value.

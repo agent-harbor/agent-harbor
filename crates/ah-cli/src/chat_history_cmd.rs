@@ -36,7 +36,7 @@ use crate::cloud_coding::{self, ChatService};
     # List stored human conversations in the encrypted store
     ah chat-history list
 
-    # Search encrypted conversations using the two-tier HMAC blind index + BM25 ranker
+    # Search encrypted conversations (FTS5 inside the encrypted database, BM25 ranking)
     ah chat-history search "Rust async trait"
 
     # Show a specific decrypted conversation transcript
@@ -66,7 +66,7 @@ pub enum ChatHistoryCommands {
     Backfill(ChatHistoryBackfillArgs),
     /// List encrypted chat or coding sessions stored in the local database.
     List(ChatHistoryListArgs),
-    /// Search encrypted chat and coding sessions via the HMAC blind index and BM25 ranker.
+    /// Search encrypted chat and coding sessions: FTS5 inside the encrypted database, ranked by BM25.
     Search(ChatHistorySearchArgs),
     /// Decrypt and display the full transcript of a stored session.
     Show(ChatHistoryShowArgs),
@@ -251,6 +251,29 @@ pub fn history_key_storage_from_resolved(
         Err(err) => {
             tracing::warn!(error = %err, "[history] key-storage defaults to \"os-store\"");
             ah_local_db::ChatHistoryKeyStorage::OsStore
+        }
+    }
+}
+
+/// `[history] index-features` from the user's configuration
+/// (`specs/Encrypted-Chat-History-Database.md`, "Index features are
+/// configurable"): `None` when the section names none, the configuration
+/// cannot be loaded or the value is invalid (with a warning), so the store
+/// keeps the features it was built with rather than rebuilding on a typo.
+pub fn configured_history_index_features()
+-> Option<ah_domain_types::history_index_features::HistoryIndexFeatures> {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "could not load configuration; the history store keeps its index features");
+            return None;
+        }
+    };
+    match ah_config_types::history::HistoryConfig::from_resolved(&resolved) {
+        Ok(section) => section.index_features(),
+        Err(err) => {
+            tracing::warn!(error = %err, "the history store keeps its index features");
+            None
         }
     }
 }
@@ -1661,7 +1684,8 @@ pub async fn execute_backfill(
         }
     }
 
-    // Refresh the warm encrypted BM25 FTS snapshot if any sessions were synced.
+    // The sessions search covers (no store keeps a snapshot since SDS30; the
+    // JSON key keeps its name).
     let fts_docs = store.save_fts_snapshot("latest").await.unwrap_or(0);
 
     if args.json {

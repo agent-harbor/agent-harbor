@@ -74,6 +74,10 @@ and `workspace-index-page-vm.ts`, `webui/app/src/viewmodel/workspace-index-vm.ts
 `webui/app/src/components/layout/WorkspaceIndexCounters.tsx` and
 `WorkspaceSwitcher.tsx`, the shared `HistorySearch`, `TaskDetailsShell`,
 `PageTopBar`/`TopBarSearch`, `WorkspaceSidebar`, `lib/org-to-markdown.ts`.
+The card list, the page frame, the shell's ViewModel and the list's keys
+are `webui/app/src/components/browse-page/` (since 2026-12-03), shared with
+the inbox page ([inbox-page.md](inbox-page.md)): a change to them is checked
+on both pages.
 Stories: `src/stories/pages/WorkspaceIndex.stories.tsx` (`Pages/Workspace
 Index`, 9 stories) over `stories/fixtures/workspace-index.generated.json`
 (this repository's own issues and AREQs, a 60-issue and 80-AREQ sample), and
@@ -198,11 +202,15 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   no count is shown (never `0 of 0`; WSIX-AREQ2's rule on the page).
 - **WSI-13** **Under the default filter the count agrees with the switcher**:
   the shown number equals the switcher's counter for the same `revision`
-  (809 live issues ⇒ `809 of 1002`). When the list answer is `truncated`,
-  the count says so (`first 500 of 1002`) and a one-line notice under the
-  toolbar asks to narrow the filter. A story whose fixture shows `45 of 60`
-  beside a switcher counter of `809` without a truncation notice fails
-  (today's fixture is a sample; see the audit).
+  (809 live issues ⇒ `809 of 1002`). The list and the counters come from
+  one index, which holds at most 5,000 files of each kind
+  ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../../Agentic-Issue-Tracking.md#the-daemons-in-memory-index));
+  when the list answer is `truncated`, the count says so
+  (`809 of the first 5,000 indexed`) and a one-line notice under the
+  toolbar says that the workspace's other files are not indexed, so no
+  filter can find them. A
+  story whose fixture shows `45 of 60` beside a switcher counter of `809`
+  without a truncation notice fails.
 - **WSI-14** **Sort**: a labelled control (`Sort: Newest`, `Title`, `Status`
   for issues; `Id`, `Spec file`, `Status` for AREQs) ≥ 28 px tall, in the
   shared input style (not a bare native `<select>` with the platform's
@@ -363,20 +371,23 @@ matches the filter.` at 12–13 px, ≥ 4.5:1, with a **Reset filter** button
 - **WSI-44** **Nothing listed:** a workspace with no issue files (or no
   cards) says so in words (`No issue files under issues/.`), distinct from
   the no-match state.
-- **WSI-45** **Not hosted / failed** (`409`, network): one centred notice in
-  the empty-state style naming the workspace by its **name** (not
-  `ws-client-projects`), saying the server does not host its checkout, with
-  no tabs' counts, the filter box and sort disabled, the right sidebar
-  empty, and **Retry** for a failed request (not for `409`). Today the raw
-  error string is printed under live controls and `0 of 0`. Fails.
+- **WSI-45** **Not hosted / failed:** one centred notice in the empty-state
+  style naming the workspace by its **name** (not `ws-client-projects`), with
+  no tabs' counts, the filter box and sort disabled and the right sidebar
+  empty. For `409` it says the server does not host the workspace's
+  checkout and offers no Retry; for a failed request (network, another
+  error) it says the list could not be loaded, with the reason, and offers
+  **Retry**.
 - **WSI-46** **What the index does not list is visible, not silent**
   (WSIX-AREQ5, WSIX-AREQ6): when `legacyMarkdown > 0` the issues tab carries
   one muted line at the end of the list (`7 legacy Markdown issue files are
 not listed`); when `uncarded > 0` the AREQs tab carries one
   (`126 AREQ headings are not at the ### card level and are not listed`).
-- **WSI-47** **Story consistency:** the breadcrumb's workspace is the
-  page's workspace (today `not-hosted` shows `agent-harbor` in the crumb for
-  `ws-client-projects`).
+- **WSI-47** **Story consistency:** the breadcrumb's workspace item is the
+  page's workspace, with its name and counters, while the selected workspace
+  stays as it was
+  ([WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved));
+  the `not-hosted` story names `ws-client-projects` in the crumb.
 
 ### 2.10 The switcher's index counters (WSIX-AREQ1..WSIX-AREQ3)
 
@@ -414,8 +425,9 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   the light capture shows the popup hanging over Storybook's dark canvas
   below a 300 px white frame).
 
-- **WSI-73** **In the breadcrumb.** The selected workspace's two counters
-  also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
+- **WSI-73** **In the breadcrumb.** The two counters of the crumb's
+  workspace (the selected one; on this page, the page's own) also show in its
+  breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
   [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved)),
   the same component as WSI-48..WSI-53, asked for when the page shows the
   item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
@@ -501,7 +513,8 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   Retry, Reset filter, milestone chips that act, and switcher counters
   ≥ 24 × 24 px; cards are whole-card targets; ≥ 4 px between neighbouring
   targets.
-- **WSI-66** **Focus:** 2 px `--border-active` ring on the tabs, sort,
+- **WSI-66** **Focus:** the focus ring (3 px `--focus-ring-width`, 6 px in
+  large-screen mode) in `--border-active` on the tabs, sort,
   filter, counters and the listbox (the active card gets the ring when the
   listbox has keyboard focus); mouse focus shows none.
 - **WSI-67** **Keyboard paths:** WSI-29 in the list; Tab order: top bar →
@@ -587,23 +600,15 @@ switcher services load the generated counts, so the counters show there.
 
 ### Missing stories (needed for this brief)
 
-- `pages-workspace-index--workspace-switcher-open` — the popup opened on the
-  index page itself, with counters (WSI-48, WSI-52).
-- `pages-workspace-index--filter-key-menu-open` — `?` typed in the filter
-  box: the served keys only (WSI-10).
-- `pages-workspace-index--no-match` — a filter matching nothing, with Reset
-  (WSI-43); `--empty-workspace` — no issue files (WSI-44).
-- `pages-workspace-index--nonconforming` — the issues tab filtered to
-  `!nonconforming`, cards with their `:status:` text (WSI-17).
-- `pages-workspace-index--truncated` — a `truncated` listing with its
-  notice, and a fixture whose summary agrees with the listing (WSI-13).
-- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines.
-- `pages-workspace-index--detail-error` — an item that could not be read
-  (WSI-35).
-- `pages-workspace-index--keyboard-focus` — play function: `/`, `j`, `j`,
-  `↓`, Escape, showing the focus ring and the moved selection (WSI-29).
-- `pages-workspace-index--narrow-phone` — 390 px, both sidebars hidden by
-  default, a tap opening the contents sidebar.
+- (Done 2026-11-26, over the stand-in index API with per-story overrides:
+  `pages-workspace-index--workspace-switcher-open`,
+  `--filter-key-menu-open`, `--no-match`, `--nonconforming` (the filter
+  replaced by `!nonconforming`), `--empty-workspace`, `--truncated`,
+  `--detail-error`, `--keyboard-focus` (play: `/`, Escape, `j`, `j`, ↓)
+  and `--narrow-phone` (the phone viewport).)
+- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines: the
+  generated index has no legacy or uncarded file to show, so it waits on a
+  fixture that carries one.
 
 ### Target and stop criteria
 

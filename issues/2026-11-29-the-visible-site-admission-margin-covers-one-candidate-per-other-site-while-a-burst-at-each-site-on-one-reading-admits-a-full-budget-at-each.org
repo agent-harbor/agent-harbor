@@ -1,0 +1,166 @@
+#+TITLE: The visible-site admission margin covers one candidate per other site, while a burst at each site on one reading admits a full budget at each
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Account-Selection-Test-Strategy.md, specs/Credentials-Management.md
+  :kind: mistake
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 4 (deep-think review of the account-selection-policy-s1 cluster, batch r4ah1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Credentials-Management.md= § "Placement: one planner library, two
+  selection sites", the concurrency paragraph (the design behind MAS-N39):
+
+  #+begin_quote
+  Locally the admission test and the registration of the admitted session in
+  the session registry are one transaction per account, so two `ah agent
+  start` processes on one device cannot both pass on the same snapshot
+  (`MAS-INV13`). Sites are different: each site that holds the account's
+  credential decides from its own snapshot. For an account selected from
+  $n_{\text{sel}} > 1$ sites whose sessions reach each other's live set
+  within the reading interval, the gate reduces $R_{\text{eff}}$ by
+  $(n_{\text{sel}} - 1)\,\hat E_{0.9}$, the agent's 0.9 projected spend of
+  one session (one candidate in flight per other site).
+  #+end_quote
+
+  =specs/Account-Selection-Test-Strategy.md= § "F12. Site parity,
+  concurrency, queue (SC-SP)", row SC-SP-11:
+
+  #+begin_quote
+  Two proxy hosts (or a device and a host) hold the same account's
+  credential and select on the same reading, with a burst at each | Sites
+  that see each other: the gate subtracts $(n_{\text{sel}}-1)\hat E_{0.9}$
+  and the overshoot is at most one candidate per other site
+  #+end_quote
+
+  The same document's worked example, § "W21. Two sites, one account":
+
+  #+begin_quote
+  One site alone: budget $85\,000$, five admitted ($75\,000$). _Sites that
+  see each other's sessions after a delay_: the gate subtracts the in-flight
+  margin, $R_{\text{eff}} = 100\,000 - (2-1) \cdot 15\,000 = 85\,000$, so the
+  budget is $72\,250$ and four are admitted ($60\,000$; a fifth would reach
+  $75\,000$); the margin covers one candidate in flight at the other site.
+  #+end_quote
+
+  Local atomicity (=MAS-INV13=) serializes admissions within one site only.
+  Under SC-SP-11's own setup (both sites on the same reading, a burst at
+  each), each site admits against its own snapshot, which does not yet hold
+  the other site's sessions. By W21's figures each site admits four, eight
+  in all: 120,000 against a capacity of 100,000, or 35,000 (2.33
+  candidates) above the 85,000 single-site budget. The oracle's bound of one
+  candidate per other site cannot be met by the mechanism it tests. The
+  invisible-site mode (each site tests against $1/n_{\text{sel}}$ of the
+  budget) and the optional admission owner (=planner-owner=) are bounded;
+  the margin mode is the one that is not.
+
+* Expected
+
+  The mechanism and the oracle agree: either the visible-site mechanism
+  bounds what a site admits before the other sites see it, or SC-SP-11
+  states the overshoot the margin mode actually permits. Which one is the
+  owner's choice (see * Decision needed).
+
+* Evidence
+
+  Measured by a comparison and arithmetic over the documents at
+  agent-harbor =8b3c12e15= (the review snapshot):
+
+  #+begin_example
+  $ grep -n 'SC-SP-11 | Two proxy hosts' specs/Account-Selection-Test-Strategy.md
+  735:| SC-SP-11 | Two proxy hosts (or a device and a host) hold the same account's credential and select on the same reading, with a burst at each | Sites that see each other: the gate subtracts $(n_{\text{sel}}-1)\hat E_{0.9}$ and the overshoot is at most one candidate per other site; ...
+  $ grep -n 'four are admitted\|margin covers one candidate' specs/Account-Selection-Test-Strategy.md
+  1387:so the budget is $72\,250$ and four are admitted ($60\,000$; a fifth would reach $75\,000$); the
+  1388:margin covers one candidate in flight at the other site. _Sites that cannot see each other_: each
+  $ grep -n 'one candidate in flight per other site' specs/Credentials-Management.md
+  4201:agent's 0.9 projected spend of one session (one candidate in flight per other site). Where the sites
+  $ python3 -c "cap=100000;E=15000;R=cap-(2-1)*E;b=0.85*R;n=int(b//E); print(f'R_eff={R} budget={b:.0f} admitted_per_site={n} two_sites_same_reading={2*n*E} over_capacity={2*n*E-cap} over_single_site_budget_in_candidates={(2*n*E-0.85*cap)/E:.2f}')"
+  R_eff=85000 budget=72250 admitted_per_site=4 two_sites_same_reading=120000 over_capacity=20000 over_single_site_budget_in_candidates=2.33
+  #+end_example
+
+  The 0.85 factor is W21's own (budget 85,000 of 100,000 for one site;
+  72,250 of 85,000 with the margin). An independent reader (a fresh
+  sub-agent that saw only the claim and the documents) upheld the claim,
+  kind =mistake=, severity =medium=: nothing implements it yet
+  (=milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=,
+  =test_reserve_site_parity_and_stage_order=, status pending, asserts the
+  same bound).
+
+  Searched =issues/= at =8b3c12e15= for =SC-SP-11=, =SEL-T-625=, =MAS-N39=,
+  =multi-site= and =n_sel=, and the names of deleted records: no record of
+  this defect.
+
+  2026-11-30 (spec-review campaign 2026-11, batch d001, deep-think review
+  of the account-selection-policy cluster at agent-harbor =d99fdcbdc6=):
+  a second review re-found this defect with the same W21 figures (two
+  sites, 4 admissions each, 120,000 against 100,000), and an independent
+  reader upheld it in part at =7a089ee96=. Since =2dc64359b= the
+  concurrency paragraph makes the hub, as planner owner, the admission
+  owner across sites, and the margin applies "Only where no planner owner
+  exists" (Credentials-Management.md line 4426 at =7a089ee96=). So the
+  margin mode, and this record's overshoot, now concern only a deployment
+  with no hub, or the time the hub cannot be reached; the question under
+  * Decision needed stands for that case. W21 and SC-SP-11 are unchanged
+  (=grep -n 'four are admitted' specs/Account-Selection-Test-Strategy.md=
+  prints line 1390 at this branch). The missing owner itself is
+  =2026-11-29-placement-has-each-site-admit-from-its-own-snapshot-with-the-admission-owner-optional-while-od-13-and-od-18-make-the-hub-serialize-every-opening.org=.
+
+  2026-12-06 (spec-review campaign, batch r30d001, deep-think review of
+  the account-selection-policy-s2 cluster at agent-harbor =4afa6f7b5c=):
+  a third review re-found it with another example (two sites, 100 units,
+  candidates of 10: each site admits 7, 140 units against 100), and an
+  independent reader upheld it (design, medium) at =c396eaabe5=, where the
+  paragraph is unchanged:
+
+  #+begin_example
+  $ python3 -c "print(int(0.85*(100-10)//10), 2*int(0.85*(100-10)//10)*10)"
+  7 140
+  #+end_example
+
+  Q-215 handed the point to MRP9 ("over-admission within the margin").
+
+* Related
+
+  - [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]] § F12 (SC-SP-11), § W21, SEL-T-625.
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § "Placement: one planner library, two selection sites".
+  - =milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org= (=test_reserve_site_parity_and_stage_order=).
+
+* Confirmation
+
+  The contradiction between the mechanism and its oracle is demonstrated by
+  the arithmetic under * Evidence, on the documents' own figures. Once a
+  design is chosen, SEL-T-625 (=multi_site_budget=) carries the regression
+  test: two simulated sites on one reading, each with a burst of W21's
+  candidates, visibility delayed by the O10 5-minute delay; the assertion is
+  the chosen bound on total admitted spend. Control: the invisible-site
+  shares, which stay within the budget today.
+
+* Decision needed
+
+  What does the visible-site mode guarantee while a site's admissions have
+  not yet reached the other sites?
+
+  - *Bound the in-flight admissions (proposed).* A site may hold at most one
+    admission per account that the other sites have not yet seen; further
+    openings wait until the registry shows it (or until the reading
+    interval passes), so the margin's one candidate per other site is a
+    true bound. Document change: the concurrency paragraph of
+    Credentials-Management.md; SC-SP-11 unchanged. Code change: the planner
+    gate (not yet built).
+  - *Shares during the delay.* Within the visibility delay a site tests
+    against $1/n_{\text{sel}}$ of the budget, as invisible sites do, and the
+    margin mode applies only to admissions after the other sites' sessions
+    are visible. Document change: the same paragraph and W21. Code change:
+    the same gate.
+  - *State the actual bound.* Keep the mechanism and change SC-SP-11 to the
+    overshoot it permits (up to one full site budget per other site within
+    the delay). Document change: SC-SP-11 and W21. This weakens a safety
+    property, so it is the owner's to accept.
+
+  The order of authority does not settle it: the mechanism and the oracle
+  are both design, and neither is marked as governing.

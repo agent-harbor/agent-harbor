@@ -30,15 +30,18 @@ pub mod pidfile;
 pub mod port;
 pub mod primary_state_guard;
 pub mod private_request;
+pub mod producer_account_handoff;
 pub mod queue_forwarder;
 pub mod recorder;
 mod recording_tail;
+mod recordings_index_writer;
 pub mod rpc;
 pub mod server_pool;
 pub mod session_adoption;
 pub mod session_index;
 pub mod session_router;
 pub mod spawn;
+pub mod supervised_launch;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod upgrade_frames;

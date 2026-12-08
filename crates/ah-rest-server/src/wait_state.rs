@@ -76,7 +76,23 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// The version of the fold's rules and of what a row holds. Raise it when
 /// [`WaitFold::apply`], [`WaitFold::project`] or the row's columns change:
 /// the backfill then refolds every row of an older version.
-pub const WAIT_FOLD_VERSION: i64 = 2;
+///
+/// Not raised when a login or approval wait began keeping its request
+/// (2026-12-05): a refold replays every session's history and keeps the
+/// inbox's backfill count on the hot path until it finishes, and the field
+/// is only shown; a stored row gains it at its session's next park.
+///
+/// Not raised when the fold began keeping a broker's parked requests apart
+/// (`gates`, 2026-12-05): no recorder emitted an `approval_required` of
+/// category `sudo` or `egress` before, so no stored row holds one as the
+/// session's own wait, and a row gains `gates` at the session's next park.
+///
+/// Raised to 3 when the fold began keeping the commands an agent hands to
+/// a person (`commands`, 2026-12-06) and began applying a later execution's
+/// start live (it cleared a launcher's gates only on a refold before): a row
+/// folded before missed a command still with a person, and could keep the
+/// gates of an execution that ended.
+pub const WAIT_FOLD_VERSION: i64 = 3;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +186,17 @@ impl WaitStateRow {
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
             wait_source: self.activity.awaiting_input_source.clone(),
+            last_message: waiting
+                .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                .and_then(|waiting| waiting.last_message.clone()),
+            gates: {
+                let gates = self.fold.gates().collect::<Vec<_>>();
+                (!gates.is_empty()).then(|| serde_json::to_string(&gates)).transpose()?
+            },
+            commands: {
+                let commands = self.fold.commands().collect::<Vec<_>>();
+                (!commands.is_empty()).then(|| serde_json::to_string(&commands)).transpose()?
+            },
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -266,20 +293,38 @@ pub fn advance(
     event: &SessionEvent,
     status: Option<&SessionStatus>,
 ) -> Option<WaitStateRow> {
+    let mut row = row;
+    advance_in_place(&mut row, session_id, stream, pos, event, status)
+        .then_some(row)
+        .flatten()
+}
+
+/// [`advance`] on `row` in place: whether the event changed it (it is left as
+/// it was when not). With no row, one is made as [`advance`] makes it.
+pub fn advance_in_place(
+    row: &mut Option<WaitStateRow>,
+    session_id: &str,
+    stream: Stream,
+    pos: i64,
+    event: &SessionEvent,
+    status: Option<&SessionStatus>,
+) -> bool {
     if !WaitFold::is_relevant(event) {
-        return None;
+        return false;
     }
-    let mut row = match row {
-        Some(row) if pos <= row.mark(stream) => return None,
+    match row.as_ref() {
+        Some(row) if pos <= row.mark(stream) => return false,
         // A tool call or user input releases only the wait of a recorder
         // that never published a state, and once one did it never changes
         // the fold again: skipping it saves a row write per tool call.
         Some(row) if !row.fold.input_releases() && WaitFold::releases_on_input_only(event) => {
-            return None;
+            return false;
         }
-        Some(row) => row,
-        None => WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Partial),
-    };
+        _ => {}
+    }
+    let row = row.get_or_insert_with(|| {
+        WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Partial)
+    });
     row.fold.apply(event);
     row.set_mark(stream, pos);
     if let Some(status) = status {
@@ -289,7 +334,7 @@ pub fn advance(
     // applied by the current rules does not make an older fold current, and
     // the backfill must still refold it (review finding M7 of milestone M16).
     row.reproject();
-    Some(row)
+    true
 }
 
 /// The row re-projected for a session now in `status`; `None` when the
@@ -464,6 +509,12 @@ pub struct RecordingBlocks {
     /// position ([`Stream::Recording`]). A delivery's events are not among
     /// them ([`Self::untrusted`]).
     pub events: Vec<(i64, SessionEvent)>,
+    /// The same events already folded, as the fold read them
+    /// ([`RecordingWaitFold`]), instead of [`Self::events`]: a fold of a long
+    /// recording from its start holds one row, not every wait-relevant event
+    /// of the file (hub list climbs, 2026-12-06). Applied in place of
+    /// [`Self::events`] when present.
+    pub folded: Option<Box<FoldedWait>>,
     /// The blocks hold a wait-relevant event of a delivery. The delivery
     /// journal commits a delivery in SQL first and projects its events into
     /// the recording afterwards, possibly much later (a recovery after a
@@ -473,6 +524,118 @@ pub struct RecordingBlocks {
     /// rebuilds it from the session's merged history ([`rebuild_row`]) once
     /// the fold is written, leaving it to the backfill if that fails.
     pub untrusted: bool,
+}
+
+/// What a [`RecordingWaitFold`] made of the wait-relevant events it was
+/// given ([`RecordingBlocks::folded`]).
+#[derive(Debug, Clone, Default)]
+pub struct FoldedWait {
+    /// The row the events were folded into, from the row the fold started
+    /// with; `None`: no row and no event made one.
+    pub row: Option<WaitStateRow>,
+    /// An event changed the row ([`advance`] returned a row for it).
+    pub changed: bool,
+    /// How many events were given: the length [`RecordingBlocks::events`]
+    /// would have had.
+    pub seen: usize,
+}
+
+/// The wait-relevant events of one fold of a session's recording, folded as
+/// the fold reads them, into the row the write would replay them into
+/// ([`advance_recording_reporting_in_tx`]): from an empty row when the write
+/// rebuilds it, else from the row as the fold found it (whose version the
+/// write requires). Each event is folded with no status: the status only
+/// selects the projection ([`advance`] sets it, then reprojects), and the
+/// write sets the session's status and reprojects once, so the row it
+/// writes is the one the replay makes.
+#[derive(Debug, Clone)]
+pub struct RecordingWaitFold {
+    session_id: String,
+    /// The row the fold starts from, and starts from again after the tail's
+    /// first restart (before any block).
+    start: Option<WaitStateRow>,
+    row: Option<WaitStateRow>,
+    changed: bool,
+    seen: usize,
+}
+
+impl RecordingWaitFold {
+    /// A fold of `session_id`'s recording whose wait-state row was `base`
+    /// before the recording was read. `rebuild`: the write rebuilds the row
+    /// from this fold's events alone (from the recording's start, no row).
+    pub fn new(session_id: &str, base: Option<&SessionWaitStateRecord>, rebuild: bool) -> Self {
+        let start = if rebuild {
+            Some(WaitStateRow::empty(
+                session_id,
+                None,
+                None,
+                None,
+                WaitStateOrigin::Partial,
+            ))
+        } else {
+            match base.map(WaitStateRow::from_record).transpose() {
+                Ok(row) => row,
+                // A fold this build cannot read: start a `partial` row, which
+                // the backfill rebuilds (as the write does).
+                Err(error) => {
+                    tracing::warn!(
+                        session_id,
+                        "a stored wait-state fold does not decode: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        Self {
+            session_id: session_id.to_string(),
+            row: start.clone(),
+            start,
+            changed: false,
+            seen: 0,
+        }
+    }
+
+    /// The recording is read again from its start: `placed`, it is another
+    /// file than the one folded, and the row is built from it alone
+    /// ([`RecordingBlocks::restarted`]); else the tail only began there.
+    pub fn restart(&mut self, placed: bool) {
+        self.row = if placed {
+            Some(WaitStateRow::empty(
+                &self.session_id,
+                None,
+                None,
+                None,
+                WaitStateOrigin::Partial,
+            ))
+        } else {
+            self.start.clone()
+        };
+        self.changed = false;
+        self.seen = 0;
+    }
+
+    /// Fold `event`, at position `pos` of the recording stream.
+    pub fn apply(&mut self, pos: i64, event: &SessionEvent) {
+        self.seen += 1;
+        if advance_in_place(
+            &mut self.row,
+            &self.session_id,
+            Stream::Recording,
+            pos,
+            event,
+            None,
+        ) {
+            self.changed = true;
+        }
+    }
+
+    pub fn finish(self) -> FoldedWait {
+        FoldedWait {
+            row: self.row,
+            changed: self.changed,
+            seen: self.seen,
+        }
+    }
 }
 
 /// Advance `session_id`'s row with the blocks one fold of its recording
@@ -516,7 +679,8 @@ pub async fn advance_recording_reporting_in_tx(
     status_hint: Option<&SessionStatus>,
 ) -> anyhow::Result<Option<bool>> {
     let rebuild = blocks.restarted || (blocks.from_start && blocks.base_version.is_none());
-    if !rebuild && blocks.events.is_empty() && !blocks.untrusted {
+    let folded_seen = blocks.folded.as_ref().map_or(0, |folded| folded.seen);
+    if !rebuild && blocks.events.is_empty() && folded_seen == 0 && !blocks.untrusted {
         return Ok(Some(false));
     }
     let current = SessionWaitStateStore::get_in_tx(conn, session_id).await?;
@@ -537,9 +701,21 @@ pub async fn advance_recording_reporting_in_tx(
         } else {
             WaitStateOrigin::Backfill
         };
-        let mut row = WaitStateRow::empty(session_id, None, None, None, origin);
+        // The events already folded into an empty row (the read made it
+        // from them alone), or none yet.
+        let mut row = match blocks.folded.as_ref().and_then(|folded| folded.row.clone()) {
+            Some(mut row) => {
+                row.origin = origin;
+                row
+            }
+            None => WaitStateRow::empty(session_id, None, None, None, origin),
+        };
         row.version = current.as_ref().map_or(0, |row| row.version);
         Some(row)
+    } else if let Some(folded) = &blocks.folded {
+        // Folded from this very row: the version guard above holds the row
+        // the read started from.
+        folded.row.clone()
     } else {
         match current.as_ref().map(WaitStateRow::from_record).transpose() {
             Ok(row) => row,
@@ -554,7 +730,7 @@ pub async fn advance_recording_reporting_in_tx(
             }
         }
     };
-    let mut changed = rebuild;
+    let mut changed = rebuild || blocks.folded.as_ref().is_some_and(|folded| folded.changed);
     for (pos, event) in &blocks.events {
         if let Some(next) = advance(
             row.clone(),
@@ -595,7 +771,9 @@ pub async fn advance_recording_reporting_in_tx(
 
 /// Whether going from `before` to `after` changes what the session waits on
 /// as the inbox lists it: whether it needs input, the item's kind, or the
-/// start of its wait (and so the item's id).
+/// start of its wait (and so the item's id), the commands its agent handed
+/// to a person (each an `interactive_command` item), or the gates its broker parked
+/// (each a `security_approval` item).
 pub fn wait_changed(
     before: Option<&SessionWaitStateRecord>,
     after: Option<&SessionWaitStateRecord>,
@@ -605,7 +783,12 @@ pub fn wait_changed(
             .filter(|record| record.needs_input)
             .map(|record| (record.kind.clone(), record.entered_at.clone()))
     };
+    let gates = |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.gates.clone());
+    let commands =
+        |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.commands.clone());
     key(before) != key(after)
+        || gates(before) != gates(after)
+        || commands(before) != commands(after)
 }
 
 /// Whether `session_id` has events in `session_events`.
@@ -700,10 +883,15 @@ pub async fn set_status_now(
     session_id: &str,
     status: SessionStatus,
 ) -> anyhow::Result<()> {
-    let mut tx = SessionWaitStateStore::begin_write(pool).await?;
-    set_status_in_tx(&mut tx, session_id, status).await?;
-    tx.commit().await?;
-    Ok(())
+    // HHP-M6: the row written is installed in the startup facts once this
+    // commits.
+    installing(async {
+        let mut tx = SessionWaitStateStore::begin_write(pool).await?;
+        set_status_in_tx(&mut tx, session_id, status).await?;
+        tx.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
 }
 
 /// Bring every row whose status is not its `sessions` row's up to that
@@ -745,7 +933,18 @@ pub async fn catch_up_statuses(
 pub async fn drifted_waits(
     pool: &sqlx::AnyPool,
 ) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
-    let drift = SessionWaitStateStore::status_drift(pool, None).await?;
+    drifted_waits_of(pool, None).await
+}
+
+/// [`drifted_waits`] for the rows of `session_ids` only (every row with
+/// `None`): the inbox over the roster of active sessions reads the drift of
+/// the waiting rows whose sessions the roster does not hold, by id, instead
+/// of joining every row with its session (HHP-M3, L6).
+pub async fn drifted_waits_of(
+    pool: &sqlx::AnyPool,
+    session_ids: Option<&[String]>,
+) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
+    let drift = SessionWaitStateStore::status_drift(pool, session_ids).await?;
     if drift.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1026,6 +1225,681 @@ pub async fn copy_rows_into<'a>(
     copy_rows_from_pool_into(state.db.pool(), sessions).await;
 }
 
+/// Whether `session_id` waits for input, from its wait row alone, read on
+/// the read pool (HHP-M6: a watch card's first read, which must take no
+/// main-pool connection while a restart's appends, folds and fills queue
+/// there). `status` is the session's status as the caller holds it (the
+/// topic's). A row whose status has drifted from it is re-projected in
+/// memory with it (the projection the catch-up writes, [`set_status`], as
+/// [`drifted_waits_of`] does for the inbox) and caught up in the background
+/// ([`catch_up_in_background`]). No row, or a read that fails: not waiting.
+pub async fn awaits_input_of(
+    state: &crate::state::AppState,
+    session_id: &str,
+    status: SessionStatus,
+) -> bool {
+    let pool = state.db.read_pool().clone();
+    let record = match startup_wait(state, session_id) {
+        Some(known) => known,
+        None => {
+            WAIT_ROWS
+                .load(database_scope(state), session_id, move |ids| {
+                    Box::pin(async move {
+                        match SessionWaitStateStore::get_many(&pool, &ids).await {
+                            Ok(records) => Some(
+                                records
+                                    .into_iter()
+                                    .map(|record| (record.session_id.clone(), record))
+                                    .collect(),
+                            ),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "reading the sessions' wait states failed: {error:#}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                })
+                .await
+        }
+    };
+    awaits_from(state, session_id, record.as_ref(), status)
+}
+
+/// Whether `session_id`, with status `status`, waits for input, from its
+/// wait row `record` (`None`: it has none, so it doesn't). A row whose status
+/// drifted from `status` is re-projected in memory with it, and caught up in
+/// the background ([`catch_up_coalesced`]).
+pub(crate) fn awaits_from(
+    state: &crate::state::AppState,
+    session_id: &str,
+    record: Option<&ah_local_db::SessionWaitStateRecord>,
+    status: SessionStatus,
+) -> bool {
+    let Some(record) = record else {
+        return false;
+    };
+    if record.status.as_deref() == Some(status.to_string().as_str()) {
+        return record.needs_input;
+    }
+    catch_up_coalesced(state, session_id);
+    match WaitStateRow::from_record(record) {
+        Ok(row) => match set_status(row, status) {
+            Some(row) => row.waiting.is_some(),
+            None => waiting_of(record).is_some(),
+        },
+        // A fold this build cannot read: the row as it is stored.
+        Err(_) => record.needs_input,
+    }
+}
+
+/// A session's card row in organization `org_id`
+/// ([`SessionWaitStateStore::card_rows`], HHP-M6): its status, organization,
+/// team, wait row and stored usage fold, in one read on the read pool,
+/// coalesced with the other reads that arrive at once. With `memo`, the row
+/// is kept for the rest of the request ([`ah_hub_metrics::context`]), so the
+/// by-id route's checks and the card's first read share one read. A
+/// stream's later reads pass `false`: they must see the row as it is then.
+/// `Some(None)`: the session has no row; `None`: the read failed.
+pub(crate) async fn card_row_of(
+    state: &crate::state::AppState,
+    org_id: &str,
+    session_id: &str,
+    memo: bool,
+) -> Option<Option<std::sync::Arc<ah_local_db::SessionCardRow>>> {
+    type Row = Option<std::sync::Arc<ah_local_db::SessionCardRow>>;
+    let key = format!("card_row:{org_id}:{session_id}");
+    let context = memo.then(ah_hub_metrics::context::current).flatten();
+    if let Some(known) = context.as_ref().and_then(|context| context.memo::<Row>(&key)) {
+        return Some((*known).clone());
+    }
+    // HHP-M3: an ended session's card, cached once read (`crate::ended_cards`):
+    // no read, for a later open and for every tick of its stream.
+    let db_scope = database_scope(state);
+    if let Some(card) = crate::ended_cards::lookup(db_scope, org_id, session_id) {
+        let row: Row = Some(card);
+        if let Some(context) = context {
+            context.remember(&key, std::sync::Arc::new(row.clone()));
+        }
+        return Some(row);
+    }
+    let drop_generation = crate::ended_cards::drop_generation(session_id);
+    let scope = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        database_scope(state).hash(&mut hasher);
+        org_id.hash(&mut hasher);
+        hasher.finish() as usize
+    };
+    let db = std::sync::Arc::clone(&state.db);
+    let org = org_id.to_string();
+    let row = CARD_ROWS
+        .load(scope, session_id, move |ids| {
+            Box::pin(async move {
+                match SessionWaitStateStore::card_rows(&db, &org, &ids).await {
+                    Ok(rows) => {
+                        let mut found = ids
+                            .iter()
+                            .map(|id| (id.clone(), None))
+                            .collect::<std::collections::HashMap<String, Row>>();
+                        for row in rows {
+                            found.insert(row.session_id.clone(), Some(std::sync::Arc::new(row)));
+                        }
+                        Some(found)
+                    }
+                    Err(error) => {
+                        tracing::warn!("reading the sessions' card rows failed: {error:#}");
+                        None
+                    }
+                }
+            })
+        })
+        .await?;
+    if let Some(found) = &row {
+        crate::ended_cards::fill(db_scope, found, drop_generation);
+    }
+    if let Some(context) = context {
+        context.remember(&key, std::sync::Arc::new(row.clone()));
+    }
+    Some(row)
+}
+
+/// The card-row reads, coalesced ([`card_row_of`]).
+static CARD_ROWS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<Option<std::sync::Arc<ah_local_db::SessionCardRow>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How long after the roster's seed its startup facts are trusted
+/// ([`take_startup_facts`]): the restart's reconnect batch arrives within it.
+/// The wait facts outlive it while a watcher runs
+/// ([`crate::wait_facts_watch`]): the window is only for the writes of other
+/// processes, which only the watcher sees. The costs always end at it.
+pub(crate) const STARTUP_FACTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the hub read of its seeded sessions at startup, for the restart's
+/// reconnect batch (HHP-M6): each card's first read answers from it with no
+/// read at all.
+struct StartupFacts {
+    /// Until when the wait facts are trusted: `None` while a watcher keeps
+    /// them ([`crate::wait_facts_watch`]), with no time bound.
+    waits_until: Option<std::time::Instant>,
+    /// Until when the costs are trusted (the window: no watcher sees an
+    /// external fold).
+    costs_until: std::time::Instant,
+    /// Which take of the facts this is: a watcher keeps only its own.
+    generation: u64,
+    /// Whether the facts' read finished: the watcher compares every fact
+    /// once after it.
+    filled: bool,
+    /// Each seeded session's wait row (`None`: it has none), dropped when
+    /// the row is written in this process.
+    waits: std::collections::HashMap<String, Option<ah_local_db::SessionWaitStateRecord>>,
+    /// Each seeded session's card cost from its stored usage fold.
+    costs: std::collections::HashMap<String, Option<ah_rest_api_contract::SessionListCost>>,
+    /// The sessions written while the facts were being read: left out.
+    written: std::collections::HashSet<String>,
+    /// The sessions the facts were taken for: a committed write of one is
+    /// installed ([`install_writes`]).
+    seeded: std::collections::HashSet<String>,
+    /// The number of the write last installed for each session: an older
+    /// write that commits later is not installed over it.
+    installed: std::collections::HashMap<String, u64>,
+}
+
+impl StartupFacts {
+    fn waits_trusted(&self, now: std::time::Instant) -> bool {
+        self.waits_until.is_none_or(|until| now < until)
+    }
+}
+
+/// The takes of the startup facts, numbered ([`StartupFacts::generation`]).
+static FACTS_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Per session, how many times the watcher saw its row written by another
+/// connection ([`facts_watch_compare`]). A pending in-process write that
+/// was made at another count is not installed: another process wrote the
+/// row after it, so the write is no longer the row's state.
+static EXTERNAL_EPOCHS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn external_epoch(session_id: &str) -> u64 {
+    EXTERNAL_EPOCHS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+static STARTUP_FACTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, StartupFacts>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`ah_local_db::SessionWaitStateStore::on_row_written`]'s hook: a row
+/// written in this process is no longer a startup fact.
+fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
+    let written = WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // An ended session's cached card is dropped too, unless the write
+    // leaves its wait row as it was (HHP-M3).
+    crate::ended_cards::wait_written(record);
+    let tracked = {
+        let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for facts in facts.values_mut() {
+            facts.waits.remove(&record.session_id);
+            facts.written.insert(record.session_id.clone());
+        }
+        !facts.is_empty()
+    };
+    // A writer that collects its writes ([`collect_writes`]) hands this row
+    // back once its transaction committed ([`install_writes`]).
+    if tracked && COLLECTED.try_with(|collected| collected.borrow_mut().push(written)).is_ok() {
+        let epoch = external_epoch(&record.session_id);
+        PENDING_WRITES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(written, (record.clone(), epoch));
+    }
+    written
+}
+
+/// The number of the last wait-row write in this process
+/// ([`wait_row_written`]): it orders installs.
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The rows written by collecting writers, by write number, until their
+/// transactions commit (installed) or fail (forgotten), each with its
+/// session's external epoch when it was written ([`EXTERNAL_EPOCHS`]).
+type PendingWrites = std::collections::HashMap<u64, (ah_local_db::SessionWaitStateRecord, u64)>;
+
+static PENDING_WRITES: std::sync::LazyLock<std::sync::Mutex<PendingWrites>> =
+    std::sync::LazyLock::new(Default::default);
+
+tokio::task_local! {
+    /// The wait-row writes of the transaction a writer is committing
+    /// ([`collect_writes`]).
+    static COLLECTED: std::cell::RefCell<Vec<u64>>;
+}
+
+/// Run `write`, collecting the numbers of the wait-row writes it makes
+/// (HHP-M6: a writer that commits them itself installs them afterwards,
+/// [`install_writes`], keeping the startup facts current).
+pub(crate) async fn collect_writes<T>(
+    write: impl std::future::Future<Output = T>,
+) -> (T, Vec<u64>) {
+    COLLECTED
+        .scope(std::cell::RefCell::new(Vec::new()), async move {
+            let out = write.await;
+            let written = COLLECTED.with(|collected| std::mem::take(&mut *collected.borrow_mut()));
+            (out, written)
+        })
+        .await
+}
+
+/// Run `write` (a transaction its caller commits in it), then install the
+/// wait rows it wrote if it succeeded, or forget them if it failed.
+pub(crate) async fn installing<T, E>(
+    write: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let (result, written) = collect_writes(write).await;
+    if result.is_ok() {
+        install_writes(&written);
+    } else {
+        forget_writes(&written);
+    }
+    result
+}
+
+/// How many writes [`collect_writes`] has collected so far in this task.
+pub(crate) fn writes_mark() -> usize {
+    COLLECTED.try_with(|collected| collected.borrow().len()).unwrap_or(0)
+}
+
+/// Forget the writes collected since `mark`: their savepoint rolled back.
+pub(crate) fn forget_writes_since(mark: usize) {
+    let rolled_back = COLLECTED
+        .try_with(|collected| {
+            let mut collected = collected.borrow_mut();
+            let at = mark.min(collected.len());
+            collected.split_off(at)
+        })
+        .unwrap_or_default();
+    forget_writes(&rolled_back);
+}
+
+/// Forget `written`: their transaction did not commit, so they stay out of
+/// the startup facts (the next read reads the row).
+pub(crate) fn forget_writes(written: &[u64]) {
+    let mut pending = PENDING_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for number in written {
+        pending.remove(number);
+    }
+}
+
+/// Install `written` (their transaction committed) into the startup facts
+/// that hold their sessions, while they are trusted, each only when it is
+/// newer than the write last installed for its session: an older write
+/// that commits later does not replace a newer one (HHP-M6, keeping the
+/// facts current). A write whose session another connection wrote since
+/// (its external epoch moved, [`facts_watch_compare`]) is not installed:
+/// its fact stays dropped, and the next card reads the row.
+pub(crate) fn install_writes(written: &[u64]) {
+    if written.is_empty() {
+        return;
+    }
+    let mut pending = PENDING_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    for number in written {
+        let Some((record, epoch)) = pending.remove(number) else {
+            continue;
+        };
+        // A collected write never re-installs an ended card: it only drops
+        // it, when it changed it (HHP-M3).
+        crate::ended_cards::wait_written(&record);
+        if external_epoch(&record.session_id) != epoch {
+            continue;
+        }
+        for facts in facts.values_mut() {
+            if !facts.waits_trusted(now) || !facts.seeded.contains(&record.session_id) {
+                continue;
+            }
+            let last = facts.installed.entry(record.session_id.clone()).or_insert(0);
+            if *number > *last {
+                *last = *number;
+                facts.waits.insert(record.session_id.clone(), Some(record.clone()));
+            }
+        }
+    }
+}
+
+/// Read the wait rows and card costs of `session_ids` (the roster's seeded
+/// sessions) once, in two reads on the read pool, and trust them for
+/// `window` (HHP-M6, approved by hub-perf-lead: the bounded fact). A row
+/// written in this process drops its fact ([`wait_row_written`], so the
+/// next read reads it). A row written by another process (the daemon, on
+/// the same database) is seen by the watcher within one poll
+/// ([`crate::wait_facts_watch`], HHP-M3), which keeps the wait facts with no
+/// time bound while it runs; without it (PostgreSQL, a database with no
+/// file, a watcher that failed) they end at the window, when the cards'
+/// reads go to the coalesced batch read again. A cost needs no hook: after
+/// a session's first fold, its ledger answers first; the costs always end
+/// at the window.
+pub(crate) async fn take_startup_facts(
+    state: &crate::state::AppState,
+    session_ids: &[String],
+    window: std::time::Duration,
+) {
+    take_startup_facts_watched(state, session_ids, window, true).await;
+}
+
+/// [`take_startup_facts`], with the watcher started when `watch` (tests
+/// take the facts without it, as on a database it cannot watch).
+pub(crate) async fn take_startup_facts_watched(
+    state: &crate::state::AppState,
+    session_ids: &[String],
+    window: std::time::Duration,
+    watch: bool,
+) {
+    ah_local_db::SessionWaitStateStore::on_row_written(wait_row_written);
+    let scope = database_scope(state);
+    // Started before the read (once per database: a running watcher takes
+    // this take of the facts on its next tick), so a write by another
+    // process after it is compared too: the watcher compares every fact
+    // once the read is in. Started with no seeded session too: the
+    // ended-card cache needs it (`crate::ended_cards`).
+    if watch {
+        crate::wait_facts_watch::start(state, scope);
+    }
+    if session_ids.is_empty() {
+        return;
+    }
+    let generation = FACTS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let until = std::time::Instant::now() + window;
+    STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
+        scope,
+        StartupFacts {
+            waits_until: Some(until),
+            costs_until: until,
+            generation,
+            filled: false,
+            waits: Default::default(),
+            costs: Default::default(),
+            written: Default::default(),
+            seeded: session_ids.iter().cloned().collect(),
+            installed: Default::default(),
+        },
+    );
+    let pool = state.db.read_pool();
+    let waits = match SessionWaitStateStore::get_many(pool, session_ids).await {
+        Ok(records) => {
+            let mut waits = session_ids
+                .iter()
+                .map(|id| (id.clone(), None))
+                .collect::<std::collections::HashMap<_, _>>();
+            for record in records {
+                waits.insert(record.session_id.clone(), Some(record));
+            }
+            waits
+        }
+        Err(error) => {
+            tracing::warn!("reading the seeded sessions' wait states failed: {error:#}");
+            Default::default()
+        }
+    };
+    let costs = match ah_local_db::RecordingSummaries::usage_folds(pool, session_ids).await {
+        Ok(folds) => folds
+            .into_iter()
+            .map(|fold| {
+                let cost = crate::recording_summaries::fold_list_cost(fold.usage_fold.as_deref());
+                (fold.session_id, cost)
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!("reading the seeded sessions' usage folds failed: {error:#}");
+            Default::default()
+        }
+    };
+    {
+        let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(facts) = facts.get_mut(&scope) {
+            // Keep what a committed write installed meanwhile; leave out what
+            // was written during the read and not (yet) installed.
+            for (id, wait) in waits {
+                if !facts.written.contains(&id) && !facts.waits.contains_key(&id) {
+                    facts.waits.insert(id, wait);
+                }
+            }
+            facts.costs = costs;
+            facts.filled = true;
+        }
+    }
+    // And their launchers, which an event stream's open checks: kept on
+    // their topics for good (a launcher never changes).
+    Box::pin(crate::handlers::sessions::remember_launchers(
+        state,
+        session_ids,
+    ))
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The watcher's side of the facts ([`crate::wait_facts_watch`], HHP-M3)
+// ---------------------------------------------------------------------------
+
+/// The watcher of take `generation` of `scope`'s facts compared every fact
+/// once after the facts' read: the wait facts are trusted with no time
+/// bound from now on, if they still are (a fact that ended at its window is
+/// never revived). `false` when those facts are gone, replaced or ended
+/// (the watcher ends). Until this, the window bounds them.
+pub(crate) fn facts_watch_trusted(scope: usize, generation: u64) -> bool {
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match facts.get_mut(&scope) {
+        Some(facts)
+            if facts.generation == generation && facts.waits_trusted(std::time::Instant::now()) =>
+        {
+            facts.waits_until = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The watcher of take `generation` of `scope`'s facts failed: every wait
+/// fact ends now (the cards read their rows again), counted.
+pub(crate) fn facts_watch_failed(scope: usize, generation: u64) {
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(facts) = facts.get_mut(&scope) {
+        if facts.generation == generation {
+            facts.waits_until = Some(std::time::Instant::now());
+            facts.waits.clear();
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).inc();
+        }
+    }
+}
+
+/// The current take of `scope`'s facts, for its watcher: its generation,
+/// the sessions it was taken for, and whether its read finished; `None`
+/// when there are none, or they ended (their window passed, or a watcher
+/// failure ended them).
+pub(crate) fn facts_watch_current(scope: usize) -> Option<(u64, Vec<String>, bool)> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts
+        .get(&scope)
+        .filter(|facts| facts.waits_trusted(std::time::Instant::now()))?;
+    let mut ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
+    ids.sort_unstable();
+    Some((facts.generation, ids, facts.filled))
+}
+
+/// Compare take `generation` of `scope`'s wait facts with the rows as
+/// `stored` (read on the watcher's own connection, without their folds) and
+/// drop every fact the table contradicts: a row written by another
+/// connection, which no in-process hook saw. Returns how many it dropped.
+///
+/// A stored row that equals a pending in-process write of its session (one
+/// whose transaction committed and whose install has not run yet) is this
+/// process's own, and drops nothing. A row that equals neither the fact nor
+/// a pending write moves the session's external epoch, so a pending write
+/// made before it is not installed over it ([`install_writes`]).
+///
+/// The race with an install is safe. If the watcher reads the row after an
+/// in-process commit and before that commit's install, it finds its own
+/// pending write and keeps the fact dropped by the write's hook; the install
+/// then puts the current row in. If another process writes the row between
+/// an in-process commit and its install, and no tick runs in between, the
+/// install puts the in-process row back, and the next tick finds the stored
+/// row differs and drops it: such a fact is stale for at most one poll
+/// ([`crate::wait_facts_watch::WATCH_INTERVAL`]). It is never kept longer.
+/// `last_seen` is the watcher's memory of each row as it last read it.
+pub(crate) fn facts_watch_compare(
+    scope: usize,
+    generation: u64,
+    stored: &[ah_local_db::SessionWaitStateRecord],
+    last_seen: &mut std::collections::HashMap<String, Option<ah_local_db::SessionWaitStateRecord>>,
+) -> usize {
+    let stored = stored
+        .iter()
+        .map(|record| (record.session_id.as_str(), record))
+        .collect::<std::collections::HashMap<_, _>>();
+    let same = |a: Option<&ah_local_db::SessionWaitStateRecord>,
+                b: Option<&ah_local_db::SessionWaitStateRecord>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_projection(b),
+        _ => false,
+    };
+    let pending = PENDING_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(facts) = facts.get_mut(&scope).filter(|facts| facts.generation == generation) else {
+        return 0;
+    };
+    let mut epochs = EXTERNAL_EPOCHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut dropped = 0;
+    let ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
+    for id in ids {
+        let now = stored.get(id.as_str()).copied();
+        let ours = pending
+            .values()
+            .any(|(record, _)| record.session_id == id && same(Some(record), now));
+        let seen_changed = last_seen.get(&id).is_some_and(|seen| !same(seen.as_ref(), now));
+        match facts.waits.get(&id) {
+            Some(fact) if !ours && !same(fact.as_ref(), now) => {
+                facts.waits.remove(&id);
+                *epochs.entry(id.clone()).or_insert(0) += 1;
+                dropped += 1;
+                ah_hub_metrics::hub().wait_facts_dropped_total.with(&["external_write"]).inc();
+            }
+            None if !ours && seen_changed => {
+                *epochs.entry(id.clone()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+        last_seen.insert(id, now.cloned());
+    }
+    dropped
+}
+
+/// `session_id`'s wait row from the startup facts while they are trusted:
+/// `Some(None)` when it has none, `None` when they do not answer.
+pub(crate) fn startup_wait(
+    state: &crate::state::AppState,
+    session_id: &str,
+) -> Option<Option<ah_local_db::SessionWaitStateRecord>> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts.get(&database_scope(state))?;
+    facts
+        .waits_trusted(std::time::Instant::now())
+        .then(|| facts.waits.get(session_id).cloned())?
+}
+
+/// `session_id`'s card cost from the startup facts while they are trusted.
+pub(crate) fn startup_cost(
+    state: &crate::state::AppState,
+    session_id: &str,
+) -> Option<Option<ah_rest_api_contract::SessionListCost>> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts.get(&database_scope(state))?;
+    (std::time::Instant::now() < facts.costs_until).then(|| facts.costs.get(session_id).cloned())?
+}
+
+/// The watch cards' wait-row reads, coalesced ([`awaits_input_of`]).
+static WAIT_ROWS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<ah_local_db::SessionWaitStateRecord>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The scope a coalesced read or catch-up of `state` is keyed by: its
+/// database, so two databases (tests) never share one.
+fn database_scope(state: &crate::state::AppState) -> usize {
+    std::sync::Arc::as_ptr(&state.db) as usize
+}
+
+/// The drifted rows waiting for [`catch_up_coalesced`]'s task, by database.
+/// The drifted ids pending per database, with the pool to write them on.
+type PendingCatchUps =
+    std::collections::HashMap<usize, (sqlx::AnyPool, std::collections::HashSet<String>)>;
+
+static PENDING_CATCH_UPS: std::sync::LazyLock<std::sync::Mutex<PendingCatchUps>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Catch `session_id`'s drifted row up in the background, coalesced
+/// (HHP-M6): one task per database drains every drifted id pending, so each
+/// is written once, in [`CATCH_UP_BATCH`] transactions, rather than one
+/// write transaction on the main pool per read that saw it drift (a
+/// restart's batch of cards, each of which re-reads its row on every
+/// change). Counted as `ah_hub_wait_state_catch_ups_total`, its rows and its
+/// time.
+fn catch_up_coalesced(state: &crate::state::AppState, session_id: &str) {
+    let scope = database_scope(state);
+    let start = {
+        let mut pending = PENDING_CATCH_UPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = !pending.contains_key(&scope);
+        pending
+            .entry(scope)
+            .or_insert_with(|| (state.db.pool().clone(), std::collections::HashSet::new()))
+            .1
+            .insert(session_id.to_string());
+        start
+    };
+    if !start {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let (pool, ids) = {
+                let mut pending =
+                    PENDING_CATCH_UPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some((pool, ids)) = pending.get_mut(&scope) else {
+                    return;
+                };
+                if ids.is_empty() {
+                    pending.remove(&scope);
+                    return;
+                }
+                (
+                    pool.clone(),
+                    std::mem::take(ids).into_iter().collect::<Vec<_>>(),
+                )
+            };
+            let started = std::time::Instant::now();
+            let metrics = ah_hub_metrics::hub();
+            match installing(catch_up_statuses(&pool, Some(&ids))).await {
+                Ok(rows) => {
+                    metrics.wait_state_catch_up_rows_total.with(&[]).add(rows as u64);
+                }
+                Err(error) => tracing::warn!(
+                    "catching the wait states up with the session statuses failed: {error:#}"
+                ),
+            }
+            metrics.wait_state_catch_ups_total.with(&[]).inc();
+            metrics
+                .wait_state_catch_up_ms_total
+                .with(&[])
+                .add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+    });
+}
+
 /// [`copy_rows_into`] for a reader that holds the database's pool rather than
 /// the server state (the plugin `sessions.read` source,
 /// [`crate::plugin_sessions`]).
@@ -1060,6 +1934,31 @@ pub async fn copy_rows_from_pool_into<'a>(
     }
 }
 
+/// The wait `record` says once re-projected with `status`, its session's
+/// status in the `sessions` table now (`None`: the session has no row, or
+/// it is not known): what [`catch_up_status`] would write, read without
+/// writing it (Hub Hot-Path Performance HHP-M3; the drift repair itself
+/// runs off the request path, [`crate::inbox_upkeep`]).
+pub fn waiting_at_status(
+    record: &SessionWaitStateRecord,
+    status: Option<&SessionStatus>,
+) -> Option<Waiting> {
+    let Some(status) = status else {
+        return waiting_of(record);
+    };
+    let row = match WaitStateRow::from_record(record) {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(session_id = %record.session_id, "an unreadable wait-state row: {error:#}");
+            return None;
+        }
+    };
+    match set_status(row, status.clone()) {
+        None => waiting_of(record),
+        Some(row) => waiting_of(&row.to_record().ok()?),
+    }
+}
+
 /// The inbox's [`Waiting`] a row holds: `None` when the row needs no input,
 /// or holds a wait this build cannot read (logged; the backfill's refold of
 /// an older fold version rewrites it).
@@ -1089,6 +1988,7 @@ pub fn waiting_of(record: &SessionWaitStateRecord) -> Option<Waiting> {
                 question: record.question.clone(),
                 request_id: record.request_id.clone(),
                 budget,
+                last_message: record.last_message.clone(),
             })
         };
     match read() {
@@ -1203,8 +2103,9 @@ async fn history_of(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<History>> {
-    crate::handlers::sessions::count_history_load("wait_state", session_id);
+    crate::handlers::sessions::count_history_load("wait_state", caller, session_id);
     match source {
         HistorySource::Store => {
             let events = store_events(pool, session_id).await?;
@@ -1247,9 +2148,10 @@ pub async fn rebuild_row(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<RebuiltRow>> {
     let current = SessionWaitStateStore::get(pool, session_id).await?;
-    let Some(history) = history_of(pool, source, session_id).await? else {
+    let Some(history) = history_of(pool, source, session_id, caller).await? else {
         return Ok(None);
     };
     let meta = {
@@ -1328,6 +2230,9 @@ pub struct BackfillPass {
     /// Sessions whose history could not be read now: left for the next idle
     /// period (`skipped`).
     pub unreadable: usize,
+    /// The rests it took ([`crate::background_pace::Pace`]): one after each
+    /// session it read, so the pass is paced like the recordings' backfill.
+    pub rested: usize,
 }
 
 impl BackfillPass {
@@ -1338,20 +2243,44 @@ impl BackfillPass {
 }
 
 /// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], newest first
-/// (the `sessions` table's, then the recording-only sessions'), each rebuilt
-/// from its history and written over the version it read
-/// ([`rebuild_row`], [`commit_rebuilt`]). Sessions in `skipped` (their history
-/// could not be read in an earlier pass) are passed over, and those this pass
-/// cannot read are added to it.
+/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`]: the active
+/// sessions first (their rows are the ones the inbox and the cards need),
+/// then the rest of the `sessions` table newest first, then the
+/// recording-only sessions. Each is rebuilt from its history and written over
+/// the version it read ([`rebuild_row`], [`commit_rebuilt`]). Sessions in
+/// `skipped` (their history could not be read in an earlier pass) are passed
+/// over, and those this pass cannot read are added to it.
+///
+/// Paced ([`crate::background_pace::Pace`]): one session at a time, with a
+/// rest after each of three times its work (longer while the pool is busy),
+/// so the pass takes about a quarter of a core and of the database. The
+/// first start of a server whose sessions have no rows yet (an upgrade to
+/// the persisted wait state: every session of a hub, ~29.5k on production)
+/// replayed every history back to back, unpaced, and with the recordings'
+/// refolds starved the hub (PIN 25.3, rolled back 2026-11-30).
 pub async fn backfill_pass(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     skipped: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<BackfillPass> {
     let limit = i64::try_from(BACKFILL_BATCH + skipped.len()).unwrap_or(i64::MAX);
-    let mut batch = SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+    let active = crate::roster::active_statuses()
+        .map(crate::models::DatabaseSessionStore::session_status_to_string)
+        .collect::<Vec<_>>();
+    let mut batch = SessionWaitStateStore::missing_or_stale_in_statuses(
+        pool,
+        &active,
+        limit,
+        WAIT_FOLD_VERSION,
+    )
+    .await?;
     batch.retain(|session_id| !skipped.contains(session_id));
+    if batch.len() < BACKFILL_BATCH {
+        let mut rest =
+            SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+        rest.retain(|session_id| !skipped.contains(session_id) && !batch.contains(session_id));
+        batch.extend(rest);
+    }
     if batch.len() < BACKFILL_BATCH {
         let mut recorded =
             SessionWaitStateStore::recording_only_missing_or_stale(pool, limit, WAIT_FOLD_VERSION)
@@ -1360,16 +2289,21 @@ pub async fn backfill_pass(
         batch.extend(recorded);
     }
     batch.truncate(BACKFILL_BATCH);
+    let pace = crate::background_pace::Pace::new(Some(pool.clone()));
     let mut pass = BackfillPass::default();
     for session_id in batch {
-        match rebuild_row(pool, source, &session_id).await? {
-            Some(rebuilt) => {
-                if commit_rebuilt(pool, &rebuilt).await? {
-                    pass.built += 1;
-                } else {
-                    pass.overtaken += 1;
-                }
-            }
+        let started = std::time::Instant::now();
+        // The work: the history's replay and the row's write. `None`: the
+        // history could not be read; `Some(written)`.
+        let outcome = match rebuild_row(pool, source, &session_id, "wait_state_backfill").await? {
+            Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
+            None => None,
+        };
+        pace.rest_after(started.elapsed()).await;
+        pass.rested += 1;
+        match outcome {
+            Some(true) => pass.built += 1,
+            Some(false) => pass.overtaken += 1,
             None => {
                 pass.unreadable += 1;
                 skipped.insert(session_id);
@@ -1656,6 +2590,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: batch.clone(),
+                folded: None,
             })
             .await
         );
@@ -1676,6 +2611,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: batch,
+                folded: None,
             })
             .await
         );
@@ -1693,6 +2629,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(4, resumed(4))],
+                folded: None,
             })
             .await
         );
@@ -1712,6 +2649,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(4, resumed(4))],
+                folded: None,
             })
             .await
         );
@@ -1737,6 +2675,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(5, published)],
+                folded: None,
             })
             .await
         );
@@ -1854,6 +2793,7 @@ mod tests {
             restarted: false,
             untrusted: false,
             events: vec![(1, question(1))],
+            folded: None,
         };
         assert!(advance_recording_in_tx(&mut tx, "s", &blocks, None).await.unwrap());
         tx.commit().await.unwrap();
@@ -1872,9 +2812,815 @@ mod tests {
             restarted: false,
             untrusted: false,
             events: vec![(2, resumed(2))],
+            folded: None,
         };
         assert!(!advance_recording_in_tx(&mut tx, "s", &stale, None).await.unwrap());
         tx.rollback().await.unwrap();
         assert!(SessionWaitStateStore::get(db.pool(), "s").await.unwrap().is_none());
+    }
+
+    /// One step of a fold's read: an event at its position, or the tail
+    /// reading the file again from its start (`placed`: another file).
+    #[derive(Clone)]
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "a test's read steps, a handful held in one Vec"
+    )]
+    enum Read {
+        Event(i64, SessionEvent),
+        Restart { placed: bool },
+    }
+
+    /// The blocks one fold's read gives the write, both ways: the events kept
+    /// for the write to replay (the old way), and the same events folded as
+    /// they are read ([`RecordingWaitFold`]).
+    fn blocks_both_ways(
+        base: Option<&SessionWaitStateRecord>,
+        from_start: bool,
+        reads: &[Read],
+    ) -> (RecordingBlocks, RecordingBlocks) {
+        let base_version = base.map(|row| row.version);
+        let mut kept = RecordingBlocks {
+            base_version,
+            from_start,
+            ..RecordingBlocks::default()
+        };
+        let mut fold = RecordingWaitFold::new("s", base, from_start && base_version.is_none());
+        let mut restarted = false;
+        for read in reads {
+            match read {
+                Read::Event(pos, event) => {
+                    kept.events.push((*pos, event.clone()));
+                    fold.apply(*pos, event);
+                }
+                Read::Restart { placed } => {
+                    kept.events.clear();
+                    fold.restart(*placed);
+                    restarted |= *placed;
+                }
+            }
+        }
+        kept.restarted = restarted;
+        let folded = RecordingBlocks {
+            base_version,
+            from_start,
+            restarted,
+            folded: Some(Box::new(fold.finish())),
+            ..RecordingBlocks::default()
+        };
+        (kept, folded)
+    }
+
+    async fn write_blocks(db: &ah_local_db::Database, blocks: &RecordingBlocks) -> Option<bool> {
+        let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+        let written = advance_recording_reporting_in_tx(&mut tx, "s", blocks, None).await.unwrap();
+        tx.commit().await.unwrap();
+        written
+    }
+
+    /// The stored row without what the store stamps on each write (its
+    /// version, the clock in microseconds or one more, and its time): two
+    /// writes of the same row never share those.
+    async fn stored(db: &ah_local_db::Database) -> Option<SessionWaitStateRecord> {
+        SessionWaitStateStore::get(db.pool(), "s").await.unwrap().map(|row| {
+            SessionWaitStateRecord {
+                version: 0,
+                updated_at: String::new(),
+                ..row
+            }
+        })
+    }
+
+    /// The version `db` stamped on its row, which guards a write made from
+    /// a read of that row: each twin stamps its own.
+    async fn row_version(db: &ah_local_db::Database) -> Option<i64> {
+        SessionWaitStateStore::get(db.pool(), "s").await.unwrap().map(|row| row.version)
+    }
+
+    /// Two databases with the same base row: `base` written as one fold of
+    /// the whole file (none when empty).
+    async fn twin_databases(
+        base: &[(i64, SessionEvent)],
+    ) -> (ah_local_db::Database, ah_local_db::Database) {
+        let (replayed, folded) = (database().await, database().await);
+        if !base.is_empty() {
+            for db in [&replayed, &folded] {
+                let blocks = RecordingBlocks {
+                    from_start: true,
+                    events: base.to_vec(),
+                    ..RecordingBlocks::default()
+                };
+                // Written (`Some`); whether it changed a wait depends on the
+                // history's last event, which the cases do not need.
+                assert!(
+                    write_blocks(db, &blocks).await.is_some(),
+                    "the base row is written"
+                );
+            }
+        }
+        (replayed, folded)
+    }
+
+    /// One shape of a fold for the test below: its name, the row's history
+    /// before the fold, whether the fold reads from the start, and its reads.
+    type FoldCase<'a> = (&'a str, &'a [(i64, SessionEvent)], bool, Vec<Read>);
+
+    /// S2 (hub list climbs, 2026-12-06): a fold's wait-relevant events
+    /// folded as they are read write the row their replay writes, in every
+    /// shape a fold has: the whole file with no row (a rebuild), a fold on
+    /// from a row's mark (some events at or below it), a fold from the start
+    /// over an existing row (a usage fill), a fold whose file turned out to
+    /// be another one halfway (a restart: rebuilt from the new file alone),
+    /// and a tail that reports its start before any block.
+    #[tokio::test]
+    async fn folding_wait_events_as_read_writes_the_row_their_replay_writes() {
+        let history = [
+            (1, parked(1)),
+            (2, resumed(2)),
+            (3, question(3)),
+            (4, resumed(4)),
+        ];
+        let later = vec![
+            Read::Event(3, question(3)),
+            Read::Event(5, parked(5)),
+            Read::Event(6, resumed(6)),
+            Read::Event(7, question(7)),
+        ];
+        let cases: Vec<FoldCase<'_>> = vec![
+            (
+                "the whole file, no row",
+                &[][..],
+                true,
+                history.iter().map(|(pos, event)| Read::Event(*pos, event.clone())).collect(),
+            ),
+            ("on from the row's mark", &history[..], false, later.clone()),
+            (
+                "from the start over a row",
+                &history[..],
+                true,
+                history
+                    .iter()
+                    .map(|(pos, event)| Read::Event(*pos, event.clone()))
+                    .chain(later.clone())
+                    .collect(),
+            ),
+            (
+                "another file halfway",
+                &history[..],
+                false,
+                [
+                    Read::Event(5, parked(5)),
+                    Read::Event(6, resumed(6)),
+                    Read::Restart { placed: true },
+                    Read::Event(1, question(1)),
+                    Read::Event(2, resumed(2)),
+                    Read::Event(3, parked(3)),
+                ]
+                .to_vec(),
+            ),
+            (
+                "the tail's start before any block",
+                &[][..],
+                true,
+                [
+                    Read::Restart { placed: false },
+                    Read::Event(1, question(1)),
+                    Read::Event(2, resumed(2)),
+                ]
+                .to_vec(),
+            ),
+        ];
+        for (case, base, from_start, reads) in cases {
+            let (replayed, folded) = twin_databases(base).await;
+            // The twins' base rows are equal but for what the store stamps
+            // (version, time): the fold starts from the replayed twin's row,
+            // and each write is guarded by its own twin's version.
+            let base_row = SessionWaitStateStore::get(replayed.pool(), "s").await.unwrap();
+            let (kept, mut folding) = blocks_both_ways(base_row.as_ref(), from_start, &reads);
+            folding.base_version = row_version(&folded).await;
+            let replay_answer = write_blocks(&replayed, &kept).await;
+            assert!(replay_answer.is_some(), "{case}: the replay writes");
+            assert_eq!(
+                replay_answer,
+                write_blocks(&folded, &folding).await,
+                "{case}: the same answer"
+            );
+            assert_eq!(
+                stored(&replayed).await,
+                stored(&folded).await,
+                "{case}: the same row"
+            );
+        }
+    }
+
+    /// S2: a row that changed between the fold's read and its write is not
+    /// written either way (the fold runs again), also when none of the
+    /// fold's events changes the row it read; the fold made again from the
+    /// new row writes what the replay writes.
+    #[tokio::test]
+    async fn a_folded_read_of_a_row_that_changed_since_is_not_written() {
+        let history = [(1, parked(1)), (2, resumed(2)), (3, question(3))];
+        let (replayed, folded) = twin_databases(&history).await;
+        let read = SessionWaitStateStore::get(replayed.pool(), "s").await.unwrap();
+        // Only events at or below the row's mark: they change nothing.
+        let stale_reads = [Read::Event(2, resumed(2)), Read::Event(3, question(3))];
+        let (kept, mut folding) = blocks_both_ways(read.as_ref(), false, &stale_reads);
+        folding.base_version = row_version(&folded).await;
+        assert_eq!(
+            folding.folded.as_ref().map(|folded| folded.changed),
+            Some(false)
+        );
+        // The row is forgotten (a re-import) between the read and the write.
+        for db in [&replayed, &folded] {
+            let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+            reset_recording_in_tx(&mut tx, "s").await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(
+            write_blocks(&replayed, &kept).await,
+            None,
+            "the replay: not written"
+        );
+        assert_eq!(
+            write_blocks(&folded, &folding).await,
+            None,
+            "the fold: not written"
+        );
+        assert_eq!(stored(&replayed).await, None);
+        assert_eq!(stored(&folded).await, None);
+        // The fold made again, from the new (absent) row and the file's start.
+        let again: Vec<Read> =
+            history.iter().map(|(pos, event)| Read::Event(*pos, event.clone())).collect();
+        let (kept, folding) = blocks_both_ways(None, true, &again);
+        let replay_answer = write_blocks(&replayed, &kept).await;
+        assert!(replay_answer.is_some(), "the replay builds the row again");
+        assert_eq!(replay_answer, write_blocks(&folded, &folding).await);
+        assert!(stored(&folded).await.is_some(), "the row is built again");
+        assert_eq!(stored(&replayed).await, stored(&folded).await);
+    }
+}
+
+#[cfg(test)]
+mod startup_facts_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ah_rest_api_contract::SessionStatus;
+
+    use super::*;
+
+    /// A hub state on a file database (its read pool apart from its main
+    /// pool), in `dir`.
+    async fn file_state(dir: &std::path::Path) -> crate::state::AppState {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let url = format!("sqlite:{}", dir.join("hub.sqlite").display());
+        state.db = Arc::new(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("a file database"),
+        );
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        state
+    }
+
+    /// A running session's wait row, written as another process would:
+    /// plain SQL, which no hook sees.
+    async fn write_row_elsewhere(state: &crate::state::AppState, id: &str, needs_input: bool) {
+        sqlx::query(
+            "INSERT INTO session_wait_state (session_id, org_id, needs_input, status, fold, \
+             fold_version, origin, updated_at) VALUES (?, ?, ?, 'running', '{}', 0, 'test', \
+             '2026-11-28T00:00:00Z') ON CONFLICT(session_id) DO UPDATE SET \
+             needs_input = excluded.needs_input",
+        )
+        .bind(id)
+        .bind(ah_local_db::DEFAULT_TENANT_ID)
+        .bind(i64::from(needs_input))
+        .execute(state.db.pool())
+        .await
+        .expect("a wait row");
+    }
+
+    async fn hold(pool: &sqlx::AnyPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Any>> {
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        held
+    }
+
+    const AT_ONCE: Duration = Duration::from_millis(100);
+
+    async fn waits(state: &crate::state::AppState, id: &str) -> bool {
+        awaits_input_of(state, id, SessionStatus::Running).await
+    }
+
+    /// HHP-M6: within the window, the seeded sessions' wait rows come from
+    /// the startup facts with no read: every connection of both pools held,
+    /// a waiting session and one without a row answer at once. Revert check:
+    /// a session the facts do not hold waits for the read pool.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn startup_facts_answer_with_no_read_within_the_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-waiting", true).await;
+        write_row_elsewhere(&state, "facts-not-held", true).await;
+        let ids = vec!["facts-waiting".to_string(), "facts-no-row".to_string()];
+        take_startup_facts(&state, &ids, STARTUP_FACTS_WINDOW).await;
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "facts-waiting"))
+                .await
+                .expect("no read"),
+            "the waiting session's fact"
+        );
+        assert!(
+            !tokio::time::timeout(AT_ONCE, waits(&state, "facts-no-row"))
+                .await
+                .expect("no read"),
+            "no row: not waiting"
+        );
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "facts-not-held")).await.is_err(),
+            "a session the facts do not hold reads its row"
+        );
+    }
+
+    /// HHP-M6: a row written in this process (through `upsert_in_tx`) is no
+    /// longer a startup fact: the next read reads the row and sees the write.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_in_process_write_drops_the_startup_fact() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-written", true).await;
+        take_startup_facts(&state, &["facts-written".to_string()], STARTUP_FACTS_WINDOW).await;
+        assert!(waits(&state, "facts-written").await, "the fact: waiting");
+        let mut record =
+            SessionWaitStateStore::get_many(state.db.pool(), &["facts-written".to_string()])
+                .await
+                .expect("read")
+                .pop()
+                .expect("the row");
+        record.needs_input = false;
+        let mut tx = state.db.pool().begin().await.expect("a transaction");
+        SessionWaitStateStore::upsert_in_tx(&mut tx, &record).await.expect("the write");
+        tx.commit().await.expect("commit");
+        assert!(
+            startup_wait(&state, "facts-written").is_none(),
+            "the fact is dropped"
+        );
+        assert!(!waits(&state, "facts-written").await, "the row as written");
+    }
+
+    /// HHP-M6: another process's write (plain SQL, no hook) may be served
+    /// stale within the window, and is seen once the window ends, when the
+    /// cards read their rows again. Without a watcher (as on PostgreSQL):
+    /// with one, the write is seen within one poll instead, which may come
+    /// before this test's first read (HHP-M3,
+    /// `another_connections_write_drops_the_watched_fact_within_one_poll`).
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn after_the_window_another_connections_write_is_seen() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-elsewhere", true).await;
+        let window = Duration::from_millis(200);
+        take_startup_facts_watched(&state, &["facts-elsewhere".to_string()], window, false).await;
+        write_row_elsewhere(&state, "facts-elsewhere", false).await;
+        assert!(
+            waits(&state, "facts-elsewhere").await,
+            "within the window, the fact (bounded staleness)"
+        );
+        tokio::time::sleep(window + Duration::from_millis(50)).await;
+        assert!(
+            !waits(&state, "facts-elsewhere").await,
+            "after the window, the row as the other connection wrote it"
+        );
+    }
+
+    /// A wait row read back with `needs_input` set as given, written in this
+    /// process (through `upsert_in_tx`) in a transaction that commits.
+    async fn write_in_process(
+        state: &crate::state::AppState,
+        id: &str,
+        needs_input: bool,
+    ) -> Result<(), sqlx::Error> {
+        let mut record = SessionWaitStateStore::get_many(state.db.pool(), &[id.to_string()])
+            .await
+            .expect("read")
+            .pop()
+            .expect("the row");
+        record.needs_input = needs_input;
+        let mut tx = state.db.pool().begin().await?;
+        SessionWaitStateStore::upsert_in_tx(&mut tx, &record).await.expect("the write");
+        tx.commit().await
+    }
+
+    /// HHP-M6, keeping the facts current: a write that commits is installed,
+    /// so the card answers the new state with no read (both pools held).
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_committed_write_is_installed_in_the_startup_facts() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-current", true).await;
+        take_startup_facts(&state, &["facts-current".to_string()], STARTUP_FACTS_WINDOW).await;
+        installing(write_in_process(&state, "facts-current", false))
+            .await
+            .expect("committed");
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            !tokio::time::timeout(AT_ONCE, waits(&state, "facts-current"))
+                .await
+                .expect("answered from the installed row, no read"),
+            "the committed state"
+        );
+    }
+
+    /// HHP-M6: a write whose transaction does not commit is not installed;
+    /// its fact stays dropped and the card reads the row (the revert check:
+    /// with both pools held it waits).
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_rolled_back_write_is_not_installed() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-rolled-back", true).await;
+        take_startup_facts(
+            &state,
+            &["facts-rolled-back".to_string()],
+            STARTUP_FACTS_WINDOW,
+        )
+        .await;
+        let rolled_back = installing(async {
+            let mut record = SessionWaitStateStore::get_many(
+                state.db.pool(),
+                &["facts-rolled-back".to_string()],
+            )
+            .await
+            .expect("read")
+            .pop()
+            .expect("the row");
+            record.needs_input = false;
+            let mut tx = state.db.pool().begin().await.expect("a transaction");
+            SessionWaitStateStore::upsert_in_tx(&mut tx, &record).await.expect("the write");
+            drop(tx);
+            Err::<(), &str>("rolled back")
+        })
+        .await;
+        assert!(rolled_back.is_err());
+        assert!(
+            startup_wait(&state, "facts-rolled-back").is_none(),
+            "not installed"
+        );
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "facts-rolled-back")).await.is_err(),
+            "the card reads the row"
+        );
+    }
+
+    /// HHP-M6: two committed writes installed out of order keep the newer.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn out_of_order_commits_keep_the_newer_write() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-ordered", true).await;
+        take_startup_facts(&state, &["facts-ordered".to_string()], STARTUP_FACTS_WINDOW).await;
+        let (older, older_writes) =
+            collect_writes(write_in_process(&state, "facts-ordered", true)).await;
+        older.expect("committed");
+        let (newer, newer_writes) =
+            collect_writes(write_in_process(&state, "facts-ordered", false)).await;
+        newer.expect("committed");
+        install_writes(&newer_writes);
+        install_writes(&older_writes);
+        let installed = startup_wait(&state, "facts-ordered").flatten().expect("installed");
+        assert!(
+            !installed.needs_input,
+            "the newer write, not the older one installed later"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The startup facts' watcher (HHP-M3, `crate::wait_facts_watch`)
+    // -----------------------------------------------------------------------
+
+    use crate::wait_facts_watch::WATCH_INTERVAL;
+
+    /// Wait for the watcher to complete `n` more ticks (at most 30 s, a bound
+    /// only a stuck watcher reaches): "within one poll" is checked as "by the
+    /// second completed tick after the write", whatever the host's load.
+    async fn watcher_ticks(n: u64) {
+        let start = crate::wait_facts_watch::ticks();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while crate::wait_facts_watch::ticks() < start + n {
+            assert!(std::time::Instant::now() < deadline, "the watcher ticks");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Whether `state`'s wait facts are watched: compared once after their
+    /// read, with no time bound since.
+    fn watched(state: &crate::state::AppState) -> bool {
+        STARTUP_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&database_scope(state))
+            .is_some_and(|facts| facts.filled && facts.waits_until.is_none())
+    }
+
+    async fn until(what: &str, bound: Duration, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + bound;
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} within {bound:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The facts of `ids` taken and watched.
+    async fn watched_facts(state: &crate::state::AppState, ids: &[&str]) {
+        let ids = ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+        take_startup_facts(state, &ids, STARTUP_FACTS_WINDOW).await;
+        until("the facts are watched", Duration::from_secs(5), || {
+            watched(state)
+        })
+        .await;
+    }
+
+    /// Another connection writes `kind` into `id`'s row, as another process
+    /// would: plain SQL, no hook.
+    async fn write_kind_elsewhere(state: &crate::state::AppState, id: &str, kind: &str) {
+        sqlx::query("UPDATE session_wait_state SET kind = ? WHERE session_id = ?")
+            .bind(kind)
+            .bind(id)
+            .execute(state.db.pool())
+            .await
+            .expect("the other connection's write");
+    }
+
+    fn fact(
+        state: &crate::state::AppState,
+        id: &str,
+    ) -> Option<Option<ah_local_db::SessionWaitStateRecord>> {
+        startup_wait(state, id)
+    }
+
+    fn external_drops() -> u64 {
+        ah_hub_metrics::hub().wait_facts_dropped_total.with(&["external_write"]).get()
+    }
+
+    /// (a) HHP-M3: a write from another connection (another process's
+    /// shape, which no hook sees) drops the watched fact within one poll,
+    /// counted, and the card then reads the row as written.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn another_connections_write_drops_the_watched_fact_within_one_poll() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-external", true).await;
+        watched_facts(&state, &["watch-external"]).await;
+        assert!(
+            fact(&state, "watch-external").flatten().is_some_and(|row| row.needs_input),
+            "the fact"
+        );
+        let drops = external_drops();
+        write_row_elsewhere(&state, "watch-external", false).await;
+        // The tick that runs after the write commits sees data_version move.
+        watcher_ticks(2).await;
+        assert!(
+            fact(&state, "watch-external").is_none(),
+            "dropped by the second tick after the write"
+        );
+        assert!(external_drops() > drops, "counted");
+        assert!(!waits(&state, "watch-external").await, "the row as written");
+    }
+
+    /// (b) HHP-M3: in-process writes keep fanout's install path: the fact
+    /// stays current with no read, and the watcher, which sees the commit
+    /// move `data_version`, does not drop it. An install delayed past
+    /// several watcher ticks ends with the current row, never the old one.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_watcher_keeps_in_process_installs_even_when_delayed() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-own", true).await;
+        watched_facts(&state, &["watch-own"]).await;
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-own", false)).await;
+        committed.expect("committed");
+        // Ticks run between the commit and its install: they find this
+        // process's own pending write.
+        watcher_ticks(3).await;
+        install_writes(&written);
+        let installed = fact(&state, "watch-own");
+        assert!(
+            installed.is_none() || installed.clone().flatten().is_some_and(|row| !row.needs_input),
+            "the current row or none, never the old one: {installed:?}"
+        );
+        assert!(
+            installed.flatten().is_some_and(|row| !row.needs_input),
+            "the install is kept: the watcher saw this process's own write"
+        );
+        watcher_ticks(3).await;
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            !tokio::time::timeout(AT_ONCE, waits(&state, "watch-own"))
+                .await
+                .expect("answered from the fact, no read"),
+            "the committed state, still a fact after the watcher's ticks"
+        );
+    }
+
+    /// (c) HHP-M3: watched facts answer after their window.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn watched_facts_outlive_their_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-window", true).await;
+        let window = Duration::from_secs(1);
+        take_startup_facts(&state, &["watch-window".to_string()], window).await;
+        until("the facts are watched", window, || watched(&state)).await;
+        tokio::time::sleep(window + WATCH_INTERVAL).await;
+        assert!(
+            fact(&state, "watch-window").flatten().is_some_and(|row| row.needs_input),
+            "still a fact after the window"
+        );
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "watch-window"))
+                .await
+                .expect("answered from the fact, no read"),
+            "the fact"
+        );
+    }
+
+    /// (d) HHP-M3, the revert check of (c): with no watcher the facts end
+    /// at their window, and the card reads the row (with both pools held it
+    /// waits).
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn unwatched_facts_end_at_their_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-none", true).await;
+        let window = Duration::from_millis(200);
+        take_startup_facts_watched(&state, &["watch-none".to_string()], window, false).await;
+        assert!(
+            fact(&state, "watch-none").is_some(),
+            "a fact within the window"
+        );
+        tokio::time::sleep(window + WATCH_INTERVAL).await;
+        assert!(fact(&state, "watch-none").is_none(), "no fact after it");
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "watch-none")).await.is_err(),
+            "the card reads the row"
+        );
+    }
+
+    /// (e) HHP-M3: a watcher that cannot open its connection ends every
+    /// wait fact at once, counted.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_failed_watcher_ends_the_facts_at_once() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-failed", true).await;
+        take_startup_facts_watched(
+            &state,
+            &["watch-failed".to_string()],
+            STARTUP_FACTS_WINDOW,
+            false,
+        )
+        .await;
+        assert!(fact(&state, "watch-failed").is_some(), "a fact");
+        let failures =
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get();
+        let missing = format!(
+            "sqlite:{}?mode=ro",
+            tmp.path().join("no-such-dir/hub.sqlite").display()
+        );
+        let missing = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy(&missing)
+            .expect("a lazy pool");
+        crate::wait_facts_watch::start_at(&state, database_scope(&state), missing)
+            .expect("no watcher runs for this database yet")
+            .await
+            .expect("the watcher's task");
+        assert!(fact(&state, "watch-failed").is_none(), "the facts ended");
+        assert!(
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get()
+                > failures,
+            "counted"
+        );
+    }
+
+    /// (f) HHP-M3: another connection writes the row between an in-process
+    /// commit and that commit's install. When a watcher tick runs before the
+    /// install, the install is not made; when none does, the install's row
+    /// is dropped by the next tick. The in-process row is never kept past
+    /// one poll.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_external_write_between_a_commit_and_its_install_wins() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        for id in ["watch-race-ticked", "watch-race-unticked"] {
+            write_row_elsewhere(&state, id, true).await;
+        }
+        watched_facts(&state, &["watch-race-ticked", "watch-race-unticked"]).await;
+        let stale = |id: &str| {
+            fact(&state, id)
+                .flatten()
+                .is_some_and(|row| row.kind.as_deref() != Some("external"))
+        };
+
+        // A tick between the external write and the install.
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-race-ticked", false)).await;
+        committed.expect("committed");
+        write_kind_elsewhere(&state, "watch-race-ticked", "external").await;
+        watcher_ticks(3).await;
+        install_writes(&written);
+        assert!(
+            fact(&state, "watch-race-ticked").is_none(),
+            "not installed over the other connection's write"
+        );
+
+        // No tick in between: the install's row lasts at most one poll.
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-race-unticked", false)).await;
+        committed.expect("committed");
+        write_kind_elsewhere(&state, "watch-race-unticked", "external").await;
+        install_writes(&written);
+        watcher_ticks(2).await;
+        assert!(
+            !stale("watch-race-unticked"),
+            "the installed row is dropped by the second tick after the install"
+        );
+        assert!(
+            !waits(&state, "watch-race-unticked").await,
+            "the card answers the row as stored"
+        );
     }
 }

@@ -75,6 +75,7 @@ impl TaskController for RecordingController {
 fn task_request(workspace: &str) -> CreateTaskRequest {
     CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -117,7 +118,7 @@ fn task_request(workspace: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -132,6 +133,7 @@ fn task_request(workspace: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

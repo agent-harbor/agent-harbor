@@ -46,8 +46,11 @@ mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
+pub mod fleet_popup;
 mod mentions;
 mod notifications;
+pub mod quit_request;
+pub mod self_relaunch;
 pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
@@ -80,6 +83,16 @@ pub use autostart::{
     render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
     uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
     windows_uninstall_command,
+};
+pub use fleet_popup::{
+    DEFAULT_POPUP_KEEP, FLEET_POPUP_CAPTURE_THEMES, FleetPopupController, MAX_POPUP_KEEP,
+    POPUP_KEEP_SECS_ENV_VAR, apply_popup_view, fleet_popup_capture_file_name, parse_popup_keep,
+    popup_keep_from_env, popup_metrics, popup_width,
+    reads::{PopupInput, fixtures_root, fleet_popup_case, fleet_popup_case_names},
+    view_model::{
+        Indicator, LineWeight, PlotLine, PopupMetrics, PopupRow, PopupTarget, PopupView, Role,
+        RowKind, build_popup_view,
+    },
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -244,6 +257,9 @@ pub enum Tier1Mode {
     PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
+    /// Render every Fleet popup case of the shared fixtures, dark and light,
+    /// to PNG files (STL-M12).
+    CaptureFleetPopup { output_dir: PathBuf },
     /// Install per-user login autostart: for `binary_path` (default: this
     /// executable), or for a packaged AppImage, `appimage`
     /// ([`autostart::appimage_background_spec`]). At most one is set.
@@ -256,6 +272,10 @@ pub enum Tier1Mode {
     },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
+    /// Ask the instance running in this logon session to quit through the
+    /// tray's Quit path (Windows only; [`quit_request`]). The executable
+    /// exits 0 when it asked one and 3 when none runs.
+    Quit,
     /// Print [`USAGE`] to stdout and exit successfully, without starting the
     /// tray or hotkeys and without touching the login item.
     Help,
@@ -375,6 +395,10 @@ Usage:
   install prints \"running: yes\" on stdout when the login supervisor runs
   the registration afterwards, and \"running: no\" otherwise.
   ah-background uninstall                  Remove per-user login autostart
+  ah-background quit                       Ask the running instance to quit
+                                           as the tray's Quit does (Windows
+                                           only); exits 0 when it asked one,
+                                           3 when none runs in this session
   ah-background -h | --help                Print this help and exit
 
 Shortcut options (global-hotkey syntax, e.g. Cmd+Shift+Space; the three
@@ -436,6 +460,9 @@ Diagnostic modes (at most one):
       Render the visual review matrix to PNG files in DIR.
   --capture-tray-gallery <PNG>
       Render every tray activity state into one PNG sprite sheet.
+  --capture-fleet-popup <DIR>
+      Render every Fleet popup case of specs/Fleet-Balance/fixtures (under
+      the current directory), dark and light, to PNG files in DIR.
   --preview <SCENARIO>
       Show the launcher with one visual review scenario applied.
   --preview-notification <LINK>
@@ -444,6 +471,9 @@ Diagnostic modes (at most one):
 Other environment:
   AH_BACKGROUND_APP_BIN  The Agent Harbor app executable that the tray's
                          \"Open Agent Harbor\" starts (set by the app).
+  AH_BACKGROUND_POPUP_KEEP_SECS
+                         Seconds a hidden Fleet popup window is kept before it
+                         is destroyed. Default: 300.
 
 -h or --help anywhere on the command line prints this help and exits 0,
 ignoring every other argument.
@@ -701,6 +731,13 @@ impl Tier1Config {
                 config.set_mode(Tier1Mode::CaptureTrayGallery {
                     output: PathBuf::from(value),
                 })?;
+            } else if arg == "--capture-fleet-popup" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-fleet-popup requires an output directory"))?;
+                config.set_mode(Tier1Mode::CaptureFleetPopup {
+                    output_dir: PathBuf::from(value),
+                })?;
             } else if arg == "--preview-notification" {
                 let value = args
                     .next()
@@ -739,6 +776,10 @@ impl Tier1Config {
             } else if arg == "uninstall" {
                 ensure_no_command_args("uninstall", &mut args)?;
                 config.set_mode(Tier1Mode::Uninstall)?;
+                return Ok(config);
+            } else if arg == "quit" {
+                ensure_no_command_args("quit", &mut args)?;
+                config.set_mode(Tier1Mode::Quit)?;
                 return Ok(config);
             } else {
                 return Err(anyhow!("unsupported argument: {arg}"));
@@ -2263,6 +2304,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
+        Tier1Mode::CaptureFleetPopup { output_dir } => fleet_popup::capture_fleet_popup(output_dir),
         Tier1Mode::Install {
             binary_path,
             appimage,
@@ -2272,6 +2314,12 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
             install_autostart(binary_path, appimage, extract_base)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
+        Tier1Mode::Quit => match quit_request::request_quit()? {
+            quit_request::QuitRequestOutcome::Signalled => Ok(()),
+            outcome @ quit_request::QuitRequestOutcome::NoInstance => {
+                Err(anyhow!("{}", outcome.message()))
+            }
+        },
         Tier1Mode::Help => print_usage(),
     }
 }
@@ -2388,8 +2436,11 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         audio_controller.clone(),
         tray_update_tx.clone(),
     );
+    // What the user is doing, for the self-relaunch's idle decision.
+    let activity = self_relaunch::ActivityTracker::default();
     let _audio_event_thread = spawn_audio_event_dispatcher(
         audio_event_rx,
+        activity.clone(),
         tray_update_tx.clone(),
         controller.weak(),
         controller.view_model_state(),
@@ -2408,6 +2459,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
             visible: controller.visible_state(),
             animation: controller.animation_state(),
             audio_controller,
+            activity: activity.clone(),
         },
         &tray_update_tx,
     );
@@ -2434,8 +2486,33 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     };
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
+    // Windows: another process (the app's updater, `ah-background quit`) asks
+    // this instance to quit through the tray's own Quit path
+    // (specs/Packaging.md § "Windows Updates"). Not fatal: without it the
+    // tray's Quit and logoff still end the instance, and the updater reports
+    // the instance as still running instead of closing it.
+    #[cfg(windows)]
+    {
+        let quit_tx = tray_action_tx.clone();
+        if let Err(err) = quit_request::listen_for_quit_requests(
+            move || {
+                let _ = quit_tx.send(TrayAction::Quit);
+            },
+            |err| {
+                write_diagnostic(format_args!(
+                    "ah-background stopped listening for quit requests: {err}"
+                ))
+            },
+        ) {
+            write_diagnostic(format_args!(
+                "ah-background could not listen for quit requests: {err:#}; \
+                 `ah-background quit` will not reach this process"
+            ));
+        }
+    }
     let _tray_action_thread = spawn_tray_action_dispatcher(
         tray_action_rx,
+        activity.clone(),
         always_on_switch,
         controller.weak(),
         controller.view_model_state(),
@@ -2477,6 +2554,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     #[cfg(feature = "tray")]
     let _system_tray = {
         let tray_settings = config.tray;
+        let tray_activity = activity.clone();
         let launcher_for_tray = controller.weak();
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let installed = std::rc::Rc::clone(&slot);
@@ -2487,6 +2565,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
                 Some(tray_update_rx),
                 dark,
                 tray_settings,
+                tray_activity,
             ) {
                 Ok(tray) => *installed.borrow_mut() = Some(tray),
                 Err(err) => write_diagnostic(format_args!(
@@ -2503,6 +2582,17 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         let _ = tray_update_rx;
         None::<()>
     };
+
+    // PKG-AREQ8 item 13: relaunch onto a replaced bundle once idle.
+    #[cfg(target_os = "macos")]
+    let _relaunch_watch = start_self_relaunch_watch(
+        activity,
+        controller.weak(),
+        controller.visible_state(),
+        controller.animation_state(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = activity;
 
     slint::run_event_loop_until_quit().context("Slint event loop failed")
 }
@@ -3086,6 +3176,7 @@ fn uninstall_autostart() -> anyhow::Result<()> {
 
 fn spawn_tray_action_dispatcher(
     rx: mpsc::Receiver<TrayAction>,
+    activity: self_relaunch::ActivityTracker,
     always_on: always_on::AlwaysOnSwitch,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
@@ -3094,6 +3185,7 @@ fn spawn_tray_action_dispatcher(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while let Ok(action) = rx.recv() {
+            activity.note_tray_interaction(tray::unix_now_ms());
             if action == TrayAction::ToggleAlwaysOnListening {
                 always_on.toggle();
                 continue;
@@ -3111,6 +3203,7 @@ fn spawn_tray_action_dispatcher(
 
 fn spawn_audio_event_dispatcher(
     rx: mpsc::Receiver<AudioEntryEvent>,
+    activity: self_relaunch::ActivityTracker,
     tray_update_tx: mpsc::Sender<tray::TrayUpdate>,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
@@ -3123,6 +3216,7 @@ fn spawn_audio_event_dispatcher(
             while let Ok(event) = rx.recv() {
                 match &event {
                     AudioEntryEvent::State(state) => {
+                        activity.note_voice_state(*state);
                         let _ = tray_update_tx.send(tray::TrayUpdate::Audio(*state));
                         write_diagnostic(format_args!(
                             "ah-background audio: state={}",
@@ -3389,6 +3483,151 @@ fn enclosing_full_app_of(exe: &std::path::Path) -> Option<PathBuf> {
         && library.file_name().is_some_and(|name| name == "Library")
         && full_app.extension().is_some_and(|ext| ext == "app");
     shape_matches.then(|| full_app.to_path_buf())
+}
+
+/// PKG-AREQ8 item 13 (BPP-M4 (j)): watch the bundle this process was
+/// launched from and, once it has been replaced and nothing is in use,
+/// relaunch onto it through launchd (see `self_relaunch` for the rules).
+/// Returns the repeating timer, which must be kept alive; `None` for a run
+/// outside an `Agent Harbor.app` (a development build), where there is no
+/// bundle to follow.
+#[cfg(target_os = "macos")]
+fn start_self_relaunch_watch(
+    activity: self_relaunch::ActivityTracker,
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+) -> Option<slint::Timer> {
+    use ah_process_output::ReliableOutput as _;
+    use self_relaunch::{
+        FileId, InstalledNow, JobState, LaunchRecord, RelaunchDecision, RevisionRead,
+    };
+    use std::os::unix::process::CommandExt as _;
+
+    let exe = env::current_exe().ok()?;
+    let app = enclosing_full_app_of(&exe)?;
+    let Some(exe_id) = FileId::of_executable(&exe) else {
+        write_diagnostic(format_args!(
+            "ah-background: cannot stat its own executable {}; it will not follow bundle upgrades",
+            exe.display()
+        ));
+        return None;
+    };
+    let revision = match self_relaunch::read_bundle_revision(&app) {
+        RevisionRead::Found(revision) => Some(revision),
+        other => {
+            write_diagnostic(format_args!(
+                "ah-background: no {} in {} ({other:?}); a bundle upgrade is noticed by its \
+                 executable only",
+                self_relaunch::REVISION_KEY,
+                app.display()
+            ));
+            None
+        }
+    };
+    let launch = LaunchRecord {
+        exe,
+        exe_id,
+        app,
+        revision,
+    };
+    // SAFETY: getuid(2) and getpid(2) take no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let own_pid = std::process::id();
+    let label = ah_core::resident::autostart::BACKGROUND_APP.app_id;
+    let mut last_reported: Option<RelaunchDecision> = None;
+
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        self_relaunch::CHECK_INTERVAL,
+        move || {
+            let now = InstalledNow {
+                exe_id: FileId::of_executable(&launch.exe),
+                revision: self_relaunch::read_bundle_revision(&launch.app),
+            };
+            let change = self_relaunch::detect_bundle_change(&launch, &now);
+            let snapshot = activity.snapshot(visible.load(Ordering::SeqCst));
+            let busy = self_relaunch::busy_reason(
+                &snapshot,
+                tray::unix_now_ms(),
+                self_relaunch::QUIET_PERIOD,
+            );
+            let decision = self_relaunch::decide(&launch, &change, busy, own_pid, || {
+                let target = format!("gui/{uid}/{label}");
+                let output = Command::new("/bin/launchctl")
+                    .args(["print", &target])
+                    .reliable_output()
+                    .map_err(|err| format!("launchctl print {target}: {err}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "launchctl print {target}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                let service = ah_macos_install_check::parse::parse_launchctl_print(
+                    &String::from_utf8_lossy(&output.stdout),
+                );
+                Ok(JobState {
+                    pid: service.pid,
+                    program: service.program,
+                })
+            });
+            if decision == RelaunchDecision::Relaunch {
+                let (program, args) = self_relaunch::relauncher_command(own_pid, uid, label);
+                // Its own process group, so launchd's clean-up of this job's
+                // group when this process exits does not reach it.
+                let spawned = Command::new(program)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0)
+                    .spawn();
+                match spawned {
+                    Ok(_) => {
+                        write_diagnostic(format_args!(
+                            "ah-background: {} was replaced ({change:?}); relaunching through \
+                             launchd job gui/{uid}/{label}",
+                            launch.app.display()
+                        ));
+                        if let Some(ui) = launcher.upgrade() {
+                            hide_launcher_immediately(&ui, &visible, &animation);
+                        }
+                        // A clean exit (code 0) that releases the instance
+                        // lock; the helper starts the job once it is gone.
+                        if let Err(err) = slint::quit_event_loop() {
+                            write_diagnostic(format_args!(
+                                "ah-background: could not quit for the relaunch: {err}"
+                            ));
+                        }
+                    }
+                    Err(err) => write_diagnostic(format_args!(
+                        "ah-background: could not start the relaunch helper: {err}; keeps \
+                         running the old bundle"
+                    )),
+                }
+                return;
+            }
+            // Report each new state once, not every interval.
+            if decision != RelaunchDecision::Stay && last_reported.as_ref() != Some(&decision) {
+                match &decision {
+                    RelaunchDecision::WaitForIdle(busy) => write_diagnostic(format_args!(
+                        "ah-background: {} was replaced; relaunching once idle ({})",
+                        launch.app.display(),
+                        busy.describe()
+                    )),
+                    RelaunchDecision::CannotRelaunch(why) => write_diagnostic(format_args!(
+                        "ah-background: {} was replaced, but it does not relaunch itself: {why}",
+                        launch.app.display()
+                    )),
+                    RelaunchDecision::Stay | RelaunchDecision::Relaunch => {}
+                }
+            }
+            last_reported = Some(decision);
+        },
+    );
+    Some(timer)
 }
 
 /// Open (or bring forward) the full Agent Harbor app.
@@ -4227,6 +4466,9 @@ struct LauncherShortcutContext {
     visible: Arc<AtomicBool>,
     animation: Arc<Mutex<LauncherAnimationController>>,
     audio_controller: AudioEntryController,
+    /// Shortcut use, for the idle decision of the self-relaunch (PKG-AREQ8
+    /// item 13).
+    activity: self_relaunch::ActivityTracker,
 }
 
 impl RegisteredLauncherShortcuts {
@@ -4324,12 +4566,15 @@ impl RegisteredLauncherHotKeys {
         let visible = context.visible;
         let animation = context.animation;
         let audio_controller = context.audio_controller;
+        let activity = context.activity;
         GlobalHotKeyEvent::set_event_handler(Some({
             let launcher = Arc::clone(&launcher);
             let view_model = Arc::clone(&view_model);
             let visible = Arc::clone(&visible);
             let animation = Arc::clone(&animation);
             move |event: GlobalHotKeyEvent| {
+                // Held until the action below has run on the event loop.
+                let action = activity.begin_shortcut_action(tray::unix_now_ms());
                 if event.id() == hold_to_talk_hotkey_id {
                     match event.state() {
                         HotKeyState::Pressed => {
@@ -4358,6 +4603,7 @@ impl RegisteredLauncherHotKeys {
                 let visible = Arc::clone(&visible);
                 let animation = Arc::clone(&animation);
                 let _ = slint::invoke_from_event_loop(move || {
+                    let _action = action;
                     if let Some(ui) = launcher.upgrade() {
                         if let Err(err) = apply_launcher_hotkey_activation(
                             &ui,
@@ -4526,6 +4772,7 @@ async fn run_linux_global_shortcuts_portal(
 
 #[cfg(target_os = "linux")]
 fn handle_portal_shortcut(shortcut_id: &str, activated: bool, context: &LauncherShortcutContext) {
+    let _action = context.activity.begin_shortcut_action(tray::unix_now_ms());
     match (shortcut_id, activated) {
         ("coding", true) => queue_direct_entry_activation(
             context.launcher.clone(),
@@ -6089,6 +6336,7 @@ mod tests {
             &["install", "--binary", "/opt/ah-background", "--help"],
             &["install", "-h"],
             &["uninstall", "--help"],
+            &["quit", "--help"],
         ];
         for case in cases {
             let args = std::iter::once("ah-background").chain(case.iter().copied());
@@ -6097,6 +6345,26 @@ mod tests {
 
             assert_eq!(config.mode, Tier1Mode::Help, "{case:?}");
         }
+    }
+
+    /// `quit` selects the quit request and takes no arguments, as
+    /// `uninstall` does.
+    #[test]
+    fn quit_selects_the_quit_request() {
+        let config =
+            Tier1Config::from_args_and_env(["ah-background", "quit"]).expect("quit parses");
+        assert_eq!(config.mode, Tier1Mode::Quit);
+
+        let err = Tier1Config::from_args_and_env(["ah-background", "quit", "--now"])
+            .expect_err("quit takes no arguments");
+        assert_eq!(err.to_string(), "quit does not accept arguments: --now");
+
+        let err = Tier1Config::from_args_and_env(["ah-background", "--measure-ttfp", "quit"])
+            .expect_err("quit is a mode of its own");
+        assert_eq!(
+            err.to_string(),
+            "only one Tier-1 runtime mode may be selected"
+        );
     }
 
     #[test]
@@ -6157,6 +6425,7 @@ mod tests {
             "--appimage",
             "--extract-base",
             "uninstall",
+            "quit",
         ];
         for arg in accepted {
             assert!(USAGE.contains(arg), "USAGE does not mention {arg}");

@@ -29,6 +29,7 @@ sys.path.insert(0, str(DEMO))
 sys.path.insert(0, str(DEMO.parent / "brief"))
 
 import demo_brief  # noqa: E402
+import plain  # noqa: E402
 import template  # noqa: E402
 
 KINDS = ("urgent", "call_request")
@@ -58,7 +59,8 @@ def checks(prefix: str) -> list[dict]:
 def test_vuc_d1_brief_is_valid(kind):
     brief = demo_brief.brief(kind)
     assert template.validate(brief) == []
-    assert template.check_markdown(demo_brief.markdown(kind), brief.kind, expected_questions_required=True) == []
+    # The template's sections, after the plain words (plain.py checks both).
+    assert plain.check_markdown(demo_brief.markdown(kind), brief.kind, expected_questions_required=True) == []
 
 
 def test_vuc_d1_variants_differ_only_in_why_now():
@@ -88,6 +90,24 @@ def test_vuc_d1_summary_within_talker_context(kind):
 
     n = TalkerTokenizer().talker_item_tokens(demo_brief.talker_summary(kind))
     assert 0 < n <= 4000, n
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_bulgarian_summary_leads_with_valid_bulgarian_plain_words(kind):
+    # The Bulgarian cascades' brief item (call_server.summary_for): PLAIN_BG is a
+    # valid plain layer (every option has a meaning, no identifier named), it comes
+    # first, and the English facts follow it unchanged.
+    from tokens import TalkerTokenizer
+
+    assert plain.validate(demo_brief.PLAIN_BG, demo_brief.brief(kind)) == []
+    bg = demo_brief.talker_summary_bg(kind)
+    head, facts = bg.split("\n\n", 1)
+    assert head.startswith(demo_brief.BG_PLAIN_HEADING) and re.search("[а-я]{5}", head)
+    assert not plain.identifiers_in(head) and not re.search("[A-Za-z]{3}", head.split("\n", 1)[1])
+    assert facts == demo_brief.talker_summary(kind).split("\n\n", 1)[1]
+    for option in "ABC":
+        assert f"Вариант {option} означава:" in head
+    assert 0 < TalkerTokenizer().talker_item_tokens(bg) <= 4000
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -143,3 +163,27 @@ def test_vuc_d1_brief_matches_the_pr_snapshot():
 def test_vuc_d1_stt_identifiers_are_in_the_brief():
     md = demo_brief.markdown("urgent")
     assert demo_brief.IDENTIFIERS and all(i in md for i in demo_brief.IDENTIFIERS)
+
+
+# The verdict of window 2 (2026-11-26): the voice speaks in plain words
+# about why the decision matters and what it consists of; identifiers stay
+# in the brief's Facts for the page and for the user's own questions.
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_vuc_d1_the_brief_has_plain_words_first(kind):
+    md = demo_brief.markdown(kind)
+    assert template.section_titles(md)[0] == plain.PLAIN
+    assert plain.validate(demo_brief.PLAIN, demo_brief.brief(kind)) == []
+    assert plain.check_markdown(md, kind, expected_questions_required=True) == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_vuc_d1_the_talker_speaks_from_the_plain_words_first(kind):
+    summary = demo_brief.talker_summary(kind)
+    assert summary.startswith(plain.TALKER_PLAIN_HEADING)
+    spoken_first, rest = summary.split("\n\n", 1)
+    assert plain.identifiers_in(spoken_first.removeprefix(plain.TALKER_PLAIN_HEADING)) == []
+    for o in demo_brief.QUESTIONS[0].options:
+        assert f"Option {o.label} means:" in spoken_first
+    # The identifiers are still there, after the plain words, for when the user asks.
+    assert "2492" in rest

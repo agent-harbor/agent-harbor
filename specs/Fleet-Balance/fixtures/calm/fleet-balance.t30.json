@@ -58,6 +58,7 @@
       "executor": "rent-01",
       "ownership": "managed",
       "idle_hours": 1.4,
+      "projected_idle_hours": 4,
       "auto_stop_at": "2026-11-24T14:06:00.000Z"
     }
   ],
@@ -121,5 +122,10 @@
       "ready": 1,
       "waiting_on_operator": 4
     }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 84,
+    "inference": 84
   }
 }

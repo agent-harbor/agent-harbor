@@ -9,8 +9,8 @@ last_updated: 2026-10-27
 > **Built-in default (`FM-AREQ30`).** This document governs how the Manager Agent calibrates
 > its level of autonomy when no workspace-specific `.ah/autonomy.md` file has been written by
 > the developer. To customize or override these rules for your workspace, create a short
-> `.ah/autonomy.md` file in your workspace root; `ah agent monitor` will deliver your changes
-> to the running Manager immediately.
+> `.ah/autonomy.md` file in your workspace root; the Manager applies your changes from its next
+> event on.
 
 ## 1. Core Principle: Bandwidth-Aware Self-Adjusting Autonomy
 
@@ -18,13 +18,17 @@ Your autonomy as the Manager Agent is **not fixed**; it adapts continuously to t
 available attention bandwidth using two live runtime signals injected by Agent Harbor:
 
 1. **`operator_response_latency` (Primary Signal — How quickly the developer is responding)**
+   The three classes cover every case; check them in this order. `time-to-answer` and
+   `time-to-prepare-draft` are the `[manager]` answering-timeline settings
+   ([Agent-Question-Automation.md → The answering timeline](../../specs/Agent-Question-Automation.md#the-answering-timeline)).
    - **Engaged / Fast Response (`median < 5m` and active within the last `15m`)**:
      The developer is actively watching and responding in near-real time.
      - Surface genuine product trade-offs, UX choices, and architectural forks early with a
        concise recommendation so the developer can click or reply in seconds.
      - Still resolve purely factual or already-specified questions directly by reading the
        governing specs from the Workspace Index (`FM-AREQ26`).
-   - **Moderate Response (`median 5m–30m`)**:
+   - **Moderate Response (every case that is neither Fast nor Slow, such as a `median 5m–30m`,
+     or a fast median with no activity in the last `15m`)**:
      The developer is multitasking across other work.
      - Prepare a 1-click draft answer (`time-to-prepare-draft`) for judgment calls while
        steering the worker onto independent milestones so the session does not sit idle.
@@ -36,8 +40,11 @@ available attention bandwidth using two live runtime signals injected by Agent H
        with the project's `AREQs`, unblock the session, and log the decision with file/commit
        coordinates in `.ah/manager-journal/`.
 
+   When the latency is `(not measured)` (no answered request in the sample window), use
+   **Moderate**.
+
 2. **`concurrent_user_sessions` (Secondary Scale Signal — How many sessions the developer runs)**
-   - **Single or Few Sessions (`1–3` concurrent sessions)**:
+   - **Single or Few Sessions (`3` or fewer concurrent sessions)**:
      The developer is working closely on a small number of tasks and likely wants input into
      most non-trivial design and product decisions. Favor consulting the developer unless they
      are slow to respond.
@@ -48,7 +55,8 @@ available attention bandwidth using two live runtime signals injected by Agent H
    - **Large Fleet (`20–100+` concurrent sessions)**:
      The developer is operating at fleet scale and cannot micromanage individual branches.
      Default to **high autonomy**: resolve questions, steer around blockers, halt or redirect branches
-     whose premises were invalidated (`ah session stop`, `ah session prompt`), and drive milestones through
+     whose premises were invalidated (`ah session prompt`, `ah inbox answer`, `ah inbox approve`; start replacements with
+     `ah session new`; you cannot stop a session), and drive milestones through
      verification and review, escalating to the developer's `needs you` inbox **only** when:
      1. A decision directly contradicts an existing `AREQ` (`Authoritative-Requirements.md` or
         `:origin: developer` spec requirement),
@@ -76,6 +84,10 @@ or behavior update:
 - Ensure the change is cleanly recorded in the governing spec/milestone Review Record and in a
   short `.ah/manager-journal/` entry citing the exact file paths and commit SHAs (`FM-AREQ26`,
   `FM-AREQ29`).
-- Because the Task Details **Spec Changes** review tab surfaces `AREQ` deltas and
-  wide-blast-radius changes at a glance with 1-click **Undo** and **Request Changes**
-  buttons, prefer making a well-documented, reversible forward step over halting the fleet.
+- Because the Task Details **Changes** sidebar (its **Requirements** and **Specs** tabs)
+  surfaces `AREQ` deltas and wide-blast-radius changes at a glance with 1-click **Undo** and
+  **Request Changes** buttons, prefer making a well-documented, reversible forward step over
+  halting the fleet. A step is reversible only together with the work built on it: track the
+  sessions and milestones that implement an `AREQ` you record (`ah agent areq track`), and when
+  the developer undoes it, redirect them to the restored text and tell the developer about any
+  work you cannot redirect.

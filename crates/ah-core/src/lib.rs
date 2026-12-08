@@ -18,6 +18,7 @@ pub mod async_entrypoint;
 pub mod audit_manager;
 pub mod autocomplete;
 pub mod automation_host;
+pub mod branch_ops;
 pub mod branches_enumerator;
 pub mod browser_version;
 pub mod channel_registry;
@@ -46,12 +47,14 @@ pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
+pub mod supervised_launch_wire;
 pub use ah_proc_contain::server_secrets;
 // Path forms of every OS, read lexically on any host: a transcript's working
 // directory is classified by the form it was written in.
 pub mod path_forms;
 pub mod push;
 pub mod recorder_control;
+pub mod recorder_process;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;

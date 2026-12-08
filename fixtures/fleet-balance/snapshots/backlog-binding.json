@@ -1,0 +1,129 @@
+{
+  "at": "2026-11-09T10:15:00Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 300,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 14,
+      "inference": 22,
+      "backlog": 6,
+      "operator": 14,
+      "throughput": 6,
+      "state": "backlog",
+      "deficit_sessions": 8,
+      "waiting_on_operator": {
+        "specs": 1,
+        "plans": 2,
+        "initiatives": 0,
+        "inbox": 3,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 1,
+        "accounts": 1,
+        "operator": 0,
+        "backlog": 0
+      }
+    },
+    {
+      "pool": "macos-arm64",
+      "label": "macOS",
+      "compute": 2,
+      "inference": 18.33,
+      "backlog": 5,
+      "operator": 11.67,
+      "throughput": 2,
+      "state": "compute",
+      "deficit_sessions": 3,
+      "waiting_on_operator": {
+        "specs": 0,
+        "plans": 0,
+        "initiatives": 0,
+        "inbox": 0,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 0,
+        "accounts": 1,
+        "operator": 0,
+        "backlog": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 16,
+    "inference": 40.33,
+    "backlog": 11,
+    "operator": 25.67,
+    "throughput": 8,
+    "waiting_on_operator": {
+      "specs": 1,
+      "plans": 2,
+      "initiatives": 0,
+      "inbox": 3,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 1,
+      "accounts": 1,
+      "operator": 0,
+      "backlog": 0
+    }
+  },
+  "perishable": [],
+  "fleet": {
+    "machines": {
+      "room": 3,
+      "ok": 0,
+      "full": 1,
+      "unknown": 0,
+      "offline": 1,
+      "executors": [
+        {
+          "name": "mac-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-2",
+          "status": "room"
+        },
+        {
+          "name": "linux-3",
+          "status": "full"
+        },
+        {
+          "name": "linux-4",
+          "status": "offline"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 7,
+      "exhausted": 1,
+      "soonest_reset_at": "2026-11-09T14:10:00Z",
+      "needs_login": 0
+    },
+    "work": {
+      "running": 8,
+      "ready": 3,
+      "waiting_on_operator": 6
+    }
+  },
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 30.8,
+    "present_latency_p50_seconds": 410,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1260,
+    "capped": false,
+    "away_until": null
+  }
+}

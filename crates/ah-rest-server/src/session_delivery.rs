@@ -104,6 +104,15 @@ const LIVE_DELIVERY_CLAIM_TTL_SECS: i64 = 30;
 const LIVE_DELIVERY_ORDER_TIMEOUT: Duration = Duration::from_secs(35);
 const LIVE_DELIVERY_ORDER_POLL: Duration = Duration::from_millis(10);
 
+/// Record what confirmed a delivery on its durable row. Best effort: the
+/// evidence only refines the reported prompt status, so a failure to record it
+/// is logged and never fails the delivery.
+async fn record_evidence(store: &SessionDeliveryStore<'_>, operation_id: &str, evidence: &str) {
+    if let Err(error) = store.record_delivery_evidence(operation_id, evidence).await {
+        tracing::warn!(%operation_id, evidence, %error, "could not record what confirmed a delivery");
+    }
+}
+
 /// Shared REST/ACP admission accounting. Initial task input and legacy history
 /// retain their original accounting; typed follow-ups are identified by their
 /// delivered host journal operation, never by matching message text. This avoids
@@ -633,6 +642,107 @@ impl RestSessionInbox {
         }
     }
 
+    /// The terminal route through the session's recorder
+    /// (`crate::boundary_prompts`): `None` when the session has no recorder
+    /// that types at the boundary, so the caller writes the terminal as
+    /// before; otherwise the recorder's answer, recorded on the operation.
+    ///
+    /// The recorder may hold the message for the boundary for minutes, so the
+    /// operation's in-flight lease is renewed while it is waited for.
+    async fn deliver_at_boundary(
+        &self,
+        controller: &dyn TaskController,
+        store: &SessionDeliveryStore<'_>,
+        operation: &SessionDeliveryOperation,
+        owner: &str,
+        message: &str,
+    ) -> Option<RunningAgentResult<()>> {
+        use crate::boundary_prompts::BoundaryOutcome;
+        let delivery = controller.deliver_prompt_at_boundary(
+            &operation.session_id,
+            &operation.org_id,
+            &operation.operation_id,
+            message,
+        );
+        tokio::pin!(delivery);
+        let mut renew = tokio::time::interval(Duration::from_secs(
+            u64::try_from(LIVE_DELIVERY_CLAIM_TTL_SECS / 3).unwrap_or(10).max(1),
+        ));
+        renew.tick().await;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut delivery => break outcome,
+                _ = renew.tick() => {
+                    if let Err(error) = store
+                        .renew_in_flight(&operation.operation_id, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                        .await
+                    {
+                        tracing::warn!(
+                            operation_id = %operation.operation_id,
+                            session_id = %operation.session_id,
+                            %error,
+                            "could not extend the lease of a prompt the recorder holds for the boundary"
+                        );
+                    }
+                }
+            }
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(unavailable) => {
+                tracing::debug!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    %unavailable,
+                    "no recorder types prompts at the boundary for this session"
+                );
+                return None;
+            }
+        };
+        Some(match outcome {
+            BoundaryOutcome::Delivered => {
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's recorder submitted the message at the agent's prompt boundary"
+                );
+                record_evidence(
+                    store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_BOUNDARY,
+                )
+                .await;
+                store.mark_acknowledged(&operation.operation_id, owner).await.map_err(|error| {
+                    RunningAgentError::Transport(format!(
+                        "the recorder submitted operation {}, but recording it failed: {error}",
+                        operation.operation_id
+                    ))
+                })
+            }
+            BoundaryOutcome::NotDelivered(why) => {
+                let detail = format!("not delivered at the agent's prompt boundary: {why}");
+                match store.mark_rejected(&operation.operation_id, owner, &detail).await {
+                    // An explicit refusal, like a structured consumer's.
+                    Ok(()) => Err(RunningAgentError::SendFailed(detail)),
+                    Err(db_error) => Err(RunningAgentError::Transport(format!(
+                        "{detail}; failed to record the rejection: {db_error}"
+                    ))),
+                }
+            }
+            BoundaryOutcome::Ambiguous(why) => {
+                let detail = format!(
+                    "the recorder may have typed the message at the agent's prompt boundary: {why}"
+                );
+                match store.mark_uncertain(&operation.operation_id, owner, &detail).await {
+                    Ok(()) => Err(RunningAgentError::Transport(detail)),
+                    Err(db_error) => Err(RunningAgentError::Transport(format!(
+                        "{detail}; failed to quarantine the ambiguous delivery: {db_error}"
+                    ))),
+                }
+            }
+        })
+    }
+
     async fn send_via(
         &self,
         controller: &dyn TaskController,
@@ -862,16 +972,37 @@ impl RestSessionInbox {
             .send_prompt_operation(&operation.session_id, &operation.operation_id, message)
             .await
         {
-            Ok(()) => store
-                .mark_acknowledged(&operation.operation_id, owner)
-                .await
-                .map_err(|error| {
-                    RunningAgentError::Transport(format!(
-                        "consumer acknowledged operation {}, but recording the acknowledgement failed: {error}",
-                        operation.operation_id
-                    ))
-                }),
-            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. }) => {
+            Ok(()) => {
+                record_evidence(
+                    &store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_STRUCTURED,
+                )
+                .await;
+                store
+                    .mark_acknowledged(&operation.operation_id, owner)
+                    .await
+                    .map_err(|error| {
+                        RunningAgentError::Transport(format!(
+                            "consumer acknowledged operation {}, but recording the acknowledgement failed: {error}",
+                            operation.operation_id
+                        ))
+                    })
+            }
+            Err(
+                error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable {
+                    ..
+                },
+            ) => {
+                // The session's recorder types the message at the agent's
+                // prompt boundary, through the notification channel's gate,
+                // and confirms the submit (`specs/Session-Lifecycle.md`
+                // § Unified Delivery). Its answer decides the operation.
+                if let Some(result) =
+                    self.deliver_at_boundary(controller, &store, &operation, owner, message).await
+                {
+                    return result;
+                }
                 // Delivery is liveness-agnostic: a `Live` session with no
                 // registered structured-prompt consumer is still reachable
                 // through the PTY that wraps its TUI, so the input goes there
@@ -888,8 +1019,15 @@ impl RestSessionInbox {
                             operation_id = %operation.operation_id,
                             session_id = %operation.session_id,
                             transport_error = %error,
-                            "no structured prompt consumer; delivered through the session terminal"
+                            "no structured prompt consumer and no recorder that types at the \
+                             boundary; written to the session terminal, unconfirmed"
                         );
+                        record_evidence(
+                            &store,
+                            &operation.operation_id,
+                            ah_local_db::DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED,
+                        )
+                        .await;
                         store.mark_acknowledged(&operation.operation_id, owner).await.map_err(
                             |db_error| {
                                 RunningAgentError::Transport(format!(
@@ -917,7 +1055,11 @@ impl RestSessionInbox {
                     }
                 }
             }
-            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
+            Err(
+                error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected {
+                    ..
+                },
+            ) => {
                 // A registered consumer that explicitly refuses the frame is a
                 // real refusal, not an absent transport, so it is not retried
                 // through the terminal.
@@ -1336,6 +1478,24 @@ impl RestSessionResumer {
         self
     }
 
+    /// Record `workspace` as the session's workspace (its mount path), when
+    /// it is not already.
+    async fn record_resumed_workspace(
+        &self,
+        session_id: &str,
+        workspace: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let mount = workspace.to_string_lossy().into_owned();
+        let Some(mut session) = self.session_store.get_session(session_id).await? else {
+            anyhow::bail!("session {session_id} disappeared while it was resumed");
+        };
+        if session.session.workspace.mount_path != mount {
+            session.session.workspace.mount_path = mount;
+            self.session_store.update_session(session_id, &session).await?;
+        }
+        Ok(())
+    }
+
     /// Materialize the resumed handle: the production continuation recipe when a
     /// machinery is attached (M2), otherwise the M1 minimal live bridge.
     async fn materialize_handle(
@@ -1440,7 +1600,26 @@ impl RestSessionResumer {
             Ok(ResumeOutcome {
                 handle,
                 restore_events,
+                workspace_path,
             }) => {
+                // The resumed process runs in the workspace the resume
+                // branched: it becomes the session's, so the next resume
+                // continues from it rather than from the one before, and the
+                // session's completion criteria judge what the resumed turn
+                // wrote (Task-Completion-Criteria.md TCC-AREQ3).
+                if let Some(workspace_path) = workspace_path {
+                    if let Err(error) =
+                        self.record_resumed_workspace(session_id, &workspace_path).await
+                    {
+                        let stop_error = handle.stop().await.err();
+                        return Err(RunningAgentError::Transport(format!(
+                            "failed to record the resumed session's workspace: {error}{}",
+                            stop_error
+                                .map(|stop| format!("; runtime stop failed: {stop}"))
+                                .unwrap_or_else(|| "; runtime stopped".to_string())
+                        )));
+                    }
+                }
                 // A restore by prompt replay is recorded on the session
                 // (`contextReconstruction: "replay"` and its warning), with
                 // the launched marker, before the resumed handle is adopted.
@@ -1734,7 +1913,17 @@ impl SessionResumer for RestSessionResumer {
             match self.materialize_handle(session_id, &queued, previous_status.clone()).await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    if local_materializer_consumes_initial {
+                    // A resume refused before anything was launched
+                    // (`NotSupported`, e.g. a generic ACP agent that cannot
+                    // load its session) delivered nothing: the operations are
+                    // rejected, not uncertain.
+                    if matches!(error, RunningAgentError::NotSupported(_)) {
+                        for operation in &initial {
+                            let _ = store
+                                .mark_rejected(&operation.operation_id, &owner, &error.to_string())
+                                .await;
+                        }
+                    } else if local_materializer_consumes_initial {
                         for operation in &initial {
                             let _ = store
                                 .mark_uncertain(&operation.operation_id, &owner, &error.to_string())
@@ -3093,6 +3282,10 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
         // Not deliverable to this wait: the session is held on its question
         // and the decision does not answer it. The caller leaves the question
         // open, as for a deferred decision.
+        // A reframe or a pass-on is recorded on the item, never delivered.
+        DeliveryError::NothingToDeliver { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} sends nothing into the session"
+        )),
         DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
             "manager decision {kind} was not delivered: the session is held on its question"
         )),
@@ -3176,6 +3369,12 @@ mod tests {
         /// transport at all can reach it.
         terminal_unavailable: bool,
         readiness_checks_remaining: std::sync::atomic::AtomicUsize,
+        /// The session's recorder types prompts at the boundary and answers
+        /// this; `None` models a recorder that predates it.
+        boundary: Option<crate::boundary_prompts::BoundaryOutcome>,
+        /// Prompts handed to the recorder at the boundary:
+        /// (session, org, operation, message).
+        boundary_calls: Mutex<Vec<(String, String, String, String)>>,
     }
 
     impl DeliveryRecordingController {
@@ -3214,6 +3413,20 @@ mod tests {
 
         fn terminal(&self) -> Vec<(String, String)> {
             self.terminal.lock().expect("terminal records").clone()
+        }
+
+        /// No structured consumer; the session's recorder types prompts at
+        /// the boundary and answers `outcome`.
+        fn boundary_recorder(outcome: crate::boundary_prompts::BoundaryOutcome) -> Self {
+            Self {
+                prompt_unavailable: true,
+                boundary: Some(outcome),
+                ..Self::default()
+            }
+        }
+
+        fn boundary_calls(&self) -> Vec<(String, String, String, String)> {
+            self.boundary_calls.lock().expect("boundary records").clone()
         }
 
         fn delayed_prompt_registration(checks: usize) -> Self {
@@ -3345,6 +3558,30 @@ mod tests {
             Ok(())
         }
 
+        async fn deliver_prompt_at_boundary(
+            &self,
+            session_id: &str,
+            org_id: &str,
+            operation_id: &str,
+            message: &str,
+        ) -> Result<
+            crate::boundary_prompts::BoundaryOutcome,
+            crate::boundary_prompts::BoundaryUnavailable,
+        > {
+            let Some(outcome) = self.boundary.clone() else {
+                return Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+                    session_id.to_string(),
+                ));
+            };
+            self.boundary_calls.lock().expect("boundary records").push((
+                session_id.to_string(),
+                org_id.to_string(),
+                operation_id.to_string(),
+                message.to_string(),
+            ));
+            Ok(outcome)
+        }
+
         async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
             if self.prompt_unavailable {
                 return false;
@@ -3408,6 +3645,196 @@ mod tests {
             .await
             .expect("set delivery test status");
         (store, session_id)
+    }
+
+    /// The one operation a delivery to `session_id` made.
+    async fn only_operation(
+        store: &Arc<dyn SessionStore>,
+        session_id: &str,
+    ) -> ah_local_db::SessionDeliveryOperation {
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        let mut operations = SessionDeliveryStore::new(&pool)
+            .list_for_session(session_id)
+            .await
+            .expect("read the operation");
+        assert_eq!(operations.len(), 1, "{operations:?}");
+        operations.pop().expect("one operation")
+    }
+
+    /// The defect agent-upgrades found (2026-12-08): with no structured
+    /// consumer, a live session's message was written to the terminal raw
+    /// (text and a carriage return in one write), appended to an unsent draft
+    /// and never submitted, while the delivery said it had been delivered.
+    /// Now the session's recorder types it at the agent's prompt boundary:
+    /// the raw terminal write is not used, and the operation is delivered,
+    /// with the boundary as its evidence, only because the recorder said so
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_live_session_without_a_consumer_is_delivered_by_its_recorder_at_the_boundary() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Delivered,
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            controller.terminal().is_empty(),
+            "never the raw terminal write"
+        );
+        let calls = controller.boundary_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, session_id);
+        assert_eq!(calls[0].3, "HUB-PROMPT");
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(calls[0].2, operation.operation_id);
+        assert_eq!(operation.state, SessionDeliveryState::Delivered);
+        assert_eq!(
+            operation.delivery_evidence.as_deref(),
+            Some(ah_local_db::DELIVERY_EVIDENCE_BOUNDARY)
+        );
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Delivered
+        );
+
+        // The recorder then saw the turn start: processed, once.
+        let journal = store.session_delivery_store(&operation.org_id).expect("journal");
+        assert!(
+            journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("mark")
+        );
+        assert!(
+            !journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("again")
+        );
+        assert!(
+            !journal
+                .mark_processed("another-session", &operation.operation_id)
+                .await
+                .expect("other"),
+            "another session's recorder cannot mark it"
+        );
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Processed
+        );
+    }
+
+    /// A message the recorder could not type at the boundary (the composer
+    /// kept a draft for the whole hold) is rejected with the recorder's reason
+    /// and may be sent again; it is never written to the terminal instead.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_message_the_recorder_could_not_type_is_rejected_with_its_reason() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::NotDelivered(
+                "not delivered within 120s: the agent's composer kept text nobody submitted"
+                    .to_string(),
+            ),
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            controller.terminal().is_empty(),
+            "never the raw terminal write"
+        );
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(operation.state, SessionDeliveryState::Rejected);
+        assert!(
+            operation.last_error.as_deref().is_some_and(|error| error.contains("composer")),
+            "{operation:?}"
+        );
+        assert_eq!(operation.processed_at, None);
+    }
+
+    /// A message the recorder may have typed is uncertain, never retried.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_message_the_recorder_may_have_typed_is_uncertain() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Ambiguous(
+                "pasted, and its submit key could not be written".to_string(),
+            ),
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(controller.terminal().is_empty());
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(operation.state, SessionDeliveryState::Uncertain);
+    }
+
+    /// A recorder that predates boundary delivery still gets the terminal
+    /// write, and nothing confirms it: the prompt stays accepted, never
+    /// reported delivered.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_raw_terminal_write_is_accepted_and_never_reported_delivered() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(controller.terminal().len(), 1);
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(
+            operation.delivery_evidence.as_deref(),
+            Some(ah_local_db::DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED)
+        );
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Accepted
+        );
+        let journal = store.session_delivery_store(&operation.org_id).expect("journal");
+        assert!(
+            !journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("mark"),
+            "only a boundary delivery is processed by its recorder"
+        );
     }
 
     #[tokio::test]
@@ -4182,6 +4609,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4308,6 +4736,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4482,6 +4911,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4583,6 +5013,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -5612,7 +6043,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
@@ -5627,7 +6058,9 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -6301,6 +6734,7 @@ mod tests {
                 .expect("create feedback task");
             let feedback = FeedbackRequestStore::new(&pool, &tenant)
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id,
                     feedback_type: FeedbackType::Question,
                     question: "Proceed?".to_string(),

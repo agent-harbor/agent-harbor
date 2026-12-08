@@ -49,16 +49,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ah_extras::EntitlementSource;
+use ah_extensions::EntitlementSource;
 use ah_local_db::{Database, PromptSnapshotStore, StoredPromptSnapshot};
 use ah_prompt_assembly::extensions::{load_extensions, role_extension_set};
 use ah_prompt_assembly::origins::{key_origin, refuse_extension_base_prompt};
 use ah_prompt_assembly::{AssemblyExtension, AssemblyRequest, PromptSnapshot, assemble};
-use ah_rest_api_contract::{ExtrasRequest, Session};
+use ah_rest_api_contract::{ExtensionsRequest, Session};
 use ah_workflows::prompt_program::PromptProgramRuntime;
 use anyhow::Context as _;
 
-use crate::extras_consume::PromptTaskSet;
+use crate::extensions_consume::PromptTaskSet;
 
 /// The file name a session's snapshot is handed to its launcher under.
 pub(crate) const PROMPT_SNAPSHOT_FILE_NAME: &str = "prompt-snapshot.json";
@@ -127,7 +127,10 @@ pub(crate) async fn session_prompt_snapshot(
     db: &Database,
     session_id: &str,
     session: &Session,
-    extras_request: Option<&ExtrasRequest>,
+    // The configuration inputs of the task the executor launches
+    // (`crate::task_config`), which a fresh assembly resolves from.
+    task: Option<&crate::task_config::TaskConfigInputs>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<PromptSnapshot>> {
     let org_id = session
@@ -140,7 +143,8 @@ pub(crate) async fn session_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Recorded,
-        extras_request,
+        task,
+        extensions_request,
         entitlement,
     )
     .await?
@@ -179,7 +183,7 @@ pub(crate) async fn placement_prompt_snapshot(
     session_id: &str,
     session: &Session,
     scope: ah_local_db::SessionConfigScope,
-    extras_request: Option<&ExtrasRequest>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<PromptSnapshot>> {
     Ok(resolve_session_prompt(
@@ -188,7 +192,8 @@ pub(crate) async fn placement_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Given(scope),
-        extras_request,
+        None,
+        extensions_request,
         entitlement,
     )
     .await?
@@ -225,13 +230,15 @@ enum ScopeSource {
 
 /// The session's prompt snapshot and whether it is already recorded, or
 /// `None` when the session gets no assembled prompt.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_session_prompt(
     db: &Database,
     org_id: &str,
     session_id: &str,
     session: &Session,
     scope_source: ScopeSource,
-    extras_request: Option<&ExtrasRequest>,
+    task: Option<&crate::task_config::TaskConfigInputs>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<(PromptSnapshot, bool)>> {
     let org_id = org_id.to_string();
@@ -297,10 +304,11 @@ async fn resolve_session_prompt(
         },
         None => {
             let extension_store = extension_store();
-            let task = crate::extras_consume::resolve_prompt_task_set(
+            let task = crate::extensions_consume::resolve_prompt_task_set(
                 db,
                 &scope,
-                extras_request,
+                task,
+                extensions_request,
                 &extension_store,
                 entitlement,
             )
@@ -337,9 +345,9 @@ async fn resolve_session_prompt(
 }
 
 /// The Extension store sessions resolve Extension names in.
-fn extension_store() -> ah_extras::builtin::InstalledWithBuiltins {
-    ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-        ah_extras::store::extras_store_roots(),
+fn extension_store() -> ah_extensions::builtin::InstalledWithBuiltins {
+    ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+        ah_extensions::store::extensions_store_roots(),
     )
 }
 
@@ -476,13 +484,13 @@ fn fresh_origin(task: &PromptTaskSet, role: &str, name: &str) -> String {
         selection
             .with
             .iter()
-            .any(|reference| ah_extras::store::ref_name(reference) == name)
+            .any(|reference| ah_extensions::store::ref_name(reference) == name)
     });
     if role_selected {
         return format!("extras.roles.{role}.with {name} (task request)");
     }
     let describe_scope = |scope: config_core::Scope| format!("{} scope", scope.policy_tag());
-    ah_extras::enablement::describe_enablement_origin(
+    ah_extensions::enablement::describe_enablement_origin(
         name,
         &task.provenance,
         &task.with_refs,
@@ -519,7 +527,7 @@ impl Prepared {
                         .map(|origin| format!("{origin} (inherited from session {parent_id})"))
                 };
                 Ok(assemble(&AssemblyRequest {
-                    role: &self.role,
+                    role: Some(&self.role),
                     agent,
                     config: &parent.config,
                     extensions: &self.extensions,
@@ -537,7 +545,7 @@ impl Prepared {
                     |scope: config_core::Scope| format!("{} scope", scope.policy_tag());
                 let config_origin = |key: &str| key_origin(&task.provenance, &describe_scope, key);
                 Ok(assemble(&AssemblyRequest {
-                    role: &self.role,
+                    role: Some(&self.role),
                     agent,
                     config: &task.merged,
                     extensions: &self.extensions,

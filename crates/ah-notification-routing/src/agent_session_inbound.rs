@@ -58,7 +58,7 @@ use crate::store::NotificationStore;
 pub const INBOUND_MESSAGE_SOURCE: &str = "agent_harbor:inbound_messages";
 
 /// A publisher for the class-3 kinds over `store`'s database — the same file
-/// the recipient's `ah agent monitor` reads — with exactly those kinds armed.
+/// the recipient's `ah agent notifications` reads — with exactly those kinds armed.
 #[must_use]
 pub fn inbound_message_publisher(store: &NotificationStore) -> AgentSessionProgress {
     let mut allowlist = AdmissionAllowlist::new();
@@ -90,7 +90,8 @@ pub fn raising_session(source: &NotificationSource) -> Option<&str> {
         NotificationSource::DelegatedAgent { session_id, .. } => session_id.as_deref(),
         NotificationSource::ManagerAgent { .. }
         | NotificationSource::AmpaAdapter { .. }
-        | NotificationSource::Infrastructure { .. } => None,
+        | NotificationSource::Infrastructure { .. }
+        | NotificationSource::ExternalService { .. } => None,
     }?;
     let session = session.trim();
     (!session.is_empty()).then_some(session)

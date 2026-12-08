@@ -18,6 +18,7 @@ pub mod command_dispatch_worker;
 // Unix-only because the broker is (`llm_api_proxy::connector_broker`).
 #[cfg(unix)]
 pub mod connector_broker_launch;
+pub mod connector_session;
 pub mod crash_recovery;
 pub mod credential_selection;
 pub mod data_source_grant;
@@ -25,9 +26,9 @@ pub mod devcontainer_session_launcher;
 pub mod endpoint_access;
 pub mod enroll;
 pub mod evidence;
-pub mod extras_entitlement;
-pub mod extras_launch;
-pub mod extras_remote;
+pub mod extensions_entitlement;
+pub mod extensions_launch;
+pub mod extensions_remote;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
@@ -46,6 +47,7 @@ pub mod models;
 #[cfg(any(target_os = "macos", test))]
 pub mod model_egress;
 pub mod monitor;
+pub mod necessary_services;
 pub mod notification_hook;
 pub mod status_line;
 pub mod turn_boundary;
@@ -55,6 +57,8 @@ pub mod turn_boundary;
 // analog is a follow-up milestone, so gate the CLI-side bindings to unix too.
 #[cfg(unix)]
 pub mod network;
+/// The session prompt's notification section (ANC-AREQ4).
+pub mod notification_prompt;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;

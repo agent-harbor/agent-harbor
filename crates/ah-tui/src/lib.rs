@@ -10,6 +10,8 @@ pub mod account_limits;
 pub mod acp_client;
 pub(crate) mod activity_tree;
 pub mod agent_session_loop;
+pub mod attention;
+pub mod checkpoint_schedule;
 pub mod click_to_open;
 pub mod clock;
 pub mod compositor;
@@ -19,7 +21,9 @@ pub mod event;
 pub mod external_focus;
 pub mod follower_updates;
 pub mod frame_pacer;
+pub mod fusion_schedule;
 pub mod golden;
+pub mod injection_wake;
 pub mod inline_prompt;
 pub mod lineage;
 pub mod live_keys;
@@ -65,6 +69,7 @@ pub mod tui_config;
 pub mod view;
 pub mod view_model;
 pub mod viewer;
+pub mod workspace_tools;
 
 // The unit tests' own `AH_HOME`, as every ah-tui test binary has: the
 // Settings dialog's User scope must never resolve to the real user

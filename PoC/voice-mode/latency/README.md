@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile cpushares prereg -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -26,7 +26,21 @@ python3 check_results.py results/<stem>.json      # check an export: every case 
 python3 check_results.py results/<stem>.json --local --host-mode m1-mini --repeat 3   # a `local` preset export
 ./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
 python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
+python3 talker_cpushares_ab.py --export results/<date>-gpu2-talker-cpushares-ab --prereg-commit <sha>  # talker CPU-weight A/B (needs websockets)
+python3 check_talker_ab_results.py results/<date>-gpu2-talker-cpushares-ab.json   # check that export
+python3 talker_cpushares_ab.py --prereg PoC/voice-mode/latency/talker_first_delta_ab_prereg.json \
+  --export results/<date>-gpu2-talker-first-delta-ab --prereg-commit <sha>   # the re-run with the first-delta fix and a high-load block
+python3 check_talker_ab_results.py results/<date>-gpu2-talker-first-delta-ab.json # check that export
 ```
+
+The talker CPU-weight A/B of 2026-11-26 is in
+[results/2026-11-26-gpu2-talker-cpushares-ab.md](results/2026-11-26-gpu2-talker-cpushares-ab.md).
+Its re-run against the talker whose first delta holds `first_chunk_secs`
+after the trim (`../talker/README.md`, "The first delta after the trim") is
+pre-registered in `talker_first_delta_ab_prereg.json`: the same prompts,
+arms, order, metrics and bar, plus the first delta's audio length (reported)
+and a block of arm B after waiting up to 30 minutes for load1 48, judged
+separately.
 
 Exit status: 0 when every case has an accepted run, 2 when another bench
 holds this host's lock, 3 when the hosts stayed busy past `--idle-wait`

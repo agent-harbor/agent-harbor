@@ -202,6 +202,10 @@ For each change it writes an **entry**:
   keyframe when that is smaller;
 - for agent sessions: the session id, and the agent action that preceded the
   change (from the automation log), so a reviewer can see cause and effect.
+- when the user has opted to archive Agent Harbor's own windows
+  (SAA-AREQ9): the data source the window shows (`llm-chat-history`, a
+  session's history, and so on), taken from the window's identity, not from
+  its text. An entry with no source label is plain screen activity.
 
 Exclusions are applied **before** an entry is formed (SAA-AREQ5): secure text
 fields (the accessibility role, and the OS secure-input state on macOS),
@@ -214,7 +218,13 @@ records only that an exclusion happened.
 
 Sampling adapts to activity: entries are written on change, not at a fixed
 rate, with a ceiling on frequency and a keyframe at least every N minutes of
-activity so a diff chain never grows without bound. The defaults, chosen
+activity so a diff chain never grows without bound. A pipeline's first entry
+is a keyframe (for the accessibility pipeline, a full snapshot), and so is
+the first change N minutes or more after the last keyframe. The interval
+bounds how long after its keyframe a diff can be, not the age of the last
+keyframe: an unchanged screen writes nothing, keyframes included, so on an
+idle screen the last keyframe may be older than N minutes, and the keyframe
+count of a measured hour depends on when changes came. The defaults, chosen
 from the SDS14 measurements, are in [Capture cost](#capture-cost-sds14)
 (§ "Default sampling parameters").
 
@@ -339,10 +349,10 @@ Windows are measured.
 | Parameter                       | Default                                                                                                    | Why                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Accessibility snapshot interval | 1 s, stored only on change                                                                                 | The text-first pipeline (SAA-AREQ3) costs 6.2 % of a core and 0.54 MiB an hour at this rate, the cheapest record of what was on screen                                                                                                                                                                                                   |
-| Accessibility full snapshot     | at least every 5 min, deltas between                                                                       | 11 full snapshots and 905 deltas an hour; a reader needs one full snapshot and the deltas after it                                                                                                                                                                                                                                       |
+| Accessibility full snapshot     | interval 5 min (the keyframe rule above), deltas between                                                   | 11 full snapshots and 905 deltas an hour; a reader needs one full snapshot and the deltas after it                                                                                                                                                                                                                                       |
 | SSIM change threshold           | 0.1 on `1 - SSIM` of the most-changed 4x4 tile                                                             | Half of the samples above 0.05 fall between 0.05 and 0.1: small changes, whose text the accessibility pipeline records anyway; above 0.1 the count falls only 17 % more by 0.15, so a higher threshold saves little and risks missing a new line                                                                                         |
 | SSIM sample interval            | 5 s, and only for windows with no usable accessible text                                                   | At 1 s the pixel pipeline costs 17.9 % of a core, nearly all of it GuiAssert's image work, which scales with the sample rate; at 5 s it costs 3.7–4.1 % (two shortened runs) and stores about 27.5 MiB an hour (likely low; see the method); a change is still recorded within 5 s                                                       |
-| Pixel keyframe interval         | at least every 5 min, diffs of changed 32-px blocks between                                                | 12 keyframes and 619 diffs an hour; no diff chain (diffs are against the last keyframe)                                                                                                                                                                                                                                                  |
+| Pixel keyframe interval         | 5 min (the keyframe rule above), diffs of changed 32-px blocks between                                     | 12 keyframes and 619 diffs an hour; no diff chain (diffs are against the last keyframe)                                                                                                                                                                                                                                                  |
 | Entry frequency ceiling         | one entry per pipeline per sample interval                                                                 | Follows from sampling; no burst can exceed it                                                                                                                                                                                                                                                                                            |
 | Continuous video                | off by default; 2 fps, hardware H.264 where available, else libx264 `veryfast` CRF 30, a keyframe a minute | The cheapest complete visual record (1.3 % of a core and 9.9 MiB an hour with VAAPI; 2.0 % and 21.6 MiB with libx264), but it has no per-change entries and exclusions (SAA-AREQ5) would have to be burned into every frame before encoding; for modes that require a full visual record (organization monitoring, agent-session review) |
 | GuiAssert `serve` restart       | every 20 requests                                                                                          | Bounds the daemon at about 20 × 12 MiB above its start (`ssim` peaked at 301 MiB PSS for the whole pipeline)                                                                                                                                                                                                                             |
@@ -560,8 +570,16 @@ The archive reuses the write-only path planned for history and recordings in
   page-encrypted SQLite database with FTS5, as `history.sqlite` does
   (SDS3). Until then the chunks sit sealed in a spool, exactly like history
   written while locked.
-- **Retention** deletes whole chunks by age and size, then removes their index
-  rows. Organization archives take their limits from organization policy.
+- **Retention** deletes whole chunks by age and size. A sweep first commits,
+  in one index transaction, the deletion of the expired chunks' index rows
+  and the new front of the retained chain (the first retained sequence
+  number and the previous-chunk hash its header names); only then does it
+  remove the chunk files. Verification starts from that recorded front, so
+  retention never reads as deletion, and a sweep interrupted after its
+  transaction removes the remaining expired files on its next run. The index
+  overwrites deleted pages (`secure_delete`) and the sweep checkpoints its
+  WAL, so expired text leaves no pages on disk (SAA-AREQ8). Organization
+  archives take their limits from organization policy.
 
 Residual leakage, accepted: chunk sizes and times reveal how much activity
 there was and when, not what it was.
@@ -571,6 +589,12 @@ there was and when, not what it was.
 - Full-text search over captured text with FTS5 (words and substrings),
   filtered by time range, application, window title, URL and, for agent
   archives, session.
+- An entry's source label is stored with its index rows and embeddings. A
+  search admits a labelled entry only for a principal that could read its
+  source, in the query itself, before any match is scored or a snippet is
+  cut, so an entry the principal may not read is neither returned nor
+  counted. A returned labelled entry is charged to its source's budget and
+  masked as that source is (SAA-AREQ9).
 - Optional semantic search through [Semantic-Index.md](Semantic-Index.md),
   computed where the key is. Embeddings are as sensitive as the text, so
   they are stored inside the encrypted index, never alongside the sealed

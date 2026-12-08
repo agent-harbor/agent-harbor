@@ -46,6 +46,8 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/feed_fetcher.rs"]
+mod feed_fetcher;
 #[path = "common/git_http_server.rs"]
 mod git_http_server;
 
@@ -56,11 +58,11 @@ use std::sync::Arc;
 use ah_local_db::{Database, PoolConfig, WorkspaceFeedStore};
 use ah_rest_server::outbound_address::OutboundAllowList;
 use ah_rest_server::workspace_feed::{
-    ANONYMOUS_GIT_PASSED_VARIABLES, ANONYMOUS_GIT_SSH_COMMAND, CommitProducer, RepositoryUrlPolicy,
-    TrackedRepository,
+    ANONYMOUS_GIT_PASSED_VARIABLES, ANONYMOUS_GIT_SSH_COMMAND, CommitProducer, TrackedRepository,
 };
 use base64::Engine as _;
 use failure_log::FailureLog;
+use feed_fetcher::FeedFetcher;
 use git_http_server::{
     BasicAuth, GitHttpServer, ServerOptions, bare_repository, push_commit, real_git,
 };
@@ -251,9 +253,13 @@ async fn a_multi_tenant_sweep_does_not_lend_the_servers_credentials() {
     let public = tracked(&workspace, "public", server.url("public"));
 
     let hosted_cache = tempfile::tempdir().expect("cache");
-    let hosted = CommitProducer::new(db.clone(), hosted_cache.path())
-        .with_url_policy(RepositoryUrlPolicy::NetworkOnly)
-        .with_fetch_allow_list(loopback_allowed());
+    let hosted = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, hosted_cache.path())
+            .network_only()
+            .allow(loopback_allowed())
+            .build(),
+    );
     let reports = hosted.sweep(&[private.clone(), public.clone()]).await;
     let requests = server.take_requests();
     log.record(format_args!(
@@ -303,7 +309,10 @@ async fn a_multi_tenant_sweep_does_not_lend_the_servers_credentials() {
     // Control: the single-tenant sweep fetches the same private repository
     // with the server account's credentials.
     let local_cache = tempfile::tempdir().expect("cache");
-    let local = CommitProducer::new(db.clone(), local_cache.path());
+    let local = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, local_cache.path()).build(),
+    );
     let reports = local.sweep(std::slice::from_ref(&private)).await;
     let requests = server.take_requests();
     log.record(format_args!(
@@ -399,10 +408,14 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
     let public = tracked(&workspace, "public", server.url("public"));
     let (wrapper, records) = make_wrapper("hosted");
     let cache = tempfile::tempdir().expect("cache");
-    let hosted = CommitProducer::new(db.clone(), cache.path())
-        .with_url_policy(RepositoryUrlPolicy::NetworkOnly)
-        .with_fetch_allow_list(loopback_allowed())
-        .with_git_program(&wrapper);
+    let hosted = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, cache.path())
+            .network_only()
+            .allow(loopback_allowed())
+            .git_program(&wrapper)
+            .build(),
+    );
     let first = hosted.sweep(std::slice::from_ref(&public)).await;
     assert!(
         first[0].outcome.as_ref().is_ok_and(|s| s.baselined),
@@ -467,6 +480,13 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
         "KRB5CCNAME",
         "GIT_TERMINAL_PROMPT",
         "GIT_ALLOW_PROTOCOL",
+        // Set by the repository state fetcher, whose rounds and mirror reads
+        // these processes are since RSF-M2 (its no-prompt layer and its
+        // reads without lazy fetching); each turns a behaviour off and names
+        // no credential.
+        "GCM_INTERACTIVE",
+        "GIT_OPTIONAL_LOCKS",
+        "GIT_NO_LAZY_FETCH",
     ];
     for process in &processes {
         let env = &process.env;
@@ -531,7 +551,10 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
     // inherits the server account's environment.
     let (wrapper, records) = make_wrapper("local");
     let local_cache = tempfile::tempdir().expect("cache");
-    let local = CommitProducer::new(db.clone(), local_cache.path()).with_git_program(&wrapper);
+    let local = CommitProducer::new(
+        db.clone(),
+        FeedFetcher::new(&db, local_cache.path()).git_program(&wrapper).build(),
+    );
     let mut control = public.clone();
     control.workspace_uid = workspace_uid();
     let reports = local.sweep(std::slice::from_ref(&control)).await;

@@ -124,9 +124,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   for active cards (hero/expanded per DASH-9), actions right-aligned at the
   foot ([Task Card Live Activity Display](../../WebUI-PRD.md#task-card-live-activity-display)).
 - **DASH-11** A field with no data is absent (no "—", no empty pill, no
-  invented milestone). An active card's activity block is never empty and
-  never shows "Waiting for agent activity"; its height is constant as rows
-  scroll.
+  invented milestone). An active card's activity block always keeps the
+  height of its three rows and never shows "Waiting for agent activity":
+  before the session's first event the rows are blank placeholders; its
+  height is constant as rows scroll.
 - **DASH-12** **Phase badge** (Research / Planning / Implementation /
   Review): a pill with label text; its colour family must **not** reuse the
   input-state colours (amber = blocked, cyan = feedback). Today the Feature
@@ -179,8 +180,9 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-23** Badges on the metadata line (origin/host, priority, warmth,
   account, waiting count, merged, cost chip): each ≤ 1 line, ≥ 11 px, with a
   `title`; at most one row of badges — overflow becomes "+N".
-- **DASH-24** **Selected (keyboard):** border + 2 px ring in
-  `--border-active` and nothing else — no hard-coded cyan glow
+- **DASH-24** **Selected (keyboard):** border + the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) in `--border-active` and
+  nothing else — no hard-coded cyan glow
   (`rgba(0,255,247,…)`) in either theme; mouse click does not show it
   ([Task Feed Cards](../../WebUI-PRD.md#task-feed-cards): "blue border ONLY
   when selected via keyboard").
@@ -239,7 +241,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-38** **ExecutorSummary** (top-bar fleet badge): `available/total`
   in mono ≥ 12 px plus per-OS mini badges; status colour paired with the
   number. Its dropdown uses the popup surface, rows ≥ 28 px, empty state "No
-  executors" in `--text-muted` (fixed to ≥ 4.5:1). Today it uses `gray-300/
+  executors" in `--text-muted` (fixed to ≥ 4.5:1). "No executors" means the
+  summary was read and counts none: a summary that cannot be read shows
+  "Executors unavailable" on the badge and in the dropdown, never the empty
+  state. Today it uses `gray-300/
 400/500` and `gray-800` hover — replace with tokens (light theme fails
   otherwise).
 - **DASH-39** **OrgChartPageView**: in the app frame (title "Org & Heartbeat" in
@@ -287,9 +292,11 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-44** At 1600 × 1000 the Default dashboard shows ≥ 2 full rows of
   compact cards below the draft card and filter bar (≥ 8 cards) without
   scrolling.
-- **DASH-45** Vertical budget per compact active card: ≤ 168 px (title 2 lines
-  40 + status 20 + meta 18 + progress 16 + 3 activity rows × 16 + actions
-  26); a completed compact card ≤ 64 px. Cards in one row of a uniform state
+- **DASH-45** Vertical content budget per compact active card: ≤ 168 px
+  (title 2 lines 40 + status 20 + meta 18 + progress 16 + 3 activity rows ×
+  16 + actions 26); the card's height adds the executive summary's single
+  compact line (DASH-10) and DASH-46's padding and section gaps. A completed
+  compact card ≤ 64 px. Cards in one row of a uniform state
   have equal heights (±2 px).
 - **DASH-46** Inner padding 16 × 12 px (`px-4 py-3`), section gaps inside a
   card 6 px, card radius 8 px; consistent across task, session and sidebar
@@ -367,7 +374,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   shade (+1 step) within 150 ms; no glow in light theme; no layout shift.
 - **DASH-61** Keyboard: the grid is one tab stop with ↑/↓ (and ←/→ across
   columns) moving the selection; Enter opens; the selected card scrolls into
-  view; the live region announces it; focus ring 2 px `--border-active`,
+  view; the live region announces it; the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) in `--border-active`,
   ≥ 3:1. The footer shows "↑↓ Navigate • Enter Select Task"
   ([Keyboard Shortcuts Footer](../../WebUI-PRD.md#keyboard-shortcuts-footer)).
 - **DASH-62** Targets: action buttons ≥ 24 × 24 px, filter controls ≥ 28 px
@@ -451,7 +459,7 @@ Session card states side by side with the task card and the sidebar's cards:
 `components-workspacesidebar--width-960` for DASH-20/33. Parts:
 `task-details-milestonetracker--in-progress`, `--with-blocked-milestones`,
 `--all-completed`, `--early-stage`;
-`task-details-taskprogressviewer--milestones-view`;
+`pages-taskdetails--pie-popup`;
 `task-details-featurecatalog--early-research`, `--prioritized`,
 `--in-progress`, `--interactive`, `--empty`;
 `task-details-herocard--running`, `--docked-running`, `--completed`,
@@ -492,20 +500,28 @@ the ExecutorSummary dropdown — all need popup-open stories (below).
 
 ### Missing stories (the capture-tooling agent adds them)
 
+- (Done 2026-11-26: the pie popup's Sessions view is
+  `pages-taskdetails--pie-popup-sessions`; the breakpoint edge is
+  `components-workspacesidebar--width-560` and `--width-600`; the executor
+  summary's dropdown open is `components-layout-executorsummary--multi-os-open`.)
+- `pages-dashboard--show-more` (60 sessions): Show more appears when the
+  hub's total exceeds the loaded page; the story providers' session list
+  serves every session at once, so it needs a paged stand-in session list.
 - `pages-dashboard--one-task-hero`, `pages-dashboard--three-tasks-expanded`,
-  `pages-dashboard--many-tasks-compact` (tasks fixture; today the page
-  fixture has no tasks, so no tier is visible on the page).
-- `pages-dashboard--loading`, `pages-dashboard--load-error`,
-  `pages-dashboard--filters-match-nothing`, `pages-dashboard--show-more`
-  (60 sessions), `pages-dashboard--keyboard-selected`,
-  `pages-dashboard--blocked-first` (an awaiting-input card sorted first).
+  `pages-dashboard--many-tasks-compact`: a tasks fixture (the page fixture
+  has no tasks, so no tier is visible).
+- `pages-dashboard--loading` and `--load-error`: the dashboard's stand-in
+  reads answer synchronously from the fixture; they need an asynchronous,
+  failing read mode.
+- `pages-dashboard--filters-match-nothing`, `--keyboard-selected`,
+  `--blocked-first` (an awaiting-input card sorted first): plays over the
+  filter bar and the keyboard.
 - Popup-open: `components-taskfeed-taskfeedheader--repo-list-open`,
-  `--status-list-open`; `task-feed-taskcard--progress-popup-open`;
-  `components-layout-executorsummary--dropdown-open`;
-  `task-details-taskprogressviewer--sessions-view`.
-- Breakpoint edge: `components-workspacesidebar--width-560` and
-  `--width-600` (rows vs cards at the threshold);
-  `components-workspacesidebar--full-screen-nested-selected`.
+  `--status-list-open` and `task-feed-taskcard--progress-popup-open`: those
+  component stories are hand-written props (on the WTA-AREQ10 rule-6
+  allowlist); the popups come as `pages-dashboard--*` plays instead.
+- `components-workspacesidebar--full-screen-nested-selected` (see
+  [left-sidebar.md](left-sidebar.md)).
 
 ### Target and stop criteria
 

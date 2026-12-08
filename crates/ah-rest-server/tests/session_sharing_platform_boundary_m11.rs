@@ -171,6 +171,9 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "git".to_string(),
             mount_path: "/tmp".to_string(),
             host: None,
@@ -203,12 +206,14 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
 
@@ -504,7 +509,7 @@ fn make_task_request() -> CreateTaskRequest {
         output: OutputConfig::default(),
         task_executor: None,
         manager: None,
-        extras: None,
+        extensions: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
@@ -518,7 +523,9 @@ fn make_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

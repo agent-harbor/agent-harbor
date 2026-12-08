@@ -22,9 +22,10 @@
 //! Both hosts answer a request through [`phase_of`] and [`answer`], so the two
 //! routes cannot disagree about which phases a reader may ask for, how far a
 //! monitor may record, or what a drain hands out. The daemon's route serves
-//! only the stateless readers: the two-phase readers (`proxy-inject`,
-//! `tui-inject`) keep per-endpoint state (the batch a peek showed, the last
-//! claim), which only an endpoint bound for one launch holds.
+//! the stateless readers, and `tui-inject`'s wait alone: the two-phase
+//! readers (`proxy-inject`, `tui-inject`) keep per-endpoint state (the batch
+//! a peek showed, the last claim), which only an endpoint bound for one
+//! launch holds, so their peeks and claims are served there.
 //!
 //! [`DrainRoute`] is the client side: a request goes to a socket or to the
 //! daemon with the same [`DrainRequest`] and comes back as the same
@@ -60,9 +61,15 @@ pub enum DaemonQueueReader {
     /// The `native-hook` reader: `ah agent notification-hook`'s single-shot
     /// drain.
     Hook,
-    /// The session's own `ah agent monitor`: its reads, presence and
+    /// The session's own `ah agent notifications`: its reads, presence and
     /// delivery records.
     Monitor,
+    /// The recorder's injection (`tui-inject`), which only **waits** here for
+    /// its session's queue to change (RA-M7a, 3a): it peeks and claims on
+    /// its launch's endpoint, which holds the two-phase state. Its wait
+    /// records nothing; a monitor's would mark a monitor attached and the
+    /// injector's own claims would be refused.
+    TuiInject,
 }
 
 impl DaemonQueueReader {
@@ -73,13 +80,14 @@ impl DaemonQueueReader {
         match self {
             Self::Hook => ah_domain_types::notification_readers::HOOK_READER,
             Self::Monitor => crate::agent_session_presence::MONITOR_READER,
+            Self::TuiInject => ah_domain_types::tui_inject::TUI_INJECT_READER,
         }
     }
 
     /// The reader a path segment names, if the route serves it.
     #[must_use]
     pub fn from_segment(segment: &str) -> Option<Self> {
-        [Self::Hook, Self::Monitor]
+        [Self::Hook, Self::Monitor, Self::TuiInject]
             .into_iter()
             .find(|reader| reader.segment() == segment)
     }
@@ -102,6 +110,13 @@ pub enum StatelessReader<'a> {
     },
     /// The session's own monitor.
     Monitor,
+    /// A reader that only waits for its session's queue to change, under
+    /// the reader `name`, and records nothing: it reads elsewhere
+    /// ([`DaemonQueueReader::TuiInject`]).
+    Waiter {
+        /// The reader's name.
+        name: &'a str,
+    },
 }
 
 /// What a validated request asks a stateless reader's host to do.
@@ -117,6 +132,19 @@ pub enum ReaderPhase {
     Read(u64),
     /// Withdraw the monitor's presence.
     Withdraw,
+    /// Record the monitor alive at `through`, then wait for the queue to
+    /// change past `after`, at most `max`.
+    Wait {
+        through: u64,
+        after: u64,
+        max: std::time::Duration,
+    },
+    /// Wait for the queue to change past `after`, at most `max`, recording
+    /// nothing (a [`StatelessReader::Waiter`]).
+    Watch {
+        after: u64,
+        max: std::time::Duration,
+    },
 }
 
 /// Check `request` against what `reader` admits: the protocol version, and
@@ -135,6 +163,46 @@ pub fn phase_of(
             "this endpoint speaks protocol {PROTOCOL_VERSION} and the request announced {}",
             request.protocol
         ));
+    }
+    if request.op == Some(DrainOp::Wait) {
+        return match (
+            reader,
+            request.from,
+            request.to,
+            request.through,
+            request.version,
+            request.max_ms,
+        ) {
+            (StatelessReader::Monitor, None, None, Some(through), Some(after), Some(max_ms)) => {
+                Ok(ReaderPhase::Wait {
+                    through,
+                    after,
+                    max: std::time::Duration::from_millis(max_ms)
+                        .min(crate::drain_endpoint::MAX_WAIT),
+                })
+            }
+            // A waiter names no position: it has none here, and its wait
+            // records nothing.
+            (StatelessReader::Waiter { .. }, None, None, None, Some(after), Some(max_ms)) => {
+                Ok(ReaderPhase::Watch {
+                    after,
+                    max: std::time::Duration::from_millis(max_ms)
+                        .min(crate::drain_endpoint::MAX_WAIT),
+                })
+            }
+            (StatelessReader::Waiter { name }, ..) => Err(format!(
+                "the {name} reader's wait names the queue version it saw and how long to hold, \
+                 and no position"
+            )),
+            _ => Err(
+                "a wait is the session's own monitor's, naming the position it is through, the \
+                 queue version it saw and how long to hold"
+                    .to_string(),
+            ),
+        };
+    }
+    if request.version.is_some() || request.max_ms.is_some() {
+        return Err("`version` and `max_ms` belong to a monitor's wait only".to_string());
     }
     match (
         reader,
@@ -164,6 +232,9 @@ pub fn phase_of(
              position it is through, or a withdrawal"
                 .to_string(),
         ),
+        (StatelessReader::Waiter { name }, ..) => Err(format!(
+            "the {name} reader only waits here; it reads on its launch's endpoint"
+        )),
     }
 }
 
@@ -176,6 +247,10 @@ pub struct ScopedSessionQueue<'a> {
     pub presence: &'a MonitorPresence,
     /// The session, as its record spells it, in its own organization.
     pub target: &'a ResolvedAgentSession,
+    /// The change signals of the process that writes the session's queue
+    /// (`queue_signal`): the daemon's. `None` for a host that does not see
+    /// the writes (a launcher's endpoint), which refuses a wait.
+    pub signals: Option<&'a crate::queue_signal::QueueSignals>,
 }
 
 /// Answer one validated phase for `reader` against `scoped`.
@@ -267,6 +342,46 @@ pub async fn answer(
                 remaining,
             })
         }
+        (
+            StatelessReader::Monitor,
+            ReaderPhase::Wait {
+                through,
+                after,
+                max,
+            },
+        ) => {
+            // Refused before anything is recorded, so a monitor that falls
+            // back to polling keeps its own heartbeat.
+            let signals = signals_of(scoped)?;
+            // An ended session is a change the queue signals do not carry
+            // (its status is written outside the queue): answered at once,
+            // so the monitor reads the end within one wait, and nothing is
+            // recorded for it.
+            if target.lifecycle.has_ended() {
+                return Ok(ended(after));
+            }
+            // Alive now, on receipt: a monitor that dies during the hold
+            // must not be kept present by the answer. At most once per
+            // heartbeat interval, as the monitor's own heartbeat was, so a
+            // short backstop's frequent waits do not write more often.
+            if presence_refresh_due(&target.org_id, &target.session_id) {
+                let through = bounded(through).await?;
+                scoped
+                    .presence
+                    .heartbeat(&target.org_id, &target.session_id, through, now)
+                    .await
+                    .map_err(|error| format!("the heartbeat could not be recorded: {error}"))?;
+            }
+            Ok(hold(signals, target, after, max).await)
+        }
+        // A waiter's wait: the same hold, recording nothing (RA-M7a, 3a).
+        (StatelessReader::Waiter { .. }, ReaderPhase::Watch { after, max }) => {
+            let signals = signals_of(scoped)?;
+            if target.lifecycle.has_ended() {
+                return Ok(ended(after));
+            }
+            Ok(hold(signals, target, after, max).await)
+        }
         (StatelessReader::Monitor, ReaderPhase::Withdraw) => {
             scoped
                 .presence
@@ -277,6 +392,65 @@ pub async fn answer(
         }
         (_, phase) => Err(format!("this reader does not serve {phase:?}")),
     }
+}
+
+/// Whether a wait received for the session now should record the monitor
+/// alive: when no wait did within [`crate::MONITOR_PRESENCE_HEARTBEAT`]. The
+/// record is what a monitor's own heartbeat wrote at that interval, so the
+/// presence row is no fresher or staler than before, and a lapse still shows
+/// within the presence's lifetime. Entries older than that lifetime go.
+/// The host's change signals, or why it cannot hold a wait.
+fn signals_of<'a>(
+    scoped: &ScopedSessionQueue<'a>,
+) -> Result<&'a crate::queue_signal::QueueSignals, String> {
+    scoped.signals.ok_or_else(|| {
+        "this endpoint does not see the session's writes, so it cannot wait; poll instead"
+            .to_string()
+    })
+}
+
+/// A wait's answer for an ended session: changed, so the reader reads now.
+fn ended(after: u64) -> DrainResponse {
+    DrainResponse::Waited {
+        changed: true,
+        version: after,
+    }
+}
+
+/// Hold a wait on the session's queue until it changes past `after` or
+/// `max` passes.
+async fn hold(
+    signals: &crate::queue_signal::QueueSignals,
+    target: &ResolvedAgentSession,
+    after: u64,
+    max: std::time::Duration,
+) -> DrainResponse {
+    let outcome = signals.wait(&target.org_id, &target.session_id, after, max).await;
+    DrainResponse::Waited {
+        changed: outcome.changed,
+        version: outcome.version,
+    }
+}
+
+fn presence_refresh_due(org_id: &str, session_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let now = Instant::now();
+    last.retain(|_, at| now.duration_since(*at) < crate::MONITOR_PRESENCE_TTL);
+    let key = (org_id.to_string(), session_id.to_string());
+    let due = last
+        .get(&key)
+        .is_none_or(|at| now.duration_since(*at) >= crate::MONITOR_PRESENCE_HEARTBEAT);
+    if due {
+        last.insert(key, now);
+    }
+    due
 }
 
 /// The daemon's session-queue route for one reader, as a session reaches it:
@@ -321,6 +495,40 @@ impl DaemonQueueRoute {
             token: token.into(),
             reader,
         }
+    }
+
+    /// The route of `reader` for the session this process runs in: the
+    /// capability token (`AH_SESSION_TOKEN`) and the daemon's session
+    /// listener (`AH_DAEMON_SESSION_URL`, the listener's `…/api/v1` or its
+    /// bare origin) of the environment. `None` without a token, without a
+    /// listener, or when the listener is not a plain `http://` URL: a session
+    /// that cannot reach the daemon keeps its other routes.
+    #[must_use]
+    pub fn from_env(reader: DaemonQueueReader) -> Option<Self> {
+        let token = ah_proc_contain::server_secrets::var("AH_SESSION_TOKEN").ok()?;
+        let url = std::env::var("AH_DAEMON_SESSION_URL").ok()?;
+        Self::from_credentials(reader, &url, &token)
+    }
+
+    /// [`Self::from_env`] over explicit values.
+    #[must_use]
+    pub fn from_credentials(reader: DaemonQueueReader, url: &str, token: &str) -> Option<Self> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let mut url = url::Url::parse(url.trim()).ok()?;
+        if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        // The value is the listener's `…/api/v1`; the route's path starts at
+        // the listener's root, so neither spelling doubles the prefix.
+        let path = url.path().trim_end_matches('/').to_string();
+        let path = path.strip_suffix("/api/v1").unwrap_or(&path).to_string();
+        url.set_path(&format!("{path}/"));
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(Self::new(url.to_string(), token, reader))
     }
 
     /// The URL a request is posted to.
@@ -469,10 +677,34 @@ async fn exchange_daemon(
 mod tests {
     use super::*;
 
+    /// The route of the environment is the listener's root whichever way
+    /// the value spells it, and there is none without a token or on a
+    /// listener that is not plain http.
+    #[test]
+    fn the_route_of_the_environment_is_the_listeners_root() {
+        let reader = DaemonQueueReader::TuiInject;
+        for url in [
+            "http://127.0.0.1:9/api/v1",
+            "http://127.0.0.1:9/api/v1/",
+            "http://127.0.0.1:9",
+        ] {
+            let route = DaemonQueueRoute::from_credentials(reader, url, " tok ").expect(url);
+            assert_eq!(
+                route.url(),
+                "http://127.0.0.1:9/api/v1/session-queue/tui-inject",
+                "{url}"
+            );
+        }
+        assert!(DaemonQueueRoute::from_credentials(reader, "http://127.0.0.1:9", " ").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "https://h/api/v1", "t").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "http://u:p@h/", "t").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "not a url", "t").is_none());
+    }
+
     /// The reader is named by the path, by its cursor's name, and nothing
     /// else is a reader the daemon's route serves.
     #[test]
-    fn the_daemon_route_names_exactly_its_two_readers() {
+    fn the_daemon_route_names_exactly_its_readers() {
         assert_eq!(DaemonQueueReader::Hook.segment(), "native-hook");
         assert_eq!(
             DaemonQueueReader::from_segment("native-hook"),
@@ -482,7 +714,12 @@ mod tests {
             DaemonQueueReader::from_segment(DaemonQueueReader::Monitor.segment()),
             Some(DaemonQueueReader::Monitor)
         );
-        for other in ["proxy-inject", "tui-inject", "", "native-hook/../monitor"] {
+        // The recorder's injection, for its wait alone (RA-M7a, 3a).
+        assert_eq!(
+            DaemonQueueReader::from_segment("tui-inject"),
+            Some(DaemonQueueReader::TuiInject)
+        );
+        for other in ["proxy-inject", "", "native-hook/../monitor"] {
             assert_eq!(DaemonQueueReader::from_segment(other), None, "{other}");
         }
         let route = DaemonQueueRoute::new("http://127.0.0.1:9/", "secret", DaemonQueueReader::Hook);
@@ -542,5 +779,49 @@ mod tests {
             )
             .is_err()
         );
+
+        // The monitor's wait names its position; one without is a waiter's.
+        let second = std::time::Duration::from_secs(1);
+        assert_eq!(
+            phase_of(monitor, &DrainRequest::wait(4, 7, second)),
+            Ok(ReaderPhase::Wait {
+                through: 4,
+                after: 7,
+                max: second
+            })
+        );
+        assert!(phase_of(monitor, &DrainRequest::watch(7, second)).is_err());
+
+        // A waiter (`tui-inject` on the daemon's route) only waits, naming no
+        // position, its hold capped at MAX_WAIT.
+        let waiter = StatelessReader::Waiter { name: "tui-inject" };
+        assert_eq!(
+            phase_of(waiter, &DrainRequest::watch(7, second)),
+            Ok(ReaderPhase::Watch {
+                after: 7,
+                max: second
+            })
+        );
+        assert_eq!(
+            phase_of(
+                waiter,
+                &DrainRequest::watch(7, std::time::Duration::from_secs(600))
+            ),
+            Ok(ReaderPhase::Watch {
+                after: 7,
+                max: crate::drain_endpoint::MAX_WAIT
+            })
+        );
+        for refused in [
+            DrainRequest::wait(4, 7, second),
+            DrainRequest::current(),
+            DrainRequest::monitor(DrainOp::Read, Some(0)),
+            DrainRequest::monitor(DrainOp::Heartbeat, Some(0)),
+            DrainRequest::monitor(DrainOp::Withdraw, None),
+            DrainRequest::phase(DrainOp::Peek, None, None),
+            DrainRequest::phase(DrainOp::Claim, Some(1), Some(2)),
+        ] {
+            assert!(phase_of(waiter, &refused).is_err(), "{refused:?}");
+        }
     }
 }

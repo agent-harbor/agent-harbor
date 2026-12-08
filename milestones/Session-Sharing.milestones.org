@@ -1633,6 +1633,112 @@
       network/no-origin errors vs. the local-only refusal) rather than driving the
       interactive viewer.
 
+** M18: A Changed Grant Reaches Open Connections
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M8 M9
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Baseline (enforced by the OSS server)", "Authority is checked per request"]]
+   :END:
+
+*** Goal
+    A grant that is revoked, downgraded or expires, a removed participant, and a
+    session that ends, all take effect on connections a guest opened before the
+    change, not only on the next join.
+
+*** Deliverables
+    - [ ] Every grantee request (steering, suggestion, approval, export, stream
+      subscription) re-resolves the grant through the permalink resolver, and is
+      refused when the grant no longer allows it. The code was not traced for
+      where today's handlers trust the join-time =SharedViewDescriptor=; find
+      each and change it.
+    - [ ] Revoke, downgrade, removal, expiry and session end close the grantee's
+      open SSE streams and command channels with the reasons the spec names;
+      a reconnect is served at the new mode.
+
+*** Verification
+    - test_name: a_guest_connected_before_a_downgrade_cannot_steer_after_it
+      description: A drive guest joins and holds its event stream open; the owner downgrades the link to view; the guest's next steering message is refused and its stream closes with =share_downgraded=. Control: an undowngraded drive guest's steering message is delivered.
+      status: pending
+    - test_name: an_expired_grant_closes_an_open_stream
+      description: A view grant with a short expiry; the guest's open stream closes with =share_expired= at expiry. Control: a no-expiry grant's stream stays open.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; the first is expected to fail on
+      today's code if a handler accepts the join-time descriptor.
+
+** M19: An externally redacted follower's live terminal is the redacted grid
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M13
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Following a Session", §"Baseline (enforced by the OSS server)"]]
+   :END:
+
+*** Goal
+    A grantee whose view is externally redacted follows the live terminal as
+    grid rows and deltas the server renders and redacts, never as =PtyData= or
+    backlog bytes. M12's native follower bridges decoded =PtyData= into the TUI
+    for every follower, and M4/M13 redact only the SSE stream and the seek grid.
+
+*** Deliverables
+    - [ ] The shared-session follower route chooses by the grantee's redaction: followers seen without redaction keep =PtyData=; a redacted follower gets grid snapshots and deltas rendered server-side from the passthrough and passed through the authorize-and-redact step.
+    - [ ] No route serves =PtyData= or backlog bytes to a grantee whose view is externally redacted.
+
+*** Verification
+    - test_name: an_external_follower_never_receives_raw_pty_bytes
+      description: A session prints a value matching the redaction policy; an =anyone_with_link= view follower attached to it receives grid frames with the value redacted and no =PtyData= frame. Control: the owner's follower on the same session receives the value in =PtyData=.
+      status: pending
+
+** M20: A removed participant stays removed across links and rejoins
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M8 M18
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Owner authority"]]
+   :END:
+
+*** Goal
+    Removal is a durable, session-wide exclusion of a person: every link of
+    the session refuses them at join and on every request until the owner
+    re-admits them. M8 records =Left= in the durable roster and refuses drive
+    input from it; whether a join through the same or another link re-admits
+    the person was not traced.
+
+*** Deliverables
+    - [ ] Join resolution, on every link of the session, refuses an identity the roster marks removed with =participant_removed=, and so does every per-request grant resolution (M18).
+    - [ ] An owner action re-admits a removed person; the roster records it.
+
+*** Verification
+    - test_name: a_removed_driver_cannot_rejoin_through_the_same_or_another_link
+      description: Two drive links; the owner removes Bob, who joined through the first. Bob's reconnect through the first link and his join through the second are refused with =participant_removed=, while Alice keeps driving through the first. After the owner re-admits Bob, his join succeeds. Control: an unremoved second user joins through either link.
+      status: pending
+
+** M21: A suggestion's decision and its delivery commit together
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"The proposal → approval → deliver pipeline"]]
+   :END:
+
+*** Goal
+    The decision on a proposal and the approved message's durable inbox entry
+    are one transaction, keyed by the suggestion's id. M9's
+    =session_suggestions= resolve is status-guarded (one decision wins), and
+    the approve handler then starts the delivery through =Session::deliver=;
+    whether a crash between the two can leave an approved suggestion with no
+    inbox entry was not traced.
+
+*** Deliverables
+    - [ ] Approve and edit-and-approve write the decision and the inbox entry (idempotency key: the suggestion id) in one transaction; batch approve does so per suggestion.
+    - [ ] A second decision on a decided suggestion answers =409= naming the winning decision.
+
+*** Verification
+    - test_name: an_approval_and_its_inbox_entry_survive_a_crash_together
+      description: Fail the store between the decision write and the inbox insert (fault injection in the store); after restart the suggestion is either pending with no inbox entry or approved with exactly one, and re-sending the approval delivers nothing twice. Control: an approval with no fault delivers once.
+      status: pending
+    - test_name: two_concurrent_approvals_with_different_edits_deliver_one
+      description: Two approvers approve one suggestion at once with different edited bodies; exactly one is delivered and the other gets 409 naming it. Control: one approver's edit is delivered as edited.
+      status: pending
+
 * References
   - [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant Sessions]]
   - [[file:../specs/Session-Sharing.md][Session Sharing]]

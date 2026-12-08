@@ -14,11 +14,6 @@ your host and that you are on macOS with Tart installed.
 
 - **macOS host with Tart installed.** `brew install cirruslabs/cli/tart` (or
   the equivalent in your package manager).
-- **A built project image.** Run `ah vm build .ah/vm-recipe.toml` from a
-  repo checkout. See
-  [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
-  for the full procedure. Confirm with `tart list | grep
-ah-macos-tahoe-agent-harbor`.
 - **A self-contained codex binary on the host.** The Nix-packaged `codex`
   uses a wrapper that references additional nix-store paths and does NOT
   work standalone inside a fresh Tart VM. Download the upstream release
@@ -34,10 +29,16 @@ ah-macos-tahoe-agent-harbor`.
   export CODEX_HOST_PATH=~/.cache/ah-vm-deps/codex
   ```
 
-  The `vm-recipe.toml`'s `[[stage.host_file]] source = "${CODEX_HOST_PATH}"`
+  Stage it before building the image: the `vm-recipe.toml`'s `[[stage.host_file]] source = "${CODEX_HOST_PATH}"`
   entry scp's this blob into the VM at build time. After a successful
   build the image carries `/usr/local/bin/codex`. The build silently
   skips the copy when `CODEX_HOST_PATH` is unset (`optional = true`).
+
+- **A project image built with `CODEX_HOST_PATH` set.** Run `ah vm build .ah/vm-recipe.toml` from a
+  repo checkout. See
+  [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
+  for the full procedure. Confirm with `tart list | grep
+ah-macos-tahoe-agent-harbor`.
 
 ## Single-command invocation
 
@@ -74,28 +75,36 @@ ah codex \
   --sandbox-type vm \
   --vm-orchestrator tart \
   --vm-name ah-macos-tahoe-agent-harbor \
-  --cwd /Users/admin/agent-harbor \
+  --cwd /var/lib/ah/agent-harbor \
   --no-record --non-interactive \
   "List the top-level directories"
 ```
 
+The REST listener in this recipe is plain HTTP on every interface, with no API key: anyone who can
+reach port 4111 on this host can launch sessions, upload recordings and read sessions. The fleet
+certificate covers only the QUIC listener. Run the recipe only on a host whose other interfaces no
+untrusted peer can reach, or block port 4111 on every interface except the Tart bridge. Every Tart
+guest on the bridge still reaches it, so run no untrusted guest beside this one.
+
 ### Why the env overrides
 
-| Var                          | Why                                                                                                                                                                                                                                                                                   |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AH_VM_SESSION_LAUNCH_URL`   | Forces the CLI to POST `/vm-sessions/launch` at the Tart bridge IP instead of `127.0.0.1`. The same URL is stamped into the bootstrap.json as `enrollment.server_url`, so the in-VM daemon can dial back via the bridge. The default loopback URL is unreachable from inside the VM.  |
-| `AH_FLEET_URL`               | Sets `enrollment.fleet_url` so the in-VM daemon dials UDP/4433 for QUIC instead of the REST TCP port. The consolidated `ah server start` runs REST and fleet QUIC on separate ports; the legacy fallback assumes they are co-located.                                                 |
-| `AH_VM_SESSION_TENANT_ID`    | Forces the bootstrap JWT's `tenant_id` claim to match the fleet QUIC server's `expected_tenant_id`. In dev-identity mode the inventory's default tenant is the all-zero UUID. The launch handler stamps `ah-local` by default and the access-point rejects that as a tenant mismatch. |
-| `AH_FLEET_SERVER_EXTRA_SANS` | Adds the bridge IP to the fleet QUIC server cert's SAN list so the in-VM TLS verifier accepts the cert when dialing by IP.                                                                                                                                                            |
+| Var                          | Why                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AH_VM_SESSION_LAUNCH_URL`   | Forces the CLI to POST `/vm-sessions/launch` at the Tart bridge IP instead of `127.0.0.1`. The same URL is stamped into the bootstrap.json as `enrollment.server_url`, so the in-VM daemon can dial back via the bridge. The default loopback URL is unreachable from inside the VM.                                                                                        |
+| `AH_FLEET_URL`               | Sets `enrollment.fleet_url` so the in-VM daemon dials UDP/4433 for QUIC instead of the REST TCP port. The consolidated `ah server start` runs REST and fleet QUIC on separate ports; the legacy fallback assumes they are co-located.                                                                                                                                       |
+| `AH_VM_SESSION_TENANT_ID`    | Names the tenant stamped into the bootstrap JWT's `tenant_id` claim, which must match the fleet QUIC server's `expected_tenant_id`. The value shown is the handler's default, the dev-identity inventory's all-zero tenant ([`specs/CLI/server.md`](../../specs/CLI/server.md), VM / devcontainer launch variables); set it only when the inventory expects another tenant. |
+| `AH_FLEET_SERVER_EXTRA_SANS` | Adds the bridge IP to the fleet QUIC server cert's SAN list so the in-VM TLS verifier accepts the cert when dialing by IP.                                                                                                                                                                                                                                                  |
 
 ## Expected output
 
-On a clean run you should see the CLI return successfully (no error,
-exit 0). The host's `~/Library/Logs/agent-harbor.log` will contain:
+The CLI prints codex's output and exits with codex's own status. Without an
+`OPENAI_API_KEY` inside the VM codex exits 1 after printing its error, which
+still shows that the dispatch worked. The `--cwd` is the in-VM checkout the
+`ah-enroll` user can enter (see SC7). The host's `~/Library/Logs/agent-harbor.log` will contain:
 
 ```text
 LR3: launching VM session via daemon REST endpoint daemon=http://192.168.64.1:4111
-LR3: VM enrolled and session ready vm_id=ah-macos-tahoe-agent-harbor session_id=vm-session-ah-macos-tahoe-agent-harbor
+LR3: VM enrolled and session ready vm_id=ah-macos-tahoe-agent-harbor session_id=vm-session-ah-macos-tahoe-agent-harbor-<jti>
 ```
 
 And `~/Library/Logs/acp-access-point.log`:
@@ -218,7 +227,7 @@ for upstream AHR replication.
 ### What changed at the wire level
 
 - The host's `vm-sessions/launch` handler now pre-registers a session
-  row in its local DB (id = `vm-session-<vm_id>`) immediately before
+  row in its local DB (id = `vm-session-<vm_id>-<jti>`, where `<jti>` is the id of the launch's bootstrap token, so two launches of one VM name never share a session id) immediately before
   dispatching `ExecuteAgent`, so the in-VM uploader's first
   `recording/append` POST finds an existing session row instead of
   bouncing with `404`.
@@ -297,10 +306,10 @@ and the host's recordings directory carries the in-VM AHR file:
 
 ```text
 $ curl -fsS http://127.0.0.1:4111/api/v1/vm-sessions/launch -d '{...,"cwd":"/var/lib/ah/agent-harbor",...}'
-{"session_id":"vm-session-ah-macos-tahoe-agent-harbor","status":"agent_exited","exit_code":1,
+{"session_id":"vm-session-ah-macos-tahoe-agent-harbor-<jti>","status":"agent_exited","exit_code":1,
  "stdout":"[SC8 in-VM recording] uploaded 4 AHR records to http://192.168.64.1:4111 …"}
 
-$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/"
+$ ls "/Users/zahary/Library/Application Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/"
 events.ahr   # AHRC magic + 4 length-prefixed records (637 bytes)
 ```
 
@@ -342,7 +351,10 @@ The three SC9 wiring gaps that landed in this change:
 - `InVmLocalServices::get_session_diff` was a stub that returned
   `not_implemented`; it now shells out to `git -C <cwd> diff HEAD`
   against the working directory `execute_agent` recorded for the
-  session, summarizes the unified diff into `files_changed`,
+  session, through a temporary intent-to-add index so that untracked
+  files (not ignored ones) are included. It is the live worktree against
+  `HEAD` at the time of the request, not a snapshot taken when the agent
+  exited. It summarizes the unified diff into `files_changed`,
   `lines_added`, `lines_removed`, and returns the full diff text in
   the `SessionDiffPayload`.
 - The REST handler already had the executor-routing path in place; it
@@ -382,7 +394,7 @@ diff endpoint is verified live against `ah-macos-tahoe-agent-harbor`:
 ```jsonc
 // POST /api/v1/vm-sessions/launch (...,"cwd":"/var/lib/ah/agent-harbor",...)
 {
-  "session_id": "vm-session-ah-macos-tahoe-agent-harbor",
+  "session_id": "vm-session-ah-macos-tahoe-agent-harbor-<jti>",
   "executor_id": "ah-macos-tahoe-agent-harbor",
   "status": "agent_exited",
   "exit_code": 1,
@@ -392,9 +404,9 @@ diff endpoint is verified live against `ah-macos-tahoe-agent-harbor`:
 // After modifying a tracked file inside the in-VM repo:
 //   ssh admin@<vm-ip> 'cd /var/lib/ah/agent-harbor && \
 //     sudo -u ah-enroll bash -c "echo \"sc19 marker line\" >> README.md"'
-// GET /api/v1/sessions/vm-session-ah-macos-tahoe-agent-harbor/diff
+// GET /api/v1/sessions/vm-session-ah-macos-tahoe-agent-harbor-<jti>/diff
 {
-  "subject": { "kind": "session", "id": "vm-session-ah-macos-tahoe-agent-harbor" },
+  "subject": { "kind": "session", "id": "vm-session-ah-macos-tahoe-agent-harbor-<jti>" },
   "from":    { "kind": "snapshot", "id": "git-head",      "contentId": "git-head" },
   "to":      { "kind": "snapshot", "id": "git-worktree",  "contentId": "git-worktree" },
   "diff":    "diff --git a/README.md b/README.md\nindex 5847ad306..5f820768f 100644\n--- a/README.md\n+++ b/README.md\n@@ -313,3 +313,4 @@ ...\n+sc19 marker line\n",
@@ -462,7 +474,7 @@ ran inside codex's address space:
 
 ```sh
 ah agent replay --fast --no-colors \
-  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor/events.ahr \
+  ~/Library/Application\ Support/agent-harbor/recordings/vm-session-ah-macos-tahoe-agent-harbor-<jti>/events.ahr \
   | grep ah_command_trace_shim
 #  INFO ah_command_trace_shim::core: Socket path not set or empty -
 #       disabling shim (safe default)

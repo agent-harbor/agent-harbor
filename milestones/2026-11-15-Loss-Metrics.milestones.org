@@ -5,7 +5,7 @@
   :manager: @selection-and-accounts
   :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (LSM2b, in progress 2026-11-25: the =account-limits:read= scope), and the 400-series bound against the fleet's worst case.
   :last_updated: 2026-11-25
-  :current_milestone: LSM6
+  :current_milestone: LSM8
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
 
@@ -70,7 +70,7 @@
   | nixos-ci-bare-003 (lsm-a, fresh)| LSM2, LSM3, LSM5, LSM6    | the limit-window chain: rollover, gauge, backtest, infra rules; one Rust build at a time |
   | nixos-ci-bare-001 (lsm-b, fresh)| LSM4                      | the proxy-side cache loss; independent of the limit chain |
   | (manager)                      | LSM1, LSM7                | spec text and the operator's confirmation; landing through infra and agent-upgrades |
-  | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b | the proxy's read of the hub's history (assigned 2026-11-25), branch =selmetrics= |
+  | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b, LSM8 | the proxy's read of the hub's history; the loss metrics end to end (assigned 2026-11-25), branch =selmetrics= |
 
 * Milestones
 
@@ -450,7 +450,7 @@
 
 ** LSM2b: The proxy reads the hub's limit history (the loss counters fill)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: LSM2
    :complexity: small
    :requires: os.linux
@@ -497,67 +497,64 @@
    reporters), the same data a session token granted =account-limits= reads.
 
 *** Deliverables
-    - [ ] Docs (this slice): this milestone; =specs/Loss-Metrics.md= § Design, "Hub
+    - [X] Docs (this slice): this milestone; =specs/Loss-Metrics.md= § Design, "Hub
       history read"; =specs/Account-Limits-Dashboard.md= § REST API, "Access control";
       =specs/CLI/server.md= (=service-token mint --scope=);
       =specs/REST-Service/API.md= (=POST /api/v1/llm-proxy/service-tokens= scopes);
       ledger row R71.
-    - [ ] Code: the scope constant and the mint; the CLI's =--scope=; the data-auth
+    - [X] Code: the scope constant and the mint; the CLI's =--scope=; the data-auth
       carve-out on the history route; the proxy's refusal log names the scope
       (=--scope account-limits:read=); doc comments of =server_verifier.rs= and
       =IssueServiceTokenRequest=.
-    - [ ] Independent review with mutations; every finding fixed or recorded.
-    - [ ] Landed through the queue (docs first, then the code).
-    - [ ] Deploy note below followed on the fleet (the manager's deploy; LSM7 checks it).
+    - [X] Independent review with mutations; every finding fixed or recorded (see Verification and Notes, "Review").
+    - [X] Landed through the queue (docs first, then the code): docs a3cdc50edba5 as
+      2085d592e82a (2026-11-25), code e8b1ef599135 as aa2a7cb87a76 (2026-11-26).
+    - The deploy note below is the deployer's to follow; LSM8 verifies the result on the fleet.
 
 *** Verification
     - test_name: test_a_write_only_proxy_token_is_refused_the_history_read
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: The reproduction, against the real hub in process (=RestHarness=, single-user with REST authentication, as macbook-2012 runs) and the proxy's real =ServerClient=. A token minted over HTTP with =account-limits:write= only stores the proxy's readings (=IngestPoster=), and is refused the history read with 401 or 403; =LossFeed= over that client exports no loss series. After LSM2b the refusal stays: a write grant does not read.
-      status: passing on the code before LSM2b (2026-11-25, =origin/agents= d82e7c71e3, nextest binary loss_metrics_export: the hub refused the read and the exporter served no series), which reproduces the fleet's symptom; to be rerun with the code
+      status: passing 2026-11-25 with LSM2b (nextest binary loss_metrics_export: 11 run, 11 passed); also passing on the code before LSM2b (d82e7c71e3), where it reproduces the fleet's symptom: the hub refused the read and the exporter served no series
       allowed_mocks: none (the real hub, its database, its mint and ingest routes, and the proxy's real client and exporter)
-      falsifying_mutation: M1, the carve-out admits any active service token without checking the read scope: red at the expect_err.
+      falsifying_mutation: M1, the carve-out admits any active service token without checking the read scope: red at the expect_err. Observed 2026-11-25: red (the other 10 tests of the binary green).
       vacuity_guard: the same token's ingest post is acknowledged, so the token is valid and the refusal is about the read.
     - test_name: test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: A token minted with =account-limits:write= and =account-limits:read= posts a weekly window that ended an hour ago at 40% used and the next window's first reading, reads both rows back through =ServerClient::history=, and =LossFeed= exports =windows_ended_total{outcome="loss"}= 1 and =unspent_limit_loss_ratio_total{cause="expired"}= 0.60 for that account. Red before LSM2b (the mint answers 400 for the unknown scope).
-      status: failing on the code before LSM2b, as intended (2026-11-25, d82e7c71e3: "mint a service token with the read scope", left 400)
+      status: passing 2026-11-25 with LSM2b (same run); failing on the code before LSM2b, as intended (d82e7c71e3: "mint a service token with the read scope", left 400)
       allowed_mocks: none (as above)
-      falsifying_mutation: M2, the carve-out removed from =data_endpoint_auth_middleware=: red at the history read. M3, the scope left out of =SERVICE_TOKEN_SCOPES=: red at the mint (400).
+      falsifying_mutation: M2, the carve-out removed from =data_endpoint_auth_middleware=: red at the history read. M3, the scope left out of =SERVICE_TOKEN_SCOPES=: red at the mint (400). Observed 2026-11-25: M2 red ("read the history: ... answered HTTP 401 Unauthorized ... mint this proxy's service token with --scope account-limits:read"); M3 is the state before LSM2b, red as recorded above.
       vacuity_guard: the history read answers exactly the two rows posted, so the counters come from the hub's answer.
     - test_name: test_the_read_scope_opens_only_the_history_route
       file: crates/llm-api-proxy/tests/loss_metrics_export.rs
       description: A token with =account-limits:read= only reads the history, and is refused (401 or 403) =GET /api/v1/account-limits=, =GET /api/v1/account-limits/{id}=, =GET /api/v1/credentials= and the ingest post; a well-formed =ahps_= token the hub never issued is refused the history read with 401.
-      status: failing on the code before LSM2b, as intended (2026-11-25, d82e7c71e3: "mint a read-only service token", left 400)
+      status: passing 2026-11-25 with LSM2b (same run); failing on the code before LSM2b, as intended (d82e7c71e3: "mint a read-only service token", left 400)
       allowed_mocks: none (as above)
-      falsifying_mutation: M4, the carve-out matches the whole =/api/v1/account-limits= tree: red at the list. M5, the ingest accepts the read scope as a write: red at the post. M6, the carve-out does not authenticate the token (admits any =ahps_= value): red at the unknown token.
+      falsifying_mutation: M4, the carve-out matches the whole =/api/v1/account-limits= tree: red at the list. M5, the ingest accepts the read scope as a write: red at the post. M6, the carve-out does not authenticate the token (admits any =ahps_= value): red at the unknown token. Observed 2026-11-25: M4 red ("the read scope opened /api/v1/account-limits: HTTP 200"); M6 red (a token the hub never issued read both rows). M5 not run: the ingest's scope check (=handlers/account_limits.rs=, =ACCOUNT_LIMITS_WRITE_SCOPE=) is unchanged by LSM2b.
       vacuity_guard: the read-only token's history read answers the two rows, so each refusal is about the route, not the token.
     - test_name: the_proxy_history_read_route_is_exactly_one_account_history
       file: crates/ah-rest-server/src/data_auth.rs
       description: The route matcher of the carve-out: =GET= and =HEAD= of =/api/v1/account-limits/claude%3Aaccount-A/history= match; =POST= of it, the list, one account, =…/history/x=, =//history= (empty segment), =…/refresh= and =observations:batch= do not.
-      status: pending
+      status: passing 2026-11-25 (nextest, ah-rest-server, filter data_auth::)
       allowed_mocks: none (a pure function)
-      falsifying_mutation: M7, a prefix match instead of exactly one segment: red at =…/history/x=.
+      falsifying_mutation: M7, a prefix match instead of exactly one segment: red at =…/history/x=. Observed 2026-11-25: red ("GET /api/v1/account-limits/claude%3Aaccount-A/history/x").
       vacuity_guard: the two positive cases are asserted first.
     - test_name: the_mint_offers_the_read_scope
       file: crates/ah-cli/src/servers_proxy.rs
       description: =ah servers proxy service-token mint --name p --scope account-limits:read= parses and carries the scope; an unknown scope is refused by the parser.
-      status: pending
+      status: passing 2026-11-25 (nextest, ah-cli, filter servers_proxy::: 2 run, 2 passed)
       allowed_mocks: none (the real clap parser)
-      falsifying_mutation: M8, the scope left out of the =value_parser=: red at the parse.
+      falsifying_mutation: M8, the scope left out of the =value_parser=: red at the parse. Not run as a mutation: it is the state before LSM2b, where the parse of the read scope fails.
       vacuity_guard: the unknown-scope case fails, so the parser is the one checking.
-    - test_name: test_exporter_serves_the_loss_series_with_bounded_labels
-      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
-      description: Unchanged (LSM2): the exporter fills from a hub answering 200 (=FixtureHub=, the recorded fixture). Rerun as the regression check.
-      status: passing (LSM2); rerun pending
-      allowed_mocks: =FixtureHub= (LSM2's justification in the test header)
-
 *** Deploy note (hub first, then the token, then the proxy)
     The hub must accept the scope before a token can carry it, and the proxy needs the new
     token. On macbook-2012, after the =agent-harbor= pin with LSM2b is deployed there
     (through agent-upgrades and the infra deploy agent, as LSM7 says):
-    1. The hub accepts the scope (its =ah= is the new pin):
-       =ah servers proxy service-token mint --help | grep account-limits:read=
+    1. The hub process runs the new pin: restart it after the pin moves (the
+       =ah servers proxy service-token mint --help | grep account-limits:read= check
+       shows only that the local CLI is new). Step 3 is the real check: a hub that
+       predates LSM2b answers the mint with =400= (unknown scope) and nothing changes.
     2. Note the current token's id and scopes (owner/operator credential, over loopback
        as the dotfiles module =agent-harbor-llm-proxy.nix= describes, the same
        =--server <name>= used for the first mint):
@@ -565,7 +562,8 @@
     3. Mint the new token with every scope the old one has and the read scope, into a new
        file (=--output= never replaces a file):
        =ah servers proxy --server <name> service-token mint --name hms --scope account-limits:write --scope llm-usage:write --scope account-limits:read --output ~/.local/state/agent-harbor/llm-proxy-remote/service-token.new=
-    4. Swap it in and restart the proxy:
+    4. Keep the old file, swap the new one in and restart the proxy:
+       =cp ~/.local/state/agent-harbor/llm-proxy-remote/service-token ~/.local/state/agent-harbor/llm-proxy-remote/service-token.old=
        =mv ~/.local/state/agent-harbor/llm-proxy-remote/service-token.new ~/.local/state/agent-harbor/llm-proxy-remote/service-token=
        =systemctl --user restart agent-harbor-llm-proxy=
     5. Check: after the first refresh (at most 5 minutes) the journal has no new "loss
@@ -573,7 +571,12 @@
        (=journalctl --user -u agent-harbor-llm-proxy --since -10min=), and
        the scrape Prometheus reads from macbook-2012:9111 carries
        =ah_llm_proxy_account_windows_ended_total= series.
-    6. Revoke the old token: =ah servers proxy --server <name> tokens revoke <old token id>=.
+    6. Revoke the old token only after step 5 passes:
+       =ah servers proxy --server <name> tokens revoke <old token id>=.
+    Rollback: until step 6, moving =service-token.old= (kept in step 4) back and restarting
+    the proxy restores the previous state. The old token's registration and its =proxy:<old id>=
+    device stop being refreshed after step 6; the new token registers again at the proxy's
+    start, and the history keeps the old device's rows.
     The proxy's limit observations are stored under =proxy:<token id>=, so the new token
     reports under a new device; the history merges every device, so nothing is lost.
 
@@ -581,6 +584,34 @@
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=,
       assigned 2026-11-25 by the selection-and-accounts manager (the operator's addition: the
       fix holds at the token scope and at the data-auth layer, not at one of them).
+    - *Landed.* Docs a3cdc50edba5 as 2085d592e82a (2026-11-25T11:15:58Z); code e8b1ef599135 as
+      aa2a7cb87a76 (2026-11-26T03:34:33Z), after one R2 bounce (the branch lacked the merge of its
+      own previous landing) and a regenerated =public-repo/api/openapi.json= (the contract's
+      scope docs).
+    - *Regression check of LSM2's exporter test.* =test_exporter_serves_the_loss_series_with_bounded_labels=
+      (LSM2, =FixtureHub=: the exporter fills from a hub answering 200) passes with LSM2b, in
+      the =loss_metrics_export= runs of 2026-11-25 and 2026-11-26 (11 run, 11 passed).
+    - *Regression check of the hub's suites (2026-11-25).* On the default test-thread stack,
+      26 of the 33 =account_limits_api= tests and 12 of the 19 =llm_proxy_tokens= tests abort
+      with a stack overflow, with and without LSM2b (the same 38 on the code before it,
+      d82e7c71e3): the open issue
+      =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=,
+      evidence added. With =RUST_MIN_STACK=16777216= (a check only; the tests are unchanged)
+      both binaries and the =data_auth= unit tests pass on LSM2b: 69 run, 69 passed. So the
+      ingest refactor (=presents_proxy_service_token=) and the new branch change none of them.
+    - *Review.* The mutations M1, M2, M4, M6 and M7 were written and started by an
+      independent review agent (its script); its run was cut by the session relaunch after
+      M1, and M2 to M7 were rerun from the same script. A second, read-only review agent
+      (2026-11-25) checked what the tests would not: the matcher against the router (encoded
+      slashes, =..=, double and trailing slashes, case, query strings: each fails closed), the
+      organization (taken only from the stored token row; the tenant middleware keeps it),
+      error and audit text (no token value), the ingest refactor (unchanged) and =HEAD=. No
+      blocker. Fixed: the proxy's error named the scope on a =401= too (it now says the token
+      is not active, and on =403= to add the scope to the token's current ones); the server's
+      =403= text said the same; =rustfmt=; the deploy note's first step checked the CLI, not
+      the running hub, and it had no rollback; the relay case is now in the access-control
+      text; the middleware's doc and the audit line (=org_id=). Kept: the bearer scheme is
+      matched case-sensitively, as =authenticate_service= already does (fails closed).
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:
@@ -1188,3 +1219,310 @@
       =account-A=, =account-B=); =account-C= is active.
     - The pin does not make an account immune to its 5-hour limit; the drivers stop and
       wait on it like any session.
+
+** LSM8: The loss metrics work end to end in production
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: LSM2b
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   The operator, 2026-11-25 (relayed by the selection-and-accounts manager): "You also need to
+   fix everything to make the loss metrics properly working and adequately organized in
+   Grafana." And, on the history source: "We can consider supporting other time-series
+   databases as well, especially if they support our use cases better than Prometheus." This
+   milestone owns the proxy side; the Grafana dashboards are observability-mgr's (OBS-M13 and
+   the loss dashboard), told the exact metric names when each part lands.
+
+   *What was measured (the manager, macbook-2012, 2026-11-25).* The proxy's ledger
+   =/var/lib/agent-harbor-llm-proxy/ca/cold-cache-ledger.jsonl= exists, is 756 MB after 25
+   days and is still written; =/metrics= has no =ah_llm_proxy_cold_cache_*= series after
+   65,724 successful requests and 593 capture sessions. The proxy binary contains the ULL code;
+   its loss series are empty because its token could not read the hub's history (LSM2b).
+
+   *What the code says (read 2026-11-26; this executor cannot read the proxy's state directory
+   on macbook-2012).*
+   - The wiring is complete: every completed exchange is recorded (=record_cold_cache= in
+     =remote/injection.rs=), the feed opened on the state directory replays the ledger at start
+     (=open_cold_cache_feed=, =ColdCacheFeed::open=), and =/metrics= renders that feed's
+     snapshot. The three families are written only once a turn is classified cold
+     (=render_cold_cache_loss=), so no series means no turn was ever classified cold.
+   - The start reads the whole file into one string and parses every entry before serving
+     (=AccountCacheLedger::resume=); it keeps no entry in memory afterwards (=retain: false=).
+     At 756 MB that is a slow start and a transient allocation of the file's size and more.
+   - Likely cause, to be confirmed by D1 and D2: a turn is paired with the previous served turn
+     of its AH session (LOSS-AREQ3, "Honest limits": interleaved conversations are new
+     prefixes). Agents interleave side requests between main turns, so a main turn's
+     predecessor is usually another conversation, the turn is =new_prefix=, and nothing is
+     ever cold. The class counter (D1) shows this in production without reading the ledger.
+
+*** Deliverables
+    - [X] D1. The class counter =ah_llm_proxy_cold_cache_classified_turns_total{class}=
+      (LOSS-AREQ4): seven classes, zero-born, no agent, account or session label; pinned in
+      =tests/admin_surface.rs=.
+    - [X] D2. The offline report =llm-api-proxy cold-cache-ledger report --state-dir <dir>=
+      (LOSS-AREQ4): class counts, cold turns by cause, and how many =new_prefix= turns would
+      continue an earlier served turn of the session; streaming, read-only. The operator (or
+      the proxy's user) runs it on macbook-2012 and the numbers go to the open point of
+      =specs/Loss-Metrics.md= on the predecessor rule.
+    - [ ] D3. The predecessor rule, only after the operator decides it on D2's numbers (the
+      open point in =specs/Loss-Metrics.md=); not built before.
+    - [X] D4. Ledger retention (LOSS-AREQ4, Design "Classifier counters and ledger
+      retention"): checkpoint plus segments of 64 MiB, at most one older segment, sessions idle
+      7 days leave the checkpoint, a start that reads the checkpoint and streams the newer
+      entries; the existing 756 MB file is read once, as the first segment, then rotated.
+    - [ ] D5. ULL with the real binary: LOSS-T-19 (done and passing 2026-11-26; the fleet half waits for the deploy) (=serve-remote= with a hub verifier and a
+      read-scoped token exports both ULL families); after the deploy of LSM2b, the fleet shows
+      both families (with LSM7's fleet check).
+    - [X] D6. The standing fallback stated as a lower bound in =specs/Loss-Metrics.md= (Design,
+      "Standing is a lower bound"); MRP16 does not exist in code, the fault-span fallback stays.
+    - [X] D7. The proposed requirement LOSS-AREQ5 (a time-series database as a history source,
+      backend-neutral, with the retention table, the test plan and the missing inputs); no
+      code.
+    - [ ] D8. observability-mgr told the metric names when each part lands (LSM2b's two ULL
+      families: told with the LSM2b report).
+    - [X] D9. The exporter never waits on the hub (LOSS-AREQ6, Design "Background refresh"):
+      =LossFeed::collect= serves the last computed totals and refreshes in the background, one
+      refresh at a time; each history read times out after 5 s, at most 8 at once; the gauge
+      =ah_llm_proxy_loss_last_refresh_timestamp_seconds= and the counter
+      =ah_llm_proxy_loss_history_reads_total{result}= keep a hub outage visible. Assigned
+      2026-12-01 by the selection-and-accounts manager as "LSM8-D5" (D5 was taken).
+
+    - [X] D10. The loss counters start at 0 in every process (LOSS-AREQ7): the ULL families
+      count only windows that ended at or after the process start (=LossFeed::count_from=,
+      set by =serve-remote= when it starts), and every account-wide window of every account
+      the proxy knows is declared at 0 from the first scrape; the CCL families and the class
+      counter are exported minus what the restart restored (=ColdCacheFeed::snapshot=; the
+      lifetime counters stay in =lifetime_snapshot=), and every served account's CCL series
+      are declared at 0 for the three causes from the first scrape (=ColdCacheFeed::declare=,
+      LOSS-AREQ3 amended; at most 297 series, 9 per served account for the first 32 and 9 for
+      =other=). Assigned 2026-12-01 by the
+      selection-and-accounts manager as "LSM8-D10" after OBS-M13 found each series' first
+      sample to be its lifetime count; the CCL half folded in at the manager's request.
+
+    - [X] D12. A stream the agent cancels is still one exchange (RUM-AREQ2 and LRC-AREQ1
+      amended): the remote proxy's HTTP/1.1 and HTTP/2 stream writers return what they relayed
+      with the cause of the cut (the agent left, or the provider's stream failed) instead of an
+      error, so the exchange is published (capture, usage record, usage metrics, spend
+      settlement) before the connection ends as before; nothing more is read from the provider
+      once the agent is gone. A Responses WebSocket turn the socket ends on before its billed
+      frame publishes its usage record from the turn's frames. Found in the D11 report part 2;
+      plan approved by the selection-and-accounts manager. Tests
+      (=crates/llm-api-proxy/tests/remote_cancelled_streams.rs=, the real =serve-remote=): an
+      HTTP/1.1 drop, an HTTP/2 reset and a provider cut each count one =estimated= exchange with
+      =message_start='s counts and one served request, and the provider sees its stream closed
+      within 5 s of the agent leaving; a WebSocket turn the agent closes counts one exchange; a
+      complete stream counts exactly one =reported= exchange.
+
+    - [X] D13. Read-only report (2026-12-01): the remote proxy's live and capture sessions (295
+      live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
+      or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
+      bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
+    - [X] D14. The remote proxy's limit observations reach a slow hub without loss (issue
+      =issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org=):
+      sink (c) gets its own coalescing outbox (=crates/llm-api-proxy/src/remote/limit_outbox.rs=),
+      posted every 15 s, earlier at 200 observations or 1 MiB and within 2 s of a limited flip,
+      a reset change or a binding (rate-limited); dropped plain readings first, counted in
+      =ah_llm_proxy_ingest_dropped_total{reason}=; kept across a restart
+      (specs/Account-Limits-Dashboard.md AL17 sink (c), "Delivery to the hub"). Plan v2
+      approved 2026-12-01 and its deltas 2026-12-03 by the selection-and-accounts manager.
+      Tests (=crates/llm-api-proxy/tests/limit_observation_outbox.rs=): the detector over the
+      delivered readings equals the detector over every reading at 7k exchanges/h against a
+      2 s hub (at most ~300 posts an hour), a stalled hub keeps every transition, a restart
+      delivers the kept set once to the real hub, the back-off, and a binding burst.
+    - [X] D15. The docs of MAS-AREQ10 (specs/Credentials-Management.md, the live-load rule of
+      specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
+      milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is
+      EWS14's, for a later executor.
+    - [X] D16. The usage feed numbers and counts what it loses (with Status-Row-And-Cost-Meter
+      M2f's proxy deliverables; =crates/llm-api-proxy/src/remote/usage_feed.rs=): each record
+      stamped with its =seq= when produced, the counter kept in =usage-seq.json=, every drop
+      counted in =ah_llm_proxy_usage_feed_dropped_total{reason}=, a batch refused with =400
+      llm_usage_item_invalid= split until the refused item is alone, the body's code and
+      message logged on every non-2xx, and a =400= without a code re-posted once without =seq=
+      (specs/LLM-Request-Capture.md LRC-AREQ1, "Record numbers"). Assigned 2026-12-02 by the
+      selection-and-accounts manager. The hub's half (accepting =seq=, the item error's code
+      and index) is ah-status-row's and lands first; the code waits for it on =agents=.
+      Done 2026-12-03 (selmetrics2), after the hub's 99dec8e8c8 reached =agents=:
+      =crates/llm-api-proxy/tests/usage_feed_seq.rs= (stub hub: the other-code and old-hub
+      answers cannot be had from the real hub on demand) and the new =usage_feed= unit tests,
+      written first and seen failing on the unmodified proxy.
+
+*** Verification
+    - test_name: test_every_turn_is_counted_under_its_class
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-17. A ledger with two interleaved conversations in one session: each class counted as a hand-count says; the seven series at 0 before any turn; the offline report prints the same counts and the number of =new_prefix= turns that continue an earlier turn of the session.
+      status: passing 2026-11-26 (nextest, llm-api-proxy, binaries cold_cache_loss and admin_surface and the observability unit tests: 40 run, 40 passed after the review's fixes; the report also through the real binary's =--json=)
+      allowed_mocks: none (recorded ledger exchanges, the real exporter and report)
+      falsifying_mutation: LOSS-MUT-9 (=new_prefix= not counted): red at the class count. Observed 2026-11-26: red (left [1, 1, 1, 0, 1, 1, 1], right [1, 1, 1, 2, 1, 1, 1]).
+      vacuity_guard: the ledger holds at least one turn of every class.
+    - test_name: test_the_report_looks_back_seven_turns_before_the_previous_one
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-17, the report's look-back. A =new_prefix= follow-up is matched against the 7 served turns before the immediately preceding one (a match 8 served turns back counts, one 9 back does not), a refused turn takes no place in the window, and a match that cached nothing is reported and reclassified =nothing_was_warm=; the other match is reclassified =cold= (a gap).
+      status: passing 2026-11-26 (with the review's fixes: cold_cache_loss, admin_surface and the observability unit tests, 40 run, 40 passed)
+      allowed_mocks: none (recorded ledger exchanges, the real report)
+      falsifying_mutation: the window never drops a turn (unbounded look-back): red at the match count (3, not 2). Observed 2026-11-26: red (=new_prefix_with_an_earlier_match: 3=).
+      vacuity_guard: the three follow-ups are =new_prefix= under the current rule.
+    - test_name: test_the_ledger_rotates_and_a_restart_keeps_the_counters
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-18. Driven past the segment bound, the state directory holds at most two segments and one checkpoint; a restart after the rotation exports the same counters as before it; a session idle past the retention period starts again with =first_turn=; a ledger from before the checkpoint existed is read once and rotated.
+      status: passing 2026-11-26 (nextest, llm-api-proxy, binaries cold_cache_loss and admin_surface and the account_cache unit tests: 37 run, 37 passed; the segment bound is set just under the legacy ledger's size, so the test rotates at open and many times after)
+      allowed_mocks: none (the real feed on a temporary state directory); a fake clock for the retention period
+      falsifying_mutation: LOSS-MUT-10 (the checkpoint omits the totals) and LOSS-MUT-11 (no rotation) each turn it red. Observed 2026-11-26: MUT-10 red ("a restart keeps every counter and class": no series after the restart); MUT-11 red ("the legacy ledger was rotated at open": only the ledger file).
+      vacuity_guard: the run writes more than two segments' worth of entries, so a missing rotation shows.
+    - test_name: serve_remote_exports_the_unspent_limit_loss_from_the_hub
+      file: crates/llm-api-proxy/tests/server_introspection_verifier.rs
+      description: LOSS-T-19. The real =serve-remote= binary, its token verifier on the real hub in process, a service token with =account-limits:read=: after a window the proxy reported has ended, =/metrics= carries both ULL families with the loss; with a write-only token it carries none.
+      status: passing 2026-11-26 (nextest, llm-api-proxy: 1 run, 1 passed; two real =serve-remote= processes, one read-scoped and one write-only, against the hub in process; the weekly window resets six seconds after the reading); passing again 2026-12-01 with D9 (1 run, 1 passed): the scrape no longer waits on the refresh, so the test scrapes until the read counter shows the refresh (=ok= for the reader, =failed= for the writer) and checks the refresh timestamp is set for the reader only
+      allowed_mocks: the simulated provider (the test file's header), which supplies the limit headers
+      falsifying_mutation: the history source not wired in =main.rs=: red at the families. Observed 2026-11-26: red ("reader: one weekly window ended as a loss").
+      vacuity_guard: the hub answers the history read with the reported rows before the scrape.
+    - test_name: test_a_stalled_hub_never_delays_the_loss_render
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-21. A history source that blocks until the test releases it: after one refresh that read a loss, a scrape after the cache expired returns within 200 ms with that loss; ten more scrapes start no second refresh (the source counts the reads that reach it; one account-window, so one read per refresh); once released, the next scrape after the refresh shows the new totals.
+      status: passing 2026-12-01 (nextest, llm-api-proxy, binary loss_metrics_export: 13 run, 13 passed)
+      allowed_mocks: an in-memory LimitHistorySource that blocks on a gate (the test file's header): a slow hub cannot be made slow on cue, and the property under test is the exporter's, not the hub's
+      falsifying_mutation: LOSS-MUT-13 (=collect= awaits the refresh): red at the 200 ms bound; LOSS-MUT-14 (neither the single-flight flag nor the refresh lock): red at the read count. Observed 2026-12-01: LOSS-MUT-13 red ("the scrape took 5.001488238s", the read timeout); LOSS-MUT-14 red (12 reads, not 2)
+      vacuity_guard: the first refresh is awaited with =refresh_now= and reads the loss; the source reports it was entered by the background refresh before the timed scrape is measured.
+    - test_name: test_a_stalled_history_read_times_out_and_is_skipped
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-22. Two accounts, one whose read never answers, on a paused tokio clock: the refresh ends at the read timeout, the other account's loss is counted, =loss_history_reads_total= shows one =ok= and one =timeout=, and the refresh timestamp is set; a second refresh with every read failing leaves the timestamp where it was and counts the failures.
+      status: passing 2026-12-01 (same run)
+      allowed_mocks: the same in-memory source
+      falsifying_mutation: LOSS-MUT-15 (no per-read timeout): red (the refresh never ends within the bound); LOSS-MUT-16 (the timestamp advances on an all-failed refresh): red at the timestamp. Observed 2026-12-01: LOSS-MUT-15 red ("a stalled read must not hold the refresh: Elapsed"); LOSS-MUT-16 red (the timestamp advanced by 300 s)
+      vacuity_guard: the stalled read is entered before the clock is advanced; the timestamp is asserted present after the first refresh.
+    - test_name: test_every_series_starts_at_zero_and_counts_only_what_ends_after_the_start
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: LOSS-T-23. A hub holding a week-old loss of 0.38 and an open window: a new feed exports every series of the account at 0 at its first scrape (before any refresh, the hub gated shut) and after its first refresh; the open window ending adds 1 and 0.38, which =increase()= sees whole; a restarted feed exports 0 again.
+      status: passing 2026-12-02 (nextest, llm-api-proxy, binary loss_metrics_export: 14 run, 14 passed)
+      allowed_mocks: =ScriptedHub= and =GatedHub= (the test file's header): the hub's history is the input, and a real hub cannot be made to hold a week-old window on cue
+      falsifying_mutation: LOSS-MUT-17 (count every window the hub holds): red at the first refresh; LOSS-MUT-18 (declare only read account-windows): red at the first scrape Observed 2026-12-02: LOSS-MUT-17 red (the first refresh exported the week-old 0.38); LOSS-MUT-18 red (the first scrape had no series).
+      vacuity_guard: a feed counting from before the old window exports its 0.38, so the 0 is the cut and not an empty read.
+    - test_name: test_a_reopened_feed_exports_the_cold_cache_counters_from_zero
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-24. A file-backed cold-cache feed that counted one gap turn is reopened: the lifetime counters it restores equal the first process', the exported series (three families) and every class are 0, and one more gap turn exports 1.
+      status: passing 2026-12-02 (binary cold_cache_loss)
+      allowed_mocks: none (a real ledger file in a temporary directory, the real feed)
+      falsifying_mutation: LOSS-MUT-19 (the reopened feed exports the restored lifetime counters): red at the 0 Observed 2026-12-02: LOSS-MUT-19 red (the restored series exported 1 turn, 10,000 tokens, 11,500 equivalents).
+      vacuity_guard: the first process exported its cold turn (1) before the restart.
+    - test_name: test_a_fresh_feed_declares_every_served_account_at_zero
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-25. A fresh state directory: two declared served accounts export six label sets (three families each) at 0 before any turn; the first gap turn of one rises from 0 to 1; 33 declared accounts are bounded at 297 series, 32 by name and =other=.
+      status: passing 2026-12-02 (binary cold_cache_loss)
+      allowed_mocks: none (a real ledger file in a temporary directory, the real feed)
+      falsifying_mutation: LOSS-MUT-20 (the served accounts are not declared): red at the first scrape Observed 2026-12-02: LOSS-MUT-20 red (no series instead of 6).
+      vacuity_guard: the first turn is classified a gap loss, so the rise is a real cold turn.
+    - test_name: fleet check (with LSM7)
+      file: https://high-mem-server.home.arpa:9090 (Prometheus)
+      description: After the deploys: both ULL families on macbook-2012:9111; the class counter, and with it why no turn is cold; the ledger directory within its bound.
+      status: pending
+      allowed_mocks: none
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch
+      =selmetrics=, assigned 2026-11-25 by the selection-and-accounts manager, after LSM2b.
+    - *D1 and D2 (2026-11-26).* The class counter is
+      =ah_llm_proxy_cold_cache_classified_turns_total{class}=, written by
+      =render_cold_cache_classes= from the first scrape; =tests/admin_surface.rs= now pins
+      50 =serve-remote= families and checks that the three loss families are still absent
+      before the first cold turn while the class counter is there at 0. The report is
+      =llm-api-proxy cold-cache-ledger report --state-dir <dir> [--json]=; it reads
+      =cold-cache-ledger.jsonl= line by line and never writes. For the operator on
+      macbook-2012 (as the proxy's user, which can read its state directory):
+      =llm-api-proxy cold-cache-ledger report --state-dir /var/lib/agent-harbor-llm-proxy/ca=.
+    - *Review of D1 and D2 (2026-11-26, independent, read-only).* No blocker. Fixed: the
+      report's diagnostic now matches as the proposed rule would (the most recent earlier turn
+      whose full-prefix fingerprint is in this turn's chain, no warmth filter) and reports what
+      those turns would be classified as against it, not only a count; the look-back window is
+      pinned by its own test; ledger errors name the line and the file; the report reads bytes,
+      so a line cut mid-character while the proxy writes is a torn tail; the JSON counts are
+      keyed by class; =specs/Remote-LLM-Proxy.md= § Metrics lists the four cold-cache families
+      (and no longer calls the usage families unexported). For D4: the report must read the
+      checkpoint and the segments too.
+    - *D4 (2026-11-26).* The ledger is a checkpoint (=cold-cache-checkpoint.json=), the
+      segment being written (=cold-cache-ledger.jsonl=) and one older segment
+      (=cold-cache-ledger.1.jsonl=); the spec's Design bullet was amended to that naming
+      (it said =cold-cache-ledger.<n>.jsonl=). The 756 MB file on macbook-2012 is the first
+      segment: read once, line by line, at the first start of a proxy with D4, then rotated.
+      An independent read-only review found no blocker (the rotation order is crash-safe);
+      fixed: a failed rotation backs off instead of retrying (and syncing a checkpoint) on
+      every request; idle sessions are dropped in memory only after the checkpoint is on
+      disk; the checkpoint keeps class counts by name with =serde(default)= fields, so an
+      older checkpoint keeps loading; an older segment without a checkpoint is refused; a
+      failed reopen after the move never appends to the older segment; the report re-reads
+      during a live rotation and takes a missing segment as empty beside a checkpoint; the
+      directory is synced after the checkpoint's rename; the temporary file is forced to
+      0600; spec wording. Kept: a ledger append that fails after the account tracker saw the
+      turn (an ordering that predates D4) can now persist in a checkpoint.
+    - *Landed (2026-11-26).* Docs c1d9076a21e0 as 596886fa59d8; D1+D2 4962cabe558a as
+      a5e044cb16af; D5's test 85c008605daa as 30f609f6e5fe; D4 8d892e370e3f as 388fd400fa80.
+      Open: the deploy (LSM2b's deploy note; at the proxy's first start with D4 the 756 MB
+      ledger is read once and rotated, logged as "rotated the cold-cache ledger"), the fleet
+      check, the operator's decision on the predecessor rule (D3, on the offline report's
+      numbers from macbook-2012), and D8's Grafana names to observability-mgr (in the
+      executor's report).
+    - *D9 (2026-12-01), the cause.* =LossFeed::collect= took the tokio cache mutex and, once
+      the 5-minute cache was stale, awaited every history read while holding it
+      (=remote/loss_metrics.rs= at 435923fe2beb, before D9: lines 259-265 and 349-356);
+      =RemoteStatus::collect= awaited =collect=, and =/metrics= renders from that status. Each
+      read was bounded only by the HTTP client's 10 s timeout (request and connect), so 48 reads
+      eight at a time held every scrape for one to two minutes. The two render functions take
+      no lock. The hub's slowness is not this milestone's; the exporter's dependence on it is.
+    - *D9 (2026-12-01), the fix and its evidence.* =LossFeed::collect= serves the last
+      status and spawns one refresh when it is stale (a flag cleared by a drop guard, plus a
+      tokio lock that serializes refreshes); =refresh_now= waits, for tests. Each read has a
+      5 s timeout. The read counter and the timestamp are published after the totals they
+      describe. Outside a tokio runtime =collect= starts no refresh. Tests: loss_metrics_export
+      13/13, admin_surface 16/16 (the two families pinned, 53), LOSS-T-19 1/1; LOSS-MUT-13 to
+      LOSS-MUT-16 each red as recorded in Verification. Spec amended with the code: the
+      timestamp is the clock at which the refresh began (the tests assert an exact value), and
+      LOSS-MUT-14 removes both the flag and the lock, because either alone keeps a second
+      refresh from reading.
+    - *Review of D9 (2026-12-01, independent, read-only).* Fixed: the read counter and the
+      timestamp were published before the totals (a scrape could see a refresh's reads with
+      its predecessor's totals, and LOSS-T-19 could stop polling in that gap); =collect=
+      panicked outside a tokio runtime; three test lines over the rustfmt width; the T-21
+      wording (it counts reads). Kept: LOSS-T-21 releases its gate within the 5 s read
+      timeout, which holds on any host that runs the test in under five seconds. The first
+      LOSS-T-19 run with D9 failed on the test's own check (it matched the gauge's HELP line);
+      the check now reads sample lines only.
+    - *D10 (2026-12-01), the cause and the choice.* The exporter exported the detector's
+      totals over everything the hub held, so a process' first sample was the account's
+      lifetime count (OBS-M13: weekly loss 7-9, =limited= 19-21), which =increase()= ignores;
+      the cold-cache feed exported what it replayed from its ledger the same way. The cut is
+      by end time (a window counts when it ended at or after the process start), not by
+      subtracting the value at the first read: an account first readable at a later refresh
+      would otherwise lose the windows that ended while the process ran. The start is the
+      time =serve-remote= installs the history source, not the first scrape, so a window
+      that ends before the first scrape still counts. The CCL families subtract what the
+      restart restored, as the manager asked; a label set first seen in a process is still
+      born at its first cold turn unless it is declared: at the manager's request (2026-12-01)
+      every served account is declared at 0 for the three causes from the first scrape
+      (LOSS-AREQ3 amended), so only an account the proxy does not serve is born at a value.
+    - *D10, spec amendments (the manager agreed 2026-12-01).* LOSS-AREQ7 (new, proposed);
+      LOSS-AREQ1's measure (the detector's totals survive a restart, the exported counters
+      count from 0); LOSS-INV2 (the verdicts survive, the counters are per process); Design
+      "Window outcomes are kept" and "Production wiring" (the lifetime totals are the hub's:
+      the detector over its history today, as =ah credentials status= runs it, the
+      window-outcome rows once built, and the ledger for CCL); LOSS-AREQ6 (before the first
+      refresh only the declared zeros);
+      LOSS-AREQ4's measure and LOSS-T-16, LOSS-T-18 and LOSS-T-20 (a restart restores the
+      lifetime counters and exports them from 0). Stated lower bound: a window that ends
+      while no proxy runs is never exported, so =increase()= over 7 or 14 days under-counts
+      across restarts and outages; the refresh timestamp, the read counter and the process
+      start show where.
+    - *D10 (2026-12-02), evidence.* loss_metrics_export 14/14, admin_surface 16/16 (LOSS-T-16
+      on the real binary, 56 families), LOSS-T-19 1/1 on the real binary, cold_cache_loss 19/19
+      after one assertion fix; the library's tests 1,053/1,054, the one failure being
+      =remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401=,
+      recorded and open on =agents= (issues/2026-11-17-a-switch-coordinator-test-expects-claude-2-1-317-to-be-unmeasured.org),
+      untouched by D10. LOSS-MUT-17 to LOSS-MUT-20 each red. Existing assertions changed for the
+      approved per-process semantics, none loosened (each listed with before, after and what
+      still pins the old behaviour in the executor's landing report): LOSS-T-12, LOSS-T-16,
+      LOSS-T-17, LOSS-T-18, LOSS-T-19's writer, LOSS-T-22, the 56-family pin, the late-process
+      and restart controls of the first-loss and pruned-history tests, and the write-only test.
+    - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
+      the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
+      D2 together (they share the class names), then D4, then D5. D3 waits for the
+      operator's decision.

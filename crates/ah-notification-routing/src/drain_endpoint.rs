@@ -9,7 +9,7 @@
 //! Active Proxy's `proxy-inject` reader when the transparent-capture proxy
 //! runs in the sandbox with the agent (milestone M5), TUI injection's `tui-inject`
 //! reader when the recorder that hosts it runs in a sandbox (milestone M6), and
-//! the session's own `ah agent monitor`, which records its presence and
+//! the session's own `ah agent notifications`, which records its presence and
 //! deliveries — cannot
 //! write its rows, because the sandbox denies it the daemon database write.
 //! So the launcher that builds the sandbox binds a Unix socket **outside** it,
@@ -46,7 +46,7 @@
 //!
 //! ## The monitor's presence
 //!
-//! The Active Proxy note and the session's own `ah agent monitor` deliver
+//! The Active Proxy note and the session's own `ah agent notifications` deliver
 //! into the same agent, and they keep each other from delivering one event
 //! twice through rows the monitor writes (`MonitorPresence`): a heartbeat, and
 //! before every write the furthest event it is about to write out, recorded
@@ -129,6 +129,11 @@ pub const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
 /// grew while no monitor read it.
 pub const MAX_EVENTS_PER_MONITOR_READ: usize = 256;
 
+/// The longest a monitor's [`DrainOp::Wait`] is held, well inside
+/// [`CLIENT_DEADLINE`] and the endpoint's request deadline: a wait that ends
+/// with nothing written is answered and asked again.
+pub const MAX_WAIT: Duration = Duration::from_secs(8);
+
 /// One request: "the next batch, please". Nothing in it can choose a queue.
 ///
 /// `deny_unknown_fields` is load-bearing: the fields a holder of the endpoint
@@ -154,6 +159,16 @@ pub struct DrainRequest {
     /// the furthest event the monitor has written out, or is about to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<u64>,
+    /// For a monitor's [`DrainOp::Wait`]: the version of the session's queue
+    /// the monitor last saw (`queue_signal`); the wait returns at once when
+    /// the queue is past it. An endpoint that predates the wait refuses the
+    /// unknown field, which is how the monitor learns to poll instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// For a monitor's [`DrainOp::Wait`]: the longest to hold it, in
+    /// milliseconds (at most [`MAX_WAIT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
 }
 
 /// The phases of a two-phase drain (module docs, "Two phases"), and the
@@ -181,6 +196,13 @@ pub enum DrainOp {
     /// whether the session has ended (module docs, "The monitor's stream").
     /// Consumes nothing.
     Read,
+    /// The session's own monitor waits for the queue to change past
+    /// `version`, at most `max_ms` (RA-M7a; `specs/Auto-Daemonization.md`
+    /// R9). Received, it records the monitor alive at `through`, as a
+    /// heartbeat would: a monitor that holds waits needs no heartbeat timer.
+    /// Only a host that sees the session's writes serves it (the daemon);
+    /// another refuses it, and the monitor polls.
+    Wait,
 }
 
 impl DrainRequest {
@@ -193,6 +215,8 @@ impl DrainRequest {
             from: None,
             to: None,
             through: None,
+            version: None,
+            max_ms: None,
         }
     }
 
@@ -205,6 +229,8 @@ impl DrainRequest {
             from,
             to,
             through: None,
+            version: None,
+            max_ms: None,
         }
     }
 
@@ -220,6 +246,35 @@ impl DrainRequest {
             from: None,
             to: None,
             through,
+            version: None,
+            max_ms: None,
+        }
+    }
+
+    /// A monitor's [`DrainOp::Wait`]: alive at `through`, waiting for the
+    /// queue to change past `version`, at most `max` (capped at
+    /// [`MAX_WAIT`]).
+    #[must_use]
+    pub fn wait(through: u64, version: u64, max: Duration) -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            op: Some(DrainOp::Wait),
+            from: None,
+            to: None,
+            through: Some(through),
+            version: Some(version),
+            max_ms: Some(max.min(MAX_WAIT).as_millis() as u64),
+        }
+    }
+
+    /// A waiter's wait (`tui-inject` on the daemon's route): wait for the
+    /// session's queue to change past `version`, at most `max` (capped at
+    /// [`MAX_WAIT`]), naming no position and recording nothing.
+    #[must_use]
+    pub fn watch(version: u64, max: Duration) -> Self {
+        Self {
+            through: None,
+            ..Self::wait(0, version, max)
         }
     }
 }
@@ -284,6 +339,14 @@ pub enum DrainResponse {
     },
     /// A monitor's heartbeat or withdrawal was recorded.
     Acknowledged,
+    /// A monitor's wait ended: the queue changed past the version it named,
+    /// or the wait's bound passed (`changed` is false; nothing was read).
+    Waited {
+        /// Whether the session's queue changed (or the session ended).
+        changed: bool,
+        /// The version to wait from next.
+        version: u64,
+    },
     /// A monitor's read: the session's events after the position it asked
     /// from, oldest first, in the queue's own event shape (the monitor writes
     /// them out as they are).

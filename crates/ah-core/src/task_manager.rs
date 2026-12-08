@@ -120,6 +120,29 @@ pub enum StartingPoint {
     FilesystemSnapshot { snapshot_id: String },
 }
 
+/// `TaskLaunchParams::sandbox_spec` on the wire: the spec's versioned JSON
+/// form ([`ah_domain_types::sandbox::SandboxSpec::to_json_value`]), re-validated
+/// when read.
+mod sandbox_spec_serde {
+    use ah_domain_types::sandbox::SandboxSpec;
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        spec: &Option<SandboxSpec>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        spec.as_ref().map(SandboxSpec::to_json_value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SandboxSpec>, D::Error> {
+        Option::<serde_json::Value>::deserialize(deserializer)?
+            .map(|value| SandboxSpec::from_json_value(&value).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 /// Parameters for launching a task
 // WHY: Serialize/Deserialize required so the daemon control-plane RPC
 // (M4) can ferry this over a JSON-in-SSZ wire envelope.
@@ -140,6 +163,12 @@ pub struct TaskLaunchParams {
 
     // Advanced launch options
     sandbox_profile: Option<String>,
+    /// The sandbox spec the launching command resolved
+    /// (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process boundaries):
+    /// the agent process is handed it as a file (`--resolved-sandbox-spec`)
+    /// and does not resolve again. Takes precedence over `sandbox_profile`.
+    #[serde(default, with = "sandbox_spec_serde")]
+    sandbox_spec: Option<ah_domain_types::sandbox::SandboxSpec>,
     fs_snapshots: Option<String>,
     devcontainer_path: Option<String>,
     allow_egress: Option<bool>,
@@ -166,6 +195,11 @@ pub struct TaskLaunchParams {
     /// Human-readable title for the task, used for tmux window names.
     /// Derived from the dashboard card title (e.g. first line of description).
     title: Option<String>,
+    /// The front-end that launches the task (`cli`, `tui`, ...), which its
+    /// sessions record as their origin (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10). `None`: the request names none, and the server decides.
+    #[serde(default)]
+    origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// Workspace isolation mode for arena launches.
     ///
     /// When set, the arena workspace setup in `local_task_manager` uses this mode
@@ -193,6 +227,7 @@ pub struct TaskLaunchParamsBuilder {
 
     // Advanced launch options
     sandbox_profile: Option<String>,
+    sandbox_spec: Option<ah_domain_types::sandbox::SandboxSpec>,
     fs_snapshots: Option<String>,
     devcontainer_path: Option<String>,
     allow_egress: Option<bool>,
@@ -218,6 +253,8 @@ pub struct TaskLaunchParamsBuilder {
     headless: Option<bool>,
     /// Human-readable title for tmux window naming
     title: Option<String>,
+    /// The front-end that launches the task (see TaskLaunchParams).
+    origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// Workspace isolation mode for arena launches (see TaskLaunchParams).
     arena_workspace_mode: Option<ah_fs_snapshots_traits::WorkingCopyMode>,
 }
@@ -306,6 +343,12 @@ impl TaskLaunchParams {
     // Advanced launch options getters
     pub fn sandbox_profile(&self) -> Option<&str> {
         self.sandbox_profile.as_deref()
+    }
+
+    /// The resolved sandbox spec the agent process runs under, when the
+    /// launching command resolved one.
+    pub fn sandbox_spec(&self) -> Option<&ah_domain_types::sandbox::SandboxSpec> {
+        self.sandbox_spec.as_ref()
     }
 
     pub fn fs_snapshots(&self) -> Option<&str> {
@@ -402,6 +445,11 @@ impl TaskLaunchParams {
         self.title.as_deref()
     }
 
+    /// The front-end that launches the task, when it named itself.
+    pub fn origin_front_end(&self) -> Option<&ah_domain_types::OriginFrontEnd> {
+        self.origin_front_end.as_ref()
+    }
+
     /// Get the arena workspace isolation mode.
     ///
     /// Returns `None` for non-arena launches or when the caller should fall
@@ -453,6 +501,7 @@ impl TaskLaunchParamsBuilder {
 
             // Advanced launch options defaults
             sandbox_profile: None,
+            sandbox_spec: None,
             fs_snapshots: None,
             devcontainer_path: None,
             allow_egress: None,
@@ -474,6 +523,7 @@ impl TaskLaunchParamsBuilder {
             with_extensions: None,
             headless: None,
             title: None,
+            origin_front_end: None,
             arena_workspace_mode: None,
         }
     }
@@ -563,6 +613,13 @@ impl TaskLaunchParamsBuilder {
     /// Set the sandbox profile
     pub fn sandbox_profile(mut self, sandbox_profile: String) -> Self {
         self.sandbox_profile = Some(sandbox_profile);
+        self
+    }
+
+    /// Set the resolved sandbox spec the agent process runs under (it then
+    /// receives the spec, not a profile name or flags).
+    pub fn sandbox_spec(mut self, spec: ah_domain_types::sandbox::SandboxSpec) -> Self {
+        self.sandbox_spec = Some(spec);
         self
     }
 
@@ -718,6 +775,12 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Name the front-end that launches the task (FES-AREQ10).
+    pub fn origin_front_end(mut self, origin: ah_domain_types::OriginFrontEnd) -> Self {
+        self.origin_front_end = Some(origin);
+        self
+    }
+
     /// Set the arena workspace isolation mode.
     ///
     /// When set, arena launches in `local_task_manager` use this mode for
@@ -840,6 +903,7 @@ impl TaskLaunchParamsBuilder {
 
             // Advanced launch options
             sandbox_profile: self.sandbox_profile,
+            sandbox_spec: self.sandbox_spec,
             fs_snapshots: self.fs_snapshots,
             devcontainer_path: self.devcontainer_path,
             allow_egress: self.allow_egress,
@@ -861,6 +925,7 @@ impl TaskLaunchParamsBuilder {
             with_extensions: self.with_extensions,
             headless: self.headless.unwrap_or(false),
             title: self.title,
+            origin_front_end: self.origin_front_end,
             arena_workspace_mode: self.arena_workspace_mode,
         })
     }

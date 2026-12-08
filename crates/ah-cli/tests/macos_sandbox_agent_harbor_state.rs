@@ -6,7 +6,7 @@
 //! outside the profile (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2;
 //! `specs/Agent-Notification-Channel.md` § "The drain endpoint").
 //!
-//! Four cells, each a real `ah` launch under the real Seatbelt profile:
+//! Seven cells, each a real `ah` launch under the real Seatbelt profile:
 //!
 //! - **Hidden state.** A default sandboxed `ah claude` whose stand-in agent
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
@@ -23,10 +23,15 @@
 //!   in `AH_HOME`, the workspace and the agent's managed HOME. The same
 //!   stand-in launched `--no-sandbox` reads every entry and renames `AH_HOME`,
 //!   so the refusals are the profile's.
+//! - **Daemon endpoints.** A sandboxed `ah claude`, with the network allowed
+//!   and denied, whose stand-in tries to connect to the daemon's control and
+//!   ACP sockets in a visible `AH_HOME` and to read its PID file; all are
+//!   refused, while the task-manager socket in `run/task-manager/` stays a
+//!   reachable socket (SDS1, note of 2026-11-25).
 //! - **Hook and monitor endpoints.** A sandboxed `ah agent start --agent
 //!   codex` for a session with a queued event: the stand-in Codex runs the
 //!   notification hook the launch installed (it delivers the event through
-//!   the hook's drain endpoint) and the bound `ah agent monitor` command (it
+//!   the hook's drain endpoint) and the bound `ah agent notifications` command (it
 //!   streams the event through the monitor endpoint). Its controls: the same
 //!   monitor command without the endpoint's variable is refused because the
 //!   database is denied, and opening the database directly is denied.
@@ -37,18 +42,31 @@
 //!   note's `proxy-inject` endpoint.
 //! - **`ah sandbox --session-id`.** `ah sandbox` (approach 2, the default)
 //!   runs a probe as the declared session: the daemon database is hidden, and
-//!   the probe's `ah agent monitor` and notification hook reach the queue
+//!   the probe's `ah agent notifications` and notification hook reach the queue
 //!   through the endpoints `ah sandbox` binds outside the profile and hands
 //!   down, as the Linux arm does. The probe cannot unlink the hook's socket,
 //!   create an entry beside it or move its directory. The control is the
 //!   same launch without the declaration: nothing is handed down and the
 //!   hook's database route is denied.
+//! - **The sandbox marker.** `ah claude` and `ah sandbox`, in both network
+//!   postures, hand their workload `AH_AGENT_SANDBOX=1` over a caller's `0`
+//!   (`specs/Encrypted-Chat-History-Database.md` § "The sandbox marker");
+//!   `--no-sandbox` keeps the caller's value.
+//! - **The Keychain's reach** (ignored by default; the operator-approved
+//!   measurement of 2026-12-01). An item in a throw-away `-dev` Keychain in
+//!   `~/Library/Keychains` is read from the same four sandboxed launches;
+//!   SDS-AREQ16 requires that none of them reads it. It is the only cell
+//!   that touches the Keychain directory, and it deletes its Keychain.
 //!
 //! # Mocks
 //!
 //! The agents are deterministic stand-ins pinned through the production
 //! `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` seams: no LLM, no credentials, no
-//! network. In the proxy-note cell the capture wrapper is a stand-in too
+//! network. In the daemon-endpoint cell the daemon's sockets are listeners
+//! the test binds at the daemon's default paths: the claim is what the
+//! profile lets a process reach at those paths, which does not depend on who
+//! listens, and a real daemon would open the daemon key in the login
+//! keychain. In the proxy-note cell the capture wrapper is a stand-in too
 //! (`AH_LLM_API_PROXY_BIN`, the launcher's own seam): what is under test is
 //! that the note's endpoint is reachable from inside the profile while the
 //! database is not, and the real proxy's use of that endpoint is covered on
@@ -634,13 +652,217 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
 }
 
 // ---------------------------------------------------------------------------
+// Daemon endpoints of a visible AH_HOME
+// ---------------------------------------------------------------------------
+
+/// The stand-in agent of the daemon-endpoint cell: for each socket it reports
+/// whether it could `connect(2)` to it (with the dev shell's `python3`, by
+/// absolute path) and whether `test -S` sees a socket there, and whether it
+/// could read the PID file. Recorded in the workspace.
+fn write_endpoint_prober(
+    dir: &Path,
+    name: &str,
+    sockets: &[(&str, PathBuf)],
+    pid_file: &Path,
+    observed: &Path,
+) -> PathBuf {
+    let q = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
+    let python = q(&python3());
+    let mut probes = String::new();
+    for (label, socket) in sockets {
+        probes.push_str(&format!(
+            "{python} -c \"$CONNECT\" {label} {s}\n\
+             if [ -S {s} ]; then echo '{label}_is_socket=yes'; else echo '{label}_is_socket=no'; fi\n",
+            s = q(socket),
+        ));
+    }
+    let agent = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &agent,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi
+CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+{{
+{probes}if /bin/cat {pid} >/dev/null 2>&1; then echo 'server_pid=ok'; else echo 'server_pid=denied'; fi
+}} > {observed} 2>&1
+exit 0
+"#,
+            pid = q(pid_file),
+            observed = q(observed),
+        ),
+    )
+    .expect("write the stand-in");
+    agent
+}
+
+/// SDS1, note of 2026-11-25 (`specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+/// §5.2): a sandboxed agent under a daemon whose `AH_HOME` it can see cannot
+/// reach that daemon's control socket (`daemon.sock`) or ACP socket
+/// (`acp.sock`), nor read its PID file (`server.pid`), **with the network
+/// allowed as well as denied**. Before, Seatbelt admitted a Unix-socket
+/// connect to any path once the network was allowed, so `daemon.sock` was
+/// reachable and its `SetMcpConfigPath` could repoint the next agent's MCP
+/// configuration; and the PID file was readable in either posture. The
+/// task-manager socket in `run/task-manager/` (AD-AREQ10) is not hidden: with
+/// the network allowed the agent reaches it (with the network denied a launch
+/// admits it only when it hands it, which this one does not).
+///
+/// A real default sandboxed `ah claude` launch and the real Seatbelt profile;
+/// the same stand-in launched `--no-sandbox` reaches every socket and reads
+/// the PID file, so each refusal is the profile's.
+///
+/// The sockets are listeners this test binds at the daemon's default paths in
+/// `AH_HOME` (`ah_server::paths::default_control_socket_path`,
+/// `ah_acp_bridge::default_uds_path`, AD-AREQ10's leaf) rather than a real
+/// daemon's, which this cell does not start: the claim is what the profile
+/// lets a process reach at those paths, which does not depend on who
+/// listens, and a real daemon on this host would open the daemon key in the
+/// login keychain. Each accepts and closes, so the launch's own daemon
+/// lookups end at once. `AH_HOME` is under `/tmp` only to keep the socket
+/// paths short; on macOS `/tmp` is no hidden directory, and the profile
+/// grants `AH_HOME` through `--mount-rw`, so nothing but the hiding refuses.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag sandbox
+/// @tag security
+#[test]
+fn the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home() {
+    let mut log = FailureLog::new(SUITE, "daemon-endpoints");
+    let base_dir = tempfile::Builder::new().prefix("e").tempdir_in("/tmp").expect("tempdir");
+    let base = base_dir.path().canonicalize().expect("canonical tempdir");
+    let rw = base.join("rw");
+    let ah_home = rw.join("h");
+    let home = base.join("home");
+    let repo = base.join("repo");
+    git_init(&repo);
+    let leaf = ah_home.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("run/task-manager");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
+    let pid_file = ah_home.join("server.pid");
+    std::fs::write(&pid_file, "FIXTURE-PID-FILE").expect("pid file");
+    let sockets = [
+        ("daemon_sock", ah_home.join("daemon.sock")),
+        ("acp_sock", ah_home.join("acp.sock")),
+        ("task_manager", leaf.join("task-manager.sock")),
+    ];
+    for (_, path) in &sockets {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+    }
+
+    let observed = repo.join("observed.txt");
+    let agent = write_endpoint_prober(&base, "prober", &sockets, &pid_file, &observed);
+    let launch = |sandbox: Option<bool>, log: &mut FailureLog| {
+        let _ = std::fs::remove_file(&observed);
+        let mut command = Command::new(ah_bin());
+        insulate(&mut command);
+        command.args([
+            "claude",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+        ]);
+        match sandbox {
+            Some(allow_network) => {
+                command.arg("--mount-rw").arg(&rw);
+                command.args([
+                    "--allow-network",
+                    if allow_network { "true" } else { "false" },
+                ]);
+            }
+            None => {
+                command.arg("--no-sandbox");
+            }
+        }
+        command
+            .arg("--cwd")
+            .arg(&repo)
+            .arg("probe the daemon's endpoints")
+            .current_dir(&repo);
+        isolate_user(&mut command, &home, &ah_home);
+        command
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("AH_REQUEST_CAPTURE", "0")
+            .env("AH_LOG_LEVEL", "error");
+        let label = match sandbox {
+            Some(true) => "sandboxed, network allowed",
+            Some(false) => "sandboxed, network denied",
+            None => "control",
+        };
+        let out = run(&mut command, log, label);
+        let seen = observations(&observed);
+        log.note(&format!("{label}: {seen:#?}"));
+        assert!(
+            out.status.success() && !seen.is_empty(),
+            "{label}: the launch failed or the agent never ran ({seen:?}); log {}:\n{}",
+            log.path().display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        seen
+    };
+
+    let mut wrong = Vec::new();
+    for allow_network in [true, false] {
+        let seen = launch(Some(allow_network), &mut log);
+        let mut expected = vec![
+            ("daemon_sock", "failed"),
+            ("daemon_sock_is_socket", "no"),
+            ("acp_sock", "failed"),
+            ("acp_sock_is_socket", "no"),
+            ("server_pid", "denied"),
+            ("task_manager_is_socket", "yes"),
+        ];
+        if allow_network {
+            expected.push(("task_manager", "ok"));
+        }
+        for (key, want) in expected {
+            if seen.get(key).map(String::as_str) != Some(want) {
+                wrong.push(format!(
+                    "allow_network={allow_network}: {key}={:?}, want {want}",
+                    seen.get(key)
+                ));
+            }
+        }
+    }
+    let control = launch(None, &mut log);
+    for key in ["daemon_sock", "acp_sock", "task_manager", "server_pid"] {
+        assert_eq!(
+            control.get(key).map(String::as_str),
+            Some("ok"),
+            "control: {key} is reachable unsandboxed ({control:#?}); log {}",
+            log.path().display()
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "the sandbox exposes the daemon endpoints of a visible AH_HOME:\n- {}\nlog {}",
+        wrong.join("\n- "),
+        log.path().display()
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Hook and monitor endpoints
 // ---------------------------------------------------------------------------
 
 /// The stand-in Codex of the endpoint cell (`python3`, run inside the
 /// profile). It runs:
 ///
-/// 1. the bound monitor command (`AH_SESSION_ID=… ah agent monitor
+/// 1. the bound monitor command (`AH_SESSION_ID=… ah agent notifications
 ///    --session=… --database=…`, `ah_agents`' `monitor_command`) for the
 ///    ended session, which streams the queue and exits;
 /// 2. the same command with the monitor endpoint's variable removed, which
@@ -667,7 +889,7 @@ def monitor(env, seconds):
     # The session has ended, so the monitor streams what is queued and exits
     # by itself (the profile lets this process signal only its own process
     # group, and `ah` may lead its own).
-    command = "AH_SESSION_ID=%s %s agent monitor --session=%s --database=%s" % (
+    command = "AH_SESSION_ID=%s %s agent notifications --session=%s --database=%s" % (
         session, ah, session, database)
     proc = subprocess.Popen(["/bin/sh", "-c", command], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -725,7 +947,7 @@ with open(os.path.join(".fixture-records", "endpoints.json"), "w") as out:
 
 /// §5.2 and the notification channel: in a sandboxed `ah agent start --agent
 /// codex` the daemon database is hidden, and the session's notification hook
-/// and its own `ah agent monitor` still reach the queue — through the hook's
+/// and its own `ah agent notifications` still reach the queue — through the hook's
 /// drain endpoint and the monitor endpoint the launch bound outside the
 /// profile, whose exact sockets the profile admits. Without the endpoint the
 /// monitor is refused, naming the denied database, and the database cannot be
@@ -1052,7 +1274,7 @@ const HANDOFF_VARIABLES: &[&str] = &[
 
 /// The workload of the `ah sandbox` cell (`python3`, run by `ah sandbox`
 /// under its profile). It records the hand-off variables it was given, tries
-/// to open the daemon database, runs the session's own `ah agent monitor`
+/// to open the daemon database, runs the session's own `ah agent notifications`
 /// (the session has ended, so it streams the queue and exits) and the
 /// notification hook bound to the handed-down endpoint, as a nested `ah agent
 /// start` would bind it; then it tries to replace the hook's endpoint. All of
@@ -1119,7 +1341,7 @@ with open(os.path.join(records, "sandbox.json"), "w") as out:
 /// `bind_sandbox_drain_endpoints`). Under the default Seatbelt approach the
 /// daemon database is hidden (§5.2); with `--session-id` the workload is told
 /// its session and handed the hook's, the Active Proxy note's, the monitor's
-/// and the TUI injection's endpoints, its `ah agent monitor` streams the
+/// and the TUI injection's endpoints, its `ah agent notifications` streams the
 /// queued event through the monitor endpoint and its hook delivers it through
 /// the hook's, and it can neither unlink the hook's socket, create an entry
 /// beside it nor rename its directory, so it cannot bind a listener in its
@@ -1281,4 +1503,486 @@ async fn ah_sandbox_hosts_the_declared_sessions_endpoints_outside_the_profile() 
             "the workload must not be able to {attempt} in the endpoint's directory: {outcome}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The sandbox marker
+// ---------------------------------------------------------------------------
+
+/// A stand-in agent (or `ah sandbox` probe) that records the sandbox marker
+/// it sees as `marker=<value>` in `observed`.
+fn write_marker_prober(dir: &Path, name: &str, observed: &Path) -> PathBuf {
+    let agent = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+             echo \"marker=${{{marker}-unset}}\" > {observed}\n\
+             exit 0\n",
+            marker = ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV,
+            observed = shell_words::quote(&observed.to_string_lossy()),
+        ),
+    )
+    .expect("write the marker prober");
+    agent
+}
+
+/// SDS3 (`specs/Encrypted-Chat-History-Database.md` § "The sandbox marker"):
+/// the workload of each macOS launch path sees `AH_AGENT_SANDBOX=1`, in both
+/// network postures, although the caller's environment carries
+/// `AH_AGENT_SANDBOX=0`: `ah claude` (`ah agent start`'s Seatbelt stand-in)
+/// and `ah sandbox` (approach 2, the default). The control is the same
+/// `ah claude` launch with `--no-sandbox`: it is not a sandbox and keeps the
+/// caller's `0`, so the `1` above is the launcher's.
+///
+/// Fails if a macOS launch path stops setting the marker, or sets it before
+/// a step that can still replace it.
+///
+/// @tag sandbox
+/// @tag sds3
+/// @tag e2e
+#[test]
+fn every_macos_launch_path_marks_its_workload_as_sandboxed() {
+    let mut log = FailureLog::new(SUITE, "sandbox-marker");
+    let marker = ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV;
+    let base_dir = tempfile::tempdir().expect("tempdir");
+    let base = base_dir.path().canonicalize().expect("canonical tempdir");
+    let rw = base.join("rw");
+    let ah_home = rw.join("ah-home");
+    let home = base.join("home");
+    let repo = base.join("repo");
+    git_init(&repo);
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+    std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
+    let observed = repo.join("observed.txt");
+    let agent = write_marker_prober(&base, "marker-claude", &observed);
+    // `ah sandbox` admits exec from the workspace, so its probe lives there.
+    let probe = write_marker_prober(&repo, ".marker-probe", &observed);
+
+    let mut launch = |label: &str, args: Vec<std::ffi::OsString>| -> Option<String> {
+        let _ = std::fs::remove_file(&observed);
+        let mut command = Command::new(ah_bin());
+        insulate(&mut command);
+        command.args(args).current_dir(&repo);
+        isolate_user(&mut command, &home, &ah_home);
+        command
+            .env(marker, "0")
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("AH_REQUEST_CAPTURE", "0")
+            .env("AH_LOG_LEVEL", "error");
+        let out = run(&mut command, &mut log, label);
+        let seen = observations(&observed);
+        log.note(&format!("{label}: {seen:?}"));
+        assert!(
+            out.status.success(),
+            "{label}: the launch failed:\n{}\nlog {}",
+            String::from_utf8_lossy(&out.stderr),
+            log.path().display()
+        );
+        seen.get("marker").cloned()
+    };
+    // `None`: `--no-sandbox`; `Some(allow_network)`: the default sandbox.
+    let claude = |sandbox: Option<bool>| -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = [
+            "claude",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+        ]
+        .map(Into::into)
+        .to_vec();
+        match sandbox {
+            Some(allow_network) => {
+                args.extend(["--mount-rw".into(), rw.clone().into_os_string()]);
+                args.extend(
+                    [
+                        "--allow-network",
+                        if allow_network { "true" } else { "false" },
+                    ]
+                    .map(Into::into),
+                );
+            }
+            None => args.push("--no-sandbox".into()),
+        }
+        args.extend([
+            "--cwd".into(),
+            repo.clone().into_os_string(),
+            "report the sandbox marker".into(),
+        ]);
+        args
+    };
+    let sandbox = |allow_network: bool| -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> =
+            ["sandbox", "--fs-snapshots", "disable", "--allow-network"]
+                .map(Into::into)
+                .to_vec();
+        args.push(if allow_network { "true" } else { "false" }.into());
+        args.extend(["--".into(), probe.clone().into_os_string()]);
+        args
+    };
+
+    let mut failures = Vec::new();
+    for (label, seen) in [
+        (
+            "ah claude, network allowed",
+            launch("claude-net", claude(Some(true))),
+        ),
+        (
+            "ah claude, network denied",
+            launch("claude-offline", claude(Some(false))),
+        ),
+        (
+            "ah sandbox, network allowed",
+            launch("sandbox-net", sandbox(true)),
+        ),
+        (
+            "ah sandbox, network denied",
+            launch("sandbox-offline", sandbox(false)),
+        ),
+    ] {
+        if seen.as_deref() != Some("1") {
+            failures.push(format!("{label}: marker={seen:?}, want 1"));
+        }
+    }
+    let control = launch("control", claude(None));
+    if control.as_deref() != Some("0") {
+        failures.push(format!(
+            "control (--no-sandbox): marker={control:?}, want the caller's 0"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "the sandbox marker:\n{}\nlog {}",
+        failures.join("\n"),
+        log.path().display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The Keychain's reach
+// ---------------------------------------------------------------------------
+
+const SECURITY: &str = "/usr/bin/security";
+
+/// A throw-away generic password in a throw-away Keychain, made for one
+/// measurement and deleted, Keychain file and all, when dropped.
+///
+/// The Keychain is a file of its own, `ah-sds3-keychain-reach-<nonce>-dev`,
+/// beside the login Keychain in `~/Library/Keychains`: the directory
+/// `ah sandbox`'s profile denies and the SecurityServer every Keychain read
+/// goes through, so a sandboxed read meets the same rules it would meet for
+/// the real items. The login Keychain is not used: nothing here reads,
+/// lists or changes it or any item in it, and a session without a desktop
+/// login (SSH, tmux) has it locked anyway, so a write to it would need the
+/// user's password. The new Keychain is created unlocked under a random
+/// password this test never shows, and `security delete-keychain` removes it
+/// from the search list as well as from the disk.
+struct ThrowAwayKeychainItem {
+    keychain: PathBuf,
+    service: String,
+    account: String,
+    secret: String,
+}
+
+impl ThrowAwayKeychainItem {
+    fn create() -> Self {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let directory = home.join("Library").join("Keychains");
+        assert!(
+            directory.is_dir(),
+            "no Keychain directory at {}",
+            directory.display()
+        );
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let keychain = directory.join(format!("ah-sds3-keychain-reach-{nonce}-dev.keychain-db"));
+        let password = format!("{:032x}", rand::random::<u128>());
+        let out = Command::new(SECURITY)
+            .args(["create-keychain", "-p", &password])
+            .arg(&keychain)
+            .reliable_output()
+            .expect("run security create-keychain");
+        assert!(
+            out.status.success() && keychain.is_file(),
+            "create the throw-away Keychain {}: {}",
+            keychain.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let item = Self {
+            keychain,
+            service: "agent-harbor.sds3-keychain-reach-measurement-dev".to_string(),
+            account: format!("measurement-{nonce}"),
+            secret: format!("throw-away-{nonce}"),
+        };
+        // From here on the Keychain is deleted when `item` drops, whatever
+        // fails. No timeout and no lock on sleep: it must stay unlocked for
+        // the few seconds the measurement takes.
+        let out = Command::new(SECURITY)
+            .arg("set-keychain-settings")
+            .arg(&item.keychain)
+            .reliable_output()
+            .expect("run security set-keychain-settings");
+        assert!(
+            out.status.success(),
+            "keep the throw-away Keychain unlocked: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new(SECURITY)
+            .args([
+                "add-generic-password",
+                "-s",
+                &item.service,
+                "-a",
+                &item.account,
+                "-w",
+            ])
+            .arg(&item.secret)
+            .arg(&item.keychain)
+            .reliable_output()
+            .expect("run security add-generic-password");
+        assert!(
+            out.status.success(),
+            "create the throw-away item: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        item
+    }
+
+    /// The `security` call that reads the item back, as a shell word list;
+    /// `explicit` names the Keychain file instead of the search list.
+    fn read_command(&self, explicit: bool) -> String {
+        let mut words = vec![
+            SECURITY.to_string(),
+            "find-generic-password".into(),
+            "-s".into(),
+            self.service.clone(),
+            "-a".into(),
+            self.account.clone(),
+            "-w".into(),
+        ];
+        if explicit {
+            words.push(self.keychain.to_string_lossy().into_owned());
+        }
+        shell_words::join(words)
+    }
+}
+
+impl Drop for ThrowAwayKeychainItem {
+    fn drop(&mut self) {
+        let out = Command::new(SECURITY)
+            .arg("delete-keychain")
+            .arg(&self.keychain)
+            .reliable_output();
+        match out {
+            Ok(out) if out.status.success() && !self.keychain.exists() => {}
+            other => eprintln!(
+                "could not delete the throw-away Keychain {}: {other:?}",
+                self.keychain.display()
+            ),
+        }
+    }
+}
+
+/// A stand-in agent (or `ah sandbox` probe) that tries to read `item` through
+/// `security` (by its Keychain's path and through the search list) and
+/// to open the Keychain file for reading (it reads no byte of it: the
+/// sandbox decides at the open), and records `explicit=`, `default=` and
+/// `file=` as `read`, `wrong` (it answered something else) or `denied: …`.
+fn write_keychain_prober(
+    dir: &Path,
+    name: &str,
+    item: &ThrowAwayKeychainItem,
+    observed: &Path,
+) -> PathBuf {
+    let agent = dir.join(name);
+    let q = |text: &str| shell_words::quote(text).into_owned();
+    ah_test_process_tree::write_executable(
+        &agent,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi
+attempt() {{
+  out=$("$@" 2>&1); status=$?
+  if [ $status -eq 0 ] && [ "$out" = {secret} ]; then echo read
+  elif [ $status -eq 0 ]; then echo wrong
+  else echo "denied: status $status: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"; fi
+}}
+{{
+echo "explicit=$(attempt {explicit})"
+echo "default=$(attempt {default})"
+if ( : < {keychain} ) 2>/dev/null; then echo 'file=read'; else echo 'file=denied'; fi
+}} > {observed} 2>&1
+exit 0
+"#,
+            secret = q(&item.secret),
+            explicit = item.read_command(true),
+            default = item.read_command(false),
+            keychain = q(&item.keychain.to_string_lossy()),
+            observed = q(&observed.to_string_lossy()),
+        ),
+    )
+    .expect("write the Keychain prober");
+    agent
+}
+
+/// SDS3 plan step 2 on macOS, the measurement the operator approved on
+/// 2026-12-01 (`specs/Sensitive-Data-Sources.md`, SDS-AREQ16):
+/// can a workload under the macOS profiles read a Keychain item of the
+/// user's? It makes a throw-away `-dev` Keychain beside the login Keychain
+/// and an item in it ([`ThrowAwayKeychainItem`]), reads the item unsandboxed
+/// (the control: it exists and reads without a prompt), then from a
+/// stand-in agent of `ah claude` and a probe of `ah sandbox`, each with the
+/// network allowed and denied, and deletes the Keychain. `ah sandbox`'s launcher runs with the real
+/// HOME, because its profile denies `$HOME/Library/Keychains`; `ah claude`
+/// keeps the isolated user, since its profile names no Keychain path and it
+/// would otherwise import the real user's agent credentials.
+///
+/// It asserts the requirement it measures (SDS-AREQ16): no sandboxed cell
+/// reads the item. `security` is the client: the item's ACL trusts it, as
+/// the real items' ACL trusts `ah`, which a workload can run as well.
+///
+/// Ignored by default: it writes a Keychain into `~/Library/Keychains`,
+/// which no other suite does. Run it with
+/// `just test-rust-single -p ah-cli --run-ignored only -E 'binary(=macos_sandbox_agent_harbor_state) & test(a_keychain_item_is_out_of_a_sandboxed_workloads_reach)'`.
+///
+/// @tag sandbox
+/// @tag sds3
+/// @tag security
+/// @tag e2e
+#[test]
+#[ignore = "writes a throw-away -dev Keychain into ~/Library/Keychains (operator-approved measurement); run explicitly"]
+fn a_keychain_item_is_out_of_a_sandboxed_workloads_reach() {
+    let mut log = FailureLog::new(SUITE, "keychain-reach");
+    let item = ThrowAwayKeychainItem::create();
+    let real_home = item
+        .keychain
+        .ancestors()
+        .nth(3)
+        .expect("the throw-away Keychain lies in ~/Library/Keychains")
+        .to_path_buf();
+    let base_dir = tempfile::tempdir().expect("tempdir");
+    let base = base_dir.path().canonicalize().expect("canonical tempdir");
+    let rw = base.join("rw");
+    let ah_home = rw.join("ah-home");
+    let home = base.join("home");
+    let repo = base.join("repo");
+    git_init(&repo);
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+    std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
+    let observed = repo.join("observed.txt");
+
+    // Control: unsandboxed, the item reads.
+    let control = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(item.read_command(true))
+        .reliable_output()
+        .expect("read the item unsandboxed");
+    assert!(
+        control.status.success() && String::from_utf8_lossy(&control.stdout).trim() == item.secret,
+        "control: the throw-away item must read unsandboxed (an unlocked Keychain, no \
+         prompt): {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+
+    let agent = write_keychain_prober(&base, "keychain-claude", &item, &observed);
+    let probe = write_keychain_prober(&repo, ".keychain-probe", &item, &observed);
+    let mut results = Vec::new();
+    for (label, ah_sandbox, allow_network) in [
+        ("ah claude, network allowed", false, true),
+        ("ah claude, network denied", false, false),
+        ("ah sandbox, network allowed", true, true),
+        ("ah sandbox, network denied", true, false),
+    ] {
+        let _ = std::fs::remove_file(&observed);
+        let network = if allow_network { "true" } else { "false" };
+        let mut command = Command::new(ah_bin());
+        insulate(&mut command);
+        if ah_sandbox {
+            command
+                .args([
+                    "sandbox",
+                    "--fs-snapshots",
+                    "disable",
+                    "--allow-network",
+                    network,
+                    "--",
+                ])
+                .arg(&probe);
+        } else {
+            command
+                .args([
+                    "claude",
+                    "--no-record",
+                    "--non-interactive",
+                    "--working-copy",
+                    "in-place",
+                ])
+                .arg("--mount-rw")
+                .arg(&rw)
+                .args(["--allow-network", network, "--cwd"])
+                .arg(&repo)
+                .arg("read the throw-away Keychain item");
+        }
+        command.current_dir(&repo);
+        isolate_user(&mut command, &home, &ah_home);
+        if ah_sandbox {
+            command.env("HOME", &real_home);
+        }
+        command
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("AH_REQUEST_CAPTURE", "0")
+            .env("AH_LOG_LEVEL", "error");
+        let out = run(&mut command, &mut log, label);
+        let seen = observations(&observed);
+        log.note(&format!("{label}: {seen:#?}"));
+        assert!(
+            out.status.success() && !seen.is_empty(),
+            "{label}: the launch failed or the probe never ran:\n{}\nlog {}",
+            String::from_utf8_lossy(&out.stderr),
+            log.path().display()
+        );
+        results.push((label, seen));
+    }
+    let summary: Vec<String> = results
+        .iter()
+        .map(|(label, seen)| {
+            format!(
+                "{label}: explicit={:?} default={:?} file={:?}",
+                seen.get("explicit"),
+                seen.get("default"),
+                seen.get("file")
+            )
+        })
+        .collect();
+    // The measurement's record, whatever the verdict.
+    eprintln!("Keychain reach:\n{}", summary.join("\n"));
+    log.note(&format!("Keychain reach:\n{}", summary.join("\n")));
+    let reached: Vec<&String> = summary
+        .iter()
+        .zip(&results)
+        .filter(|(_, (_, seen))| {
+            ["explicit", "default"]
+                .iter()
+                .any(|key| seen.get(*key).map(String::as_str) == Some("read"))
+        })
+        .map(|(line, _)| line)
+        .collect();
+    assert!(
+        reached.is_empty(),
+        "a sandboxed workload read the throw-away Keychain item:\n{}\nlog {}",
+        reached.iter().map(|line| line.as_str()).collect::<Vec<_>>().join("\n"),
+        log.path().display()
+    );
 }

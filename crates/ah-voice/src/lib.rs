@@ -17,6 +17,10 @@ pub mod config;
 pub mod content;
 pub mod correction;
 pub mod fixtures;
+/// Speech-to-text and text-to-speech over a self-hosted OpenAI-compatible
+/// audio server (Voice-Backend-System.md § Self-Hosted Server Backends).
+#[cfg(feature = "openai-audio-http")]
+pub mod http_backends;
 pub mod leader;
 pub mod manager_call;
 pub mod manager_voice;
@@ -25,6 +29,8 @@ pub mod model_manager;
 pub mod pipeline;
 pub mod privacy;
 pub mod real_corpus;
+#[cfg(feature = "realtime-ws")]
+pub mod realtime_ws;
 pub mod recorder;
 pub mod registry;
 pub mod resource_budget;
@@ -68,7 +74,7 @@ pub use capture::{
     AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,
     FakeAudioCaptureBackend, PlatformAudioDiagnostic, run_platform_audio_diagnostic,
 };
-pub use config::VoiceConfig;
+pub use config::{NoteInboxPriority, VoiceConfig, VoiceNotesConfig};
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
@@ -130,6 +136,13 @@ pub use tts::{
     default_synthesis_artifact_path, persist_synthesis_artifact,
 };
 pub use vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend};
+
+/// The `kind` of a backend entry served by a self-hosted OpenAI-compatible
+/// audio server, by URL (Voice-Backend-System.md § Self-Hosted Server Backends).
+pub const OPENAI_AUDIO_HTTP_KIND: &str = "openai-audio-http";
+/// The configuration `kind` of a full voice-dialogue backend that speaks the
+/// talker's Realtime-subset WebSocket protocol.
+pub const REALTIME_WS_KIND: &str = "realtime-ws";
 
 /// Errors from the voice processing pipeline.
 #[derive(Debug, thiserror::Error)]

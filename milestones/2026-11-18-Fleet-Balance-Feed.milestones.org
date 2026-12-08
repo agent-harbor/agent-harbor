@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATOR PRIORITY (2026-11-19): this plan's driver runs on nixos-ci-bare-004 now, in parallel with STL-M12 to STL-M14 on m3. FBAL-M0 (the operator approves Balance-Model.md and Remedies.md, or names what changes; the driver prepares the schema and the open-question answers meanwhile), then FBAL-M1 to FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5.
-  :last_updated: 2026-11-19
-  :current_milestone: FBAL-M0
+  :next_steps: OPERATOR PRIORITY: FBAL-M0 (approved 2026-11-26) and FBAL-M1 (the pure ah-fleet-balance crate) are done. FBAL-M2 is in progress (scope decided 2026-11-27: the existing inputs plus ready work from the daemon's workspace index; host telemetry is a follow-up). Then FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5. The driver runs on nixos-ci-bare-002.
+  :last_updated: 2026-11-27
+  :current_milestone: FBAL-M2
   :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
-  :status: planned
+  :status: in_progress
   :END:
 
 * Introduction
@@ -39,7 +39,7 @@
   | Host              | Milestones                          | Why                                                                          |
   |-------------------+-------------------------------------+------------------------------------------------------------------------------|
   | m4                | FBAL-M0, plan upkeep, reviews       | spec and plan edits, =ah lint=; m4's disk is too full for Rust builds        |
-  | nixos-ci-bare-004 | FBAL-M1 to FBAL-M5 (own driver)     | operator priority 2026-11-19; daemon and hub crates, the Postgres-backed tests, the enrolled test executors |
+  | nixos-ci-bare-002 | FBAL-M1 to FBAL-M5 (own driver)     | moved from nixos-ci-bare-004 on 2026-11-25; daemon and hub crates, the Postgres-backed tests, the enrolled test executors |
   | m3                | a macOS pass of FBAL-M3             | confirms the endpoint from the macOS daemon the tray talks to                |
   | home-pc           | Linux host of last resort           | BPP-M2 is driven there; use it only when that campaign is idle              |
 
@@ -52,7 +52,7 @@
 
 ** FBAL-M0: Approve the balance specs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :requires: os.macos
@@ -62,11 +62,22 @@
    Fleet-Popup.md on 2026-11-18 but no other file of the suite. An agent cannot
    approve a spec.
 
+   Outcome (2026-11-26): the operator approved both files, "Approve, with both
+   fixes": the operator block gains =away_until=, and the snapshot example's
+   operator supply is split by running and ready work. Before the approval the
+   driver also prepared, against the approved shape: the shared fixtures
+   =fixtures/fleet-balance/= (one snapshot per state the popup renders, remedy
+   lists and a scenario index), the contract type
+   =ah_rest_api_contract::fleet_balance= with its fixture test, and the
+   skeleton of =GET /api/v1/fleet/balance= and the fleet event stream
+   =GET /api/v1/fleet/events=. Both answer =501= until FBAL-M2 computes a
+   snapshot.
+
 *** Deliverables
-    - [ ] The operator approves Balance-Model.md and Remedies.md, or lists the changes, and the outcome is recorded in each file's status with the date.
-    - [ ] The suite's open questions that block the model (Fleet-Balance.md Open Questions 1 and 4) are answered or deferred explicitly.
-    - [ ] The snapshot JSON in Balance-Model.md gains a JSON Schema under =specs/schemas= and the schema is linked from the spec.
-    - [ ] The snapshot shape in Balance-Model.md and the schema gain the fields the popup shows that it lacks today (Fleet-Popup.md, approved 2026-11-18): a =fleet= block with =machines= (executors by host-room verdict, offline count, names when six or fewer), =accounts= (in rotation, exhausted with the soonest reset, needing a login) and =work= (running, ready, waiting on the operator), plus =sample_interval_seconds=. The header numbers and the degraded suffix stay on the tray feed. The operator approves the additions with the rest.
+    - [X] The operator approves Balance-Model.md and Remedies.md, or lists the changes, and the outcome is recorded in each file's status with the date.
+    - [X] The suite's open questions that block the model (Fleet-Balance.md Open Questions 1 and 4) are answered or deferred explicitly. Their proposed answer and deferral (2026-11-19) stand. FBAL-M1 follows the deferral of question 4: spare sessions are computed by CPU, memory and free slots, inside one replaceable function.
+    - [X] The snapshot JSON in Balance-Model.md gains a JSON Schema under =specs/schemas= and the schema is linked from the spec (=specs/Schemas/fleet-balance-snapshot.v1.schema.json=).
+    - [X] The snapshot shape in Balance-Model.md and the schema gain the fields the popup shows that it lacks today (Fleet-Popup.md, approved 2026-11-18): a =fleet= block with =machines= (executors by host-room verdict, offline count, names when six or fewer), =accounts= (in rotation, exhausted with the soonest reset, needing a login) and =work= (running, ready, waiting on the operator), plus =sample_interval_seconds=. The header numbers and the degraded suffix stay on the tray feed. The operator approves the additions with the rest.
 
 *** Verification
     - test_name: ah lint milestones/2026-11-18-Fleet-Balance-Feed.milestones.org
@@ -83,7 +94,7 @@
 
 ** FBAL-M1: The balance model as a library
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M0
    :complexity: large
    :requires: os.linux
@@ -91,30 +102,54 @@
 
    Pure computation first, so the model is tested without a daemon.
 
+   Outcome (2026-11-27): =crates/ah-fleet-balance=. =BalanceModel::snapshot(&inputs, now)=
+   returns the contract's =FleetBalanceSnapshot=, with the clock injected.
+   - The model reproduces all ten shared fixtures (=fixtures/fleet-balance/snapshots/=) field for
+     field (=tests/fixture_snapshots.rs=).
+   - Open Question 4's replaceable function is =compute::spare_sessions=.
+   - Requirement classes are =ah-domain-types= =RequiredFeature= sets, matched with the domain's
+     own matcher.
+   - Pool ids depend only on the class: =macos-arm64= for the canonical spelling, and a stable
+     =~<fnv8>= suffix for anything else.
+   - One bad reading about an executor, an account or the operator never aborts a snapshot. The
+     reading falls back to the priors, is clamped, or is counted under =unknown=. Only an invalid
+     configuration and duplicate ids are errors.
+   - Three questions for the operator are filed under =issues/=:
+     - the deficit of a pool with demand and no executor;
+     - rented compute's =idle_hours=;
+     - reporting pools that have only waiting work.
+     The model keeps one reading for each, and a test pins it.
+   - Tests: 34, nextest. Each was red before its code or with its fix reverted.
+     - Falsifying mutations: counting an executor in every pool fails
+       =test_executor_in_two_pools_is_not_double_counted=. Reporting a new state at once fails the
+       hysteresis test.
+   - An implementer and a separate verifier ran four rounds; no concrete finding remains.
+
 *** Deliverables
-    - [ ] Finding recorded: which crate owns the model, chosen so the daemon and the CLI can both use it.
-    - [ ] Tests first, table-driven, for the compute, inference and backlog supplies over synthetic verdicts, footprints and windows: a window resetting inside the horizon, an exhausted account, an unknown executor, the footprint fallbacks.
-    - [ ] Capacity pools: an executor that satisfies two pools is split by ready work and never counted twice; a pool with ready work and no executor reports a compute deficit equal to its demand.
-    - [ ] The binding resource and the state, with every boundary of =tolerance=, the =window= hysteresis under a test clock, and =unknown-limit=.
-    - [ ] Perishable surplus.
+    - [X] Finding recorded: which crate owns the model, chosen so the daemon and the CLI can both use it. A new crate, =crates/ah-fleet-balance=, holds the pure computation, with no I/O, no async runtime and no network dependencies. It returns =ah_rest_api_contract::fleet_balance::FleetBalanceSnapshot=, so the daemon serves what the model computes. Its inputs are plain structs; the daemon converts its readings into them in FBAL-M2, and =ah fleet balance= needs only the contract type. Rejected homes: =ah-fleet-orchestrator= (multi-OS VM orchestration), =ah-rest-server= (the plan wants the model tested without a daemon), =ah-domain-types= (shared types, not computation) and =ah-account-limits= (network dependencies).
+    - [X] Tests first, table-driven, for the compute, inference and backlog supplies over synthetic verdicts, footprints and windows: a window resetting inside the horizon, an exhausted account, an unknown executor, the footprint fallbacks.
+    - [X] Capacity pools: an executor that satisfies two pools is split by ready work and never counted twice; a pool with ready work and no executor reports a compute deficit equal to its demand.
+    - [X] The binding resource and the state, with every boundary of =tolerance=, the =window= hysteresis under a test clock, and =unknown-limit=.
+    - [X] Perishable surplus.
 
 *** Verification
     - test_name: test_supplies_over_synthetic_inputs
       description: Table of compute, inference and backlog results for each edge case in the spec.
-      status: pending
+      status: passing
 
     - test_name: test_executor_in_two_pools_is_not_double_counted
       description: Total counted compute equals the executor's capacity, split by ready work.
-      status: pending
+      status: passing
       falsifying_mutation: Counting the executor in each pool makes it fail.
 
     - test_name: test_state_hysteresis_holds_the_previous_state_inside_the_window
       description: A state change inside the hysteresis window is not reported; after it, it is.
-      status: pending
+      status: passing
 
     - test_name: test_pool_with_demand_and_no_executor_reports_compute_deficit
       description: The deficit equals the pool's ready demand.
-      status: pending
+      status: passing
+      note: Passes where backlog is the next resource to bind. Where another resource binds first, the model follows the general rule (=test_pool_without_executor_deficit_follows_the_general_rule=), an open question in =issues/2026-11-26-balance-model-gives-two-deficits-for-a-pool-with-demand-and-no-executor.org=.
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Balance-Model.md= (every section above Interfaces).
@@ -122,27 +157,77 @@
 
 ** FBAL-M2: Aggregate the balance from the live fleet
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M1
    :complexity: large
    :requires: os.linux
    :END:
 
+   Scope, decided by the operator 2026-11-27 (option C of the driver's
+   2026-11-27 finding): FBAL-M2 aggregates the inputs that exist (executor
+   presence, features and ownership; the account limits store; placements;
+   the inbox) and counts ready work from the daemon's in-memory index of the
+   workspace's issues and milestones files
+   ([[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]],
+   The Daemon's In-Memory Index; =crates/ah-rest-server/src/workspace_index.rs=).
+   Host telemetry (Fleet-Capacity.md Signal 1) is not in this plan: until it
+   exists every executor's host-room verdict is =unknown=, so a real fleet's
+   pools report the state =unknown=; the e2e test supplies host measures
+   through the server's host-measures seam. The limit headers come from the
+   =ah-cred-test-server= inference fixture, which the operator accepted in
+   place of the LLM proxy scenario mock (the scenario engine emits no limit
+   headers). The same decision settled three spec questions, recorded in
+   Balance-Model.md with the date: the deficit of a pool without executors
+   follows the next-limit rule; =idle_hours= is elapsed only, with a new
+   =projected_idle_hours=; pools whose only work waits on the operator are
+   reported.
+
+   Outcome (2026-12-06): =GET /api/v1/fleet/balance= and =/api/v1/fleet/events= serve the
+   snapshot computed from the live fleet, per organization
+   (=crates/ah-rest-server/src/fleet_balance/=).
+   - An aggregator task samples every organization on the sample interval and, debounced, on
+     inbox and account-limit changes; GET reads the cached snapshot. A failed gather keeps the
+     previous snapshot. A panic is caught per organization in builds that unwind; release builds
+     abort, as the account-limits scheduler does. Organizations nobody reads are forgotten after
+     ten intervals.
+   - Account verdicts follow Signal 2 (=fleet_balance/signal2.rs=). Windows that cannot be read
+     count the account as =unknown=; a presumed reset counts as 0% used; a fresh window with no
+     reset time limits the whole horizon. agent-upgrades decided these on 2026-12-06, and
+     Balance-Model.md records them.
+   - Both routes are =account-limits= data endpoints (SDS-AREQ5): an uncredentialed caller of a
+     single-user daemon gets 401, and the desktop app sends its GUI token to them.
+   - Ready work comes from the workspace index; with no hosted checkout the backlog is
+     =unknown=. The fleet popup and the WebUI fleet summary read a null backlog as "not known".
+   - The e2e drives limit headers from the =ah-cred-test-server= inference fixture through the
+     production recorder and ingest route.
+   - Issues filed: team-scoped visibility, the aggregator's sampling cost, and the desktop app's
+     missing GUI token for the account picker.
+   - An implementer and a separate verifier ran four rounds. Every new test was shown red under
+     a mutation of the code it guards (=A1-A6=, =B1-B6=, =C1-C4=, the F and V rounds). Three
+     ah-rest-server lib tests that fail under parallel load were run alone 3 times each, passed,
+     and do not touch this change.
+
 *** Deliverables
-    - [ ] Tests first with enrolled test executors, the LLM proxy scenario mock reporting limit headers, and a fixture milestones file.
-    - [ ] Inputs gathered from executors, account verdicts and window resets, and ready work; each missing input is reported under =unknown= rather than guessed.
-    - [ ] The =fleet= block (machines, accounts, work) and =sample_interval_seconds= are filled from the same inputs, with tests first for each count, including offline executors, an account needing a login and an empty fleet.
-    - [ ] Recomputed on a sample interval and on every relevant change; the snapshot is cached.
-    - [ ] Visibility follows Fleet-Capacity.md Surfaces.
+    - [X] Tests first with enrolled test executors, the =ah-cred-test-server= inference fixture reporting limit headers, and a fixture milestones file.
+    - [X] Ready work from the daemon's in-memory index: milestones whose =:depends_on:= are complete and whose status is =planned=, =in_progress= or =partially_completed=, by the requirement class of their =:requires:=; the milestone parser of =ah-areq-ledger= gains =depends_on= and =requires=.
+    - [X] =rented_compute_idling= reports elapsed =idle_hours= and =projected_idle_hours= (schema, contract type, model, fixtures).
+    - [X] With no ready-work source (a server hosting no checkout), the backlog is unknown: =unknown.backlog= is 1, the pools' =backlog= and =fleet.work.ready= are =null=, and the state is =unknown= (decided 2026-11-27, following from the operator's scope decision, relayed by agent-upgrades).
+    - [X] The burn prior is a configuration default in the host configuration (=[fleet-balance]= =burn-prior.five-hour= 0.10, =burn-prior.weekly= 0.02 per session-hour), marked in Balance-Model.md as priors until measured (agent-upgrades, 2026-11-27).
+    - [X] Rented compute: no =idle_since= source exists, so no =rented_compute_idling= entry appears on a live server. The gap is documented in Balance-Model.md, and FBAL-M9 supplies the source (agent-upgrades, 2026-11-27).
+    - [X] The ready-work count's known limits are documented in Balance-Model.md (Backlog supply) and Fleet-Popup.md (Work): no session-to-milestone link, initiatives without a manager, no issue priority, and every hosted plan counted.
+    - [X] Inputs gathered from executors, account verdicts and window resets, and ready work; each missing input is reported under =unknown= rather than guessed.
+    - [X] The =fleet= block (machines, accounts, work) and =sample_interval_seconds= are filled from the same inputs, with tests first for each count, including offline executors, an account needing a login and an empty fleet.
+    - [X] Recomputed on a sample interval and on every relevant change; the snapshot is cached.
+    - [X] Visibility follows Fleet-Capacity.md Surfaces at the organization level: a caller who may not enumerate the organization's executors gets the 403 problem document on both routes, and one organization never sees another's. Narrowing to the caller's team is not specified yet; =issues/2026-12-06-the-fleet-balance-shows-a-team-scoped-caller-the-whole-organizations-fleet.org= asks for the decision.
 
 *** Verification
     - test_name: e2e_each_scarce_resource_is_named_binding
       description: Making inference, compute and backlog scarce in turn names each as the binding resource in the snapshot.
-      status: pending
+      status: passing
 
     - test_name: test_unknown_inputs_are_reported_not_guessed
       description: An executor with unknown capacity and an account with an unknown limit appear under =unknown= and are not counted as zero.
-      status: pending
+      status: passing
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/tray_metrics.rs= (how the tray's feed is built today).
@@ -162,6 +247,7 @@
     - [ ] Tests first for the response shape against the JSON Schema from FBAL-M0.
     - [ ] =GET /api/v1/fleet/balance= returns the current snapshot.
     - [ ] A =balance= event on the fleet event stream fires on every state change and at most once per sample interval otherwise.
+    - [ ] The level-triggered conditions =balance:deficit:<pool>:<resource>= and =balance:unknown:<pool>= (Balance-Model.md § Binding resource and state, § Deficits).
     - [ ] Requests from the tray are tagged as tray traffic so they do not hold the daemon awake (STL-M3).
     - [ ] The endpoint and event are added to the REST API spec index.
     - [ ] With no server the snapshot is the local machine's alone (Fleet-Popup.md, Data feed): compute from this host, inference from the local account store, backlog from the local workspaces.
@@ -195,7 +281,9 @@
    read. It does not create remedies by itself: each remedy kind is a later plan.
 
 *** Deliverables
-    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind.
+    - [ ] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
+    - [ ] =near_limit= computed for the fleet: condition 4 of Remedies.md § Near the practical limit counts the remedies of every pool.
+    - [ ] A remedy policy's admission reserves one unit and the option's highest cost to month end against its caps in one transaction per enabling scope (Remedies.md § Spend authority, Admission reserves), for the rental policy's =monthly-cap= and =max-executors=.
     - [ ] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
     - [ ] =GET /api/v1/fleet/balance/history= with samples and waste events.
     - [ ] The metrics listed in Balance-Model.md Interfaces.
@@ -204,6 +292,18 @@
 *** Verification
     - test_name: test_remedy_lifecycle_transitions_follow_the_spec
       description: Each allowed transition succeeds and each other one is refused.
+      status: pending
+
+    - test_name: test_an_action_with_its_own_verification_can_end_inconclusive
+      description: A remedy kind that defines its own verification (Remedies.md § Lifecycle, Verification) ends =done= then =inconclusive= when its verification cannot judge, and is offered again after its window; the generic supply rule does not mark it =verified=. Control: a kind with the generic rule ends =verified= on the supply move.
+      status: pending
+
+    - test_name: test_near_limit_is_withheld_while_another_pool_has_a_remedy
+      description: Operator binds =any= with high autonomy and a full load, and a macOS pool has a compute remedy open; the state is =remedies-left=, not =near-practical-limit=.
+      status: pending
+
+    - test_name: test_concurrent_rental_admissions_never_pass_the_caps
+      description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
       status: pending
 
     - test_name: test_window_rollover_records_a_quota_expired_event
@@ -232,14 +332,159 @@
     - [ ] Tests first: an action endpoint under the remedies resource that runs only actions at =execute= autonomy that are free and need no decision, and refuses every other action with the documented error.
     - [ ] The remedy record's lifecycle follows (offered to accepted to running).
     - [ ] The endpoint is added to the REST API spec index.
+    - [ ] Each action's level is its configured =fleet.balance.remedies.<action>.autonomy=, else its default level, else its highest; a configured level above the action's highest is refused at load (Remedies.md § Autonomy).
 
 *** Verification
     - test_name: test_popup_action_endpoint_refuses_costing_and_deciding_actions
       description: A costing action and an action needing a decision are refused; a free automatic one starts and moves the remedy to accepted.
       status: pending
 
+    - test_name: test_an_autonomy_above_the_actions_highest_is_refused
+      description: =backlog.hunt= configured =execute= loads and runs at =execute=, unconfigured it runs at its default =prepare=; an action whose highest is =prepare= configured =execute= is refused with the key named.
+      status: pending
+
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md= (Autonomy, Prices).
+
+** FBAL-M6: The model follows the amended supply rules
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M1
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   =crates/ah-fleet-balance= implements the Balance-Model.md of FBAL-M1. The
+   specification has since changed five rules the crate computes; this
+   milestone brings the crate to them. The failing tests of the first two
+   wait on branch =provisional/balance-model-supply-rules=
+   (=crates/ah-fleet-balance/tests/supply_rules.rs=).
+
+*** Deliverables
+    - [ ] Capacity pools: spare compute assigned as a maximum flow from executors to the ready work of the pools they satisfy, the remainder to =any= (replaces =balance.rs= =split_spare=).
+    - [ ] Inference supply: each window's =sessions_w= is the minimum over the periods that overlap the horizon (replaces =inference.rs= =window_sessions=; a reset at the evaluation instant skips the empty period instead of returning infinity).
+    - [ ] Compute supply: =C_executor = working_sessions + spare_sessions=; the executor input distinguishes sessions waiting on the operator (=compute.rs= =ExecutorCompute::supply=).
+    - [ ] Inference by agent family: accounts carry their agent family, work its eligible families, and inference is assigned like compute; quota no work may use is reported as the family's surplus.
+    - [ ] An =unknown= pool is listed with its unknown and offline executors and accounts, the input of the =balance:unknown:<pool>= condition (FBAL-M3 raises it).
+
+*** Verification
+    - test_name: spare_compute_goes_to_the_pool_only_that_executor_can_serve
+      file: crates/ah-fleet-balance/tests/supply_rules.rs
+      description: A Mac with 2 spare, Linux with 20, 10 ready =any= and 2 ready macOS items; macOS compute is 2 and the total 22.
+      status: pending
+      note: The test is on branch provisional/balance-model-supply-rules.
+    - test_name: a_window_resetting_inside_the_horizon_must_hold_the_next_period_too
+      file: crates/ah-fleet-balance/tests/supply_rules.rs
+      description: 10% left, a reset in 10 minutes, 0.1 per session-hour; the window gives 1 / (0.1 x 4 h 50 min), not 6.
+      status: pending
+      note: The test is on branch provisional/balance-model-supply-rules.
+    - test_name: test_waiting_sessions_are_not_counted_twice_in_compute
+      description: A 12-session executor running 5 sessions, 2 of them waiting, with 9 sessions of spare CPU, has C = 12.
+      status: pending
+    - test_name: test_exhausted_family_binds_inference_beside_another_family_s_surplus
+      description: Every ready item pins Claude, every Claude account is exhausted, a Codex account has surplus; the pool binds on inference.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= § Capacity pools, § Compute supply, § Inference supply, § Binding resource and state.
+    - =crates/ah-fleet-balance/src/balance.rs= (=split_spare=), =compute.rs=, =inference.rs=, =inputs.rs=.
+
+** FBAL-M7: The away and backlog-low conditions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Away-Hours.md and Backlog-Remedies.md specify two fleet conditions that
+   the hub raises and trigger bindings consume. Nothing raises them yet.
+
+*** Deliverables
+    - [ ] =fleet.away_spare= detection on the spare now (=S= and =I_away - W= without the peak cap), its clear reasons (=operator_returned=, =capacity_gone=, =disabled=; away work that fills the capacity does not clear it), restarts, and =GET /api/v1/fleet/away=.
+    - [ ] Durable condition state: the open window's id and start, its starts and last clear, the morning report's issuance, and backlog-low's last start, last clear and re-arm, stored before the event that changes them and resumed after a restart.
+    - [ ] =fleet.backlog_low= with its hysteresis and cooldown.
+    - [ ] The =operator.away_work= remedy's verification (Away-Hours.md § The remedy, Lifecycle): =verified= only when, in the span after =done=, presence is known, the away hours reach =min-away-hours= and both =share_<r>= fall below =clear-share=; a clear by the absolute =unused= test or with lapsed prerequisites ends it =inconclusive=, and it can be offered again after the next span.
+    - [ ] Away work stops on =cleared=: every run started because the condition held (a binding's campaign or per-event run, a scheduled task or =schedule=-source binding gated on the away state) records its =away_window_id=, checks the window before each further item, starts none after =cleared= whatever the reason, and drains, pauses or continues by its =on-clear= (=drain= for a scheduled task) (Away-Hours.md § Stopping when the operator returns).
+
+*** Verification
+    - test_name: test_away_condition_starts_on_a_fleet_with_no_history
+      description: A new fleet with idle executors and quota, the operator in quiet hours; the condition starts.
+      status: pending
+    - test_name: test_away_work_that_fills_the_capacity_keeps_the_condition
+      description: A level-triggered binding fills the spare; the condition holds and the campaign keeps running until the operator returns.
+      status: pending
+    - test_name: test_samples_with_no_room_count_toward_neither_plenty_nor_low
+      description: A day with every executor offline and ready work queued (=room= 0), then the machines return with =cover= under =low-cover= for =settle=; the condition does not start, because the offline day added no hours of plenty. Control: a day of =cover= 2 followed by the same low period starts it.
+      status: pending
+    - test_name: test_scheduled_away_work_starts_nothing_after_the_operator_returns
+      description: A scheduled task passes its first-step check in a window and starts one session per item from a queue of five; after the first, the operator returns (=operator_returned=). No further session starts, the running one drains. Control: a schedule with no away check runs all five. Same for a per-event binding's run.
+      status: pending
+    - test_name: test_fewer_away_hours_do_not_verify_an_away_work_remedy
+      description: After =done=, a span with half the away hours and the same unused share clears the condition by the absolute =unused= test; the remedy ends =inconclusive=, not =verified=. A span whose presence data lapsed ends it =inconclusive= too. Control: a span with the same away hours and both shares below =clear-share= ends it =verified=.
+      status: pending
+    - test_name: test_hub_restart_resumes_the_away_window
+      description: A restart mid-window publishes no second =started=, keeps the window id and the start count, and one morning report follows the operator's return.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Away-Hours.md= § The away condition and § Stopping when the operator returns; =specs/Fleet-Balance/Backlog-Remedies.md= § Plenty and low; =specs/Trigger-Bindings.md= § Fleet conditions.
+
+** FBAL-M8: Operator supply with several people
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M6
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   =crates/ah-fleet-balance= computes one operator's supply. Balance-Model.md
+   § Operator supply makes =O= of a workspace with several answering people
+   the load the eligible people can serve: a flow from waiting items to the
+   people allowed to answer them (route and grants), each person's capacity
+   their own =A_H / a=.
+
+*** Deliverables
+    - [ ] The operator input carries one entry per answering person (own signals or priors) and, per waiting item, the people eligible to answer it.
+    - [ ] =O= is the maximum flow from items to eligible people; it equals the sum when everyone may answer everything.
+    - [ ] Items count against the person who answers them; the snapshot carries one supply for the workspace, and each person's own supply only on their own surfaces.
+    - [ ] The hub supplies each item's eligible answerers from routing and grants.
+
+*** Verification
+    - test_name: test_operator_supply_counts_only_people_eligible_for_the_waiting_items
+      file: crates/ah-fleet-balance/tests/operator_supply.rs
+      description: Two people of ten sessions each; every waiting item may go to one of them, so =O= is 10. Control: either may answer every item, =O= is 20.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= § Operator supply.
+    - =crates/ah-fleet-balance/src/operator.rs=.
+
+** FBAL-M9: When an executor last ran a session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M2
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   Added 2026-11-27 (agent-upgrades). FBAL-M2 found that nothing records when
+   an executor last ran a session, so the balance has no =idle_since= and a
+   live server reports no rented compute idling
+   ([[file:../specs/Fleet-Balance/Balance-Model.md][Balance-Model.md]],
+   Perishable surplus).
+
+*** Deliverables
+    - [ ] Tests first: executor presence records when the executor's last session ended (and that one is running now), and survives a server restart.
+    - [ ] The balance aggregation fills =ExecutorInput::idle_since= from it, so a rented executor idle past =fleet.balance.window= appears as =rented_compute_idling=.
+
+*** Verification
+    - test_name: test_a_rented_executor_idle_past_the_window_is_perishable
+      description: A cloud executor whose last session ended longer ago than =fleet.balance.window= appears in =perishable= with elapsed =idle_hours=; one running a session does not.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/executor_presence.rs= and =crates/ah-rest-server/src/fleet_balance/gather.rs=.
 
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).

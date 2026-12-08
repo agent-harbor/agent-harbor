@@ -8,7 +8,9 @@
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
-//! source (the credential registry's accounts), and the reads of the session search
+//! source (the credential registry's accounts), the reads of the fleet balance
+//! (`/api/v1/fleet/balance`, `/api/v1/fleet/events`), which serve it as well
+//! (the fleet's accounts and their verdicts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -29,7 +31,9 @@
 //! The daemon also serves the application on a second, **token-only** loopback
 //! port, the *session listener* ([`session_listener_gate`]). It is the only
 //! daemon port a sandbox can reach: the main port's other routes are
-//! unauthenticated, so exposing it would expose them all.
+//! unauthenticated, so exposing it would expose them all. Every server that
+//! launches sessions serves one and tells each session it launches its
+//! address ([`SessionListenerSlot`]).
 //!
 //! The design and its rationale are in `specs/Sensitive-Data-Sources.md`,
 //! § "Daemon authentication as implemented (SDS5)".
@@ -175,6 +179,11 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
 /// (`approve`, `reject`, reword) is never among them: that is the operator's.
 /// The handlers derive who is calling from the token's session, never from
 /// the request body ([`DataPrincipal::AgentSession`]).
+///
+/// A session token is admitted on these routes only for a session whose
+/// execution contract names the Manager as its launch caller
+/// ([`manager_session`]), never for one that merely carries the
+/// `ah.manager.role` label, which any task launch can set.
 pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/") else {
         return false;
@@ -190,6 +199,22 @@ pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
         ["manager", "conversations", id, "settle" | "reopen"] => post && !id.is_empty(),
         _ => false,
     }
+}
+
+/// Whether `method` `path` reads the AREQ ledger (`GET /areqs`,
+/// `/areqs/{key}`, `/active-branches`, `/initiatives`), the part of
+/// [`is_session_manager_route`] that is one hub-wide file with no tenant
+/// filter (FM25): a multi-tenant hub refuses it to a session token.
+pub fn is_areq_ledger_read_route(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    *method == Method::GET
+        && matches!(
+            segments.as_slice(),
+            ["areqs"] | ["areqs", _] | ["active-branches"] | ["initiatives"]
+        )
 }
 
 /// The listing of a session's browser handoffs
@@ -257,6 +282,24 @@ pub fn is_session_ledger_route(path: &str) -> bool {
     })
 }
 
+/// The base of the session telemetry ingest
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle",
+/// "Telemetry from inside a sandbox"): a process inside a session's sandbox
+/// exports OTLP/HTTP here (`…/v1/traces`, `…/v1/metrics`) with the session's
+/// capability token, and the daemon forwards it to the session's collector
+/// ([`crate::handlers::telemetry_ingest`]). It is what a sandboxed session's
+/// `AH_TELEMETRY_RELAY` names.
+pub const SESSION_TELEMETRY_INGEST_PATH: &str = "/api/v1/telemetry/otel/ingest";
+
+/// Whether `path` is one of the session telemetry ingest's two routes
+/// ([`SESSION_TELEMETRY_INGEST_PATH`] `/v1/traces` and `/v1/metrics`). Like
+/// the session ledger routes they take a session capability token and nothing
+/// else, and the handlers attribute everything to the token's session.
+pub fn is_session_telemetry_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_TELEMETRY_INGEST_PATH)
+        .is_some_and(|signal| signal == "/v1/traces" || signal == "/v1/metrics")
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -269,6 +312,43 @@ pub const OBSERVATIONS_BATCH_PATH: &str = "/api/v1/account-limits/observations:b
 /// against a data-source grant, and a UI credential is refused.
 pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
+}
+
+/// The last segment of one account's limit history route,
+/// `/api/v1/account-limits/{account_id}/history` (milestone AL18).
+pub const ACCOUNT_LIMIT_HISTORY_SEGMENT: &str = "history";
+
+/// Whether a `method` request to `path` reads one account's limit history:
+/// `GET` or `HEAD` of exactly `/api/v1/account-limits/{account_id}/history`
+/// for one non-empty `{account_id}` segment, as the router matches it. It is
+/// the one route of the `account-limits` source a proxy service token with
+/// the `account-limits:read` scope may read ([`authorize_proxy_history_read`];
+/// `specs/Loss-Metrics.md` § Design, "Hub history read"), so it never
+/// matches a prefix or another method.
+pub fn is_account_limit_history_read(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/account-limits/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let account = segments.next().unwrap_or_default();
+    !account.is_empty()
+        && segments.next() == Some(ACCOUNT_LIMIT_HISTORY_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether the request presents `Authorization: Bearer ahps_…`, a remote
+/// proxy's service token (not yet authenticated: only its shape is read).
+fn presents_proxy_service_token(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+        })
 }
 
 /// How the WebUI's session cookie is treated on the two manual-refresh
@@ -363,6 +443,13 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The fleet balance's reads (`GET`, `HEAD` of `/api/v1/fleet/balance[/…]`
+/// and `/api/v1/fleet/events`, FBAL-M2) serve the `account-limits` source
+/// too: the snapshot's account rows and its `perishable` entries name the
+/// accounts the account limits store holds, with their verdicts. Without this
+/// a single-user daemon with no REST credential would serve them to any local
+/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
 /// `session-history` source: the full text of every recorded session, through
@@ -383,11 +470,22 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+    const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
         // The account picker's items are the account-limits data and the
         // registry's account names, as the picker lists them (ACCP-AREQ1).
         ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+        // The fleet balance (FBAL-M2) and its event stream name every
+        // account, its verdict and the quota resetting unused on it, all
+        // read from the account limits store.
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_BALANCE_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_EVENTS_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
@@ -423,6 +521,12 @@ pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
 /// The data-source audit view (`ah audit data-sources`, the WebUI).
 pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
 
+/// The adoption of a Manager baseline seeded by `ah manager tui`
+/// (`handlers::manager_baseline`): its launch configuration chooses what the
+/// Manager's forks run under the Manager's account, so an agent's session or
+/// SDK token, or the no-credential single-user path, never reaches it.
+pub const MANAGER_BASELINE_PATH: &str = "/api/v1/manager/baseline";
+
 /// The segment of a session's endpoint-approval routes (SDS10):
 /// `/api/v1/sessions/{id}/endpoint-approvals[/…]`. Approving is a human's
 /// act, so an agent's session token (or any other non-UI caller) never
@@ -431,10 +535,13 @@ pub const ENDPOINT_APPROVALS_SEGMENT: &str = "endpoint-approvals";
 
 /// Whether `path` is a route only a human UI credential may call.
 pub fn is_human_ui_route(path: &str) -> bool {
-    let prefixed = [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
-        path.strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let prefixed =
+        [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH, MANAGER_BASELINE_PATH]
+            .iter()
+            .any(|prefix| {
+                path.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
     // Enrolling a passkey is a sign-in factor, so only a human UI credential may
     // add one. An API key or a login code would otherwise mint a passkey that
     // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
@@ -885,6 +992,16 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
     )
 }
 
+/// Whether the request presents a person's UI credential: an `AhUiToken`
+/// or the WebUI's session cookie. A page does not act as a Manager's
+/// scheduler, so the routes reserved to one refuse it
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who may
+/// call").
+pub fn presents_ui_credential(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::UiToken(_))
+        || ui_session_cookie(headers).is_some()
+}
+
 /// Classify the `Authorization` header as `<scheme> <credential>`.
 ///
 /// A scheme without a credential (`AhSdkToken` alone) is malformed, not that
@@ -1049,7 +1166,16 @@ async fn authorize_session_token_of(
         .sdk_tokens
         .validate_session_capability(token)
         .map_err(|error| ServerError::DataAuthRequired(error.to_string()))?;
-    let session = state.session_store.get_session(&claims.sid).await.map_err(|error| {
+    // A session token reaches a multi-tenant hub only on the Manager routes
+    // (`authorize_session_manager_route`), and the request store cannot find a
+    // session by id there without a tenant, which the token does not carry:
+    // the lookup is the tenant-global one, and the tenant is then the row's.
+    let store = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        &state.background_session_store
+    } else {
+        &state.session_store
+    };
+    let session = store.get_session(&claims.sid).await.map_err(|error| {
         ServerError::Internal(format!("look up the token's session: {error:#}"))
     })?;
     match session {
@@ -1366,10 +1492,12 @@ pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
-/// never what admits the request), and it refuses a session capability token
-/// on every other route.
+/// never what admits the request), except a proxy service token on the limit
+/// history read, which reads under its own organization
+/// ([`authorize_proxy_history_read`]), and it refuses a session capability
+/// token on every other route.
 pub async fn data_endpoint_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -1380,7 +1508,7 @@ pub async fn data_endpoint_auth_middleware(
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
     }
-    if is_session_ledger_route(&path) {
+    if is_session_ledger_route(&path) || is_session_telemetry_route(&path) {
         return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
@@ -1393,9 +1521,7 @@ pub async fn data_endpoint_auth_middleware(
             {
                 return authorize_session_tool(&state, req, next, &path).await;
             }
-            if is_session_manager_route(req.method(), &path)
-                && !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
-            {
+            if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
             }
             return ServerError::Forbidden(
@@ -1438,6 +1564,15 @@ pub async fn data_endpoint_auth_middleware(
         }
         return next.run(req).await;
     };
+
+    // A proxy service token on the history read: authenticated and its
+    // `account-limits:read` scope checked here, on a single-user and a
+    // multi-tenant server alike, since no other layer knows the token.
+    if is_account_limit_history_read(req.method(), &path)
+        && presents_proxy_service_token(req.headers())
+    {
+        return authorize_proxy_history_read(&state, req, next).await;
+    }
 
     if is_observations_ingest(req.method(), &path)
         && matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
@@ -1526,14 +1661,7 @@ pub async fn data_endpoint_auth_middleware(
 async fn authorize_observations_ingest(state: &AppState, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
-    let bearer_service_token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| {
-            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
-        });
+    let bearer_service_token = presents_proxy_service_token(req.headers());
     let admitted: Result<IngestCaller, ServerError> = match presented_credential(req.headers()) {
         Presented::SessionToken(_) if multi_tenant => Err(ServerError::DataAuthRequired(
             "local daemon credentials are not accepted by a multi-tenant deployment".to_string(),
@@ -1632,6 +1760,81 @@ async fn authorize_observations_ingest(state: &AppState, mut req: Request, next:
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("AhSessionToken, Bearer"),
                 );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a proxy service token (`Authorization: Bearer ahps_…`) to the
+/// history read of one account ([`is_account_limit_history_read`]): the remote
+/// proxy's unspent-limits-loss exporter reads it (`specs/Loss-Metrics.md`
+/// § Design, "Hub history read"; `specs/Account-Limits-Dashboard.md` § REST
+/// API, "Access control"; milestone LSM2b).
+///
+/// The token must be an active service token (`401` otherwise, as every
+/// service-token route answers) and carry
+/// [`ah_local_db::ACCOUNT_LIMITS_READ_SCOPE`] (`403` otherwise:
+/// `account-limits:write` does not read). The read is the token's
+/// organization's, set here as the request's tenant, so the history handler
+/// serves it unchanged and the tenant middleware, which no proxy token would
+/// satisfy, takes the context as given.
+async fn authorize_proxy_history_read(state: &AppState, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let admitted =
+        match crate::handlers::llm_proxy::authenticate_service(state, req.headers()).await {
+            Ok(caller)
+                if caller
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == ah_local_db::ACCOUNT_LIMITS_READ_SCOPE) =>
+            {
+                ah_local_db::TenantId::new(caller.org_id.clone())
+                    .map(|org| (caller, TenantContext::new(org)))
+                    .map_err(|error| {
+                        ServerError::Internal(format!(
+                            "the service token's organization is not a tenant id: {error}"
+                        ))
+                    })
+            }
+            Ok(_) => Err(ServerError::Forbidden(format!(
+                "this proxy service token lacks the {scope} scope, which the limit history read \
+             needs; mint the proxy a token with its current scopes plus `--scope {scope}` \
+             (`ah servers proxy service-token mint`)",
+                scope = ah_local_db::ACCOUNT_LIMITS_READ_SCOPE
+            ))),
+            Err(error) => Err(error),
+        };
+    match admitted {
+        Ok((caller, tenant)) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "data_endpoint_auth",
+                path = %path,
+                principal = "proxy-service",
+                org_id = %caller.org_id,
+                token_id = %caller.token_id,
+                "authenticated a proxy's limit history read"
+            );
+            req.extensions_mut().insert(TeamContext::new(tenant.clone(), None));
+            req.extensions_mut().insert(tenant);
+            req.extensions_mut().insert(RequestPrincipal::default());
+            req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_endpoint_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a proxy's limit history read"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
             response
         }
@@ -1818,10 +2021,92 @@ async fn authorize_session_tool(
     }
 }
 
+/// A session the server launched as the Manager, and the scope it acts in.
+#[derive(Debug, Clone)]
+pub(crate) struct ManagerSession {
+    /// The organization the session belongs to (its own row's, never the
+    /// request's); the default one on a single-user daemon.
+    pub tenant: TenantContext,
+    /// The team the session is owned by, on a multi-tenant hub.
+    pub team: Option<ah_local_db::TeamId>,
+}
+
+/// The Manager scope of session `session_id`: `Some` when its execution
+/// contract's caller kind is `manager`, which only the server's own Manager
+/// launch writes (`FreshSpawnHost`, through `TaskLaunchOrigin`); `None` for
+/// every other session, including a worker whose task carries the
+/// `ah.manager.role` label (any task launch can set a label) and a session
+/// with no contract. Operator decision 2026-11-26 (option 1 of
+/// `issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org`).
+///
+/// The tenant and team are the session's own, read from its row (the
+/// tenant-global read of the background login on a hosted hub, since the
+/// token names no tenant); the contract is then read under that tenant, as
+/// the execution-contract route reads it.
+pub(crate) async fn manager_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<ManagerSession>, ServerError> {
+    use ah_local_db::SessionStore as DbSessionStore;
+    let internal = |what: &str, error: &dyn std::fmt::Display| {
+        ServerError::Internal(format!("{what} of session {session_id}: {error}"))
+    };
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let pool = state.background_db.pool();
+    let org_id = DbSessionStore::tenant_id_for_session(pool, session_id)
+        .await
+        .map_err(|error| internal("read the tenant", &error))?;
+    let tenant = match org_id.as_deref() {
+        Some(org_id) => TenantContext::new(
+            ah_local_db::TenantId::new(org_id)
+                .map_err(|error| internal("parse the tenant", &error))?,
+        ),
+        // A hosted session always has an organization; one without is
+        // nobody's to act for.
+        None if multi_tenant => return Ok(None),
+        None => TenantContext::default(),
+    };
+    let team = if multi_tenant {
+        DbSessionStore::team_id_for_session(pool, session_id)
+            .await
+            .map_err(|error| internal("read the team", &error))?
+            .map(ah_local_db::TeamId::new)
+            .transpose()
+            .map_err(|error| internal("parse the team", &error))?
+    } else {
+        None
+    };
+    let task_id = DbSessionStore::for_database(state.db.as_ref(), &tenant)
+        .get(session_id)
+        .await
+        .map_err(|error| internal("read the row", &error))?
+        .and_then(|record| record.task_id);
+    let contract = crate::admission::contract_for_launch(
+        state.db.as_ref(),
+        tenant.org_id().as_str(),
+        session_id,
+        task_id.as_deref(),
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let launched_by_manager = contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    });
+    Ok(launched_by_manager.then_some(ManagerSession { tenant, team }))
+}
+
 /// Admit a session capability token of a live session to a Manager route
-/// ([`is_session_manager_route`]) on a single-user daemon. No data source is
-/// required; the handler reads [`DataPrincipal::AgentSession`] to decide
-/// whether the session is the workspace's Manager.
+/// ([`is_session_manager_route`]), on a single-user daemon and on a
+/// multi-tenant hub. No data source is required, but the session must be the
+/// Manager's ([`manager_session`]): every other session is refused with `403`
+/// on every one of these routes, whatever its labels say.
+///
+/// On a multi-tenant hub the request then acts for the session's own tenant
+/// and team, with a principal that has no user and no organization role (the
+/// Manager acts for the organization, as a schedule does), and the routes
+/// that read the hub-wide AREQ ledger ([`is_areq_ledger_read_route`]) are
+/// refused: the ledger has no tenant filter until FM25.
 async fn authorize_session_manager_route(
     state: &AppState,
     mut req: Request,
@@ -1832,9 +2117,47 @@ async fn authorize_session_manager_route(
         return ServerError::DataAuthRequired("a session capability token is required".to_string())
             .into_response();
     };
-    match authorize_session_token(state, token, &[], true).await {
-        Ok(principal) => {
-            insert_single_user_context(&mut req, &principal);
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    // Decided before the first await: a request body is not `Sync`, so the
+    // request cannot be borrowed across one.
+    let refuse_ledger = multi_tenant && is_areq_ledger_read_route(req.method(), path);
+    let admitted = async {
+        let principal = authorize_session_token(state, token, &[], true).await?;
+        let DataPrincipal::AgentSession { session_id, .. } = &principal else {
+            return Err(ServerError::Forbidden(
+                "a Manager route takes a session capability token".to_string(),
+            ));
+        };
+        let Some(manager) = manager_session(state, session_id).await? else {
+            return Err(ServerError::Forbidden(format!(
+                "session {session_id} is not a session of the workspace's Manager; only the \
+                 Manager and the operator take part in Manager conversations"
+            )));
+        };
+        if refuse_ledger {
+            return Err(ServerError::Forbidden(
+                "the AREQ ledger is one hub-wide ledger that is not tenant-scoped (FM25), so a \
+                 session token cannot read it on a multi-tenant hub"
+                    .to_string(),
+            ));
+        }
+        Ok((principal, manager))
+    }
+    .await;
+    match admitted {
+        Ok((principal, manager)) => {
+            if multi_tenant {
+                let ManagerSession { tenant, team } = manager;
+                req.extensions_mut().insert(TeamContext::new(tenant.clone(), team));
+                req.extensions_mut().insert(tenant);
+                req.extensions_mut().insert(RequestPrincipal::default());
+                req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+                    user_id: None,
+                    role: None,
+                });
+            } else {
+                insert_single_user_context(&mut req, &principal);
+            }
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
@@ -1915,11 +2238,13 @@ async fn authorize_session_browser_route(
 }
 
 /// Admit a request to a session ledger route ([`is_session_ledger_route`])
-/// only with a session capability token of a recorded session, on a
-/// single-user daemon. The layer requires no data source: the routes serve
-/// the token's own session's rows and nothing else. An ended session's token
-/// is admitted: its own monitor reads the end of its stream here, and the
-/// handlers act only on that session's rows. Every other credential, and
+/// or to the session telemetry ingest ([`is_session_telemetry_route`]) only
+/// with a session capability token of a recorded session, on a single-user
+/// daemon. The layer requires no data source: the routes serve the token's
+/// own session's rows, or forward its own telemetry, and nothing else. An
+/// ended session's token is admitted: its own monitor reads the end of its
+/// stream here, a capture wrapper flushes its last spans as the session ends,
+/// and the handlers act only on that session. Every other credential, and
 /// none, is refused (`401`).
 async fn authorize_session_ledger_route(
     state: &AppState,
@@ -1929,7 +2254,8 @@ async fn authorize_session_ledger_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "a session's own ledger is served by a single-user daemon only".to_string(),
+            "a session's own ledger and telemetry ingest are served by a single-user daemon only"
+                .to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -1937,8 +2263,8 @@ async fn authorize_session_ledger_route(
                 authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a session's own ledger routes take the session's capability token \
-                 (AH_SESSION_TOKEN)"
+                "a session's own ledger and telemetry ingest routes take the session's \
+                 capability token (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
         }
@@ -2027,6 +2353,20 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether a session capability token is admitted on `method` `path` at the
+/// session listener at all: a data endpoint, or one of the session's tool,
+/// browser, ledger, telemetry or Manager routes. Task and session creation
+/// are not among them, so nothing inside a sandbox can create a task with a
+/// session token (Task-Completion-Criteria.md TCC-AREQ9).
+pub fn session_token_route(method: &Method, path: &str) -> bool {
+    data_endpoint_sources(method, path).is_some()
+        || is_session_tool_route(method, path)
+        || is_session_browser_route(path)
+        || is_session_ledger_route(path)
+        || is_session_telemetry_route(path)
+        || is_session_manager_route(method, path)
+}
+
 /// The outermost layer of the session listener: only a session capability
 /// token (on a data endpoint) or an SDK token gets through. Everything else,
 /// including requests with no credential, a malformed one, a REST credential
@@ -2044,12 +2384,7 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.method(), req.uri().path()).is_none()
-                && !is_session_tool_route(req.method(), req.uri().path())
-                && !is_session_browser_route(req.uri().path())
-                && !is_session_ledger_route(req.uri().path())
-                && !is_session_manager_route(req.method(), req.uri().path())
-            {
+            if !session_token_route(req.method(), req.uri().path()) {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )
@@ -2170,42 +2505,191 @@ pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
     Ok(url.to_string())
 }
 
+/// SDS5: the session listener whose address the sessions a server launches
+/// are told ([`SESSION_URL_ENV`]), shared by the executor that tells them
+/// ([`SessionCapabilities`]) and the server that serves it
+/// ([`crate::server::Server::bind`]), so the address a session is told is
+/// always the listener that is served.
+///
+/// Every server that launches sessions serves one, because a sandboxed
+/// session reaches the daemon through it alone, and a sandboxed launch that
+/// cannot report its narrowed browser network there does not start its agent
+/// (`specs/Browser-Automation/Browser-Command.md`). Where it comes from:
+///
+/// - an embedder that binds the listener itself names its address in
+///   [`crate::config::ServerConfig::session_listener_addr`] and serves it
+///   ([`Self::named`]): `ah daemon`, which must keep the same port across an
+///   in-place exec, through `BoundServer::with_session_listener`, and `ah acp`,
+///   which serves no REST port, through `Server::spawn_session_listener`;
+/// - otherwise a server whose executor launches sessions binds its own
+///   ([`Self::bind_own`]) when its dependencies are built, before the
+///   executor starts (it may relaunch persisted sessions at once), and
+///   `Server::bind` serves it. Connections a session makes before then wait
+///   in the listener's backlog.
+///
+/// A server that launches no session (a read-only replay server, the mock
+/// dependencies) has none and tells nobody one.
+#[derive(Clone, Default)]
+pub struct SessionListenerSlot(std::sync::Arc<Mutex<SessionListenerSlotInner>>);
+
+#[derive(Default)]
+struct SessionListenerSlotInner {
+    /// The address launched sessions are told.
+    addr: Option<std::net::SocketAddr>,
+    /// The listener the server bound itself, until `Server::bind` takes it.
+    own: Option<std::net::TcpListener>,
+}
+
+impl std::fmt::Debug for SessionListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionListenerSlot")
+            .field("addr", &self.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionListenerSlot {
+    /// The listener at `addr`, which the embedder binds and serves itself;
+    /// `None` names none.
+    pub fn named(addr: Option<std::net::SocketAddr>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(SessionListenerSlotInner {
+            addr,
+            own: None,
+        })))
+    }
+
+    /// Bind the server's own session listener: always loopback, on an
+    /// OS-assigned port, as `ah daemon` binds its own. It is bound now, not
+    /// when it is served, so its address is final before any session is told
+    /// it (no port can be taken in between). A failure is the server's: it
+    /// cannot launch the sessions it runs.
+    pub fn bind_own() -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Tokio serves it (`tokio::net::TcpListener::from_std`).
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        Ok(Self(std::sync::Arc::new(Mutex::new(
+            SessionListenerSlotInner {
+                addr: Some(addr),
+                own: Some(listener),
+            },
+        ))))
+    }
+
+    /// The address launched sessions are told, if any.
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
+        self.lock().addr
+    }
+
+    /// The listener the server bound itself, for `Server::bind` to serve;
+    /// `None` when the embedder serves the listener, or it was taken already.
+    pub(crate) fn take_own(&self) -> Option<std::net::TcpListener> {
+        self.lock().own.take()
+    }
+
+    /// The embedder serves the listener whose address is `addr` instead
+    /// (`BoundServer::with_session_listener`): sessions launched from now on
+    /// are told it, and a listener of the server's own not yet served is
+    /// closed.
+    ///
+    /// When the attached listener's address cannot be read, no address is
+    /// told any more: the one held before may name a listener that is no
+    /// longer served (the server's own, which the attached one replaces), and
+    /// a session told an unserved address would wait on it. A session
+    /// launched without one fails closed instead: its launcher refuses a
+    /// session token without a listener (`ah agent start`). Returns the
+    /// error so the embedder can report it.
+    pub(crate) fn serve_attached(
+        &self,
+        addr: std::io::Result<std::net::SocketAddr>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        inner.own = None;
+        match addr {
+            Ok(addr) => {
+                inner.addr = Some(addr);
+                Ok(())
+            }
+            Err(error) => {
+                inner.addr = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionListenerSlotInner> {
+        // The guarded state is two plain fields, each written whole.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Mints the session capability environment of a session the executor
-/// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
-/// listener, [`SESSION_URL_ENV`].
+/// launches: [`SESSION_TOKEN_ENV`] and, when the server serves a session
+/// listener ([`SessionListenerSlot`]), [`SESSION_URL_ENV`].
 #[derive(Clone)]
 pub struct SessionCapabilities {
     issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
-    session_url: Option<String>,
+    /// Read at each launch: the listener's address may be named after the
+    /// executor is built (`BoundServer::with_session_listener`).
+    session_listener: SessionListenerSlot,
     /// SDS7: which sources the configuration offers to agent sessions
     /// (`agent-access = "granted"`). A grant naming any other source is
     /// dropped from the token.
     policy: std::sync::Arc<ah_config_types::data_sources::DataAccessPolicy>,
     /// SDS10: the brokers of granted endpoint sources.
     endpoint_brokers: Option<std::sync::Arc<crate::endpoint_brokers::EndpointBrokers>>,
+    /// FM23: what a Manager session's launch gets besides its capability
+    /// token: the credentials of the ordinary CLI.
+    manager_credentials: Option<crate::manager_consent::ManagerCredentials>,
 }
 
 impl std::fmt::Debug for SessionCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCapabilities")
-            .field("session_url", &self.session_url)
+            .field("session_listener", &self.session_listener)
             .finish_non_exhaustive()
     }
 }
 
 impl SessionCapabilities {
     /// Capabilities with the default data-source policy, which offers no
-    /// source to agents; see [`Self::with_data_access_policy`].
+    /// source to agents; see [`Self::with_data_access_policy`]. Sessions are
+    /// told the session listener at `session_listener`, if any.
     pub fn new(
         issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
         session_listener: Option<std::net::SocketAddr>,
     ) -> Self {
+        Self::for_listener(issuer, SessionListenerSlot::named(session_listener))
+    }
+
+    /// [`Self::new`], telling sessions the listener `session_listener` holds
+    /// when each is launched (the server's, [`crate::state::AppState::session_listener`]).
+    pub fn for_listener(
+        issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+        session_listener: SessionListenerSlot,
+    ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(session_listener_url),
+            session_listener,
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
+            manager_credentials: None,
         }
+    }
+
+    /// FM23: give every Manager session this executor launches a Bearer JWT
+    /// and the server's URL ([`crate::manager_consent::ManagerCredentials`]).
+    pub fn with_manager_credentials(
+        mut self,
+        credentials: crate::manager_consent::ManagerCredentials,
+    ) -> Self {
+        self.manager_credentials = Some(credentials);
+        self
+    }
+
+    /// The Manager credentials, when the daemon mints them.
+    pub fn manager_credentials(&self) -> Option<&crate::manager_consent::ManagerCredentials> {
+        self.manager_credentials.as_ref()
     }
 
     /// The data-source policy that decides which granted sources a token may
@@ -2270,8 +2754,8 @@ impl SessionCapabilities {
                 ServerError::Internal(format!("encode the data-source grant: {error}"))
             })?,
         ));
-        if let Some(url) = &self.session_url {
-            env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        if let Some(addr) = self.session_listener.addr() {
+            env.push((SESSION_URL_ENV.to_string(), session_listener_url(addr)));
         }
         // SDS10: every granted endpoint gets its broker and its secret-free
         // URL. A launch whose endpoint cannot be brokered fails, rather than
@@ -2339,6 +2823,57 @@ mod tests {
         }
     }
     use super::*;
+
+    /// The routes a multi-tenant hub refuses to a session token (FM25) are the
+    /// four ledger reads, all of them Manager routes, and no conversation route.
+    #[test]
+    fn the_ledger_reads_are_the_manager_routes_a_multi_tenant_hub_refuses() {
+        for path in [
+            "/api/v1/areqs",
+            "/api/v1/areqs/agent-harbor:FM-AREQ39",
+            "/api/v1/active-branches",
+            "/api/v1/initiatives",
+        ] {
+            assert!(is_areq_ledger_read_route(&Method::GET, path), "GET {path}");
+            assert!(is_session_manager_route(&Method::GET, path), "GET {path}");
+            assert!(
+                !is_areq_ledger_read_route(&Method::POST, path),
+                "POST {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/api/v1/manager/conversations"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::POST, "/api/v1/areqs/proposal:x/approve"),
+            (Method::GET, "/areqs"),
+        ] {
+            assert!(!is_areq_ledger_read_route(&method, path), "{method} {path}");
+        }
+    }
+
+    /// The session telemetry ingest is exactly its two signal routes: nothing
+    /// under or beside them takes the session-token-only gate by accident.
+    #[test]
+    fn the_session_telemetry_ingest_is_its_two_signal_routes_only() {
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/traces"
+        ));
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/metrics"
+        ));
+        for path in [
+            "/api/v1/telemetry/otel/ingest",
+            "/api/v1/telemetry/otel/ingest/",
+            "/api/v1/telemetry/otel/ingest/v1/logs",
+            "/api/v1/telemetry/otel/ingest/v1/traces/",
+            "/api/v1/telemetry/otel/ingest/v1/traces/x",
+            "/api/v1/telemetry/otel/test-export",
+            "/telemetry/otel/ingest/v1/traces",
+        ] {
+            assert!(!is_session_telemetry_route(path), "{path}");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]
@@ -2471,6 +3006,38 @@ mod tests {
         }
     }
 
+    /// The fleet balance (FBAL-M2) names every account of the fleet, its
+    /// verdict and the quota resetting unused on it, which is the
+    /// `account-limits` source's data, so `GET /api/v1/fleet/balance` and the
+    /// fleet event stream are read data endpoints of that source (SDS-AREQ5),
+    /// and nothing else under `/api/v1/fleet` becomes one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_balance_and_its_stream_are_read_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/balance",
+            "/api/v1/fleet/events",
+            "/api/v1/fleet/balance/history",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/fleet",
+            "/api/v1/fleet/servers",
+            "/api/v1/fleet/balancex",
+            "/api/v1/fleet/eventsx",
+            "/api/v2/fleet/balance",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
     /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data
     /// endpoints of the `account-limits` source, and the cookie may change
     /// state only there and only with `X-AH-Requested-With: webui` (Option A
@@ -2551,6 +3118,48 @@ mod tests {
             assert_eq!(
                 data_endpoint_sources(&method, path),
                 Some(ACCOUNT_LIMITS_SOURCES),
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// LSM2b: the proxy's history read is exactly `GET`/`HEAD` of one
+    /// account's history route, never a prefix, another method or another
+    /// route of the tree, which keep their own admission.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_proxy_history_read_route_is_exactly_one_account_history() {
+        // Vacuity guard: the matcher accepts the route it exists for.
+        let history = "/api/v1/account-limits/claude%3Aaccount-A/history";
+        assert!(is_account_limit_history_read(&Method::GET, history));
+        assert!(is_account_limit_history_read(&Method::HEAD, history));
+        for (method, path) in [
+            (Method::POST, history),
+            (Method::DELETE, history),
+            (Method::GET, "/api/v1/account-limits"),
+            (Method::GET, "/api/v1/account-limits/"),
+            (Method::GET, "/api/v1/account-limits/claude%3Aaccount-A"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/x",
+            ),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/",
+            ),
+            (Method::GET, "/api/v1/account-limits//history"),
+            (Method::GET, "/api/v1/account-limits/a/b/history"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/refresh",
+            ),
+            (Method::GET, "/api/v1/account-limits/history"),
+            (Method::POST, OBSERVATIONS_BATCH_PATH),
+            (Method::GET, "/api/v1/account-limitsx/a/history"),
+            (Method::GET, "/api/v1/credentials/a/history"),
+        ] {
+            assert!(
+                !is_account_limit_history_read(&method, path),
                 "{method} {path}"
             );
         }
@@ -2834,6 +3443,48 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    /// SDS5: a listener attached in place of the server's own is the one
+    /// sessions are told from then on; one whose address cannot be read
+    /// leaves sessions told none (they fail closed), never the replaced
+    /// listener's address, which is no longer served.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_attached_session_listener_replaces_the_servers_own_or_none_is_told() {
+        let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
+        let url_of = |capabilities: &SessionCapabilities| {
+            capabilities
+                .environment("ses-7", &[])
+                .expect("env")
+                .into_iter()
+                .find(|(key, _)| key == SESSION_URL_ENV)
+                .map(|(_, value)| value)
+        };
+
+        let slot = SessionListenerSlot::bind_own().expect("bind the server's own listener");
+        let own = slot.addr().expect("the server's own listener has an address");
+        assert!(
+            own.ip().is_loopback(),
+            "the server's own listener is loopback: {own}"
+        );
+        assert_ne!(own.port(), 0, "the OS assigned the port");
+        let capabilities = SessionCapabilities::for_listener(issuer, slot.clone());
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(own)));
+
+        let attached: std::net::SocketAddr = "127.0.0.1:4243".parse().expect("addr");
+        slot.serve_attached(Ok(attached)).expect("an attached address");
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(attached)));
+        assert!(slot.take_own().is_none(), "the replaced listener is closed");
+
+        let unreadable = std::io::Error::other("no address");
+        assert!(slot.serve_attached(Err(unreadable)).is_err());
+        assert_eq!(slot.addr(), None);
+        assert_eq!(
+            url_of(&capabilities),
+            None,
+            "an unreadable attached listener leaves sessions told no address"
+        );
     }
 
     fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

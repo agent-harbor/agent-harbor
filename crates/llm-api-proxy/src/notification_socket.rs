@@ -61,10 +61,9 @@ use ssz::Encode;
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
@@ -162,6 +161,15 @@ pub enum ExpectedEventRequest {
     /// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker. Appended last
     /// so the SSZ union indices of the earlier variants are unchanged.
     SpendSignal(SpendSignalData),
+    /// What answer was held in the [`Self::RateLimitAbsorbed`] episode that
+    /// follows it (Session-Analytics M7 D2): a rate limit or an overload,
+    /// which the shipped [`RateLimitAbsorbedData`] layout cannot carry. Sent
+    /// only on a connection whose reader declared it reads it
+    /// ([`NOTIFICATION_HOLD_REASON_ENV`]), immediately before its episode,
+    /// because a reader that predates it ends its connection on a frame it
+    /// cannot decode. Appended last so the SSZ union indices of the earlier
+    /// variants are unchanged.
+    RateLimitAbsorbedReason(RateLimitAbsorbedReasonData),
 }
 
 /// One spend signal ([`ExpectedEventRequest::SpendSignal`]): a limit of one
@@ -215,18 +223,64 @@ pub struct LlmUsageTimingData {
 /// is the same name.
 pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
 
+/// The environment variable a recorder exports to the command it records to
+/// declare that it reads [`ExpectedEventRequest::RateLimitAbsorbedReason`]:
+/// the notification endpoints it reads, as a platform path list, exactly like
+/// [`NOTIFICATION_USAGE_TIMING_ENV`] (and for the same reason: a recorder of an
+/// older build is never sent a frame it cannot decode). The recorder's
+/// `ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV` is the same
+/// name.
+pub const NOTIFICATION_HOLD_REASON_ENV: &str = "AH_NOTIFICATION_HOLD_REASON";
+
 /// Whether the reader of `endpoint` declared, in `declared` (the value of
 /// [`NOTIFICATION_USAGE_TIMING_ENV`]), that it reads
 /// [`ExpectedEventRequest::LlmUsageTiming`].
 pub fn reads_usage_timing(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+    declares_endpoint(declared, endpoint)
+}
+
+/// Whether the reader of `endpoint` declared, in `declared` (the value of
+/// [`NOTIFICATION_HOLD_REASON_ENV`]), that it reads
+/// [`ExpectedEventRequest::RateLimitAbsorbedReason`].
+pub fn reads_hold_reason(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+    declares_endpoint(declared, endpoint)
+}
+
+/// Whether the platform path list `declared` names `endpoint`.
+fn declares_endpoint(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
     declared.is_some_and(|declared| std::env::split_paths(declared).any(|path| path == endpoint))
+}
+
+/// The frames a connection's reader declared it reads beyond the layouts
+/// every reader shares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReaderFrames {
+    /// [`ExpectedEventRequest::LlmUsageTiming`] ([`reads_usage_timing`]).
+    pub(crate) usage_timing: bool,
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`]
+    /// ([`reads_hold_reason`]).
+    pub(crate) hold_reason: bool,
 }
 
 /// The frames that deliver `request` to a reader: the request alone, or,
 /// for a reader that reads [`ExpectedEventRequest::LlmUsageTiming`], an
-/// `LlmApiCall` whose response streamed usage preceded by its time.
-fn frames_for(request: ExpectedEventRequest, usage_timing: bool) -> Vec<ExpectedEventRequest> {
-    if usage_timing {
+/// `LlmApiCall` whose response streamed usage preceded by its time, and for
+/// one that reads [`ExpectedEventRequest::RateLimitAbsorbedReason`], an
+/// absorbed episode whose reason is known preceded by its reason.
+fn frames_for(request: ExpectedEventRequest, reads: ReaderFrames) -> Vec<ExpectedEventRequest> {
+    if reads.hold_reason {
+        if let ExpectedEventRequest::RateLimitAbsorbed(episode) = &request {
+            if episode.reason != hold_reasons::UNKNOWN {
+                let reason =
+                    ExpectedEventRequest::RateLimitAbsorbedReason(RateLimitAbsorbedReasonData {
+                        upstream_request_id: episode.upstream_request_id.clone(),
+                        reason: episode.reason,
+                    });
+                return vec![reason, request];
+            }
+        }
+    }
+    if reads.usage_timing {
         if let ExpectedEventRequest::LlmApiCall(call) = &request {
             let facts = &call.usage_facts;
             if facts.first_usage_at_ns > 0 && !facts.request_id.is_empty() {
@@ -275,6 +329,51 @@ pub struct RateLimitAbsorbedData {
     pub cumulative_wait_ms: u64,
     /// When the episode ended (ns since the Unix epoch).
     pub received_at_ns: u64,
+    /// What answer was held ([`hold_reasons`]).
+    ///
+    /// Not part of the SSZ layout: the recorder and the capture can be
+    /// different builds, and this layout is the one both shipped. The reason
+    /// reaches a reader that declared it reads it in an
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`] frame before the
+    /// episode ([`NOTIFICATION_HOLD_REASON_ENV`]); every other reader decodes
+    /// the episode as before, with the reason unknown.
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub reason: u8,
+}
+
+/// What answer the proxy held in the absorbed episode that follows it
+/// ([`ExpectedEventRequest::RateLimitAbsorbedReason`]), which the shipped
+/// [`RateLimitAbsorbedData`] layout cannot carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RateLimitAbsorbedReasonData {
+    /// The episode's [`RateLimitAbsorbedData::upstream_request_id`] (UTF-8),
+    /// so the reader matches the reason to the episode it precedes.
+    pub upstream_request_id: Vec<u8>,
+    /// [`RateLimitAbsorbedData::reason`] ([`hold_reasons`]).
+    pub reason: u8,
+}
+
+/// The [`hold_reasons`] code of `reason`.
+pub fn hold_reason_code(reason: ah_rest_api_contract::ProxyHoldReason) -> u8 {
+    match reason {
+        ah_rest_api_contract::ProxyHoldReason::RateLimit => hold_reasons::RATE_LIMIT,
+        ah_rest_api_contract::ProxyHoldReason::Overload => hold_reasons::OVERLOAD,
+    }
+}
+
+/// The codes of [`RateLimitAbsorbedData::reason`]: what answer the proxy held
+/// when it absorbed the episode (Session-Analytics M7 D2), which the
+/// prevented-halts metric counts as `proxy.rate_limit` or `proxy.overload`.
+pub mod hold_reasons {
+    /// Not recorded: a notification of a proxy that predates the reason, or
+    /// one whose reason was not sent to this reader.
+    pub const UNKNOWN: u8 = 0;
+    /// A `429` or another answer in which the provider said the caller is
+    /// sending too much.
+    pub const RATE_LIMIT: u8 = 1;
+    /// A capacity or overload answer: a `529` or `503`, Anthropic's
+    /// `overloaded_error`, OpenAI's `server_is_overloaded`.
+    pub const OVERLOAD: u8 = 2;
 }
 
 /// One notification of the proxy's LLM traffic capture
@@ -942,8 +1041,12 @@ pub struct NotificationSocketServer {
     listener: Option<ah_ipc::IpcListener>,
     /// Broadcast channel for publishing events to all connection handlers
     event_tx: broadcast::Sender<ExpectedEventRequest>,
-    /// Shutdown flag for graceful termination
-    shutdown: Arc<AtomicBool>,
+    /// Cancelled for graceful termination. The accept loop and every
+    /// client's writer wait on it in their `select!`, so an idle server has
+    /// no timer to wake for (AD-AREQ9, finding R7: the 100 ms and 50 ms
+    /// shutdown-flag polls it replaced woke each idle proxy 30 times a
+    /// second).
+    shutdown: CancellationToken,
     /// Tracks per-client handler tasks so callers can drain them after
     /// signalling shutdown. Without this, a handler that has not yet
     /// flushed a queued `LlmRequest` event to the socket is killed when
@@ -966,6 +1069,10 @@ pub struct NotificationSocketServer {
     /// bound: the endpoints whose readers read
     /// [`ExpectedEventRequest::LlmUsageTiming`].
     usage_timing_readers: Option<std::ffi::OsString>,
+    /// The value of [`NOTIFICATION_HOLD_REASON_ENV`] when the server was
+    /// bound: the endpoints whose readers read
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`].
+    hold_reason_readers: Option<std::ffi::OsString>,
 }
 
 impl NotificationSocketServer {
@@ -1030,7 +1137,7 @@ impl NotificationSocketServer {
         Self {
             listener,
             event_tx,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
             client_tracker: TaskTracker::new(),
             greeting: None,
             recorder_turn: crate::otel::RecorderTurn::default(),
@@ -1038,6 +1145,7 @@ impl NotificationSocketServer {
             socket_path: socket_path.map(Path::to_path_buf),
             endpoint: socket_path.map(Path::to_path_buf),
             usage_timing_readers: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
+            hold_reason_readers: std::env::var_os(NOTIFICATION_HOLD_REASON_ENV),
         }
     }
 
@@ -1051,6 +1159,20 @@ impl NotificationSocketServer {
     /// at bind time (tests, and an embedder that knows its reader).
     pub fn set_usage_timing_readers(&mut self, readers: Option<std::ffi::OsString>) {
         self.usage_timing_readers = readers;
+    }
+
+    /// Replace the declaration read from [`NOTIFICATION_HOLD_REASON_ENV`]
+    /// at bind time (tests, and an embedder that knows its reader).
+    pub fn set_hold_reason_readers(&mut self, readers: Option<std::ffi::OsString>) {
+        self.hold_reason_readers = readers;
+    }
+
+    /// The frames the reader of `endpoint` declared it reads.
+    fn reader_frames(&self, endpoint: &Path) -> ReaderFrames {
+        ReaderFrames {
+            usage_timing: reads_usage_timing(self.usage_timing_readers.as_deref(), endpoint),
+            hold_reason: reads_hold_reason(self.hold_reason_readers.as_deref(), endpoint),
+        }
     }
 
     /// Get a handle to the per-client task tracker so callers can drain
@@ -1129,11 +1251,10 @@ impl NotificationSocketServer {
         let greeting = self.greeting.clone();
         let shutdown = self.shutdown.clone();
         let turn = self.recorder_turn.clone();
-        let usage_timing = reads_usage_timing(self.usage_timing_readers.as_deref(), sink);
+        let reads = self.reader_frames(sink);
         self.client_tracker.spawn(async move {
             if let Err(e) =
-                handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing)
-                    .await
+                handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await
             {
                 if is_client_disconnect(&e) {
                     debug!("The notification sink disconnected: {}", e);
@@ -1169,23 +1290,20 @@ impl NotificationSocketServer {
     pub async fn run(mut self) -> Result<(), io::Error> {
         // A sink-only server has nothing to accept: its one connection was
         // made by `attach_outbound` and is tracked by `client_tracker`. It
-        // only waits for the shutdown flag, so callers drive both kinds the
-        // same way.
+        // only waits for shutdown, so callers drive both kinds the same way.
         let Some(mut listener) = self.listener.take() else {
-            while !self.shutdown.load(Ordering::Relaxed) {
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
+            self.shutdown.cancelled().await;
             info!("Notification socket server (sink only) shut down");
             return Ok(());
         };
         info!("Notification socket server starting accept loop");
 
         loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
             tokio::select! {
+                // Shutdown wins over a connection that arrives at the same
+                // moment, as the flag checked before each accept did.
+                biased;
+                () = self.shutdown.cancelled() => break,
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok(stream) => {
@@ -1194,13 +1312,12 @@ impl NotificationSocketServer {
                             let greeting = self.greeting.clone();
                             let shutdown = self.shutdown.clone();
                             let turn = self.recorder_turn.clone();
-                            let usage_timing = reads_usage_timing(
-                                self.usage_timing_readers.as_deref(),
+                            let reads = self.reader_frames(
                                 self.endpoint.as_deref().unwrap_or(Path::new("")),
                             );
 
                             self.client_tracker.spawn(async move {
-                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing).await {
+                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, reads).await {
                                     if is_client_disconnect(&e) {
                                         debug!("Notification client disconnected: {}", e);
                                     } else {
@@ -1214,9 +1331,6 @@ impl NotificationSocketServer {
                             // Continue accepting on transient errors
                         }
                     }
-                }
-                _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
-                    // Periodic check for shutdown flag
                 }
             }
         }
@@ -1233,15 +1347,16 @@ impl NotificationSocketServer {
 
     /// Signal the server to shut down.
     ///
-    /// This sets the shutdown flag, which will cause the `run` method to
-    /// complete after the current accept timeout.
+    /// This cancels the shutdown token: the `run` method returns at once,
+    /// and each client's writer flushes what is queued and ends.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.cancel();
     }
 
-    /// Get a clone of the shutdown flag, so external callers can request
-    /// graceful shutdown even after `run()` has consumed `self`.
-    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+    /// A clone of the shutdown token, so external callers can request
+    /// graceful shutdown (`cancel()`) even after `run()` has consumed
+    /// `self`.
+    pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
     }
 }
@@ -1268,7 +1383,7 @@ pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
 /// Receives events from the broadcast channel and forwards them to the client
 /// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
 ///
-/// On graceful shutdown (`shutdown` flag set by a caller after every
+/// On graceful shutdown (`shutdown` cancelled by a caller after every
 /// producer has finished calling `event_tx.send(...)`), the handler still
 /// drains any events currently queued in the broadcast buffer via
 /// `try_recv` before returning. Without this drain, a `LlmRequest` event
@@ -1284,9 +1399,9 @@ async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     greeting: Option<ExpectedEventRequest>,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: CancellationToken,
     turn: crate::otel::RecorderTurn,
-    usage_timing: bool,
+    reads: ReaderFrames,
 ) -> io::Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
     let responses = tokio::spawn(read_client_responses(read_half, turn));
@@ -1297,9 +1412,9 @@ async fn handle_client_connection(
     let send_request = async |stream: &mut tokio::io::WriteHalf<ah_ipc::BoxedIpcStream>,
                               request: ExpectedEventRequest|
            -> io::Result<()> {
-        // A call's usage time goes first, in its own frame, to a reader that
-        // declared it reads one (`frames_for`).
-        for frame in frames_for(request, usage_timing) {
+        // A call's usage time and an episode's reason go first, in their own
+        // frames, to a reader that declared it reads them (`frames_for`).
+        for frame in frames_for(request, reads) {
             let request_bytes = frame.as_ssz_bytes();
             let request_len = request_bytes.len() as u32;
             stream.write_all(&request_len.to_le_bytes()).await?;
@@ -1314,18 +1429,13 @@ async fn handle_client_connection(
     }
 
     loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Wait for a request to send. Use a short timeout so we observe
-        // the shutdown flag promptly (the flag is set after all producers
-        // have stopped, and we then drain the broadcast buffer below).
+        // Wait for a request to send, or for shutdown. Shutdown is cancelled
+        // after every producer has stopped, and the broadcast buffer is then
+        // drained below, so checking it first loses nothing. No timer runs
+        // here: an idle connection sleeps until one of the two happens.
         let request = tokio::select! {
             biased;
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                continue;
-            }
+            () = shutdown.cancelled() => break,
             recv = event_rx.recv() => match recv {
                 Ok(request) => request,
                 Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -2067,7 +2177,7 @@ mod tests {
             local_capture_sources_declaration(false),
         ));
         let clients = server.client_tracker();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         // The client connects and closes before the server runs at all, so
         // the server's first write, the greeting, goes to a closed peer. This
         // test's runtime has one thread: nothing below runs until it awaits.
@@ -2081,7 +2191,7 @@ mod tests {
                 break;
             }
         }
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         clients.close();
         clients.wait().await;
         let _ = run.await;
@@ -2443,7 +2553,7 @@ mod tests {
         let mut delivered = sink.accept().await.expect("the server connects to the sink");
 
         let tx = server.event_sender();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         let tracker = server.client_tracker();
         let run = tokio::spawn(server.run());
         let call = |model: &[u8]| {
@@ -2455,7 +2565,7 @@ mod tests {
         };
         tx.send(call(b"first")).expect("a subscriber is attached");
         tx.send(call(b"last")).expect("a subscriber is attached");
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         tracker.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
             .await
@@ -2494,7 +2604,7 @@ mod tests {
             .expect("attach to the sink");
         let mut delivered = sink.accept().await.expect("the server connects to the sink");
         let tx = server.event_sender();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         let tracker = server.client_tracker();
         let run = tokio::spawn(server.run());
         let call = ExpectedEventRequest::LlmApiCall(LlmApiCallData {
@@ -2503,7 +2613,7 @@ mod tests {
             ..Default::default()
         });
         tx.send(call.clone()).expect("the sink is subscribed");
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         tracker.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
             .await
@@ -2660,6 +2770,8 @@ mod tests {
             attempts: 3,
             cumulative_wait_ms: 7_000,
             received_at_ns: 1_706_300_000_000_000_000,
+            // Not in the SSZ layout, so the round trip keeps it unknown.
+            reason: hold_reasons::UNKNOWN,
         };
         let request = ExpectedEventRequest::RateLimitAbsorbed(data.clone());
         let encoded = request.as_ssz_bytes();
@@ -2950,14 +3062,85 @@ mod usage_timing_tests {
     #[test]
     fn a_call_without_a_time_or_a_request_id_sends_none() {
         assert_eq!(
-            frames_for(ExpectedEventRequest::LlmApiCall(call(0)), true),
+            frames_for(
+                ExpectedEventRequest::LlmApiCall(call(0)),
+                usage_timing_reader()
+            ),
             vec![ExpectedEventRequest::LlmApiCall(call(0))]
         );
         let mut anonymous = call(5);
         std::sync::Arc::make_mut(&mut anonymous.usage_facts).request_id.clear();
         assert_eq!(
-            frames_for(ExpectedEventRequest::LlmApiCall(anonymous.clone()), true).len(),
+            frames_for(
+                ExpectedEventRequest::LlmApiCall(anonymous.clone()),
+                usage_timing_reader()
+            )
+            .len(),
             1
+        );
+    }
+
+    /// A reader that declared it reads usage timing (and nothing newer).
+    fn usage_timing_reader() -> ReaderFrames {
+        ReaderFrames {
+            usage_timing: true,
+            hold_reason: false,
+        }
+    }
+
+    /// Session-Analytics M7 D2: an absorbed episode whose reason is known
+    /// reaches a reader that declared it reads the reason as the reason
+    /// frame, then the episode in its shipped layout; every other reader gets
+    /// the episode alone, and an episode of unknown reason sends no reason
+    /// frame. The episode's bytes do not change with the reason, which is not
+    /// part of its layout.
+    #[test]
+    fn a_reader_that_declared_it_gets_the_hold_reason_before_the_episode() {
+        let episode = |reason| RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-9".to_vec(),
+            attempts: 6,
+            cumulative_wait_ms: 3150,
+            received_at_ns: 7,
+            reason,
+        };
+        let overload = ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::OVERLOAD));
+        let reads = ReaderFrames {
+            usage_timing: true,
+            hold_reason: true,
+        };
+        let frames = frames_for(overload.clone(), reads);
+        assert_eq!(
+            frames,
+            vec![
+                ExpectedEventRequest::RateLimitAbsorbedReason(RateLimitAbsorbedReasonData {
+                    upstream_request_id: b"req-9".to_vec(),
+                    reason: hold_reasons::OVERLOAD,
+                }),
+                overload.clone(),
+            ]
+        );
+        // The reason frame is the last union member, after `SpendSignal`.
+        let spend = ExpectedEventRequest::SpendSignal(SpendSignalData::default()).as_ssz_bytes();
+        assert_eq!(frames[0].as_ssz_bytes()[0], spend[0] + 1);
+        // The episode keeps its shipped bytes: the reason is not in them.
+        assert_eq!(
+            frames[1].as_ssz_bytes(),
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN)).as_ssz_bytes()
+        );
+        assert_eq!(
+            frames_for(overload.clone(), usage_timing_reader()),
+            vec![overload]
+        );
+        let unknown = ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN));
+        assert_eq!(frames_for(unknown.clone(), reads), vec![unknown]);
+        assert_eq!(
+            hold_reason_code(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+            hold_reasons::RATE_LIMIT
+        );
+        assert_eq!(
+            hold_reason_code(ah_rest_api_contract::ProxyHoldReason::Overload),
+            hold_reasons::OVERLOAD
         );
     }
 }

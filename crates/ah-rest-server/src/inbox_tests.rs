@@ -331,7 +331,11 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
     };
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let listed = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let state = state_in(crate::config::DeploymentMode::SingleUser).await;
@@ -431,7 +435,11 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
     crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let ids = |inbox: InboxResponse| {
-        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+        inbox
+            .items
+            .into_iter()
+            .map(|item| item.session.expect("a session item").id)
+            .collect::<Vec<_>>()
     };
 
     let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
@@ -533,7 +541,11 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     .await
     .expect("inbox");
     assert_eq!(decodes(), folded, "the inbox decodes no recording");
-    let recorded = inbox.items.iter().filter(|item| item.session.id == recording_only).count();
+    let recorded = inbox
+        .items
+        .iter()
+        .filter(|item| item.session.as_ref().expect("a session item").id == recording_only)
+        .count();
     assert_eq!(recorded, 1, "the recording-only session, from its summary");
 }
 
@@ -1155,7 +1167,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
     InboxItem {
         id: id.to_string(),
         kind: InboxItemKind::EndedTurn,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: id.to_string(),
             title: None,
             host: None,
@@ -1163,7 +1175,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
             status: SessionStatus::Stopped,
             handle: None,
             label: String::new(),
-        },
+        }),
         priority,
         effective_priority: priority,
         boost: boost_until.map(|until| InboxBoost {
@@ -1178,6 +1190,17 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        request_id: None,
+        manager: None,
+        manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        call: None,
+        note: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1189,6 +1212,7 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 
@@ -1577,7 +1601,11 @@ async fn test_a_legacy_park_store_session_is_an_inbox_item() {
     )
     .await
     .expect("inbox");
-    let items = inbox.items.iter().map(|item| item.session.id.as_str()).collect::<Vec<_>>();
+    let items = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(items, vec![id.as_str()], "the park is an item");
     assert_eq!(inbox.items[0].id, format!("{id}@{}", at(10)));
 }
@@ -1704,14 +1732,18 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
         .unwrap_or_else(|_| panic!("{id} reads back"))
         .0
         .session;
-        let item = inbox.items.iter().find(|item| item.session.id == *id).map(|item| {
-            let kind = serde_json::to_value(item.kind)
-                .expect("kind")
-                .as_str()
-                .expect("a kind is a string")
-                .to_string();
-            (kind, item.id.clone())
-        });
+        let item = inbox
+            .items
+            .iter()
+            .find(|item| item.session.as_ref().expect("a session item").id == *id)
+            .map(|item| {
+                let kind = serde_json::to_value(item.kind)
+                    .expect("kind")
+                    .as_str()
+                    .expect("a kind is a string")
+                    .to_string();
+                (kind, item.id.clone())
+            });
         let view = Views {
             list: (
                 in_list.activity.awaiting_input,
@@ -2150,7 +2182,7 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     // The backfill replays the racer; a live resume is stored meanwhile and
     // starts its row. The replay, which saw only the question, is not written
     // over it.
-    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer")
+    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer", "test")
         .await
         .expect("rebuild")
         .expect("a readable history");
@@ -2217,7 +2249,11 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     assert_eq!(racer.origin, ah_local_db::WaitStateOrigin::Backfill);
     assert!(!racer.needs_input, "the live event survived the backfill");
     // The items: the parks no resume followed, and the partial session.
-    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    let mut listed = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.clone())
+        .collect::<Vec<_>>();
     listed.sort();
     let mut expected = ids
         .iter()
@@ -2228,6 +2264,241 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(listed, expected);
+}
+
+/// PIN 25.3 (rolled back 2026-11-30): the wait-state backfill is paced like
+/// the recordings' backfill, and takes the active sessions first. On the
+/// first start of a hub whose sessions have no rows yet (~29.5k on
+/// production), an unpaced backfill replayed every history back to back.
+///
+/// A running session older than eight ended ones is in the first pass: the
+/// rows the inbox and the cards need are built first. And the pass rests
+/// after every session it reads.
+///
+/// Revert checks: order the first pick by `started_at` alone (the
+/// `missing_or_stale` query only) and the running session waits behind the
+/// eight newer ended ones; drop the rest and `rested` is 0.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    let session = |id: &'static str, status: &'static str, minute: usize| async move {
+        sqlx::query("INSERT INTO sessions (id, org_id, status, started_at) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(ah_local_db::DEFAULT_TENANT_ID)
+            .bind(status)
+            .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+            .execute(pool)
+            .await
+            .expect("insert a session");
+    };
+    // The oldest session is the running one; ten newer ones ended.
+    session("paced-running", "running", 0).await;
+    store_event(&unhooked, "paced-running", parked(1)).await;
+    const ENDED: [&str; 10] = [
+        "paced-ended-0",
+        "paced-ended-1",
+        "paced-ended-2",
+        "paced-ended-3",
+        "paced-ended-4",
+        "paced-ended-5",
+        "paced-ended-6",
+        "paced-ended-7",
+        "paced-ended-8",
+        "paced-ended-9",
+    ];
+    for (index, id) in ENDED.into_iter().enumerate() {
+        session(id, "completed", 10 + index).await;
+        store_event(&unhooked, id, parked(1)).await;
+    }
+
+    let mut skipped = std::collections::HashSet::new();
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a pass");
+    assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH, "{first:?}");
+    assert!(
+        wait_row(&state, "paced-running").await.is_some(),
+        "the active session is in the first pass, though it is the oldest"
+    );
+    assert_eq!(
+        first.rested,
+        first.built + first.overtaken + first.unreadable,
+        "a rest after every session read: {first:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What the evaluation scheduler reads (FM25 S2)
+
+/// A local waiting item of session `session`, as the scheduler reads it.
+fn local_item(session: &str, entered: u64) -> WaitingItem {
+    WaitingItem {
+        id: format!("{session}@{}", at(entered)),
+        session_id: session.to_string(),
+        kind: Kind::EndedTurn,
+        entered_at: time(entered),
+        question: None,
+        request_id: None,
+        status: SessionStatus::Running,
+        warmth: None,
+        manager_role: None,
+        server: None,
+        manager: None,
+    }
+}
+
+/// A served item of session `session` on a connected server.
+fn fleet_item(session: &str, entered: u64) -> InboxItem {
+    let mut item = wire(session, SessionPriority::Normal, None, entered);
+    item.id = format!("{session}@{}", at(entered));
+    item.session.as_mut().expect("a session item").status = SessionStatus::Running;
+    item
+}
+
+/// Every item the scheduler reads names its owning server: none for its own
+/// server's, the catalog name for a connected server's. A connected server's
+/// item carries what the scheduler evaluates it with: its kind, question,
+/// request, the session's `manager` block when the server serves it (it may
+/// not: the scheduler then reads it from the server when it evaluates), its
+/// Manager role, and the session's status.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_carry_their_server() {
+    let mut question = fleet_item("hub-session", 5);
+    question.kind = InboxItemKind::BlockedQuestion;
+    question.question = Some("Which branch?".into());
+    question.request_id = Some("toolu_01".into());
+    question.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        auto_answer_timing: Some(ah_domain_types::AutoAnswerTiming::Earliest),
+        ..Default::default()
+    });
+    question.manager_role = Some("manager".into());
+    question.session.as_mut().expect("a session item").status = SessionStatus::Running;
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![("hub".into(), Ok(served(vec![question.clone()], None)))],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.read_at, time(10));
+    assert!(read.degraded.is_empty());
+    let servers: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(servers, [("own", None), ("hub-session", Some("hub"))]);
+    let remote = &read.items[1];
+    assert_eq!(remote.id, question.id);
+    assert_eq!(remote.kind, Kind::BlockedQuestion);
+    assert_eq!(remote.entered_at, time(5));
+    assert_eq!(remote.question.as_deref(), Some("Which branch?"));
+    assert_eq!(remote.request_id.as_deref(), Some("toolu_01"));
+    assert_eq!(remote.manager, question.manager);
+    assert_eq!(remote.manager_role.as_deref(), Some("manager"));
+    assert_eq!(remote.status, SessionStatus::Running);
+}
+
+/// A session this server holds itself is its own item, not the hub's copy:
+/// the hub lists a direct session this server registered under the same item
+/// id, and only the local item is read. Two connected servers listing the
+/// same item give it once, the first by name.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_leave_out_fleet_items_of_local_sessions() {
+    let local: std::collections::HashSet<String> =
+        ["own".to_string(), "own-not-waiting".to_string()].into_iter().collect();
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Ok(served(
+                    vec![
+                        fleet_item("own", 1),
+                        // Not waiting on this server yet: still its own.
+                        fleet_item("own-not-waiting", 2),
+                        fleet_item("shared", 3),
+                        fleet_item("hub-only", 4),
+                    ],
+                    None,
+                )),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("shared", 3)], None)),
+            ),
+        ],
+        &local,
+    );
+    let items: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("own", None),
+            ("shared", Some("another")),
+            ("hub-only", Some("hub"))
+        ]
+    );
+}
+
+/// The items of a server that could not be read have not left the inbox:
+/// the read names it degraded, and its items keep their claims and
+/// evaluation records. An item that a read server, or this server, no
+/// longer lists has left.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn a_degraded_server_keeps_its_items_claims() {
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Err("its inbox did not answer within 5 s".into()),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("listed", 3)], None)),
+            ),
+        ],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.degraded, ["hub"]);
+    let hub_item = format!("hub-session@{}", at(2));
+    assert!(
+        !read.has_left(&hub_item, Some("hub")),
+        "an item of a degraded server has not left"
+    );
+    assert!(read.has_left(&format!("gone@{}", at(4)), Some("another")));
+    assert!(!read.has_left(&format!("listed@{}", at(3)), Some("another")));
+    assert!(read.has_left(&format!("answered@{}", at(1)), None));
+    assert!(!read.has_left(&format!("own@{}", at(1)), None));
 }
 
 /// M16, third review gap 3: a restart after which statuses were written
@@ -2342,10 +2613,10 @@ async fn test_restart_with_status_drift_answers_in_100ms_for_5k_sessions() {
     );
     for item in &inbox.items {
         assert_eq!(
-            item.session.status,
+            item.session.as_ref().expect("a session item").status,
             SessionStatus::Interrupted,
             "{}",
-            item.session.id
+            item.session.as_ref().expect("a session item").id
         );
     }
     // The idle drifted rows are caught up in the background.
@@ -2427,4 +2698,494 @@ async fn test_list_and_detail_agree_on_a_login_waits_source() {
         in_list.activity.awaiting_input_source.as_deref(),
         Some("login-req-1")
     );
+}
+
+/// Every wait that names a request carries it as the item's `requestId`
+/// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+/// daemon", "What an item carries"): a login request and an approval
+/// request as well as a question, so a card or a scheduler can answer the
+/// request it shows.
+#[test]
+fn a_login_or_approval_wait_carries_its_request() {
+    let login = WaitFold::of(&[SessionEvent::login_required(
+        "login-7",
+        "anthropic",
+        "claude",
+        at(10),
+    )]);
+    let waiting = login.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-7"));
+
+    let approval = WaitFold::of(&[SessionEvent::approval_required(
+        "approval-3",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    )]);
+    let waiting = approval.waiting().expect("an approval wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::ApprovalRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("approval-3"));
+
+    // A question that arrives while the login is pending does not take its
+    // place on the login item.
+    let both = WaitFold::of(&[
+        SessionEvent::login_required("login-8", "anthropic", "claude", at(10)),
+        question(11, "Rebase?"),
+    ]);
+    let waiting = both.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-8"));
+
+    // A question's request is kept, as before.
+    let asked = WaitFold::of(&[question(10, "Rebase?")]);
+    let waiting = asked.waiting().expect("a question");
+    assert!(waiting.request_id.is_some(), "{waiting:?}");
+}
+
+/// An ended turn carries the agent's last message of the turn, which the
+/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-AREQ2,
+/// `specs/REST-Service/API.md` § Inbox, `lastMessage`).
+#[test]
+fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
+    let said = |text: &str, offset| SessionEvent::thought(text.to_string(), None, at(offset));
+    let thinking = |text: &str, offset| {
+        SessionEvent::thought(
+            text.to_string(),
+            Some("session-file:thinking".to_string()),
+            at(offset),
+        )
+    };
+
+    // The last message the agent said, not its thinking after it.
+    let fold = WaitFold::of(&[
+        said("Looking at the tests.", 1),
+        said("Done: the branch is pushed.", 2),
+        thinking("Should I also update the docs?", 3),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::EndedTurn);
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: the branch is pushed.")
+    );
+
+    // A message of an earlier turn is not this turn's: the user's input
+    // started a new one.
+    let fold = WaitFold::of(&[
+        said("First turn's answer.", 1),
+        parked(2),
+        SessionEvent::user_input("Go on.".to_string(), "text", None, None, at(3)),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.last_message, None, "{waiting:?}");
+
+    // The final message recorded after the stop hook's park still reaches
+    // the ended turn; a message of only whitespace does not replace it.
+    let fold = WaitFold::of(&[
+        said("Working on it.", 1),
+        parked(2),
+        said("Done: all tests pass.", 3),
+        said("   ", 4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: all tests pass.")
+    );
+
+    // A long message is bounded, on a character boundary.
+    let long = "é".repeat(LAST_MESSAGE_MAX_CHARS + 50);
+    let fold = WaitFold::of(&[said(&long, 1), parked(2)]);
+    let kept = fold.waiting().expect("an ended turn").last_message.clone().expect("kept");
+    assert!(
+        kept.chars().count() <= LAST_MESSAGE_MAX_CHARS + 1,
+        "{}",
+        kept.chars().count()
+    );
+    assert!(kept.ends_with('…'), "marked as cut");
+}
+
+fn gate_park(offset: u64, request: &str, category: &str, summary: &str) -> SessionEvent {
+    SessionEvent::approval_required(request, category, summary, at(offset))
+}
+
+fn gate_decided(offset: u64, request: &str) -> SessionEvent {
+    SessionEvent::session_activity_observation(
+        GATE_DECIDED,
+        format!(r#"{{"request":"{request}"}}"#),
+        at(offset),
+    )
+}
+
+fn gate_ids(fold: &WaitFold) -> Vec<(ah_rest_api_contract::InboxSecurityGate, u64)> {
+    fold.gates().map(|gate| (gate.gate, gate.request_id)).collect()
+}
+
+/// A broker's park (an `approval_required` of category `sudo` or `egress`)
+/// is a gate beside the session's own wait, until its `ah.gate.decided`; a
+/// repeated park keeps the first, and a decision of an unknown request
+/// changes nothing (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_a_broker_park_is_a_gate_until_decided() {
+    use ah_rest_api_contract::InboxSecurityGate::{Egress, Sudo};
+    let mut fold = WaitFold::of(&[question(10, "Rebase?"), parked(11)]);
+    let own_wait = fold.waiting().cloned();
+
+    fold.apply(&gate_park(
+        12,
+        "sudo:7",
+        "sudo",
+        "systemctl  restart\n docker",
+    ));
+    fold.apply(&gate_park(13, "egress:2", "egress", "example.com:443"));
+    // Keyed by request id: `egress:2` sorts before `sudo:7`.
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2), (Sudo, 7)]);
+    let sudo = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate").clone();
+    assert_eq!(sudo.summary, "systemctl restart docker");
+    assert_eq!(sudo.since, time(12));
+    assert_eq!(
+        fold.waiting().cloned(),
+        own_wait,
+        "a gate is not the session's own wait"
+    );
+
+    fold.apply(&gate_park(20, "sudo:7", "sudo", "other"));
+    let again = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate");
+    assert_eq!(
+        (again.summary.as_str(), again.since),
+        ("systemctl restart docker", time(12))
+    );
+
+    fold.apply(&gate_decided(21, "sudo:99"));
+    assert_eq!(fold.gates().count(), 2);
+
+    fold.apply(&gate_decided(22, "sudo:7"));
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2)]);
+    assert_eq!(fold.waiting().cloned(), own_wait);
+}
+
+/// A broker lives as long as its launcher: a final status (a stop or an
+/// interruption included) or a later execution's start voids every gate it
+/// parked; a `session_resumed` within the execution (an answered question)
+/// and a running or paused status do not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_the_end_of_the_launcher_s_execution_voids_the_gates() {
+    for end in [
+        status(20, SessionStatus::Stopped),
+        status(20, SessionStatus::Interrupted),
+        status(20, SessionStatus::Completed),
+        status(20, SessionStatus::Queued),
+        status(20, SessionStatus::Provisioning),
+    ] {
+        let events = vec![gate_park(10, "sudo:1", "sudo", "id"), end.clone()];
+        assert_eq!(WaitFold::of(&events).gates().count(), 0, "{end:?}");
+    }
+    for within in [
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(20)),
+        status(20, SessionStatus::Running),
+        status(20, SessionStatus::Paused),
+        // A paused session resumes into the same execution.
+        status(20, SessionStatus::Resuming),
+    ] {
+        let events = vec![
+            question(9, "Rebase?"),
+            gate_park(10, "egress:1", "egress", "a.example:443"),
+            within.clone(),
+        ];
+        assert_eq!(WaitFold::of(&events).gates().count(), 1, "{within:?}");
+    }
+}
+
+/// A gate's park and decision change the tracker's inbox, so they wake its
+/// stream, hydrated or not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_a_gate_park_or_decision_wakes_the_inbox() {
+    assert!(WaitFold::touches_gates(&gate_park(
+        1, "sudo:1", "sudo", "id"
+    )));
+    assert!(WaitFold::touches_gates(&gate_decided(2, "sudo:1")));
+    assert!(!WaitFold::touches_gates(&gate_park(1, "r", "budget", "x")));
+    assert!(!WaitFold::touches_gates(&parked(1)));
+}
+
+fn handed(offset: u64, id: &str) -> SessionEvent {
+    SessionEvent::command_handed_to_person(
+        "s1",
+        ah_rest_api_contract::HandedOverCommandFields {
+            id,
+            command_line: "npm login",
+            classification: "interactive",
+            reason: "it asks for a one-time password",
+            last_output: &["Username:".to_string()],
+        },
+        at(offset),
+    )
+}
+
+fn returned(
+    offset: u64,
+    id: &str,
+    outcome: ah_rest_api_contract::CommandReturnOutcome,
+) -> SessionEvent {
+    SessionEvent::command_returned(id, outcome, None, &[], at(offset))
+}
+
+/// A command the agent handed to a person is an item beside the session's
+/// own wait from its `command_handed_to_person` until its `command_returned`,
+/// whatever the outcome; a repeated hand-over keeps the first
+/// (`specs/REST-Service/API.md` § Inbox, `interactive_command`).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_a_handed_over_command_is_held_until_it_returns() {
+    use ah_rest_api_contract::CommandReturnOutcome::{Exited, HandedBack, Killed};
+    let mut fold = WaitFold::of(&[question(10, "Rebase?"), parked(11)]);
+    let own_wait = fold.waiting().cloned();
+    fold.apply(&handed(12, "cmd-1"));
+    fold.apply(&handed(13, "cmd-2"));
+    fold.apply(&handed(14, "cmd-3"));
+    fold.apply(&handed(20, "cmd-1"));
+    let held: Vec<_> = fold.commands().cloned().collect();
+    assert_eq!(held.len(), 3);
+    assert_eq!(held[0].id, "cmd-1");
+    assert_eq!(held[0].since, time(12), "the first hand-over is kept");
+    assert_eq!(held[0].command_line, "npm login");
+    assert_eq!(held[0].last_output, vec!["Username:".to_string()]);
+    assert_eq!(held[0].pty, "/api/v1/sessions/s1/commands/cmd-1/pty");
+    assert_eq!(
+        fold.waiting().cloned(),
+        own_wait,
+        "beside the session's own wait"
+    );
+
+    fold.apply(&returned(21, "cmd-1", Exited));
+    fold.apply(&returned(22, "cmd-2", HandedBack));
+    fold.apply(&returned(23, "cmd-unknown", Killed));
+    let ids: Vec<_> = fold.commands().map(|held| held.id.clone()).collect();
+    assert_eq!(ids, vec!["cmd-3".to_string()]);
+    fold.apply(&returned(24, "cmd-3", Killed));
+    assert_eq!(fold.commands().count(), 0);
+    assert_eq!(fold.waiting().cloned(), own_wait);
+}
+
+/// The execution's terminal holds the command: a final status, or a later
+/// execution's start, takes it out; a `session_resumed` within the execution
+/// does not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_the_end_of_the_execution_takes_its_commands_out() {
+    for end in [
+        status(20, SessionStatus::Stopped),
+        status(20, SessionStatus::Interrupted),
+        status(20, SessionStatus::Completed),
+        status(20, SessionStatus::Queued),
+        status(20, SessionStatus::Provisioning),
+    ] {
+        let events = vec![handed(10, "cmd-1"), end.clone()];
+        assert_eq!(WaitFold::of(&events).commands().count(), 0, "{end:?}");
+    }
+    // A pause and its resume keep the execution, and its command.
+    for within in [
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(20)),
+        status(20, SessionStatus::Paused),
+        status(21, SessionStatus::Resuming),
+        status(22, SessionStatus::Running),
+    ] {
+        let events = vec![handed(10, "cmd-1"), within.clone()];
+        assert_eq!(WaitFold::of(&events).commands().count(), 1, "{within:?}");
+    }
+}
+
+/// A hydrated tracker follows a hand-over, a return, and a later execution's
+/// start live, as its history fold does, and each wakes the inbox.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[tokio::test]
+async fn test_the_tracker_follows_commands_and_a_new_execution_live() {
+    let tracker = InboxTracker::default();
+    tracker.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = tracker
+        .waiting("s1", || async { vec![status(1, SessionStatus::Running)] })
+        .await;
+    let changed = tracker.change_signal();
+    let notified = changed.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tracker.observe("s1", &handed(10, "cmd-1"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified).await.is_ok(),
+        "a hand-over wakes the inbox"
+    );
+    assert_eq!(
+        tracker.commands("s1", || async { Vec::new() }).await.len(),
+        1
+    );
+
+    tracker.observe("s1", &gate_park(11, "sudo:1", "sudo", "id"));
+    tracker.observe("s1", &status(12, SessionStatus::Queued));
+    assert!(
+        tracker.commands("s1", || async { Vec::new() }).await.is_empty(),
+        "a later execution's start takes the command out live"
+    );
+    assert!(
+        tracker.gates("s1", || async { Vec::new() }).await.is_empty(),
+        "and the gate"
+    );
+}
+
+/// A handed-over command's text is the agent's and the process's: the inbox
+/// keeps it bounded, the last output lines nearest the prompt, and shows the
+/// spec's fallback for a hand-over that gave no reason.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_a_handed_over_commands_text_is_bounded() {
+    let long = "x".repeat(COMMAND_TEXT_MAX_CHARS + 50);
+    let lines: Vec<String> =
+        (0..COMMAND_OUTPUT_MAX_LINES + 5).map(|i| format!("line {i}")).collect();
+    let event = SessionEvent::command_handed_to_person(
+        "s1",
+        ah_rest_api_contract::HandedOverCommandFields {
+            id: "cmd-1",
+            command_line: &long,
+            classification: "interactive",
+            reason: "  ",
+            last_output: &lines,
+        },
+        at(10),
+    );
+    let fold = WaitFold::of(&[event]);
+    let held = fold.commands().next().expect("held");
+    assert_eq!(
+        held.command_line.chars().count(),
+        COMMAND_TEXT_MAX_CHARS + 1
+    );
+    assert!(held.command_line.ends_with('…'));
+    assert_eq!(held.reason, "The agent asked for a person");
+    assert_eq!(held.last_output.len(), COMMAND_OUTPUT_MAX_LINES);
+    assert_eq!(
+        held.last_output.last().map(String::as_str),
+        Some(lines.last().unwrap().as_str())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unreviewed notes (`specs/Inbox-Prioritization.md` § Inbox Items,
+// `unreviewed_note`; `specs/REST-Service/API.md` § Inbox). Pure functions over
+// a note record; the served inbox is covered over HTTP by
+// `tests/voice_notes_users.rs`.
+// ---------------------------------------------------------------------------
+
+fn note_record(
+    transcript: Option<&str>,
+    priority: ah_voice::NoteInboxPriority,
+) -> crate::voice_notes::NoteRecord {
+    crate::voice_notes::NoteRecord {
+        id: "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f".to_string(),
+        captured_at: "2026-12-07T10:00:00Z".parse().expect("time"),
+        received_at: "2026-12-07T10:00:05Z".parse().expect("time"),
+        surface: "phone-app".to_string(),
+        context: None,
+        transcript: transcript.map(str::to_string),
+        transcription_error: transcript.is_none().then(|| "no provider".to_string()),
+        redactions: 0,
+        status: crate::voice_notes::NoteStatus::Unreviewed,
+        audio_kept: true,
+        user: None,
+        inbox_priority: priority,
+    }
+}
+
+#[test]
+fn a_notes_item_is_note_and_its_id_without_a_session_at_its_stored_priority() {
+    let (candidate, context) = note_item(note_record(
+        Some("rotate the deploy key"),
+        ah_voice::NoteInboxPriority::Normal,
+    ));
+    assert_eq!(candidate.id, "note:0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f");
+    assert!(
+        !candidate.id.contains('@'),
+        "never read as <session>@<enteredAt>"
+    );
+    assert_eq!(candidate.session_id, None);
+    assert_eq!(candidate.kind, Kind::UnreviewedNote);
+    assert_eq!(candidate.priority, SessionPriority::Normal);
+    assert_eq!(
+        candidate.entered_at,
+        "2026-12-07T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert!(candidate.warmth.is_none());
+    assert!(context.session.is_none() && context.status.is_none());
+    let note = context.note.expect("the note block");
+    assert_eq!(note.excerpt.as_deref(), Some("rotate the deploy key"));
+    assert_eq!(note.surface, "phone-app");
+    // The claims and the scheduler read no session from it.
+    assert_eq!(crate::inbox_claims::item_session(&candidate.id), None);
+}
+
+#[test]
+fn a_notes_item_is_named_by_its_note_before_how_long_it_waited() {
+    let now: DateTime<Utc> = "2026-12-07T12:00:00Z".parse().unwrap();
+    let wire = |transcript| {
+        let (candidate, context) =
+            note_item(note_record(transcript, ah_voice::NoteInboxPriority::Low));
+        let ranked = ah_inbox::rank([candidate], &ah_inbox::SelectorConfig::default(), now);
+        wire_item(ranked.into_iter().next().expect("ranked"), context)
+    };
+    let heard = wire(Some("rotate the deploy key"));
+    assert_eq!(
+        heard.explanation,
+        "Note · rotate the deploy key · waiting 2 hours"
+    );
+    assert!(heard.session.is_none());
+    assert_eq!(
+        heard.kind,
+        ah_rest_api_contract::InboxItemKind::UnreviewedNote
+    );
+    let failed = wire(None);
+    assert_eq!(
+        failed.explanation,
+        "Note · couldn't transcribe · waiting 2 hours"
+    );
+    assert_eq!(failed.note.expect("note").excerpt, None);
+}
+
+#[test]
+fn a_notes_excerpt_is_its_transcripts_start_at_most_120_characters() {
+    assert_eq!(
+        note_excerpt("  rotate \n the   key "),
+        Some("rotate the key".to_string())
+    );
+    assert_eq!(note_excerpt("   "), None);
+    let long = "word ".repeat(60);
+    let excerpt = note_excerpt(&long).expect("excerpt");
+    assert!(excerpt.chars().count() <= ah_rest_api_contract::INBOX_NOTE_EXCERPT_CHARS);
+    assert!(
+        excerpt.ends_with('…') && !excerpt.ends_with(" …"),
+        "{excerpt}"
+    );
+    let exact = "x".repeat(120);
+    assert_eq!(note_excerpt(&exact), Some(exact.clone()));
+    // Characters, not bytes: a multi-byte transcript is cut on a boundary.
+    let wide = "ж".repeat(200);
+    assert_eq!(note_excerpt(&wide).expect("excerpt").chars().count(), 120);
 }

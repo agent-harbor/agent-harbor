@@ -588,31 +588,16 @@ async fn test_wait_without_a_signal_returns_the_agents_status() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// On macOS a tree-wide stop is a `kill(2)` from the command supervisor the
-/// launch was started under (Darwin has no queued signals to mark it with):
-/// one from that pid reads as tree-wide, one from any other process — or with
-/// no supervisor named — as sent to the launch alone.
-///
-/// @tag inbox-prioritization
-/// @tag unit
-/// @spec specs/CLI/server.md#signals-and-exit-status
-#[test]
-#[serial_test::parallel(env)]
-fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
-    assert_eq!(killed_by(4242, 4242), SignalOrigin::TreeWide);
-    assert_eq!(killed_by(4243, 4242), SignalOrigin::Sent);
-    assert_eq!(killed_by(4242, 0), SignalOrigin::Sent);
-    assert_eq!(killed_by(0, 0), SignalOrigin::Sent);
-}
-
 /// What the macOS signal handler reads from a delivery. Darwin 25 delivers a
 /// `kill(2)` with `si_code` 0 rather than `SI_USER`, and the terminal's
-/// signals the same way (measured, `specs/CLI/server.md` § Signals and exit
-/// status),
-/// so the sender decides: one from the command supervisor the launch runs
-/// under is a tree-wide stop whatever `si_code` says, and the agent must not
-/// be sent a second copy. Any other delivery with `si_code` 0 has no origin
-/// (the terminal rule applies); a `SI_USER` one is a `kill(2)`.
+/// signals the same way, and reports `si_pid` 0 for a signal that was
+/// pending (measured, `specs/CLI/server.md` § Signals and exit status), so
+/// the command supervisor's record decides: a delivery it wrote down for
+/// this launch is a tree-wide stop whatever `si_code` and `si_pid` say, and
+/// the agent must not be sent a second copy; each entry accounts for one
+/// delivery. Any other delivery with `si_code` 0 has no origin (the terminal
+/// rule applies); a `SI_USER` one is a `kill(2)`, even one that names the
+/// supervisor.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -620,7 +605,7 @@ fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
 #[cfg(target_os = "macos")]
 #[test]
 #[serial_test::parallel(env)]
-fn test_a_darwin_delivery_from_the_supervisor_reads_as_tree_wide_whatever_its_code() {
+fn test_a_darwin_delivery_the_supervisor_recorded_reads_as_tree_wide() {
     let delivery = |si_code: libc::c_int, si_pid: libc::pid_t| {
         // SAFETY: `siginfo_t` is plain data, for which all zeroes is valid.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -629,29 +614,40 @@ fn test_a_darwin_delivery_from_the_supervisor_reads_as_tree_wide_whatever_its_co
         info.si_pid = si_pid;
         info
     };
+    let record = ah_proc_contain::tree_stops::TreeStopRecord::new().expect("record");
+    let stops = ah_proc_contain::tree_stops::TreeStops::new();
+    stops.open(Some(record.env().1)).expect("open the record");
+    // SAFETY: a plain syscall.
+    let me = unsafe { libc::getpid() };
+    for (si_code, si_pid) in [(0, 4242), (DARWIN_SI_USER, 4242), (0, 0)] {
+        record.note(me, libc::SIGTERM).expect("note");
+        assert_eq!(
+            siginfo_origin(&delivery(si_code, si_pid), libc::SIGTERM, &stops),
+            (SignalOrigin::TreeWide, si_pid),
+            "a recorded stop (si_code {si_code}, si_pid {si_pid})"
+        );
+    }
     assert_eq!(
-        siginfo_origin(&delivery(0, 4242), 4242),
-        (SignalOrigin::TreeWide, 4242)
+        siginfo_origin(&delivery(0, 4242), libc::SIGTERM, &stops),
+        (SignalOrigin::Unknown, 4242),
+        "each entry accounts for one delivery"
     );
     assert_eq!(
-        siginfo_origin(&delivery(DARWIN_SI_USER, 4242), 4242),
-        (SignalOrigin::TreeWide, 4242)
+        siginfo_origin(&delivery(DARWIN_SI_USER, 4242), libc::SIGTERM, &stops),
+        (SignalOrigin::Sent, 4242),
+        "a kill(2) not written down is sent to the launch alone, whoever sent it"
     );
+    record.note(me, libc::SIGHUP).expect("note");
     assert_eq!(
-        siginfo_origin(&delivery(0, 4243), 4242),
-        (SignalOrigin::Unknown, 4243)
+        siginfo_origin(&delivery(0, 0), libc::SIGTERM, &stops),
+        (SignalOrigin::Unknown, 0),
+        "an entry for another signal is not this one's"
     );
+    let none = ah_proc_contain::tree_stops::TreeStops::new();
     assert_eq!(
-        siginfo_origin(&delivery(0, 4242), 0),
-        (SignalOrigin::Unknown, 4242)
-    );
-    assert_eq!(
-        siginfo_origin(&delivery(DARWIN_SI_USER, 4243), 4242),
-        (SignalOrigin::Sent, 4243)
-    );
-    assert_eq!(
-        siginfo_origin(&delivery(0, 0), 0),
-        (SignalOrigin::Unknown, 0)
+        siginfo_origin(&delivery(0, 0), libc::SIGHUP, &none),
+        (SignalOrigin::Unknown, 0),
+        "with no record, nothing is tree-wide"
     );
 }
 
@@ -662,12 +658,14 @@ fn test_a_darwin_delivery_from_the_supervisor_reads_as_tree_wide_whatever_its_co
 const DARWIN_LISTENER_PROBE_ENV: &str = "AH_LAUNCH_WAIT_TEST_DARWIN_LISTENER";
 
 /// The macOS listener against real deliveries: a re-run of this test binary
-/// stands for a launch whose command supervisor (`AH_TREE_SIGNAL_SENDER`) is
-/// this test process. The `SIGTERM` this process sends it with `kill(2)`
-/// reads as tree-wide, from this process, though Darwin reports its
-/// `si_code` as 0; the `SIGHUP` the re-run sends itself is not tree-wide,
-/// and names the re-run as its sender. The read goes through
-/// `start::launch_tree_signal_sender`, as an adopted-row launch's does.
+/// stands for a launch whose command supervisor is this test process, which
+/// names its record of tree-wide stops in `AH_TREE_STOP_RECORD`. The
+/// `SIGTERM` this process writes down and then sends it with `kill(2)` reads
+/// as tree-wide, from this process, though Darwin reports its `si_code` as 0;
+/// the `SIGHUP` the re-run sends itself is not tree-wide, and names the
+/// re-run as its sender; a second `SIGTERM` from this process, not written
+/// down, is a stop addressed to the launch alone. The read goes through
+/// `start::launch_tree_stop_record`, as an adopted-row launch's does.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -699,16 +697,18 @@ fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
             // SAFETY: a plain signal to this process, whose action is installed.
             unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
             let from_itself = next(&mut signals).await;
+            std::fs::write(dir.join("again"), "").expect("ask for the second stop");
+            let addressed = next(&mut signals).await;
             drop(listener);
-            let noted = format!(
-                "{} {:?} {}\n{} {:?} {}\n",
-                from_supervisor.signal,
-                from_supervisor.origin,
-                from_supervisor.sender,
-                from_itself.signal,
-                from_itself.origin,
-                from_itself.sender,
-            );
+            let noted = [from_supervisor, from_itself, addressed]
+                .iter()
+                .map(|received| {
+                    format!(
+                        "{} {:?} {}\n",
+                        received.signal, received.origin, received.sender
+                    )
+                })
+                .collect::<String>();
             let staged = dir.join("records.tmp");
             std::fs::write(&staged, noted).expect("note");
             std::fs::rename(&staged, dir.join("records")).expect("note");
@@ -718,6 +718,7 @@ fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
     let dir = tempfile::tempdir().expect("tempdir");
     // SAFETY: a plain syscall.
     let me = unsafe { libc::getpid() };
+    let record = ah_proc_contain::tree_stops::TreeStopRecord::new().expect("record");
     let mut launch = rerun(
         "test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide",
         &[
@@ -726,8 +727,8 @@ fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
                 dir.path().to_string_lossy().into_owned(),
             ),
             (
-                ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV,
-                me.to_string(),
+                ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV,
+                record.env().1.to_string_lossy().into_owned(),
             ),
         ],
     );
@@ -745,8 +746,22 @@ fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
         // Waiting on the re-run to install its listener.
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The supervisor's tree-wide stop: written down, then sent.
+    record.note(launch_pid, libc::SIGTERM).expect("note the stop");
     // SAFETY: a plain signal to this test's own child, whose action is
     // installed.
+    unsafe { libc::kill(launch_pid, libc::SIGTERM) };
+    // Then a stop addressed to the launch alone, once it asks for it (it has
+    // taken the first by then).
+    while !dir.path().join("again").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-run did not read the first stop"
+        );
+        // Waiting on the re-run to read the first two deliveries.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: as above.
     unsafe { libc::kill(launch_pid, libc::SIGTERM) };
     let output = launch.reliable_wait_with_output().expect("reap the re-run");
     assert!(
@@ -767,6 +782,11 @@ fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
             && !from_itself.contains("TreeWide")
             && from_itself.ends_with(&format!(" {launch_pid}")),
         "{records}"
+    );
+    assert_eq!(
+        lines.get(2).copied(),
+        Some(format!("{} Unknown {me}", libc::SIGTERM).as_str()),
+        "a stop not written down is the launch's alone: {records}"
     );
 }
 
@@ -1168,9 +1188,11 @@ async fn register_launch_row(
             prompt: "a re-run launch".to_string(),
             workspace_path: workspace,
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: None,
             workers: &[],
             priority: ah_domain_types::SessionPriority::High,
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,

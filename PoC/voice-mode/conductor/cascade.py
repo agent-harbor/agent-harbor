@@ -37,18 +37,34 @@ transcript, response_done (completed | cancelled | failed), error, closed.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import itertools
 import json
 import re
 
 import aiohttp
 
+from node_auth import NodeAuth
 from stt import HttpSTT
-from talkers import Talker
+from talkers import Talker, TalkerEvent
 
 NO_THINKING = {"enable_thinking": False}
 SYSTEM_NOTE = "(System note: {text})"
 AUDIO_CHUNK = 4800  # bytes of 24 kHz PCM16 per audio event (100 ms), as the Realtime talker streams
+
+# The prepared reply whose events are being held back (prepare_response), set in
+# the reply's own task and so inherited by its speaker task (asyncio copies the
+# context into a task it creates: https://docs.python.org/3/library/asyncio-task.html#creating-tasks).
+_PREPARING: contextvars.ContextVar[_Prepared | None] = contextvars.ContextVar("cascade_preparing", default=None)
+
+
+class _Prepared:
+    """A reply made before it is heard: its events, held until release, then live."""
+
+    def __init__(self):
+        self.events: list[TalkerEvent] = []
+        self.live = False
+        self.task: asyncio.Task | None = None
 
 
 class SentenceSplitter:
@@ -76,8 +92,18 @@ class CascadedTalker(Talker):
     answers_superseded_requests = True
 
     def __init__(self, *, stt_url, llm_url, tts_url, instructions, llm_model="local-default", stt_model=None,
-                 tts_model="kokoro", voice="af_heart", name=None):
+                 tts_model="kokoro", voice="af_heart", name=None, stt_language="en", stt_prompt=None,
+                 warm_text="Hello.", node_auth: NodeAuth | None = None):
+        """`stt_language`: the language STT is pinned to (the API's `language`; None lets
+        Whisper detect it). `stt_prompt`: Whisper's initial prompt for every turn (the
+        brief's identifiers, call_mode.CallLanguage.stt_prompt), or None. `warm_text`:
+        what warm() asks TTS to say. The Bulgarian cascades pass "bg", the Bulgarian
+        test's identifier prompt and a Bulgarian word (call_server.cascade_talker).
+        `node_auth`: the inference node's key (node_auth.py), sent with every STT and TTS
+        request on the node and with nothing else; None reads it from the dev-credentials set."""
         super().__init__()
+        self.node_auth = node_auth if node_auth is not None else NodeAuth.from_credentials()
+        self.stt_language, self.stt_prompt, self.warm_text = stt_language, stt_prompt, warm_text
         self.stt_url, self.llm_url, self.tts_url = stt_url, llm_url.rstrip("/"), tts_url.rstrip("/")
         self.instructions = instructions
         self.llm_model, self.stt_model, self.tts_model, self.voice = llm_model, stt_model, tts_model, voice
@@ -90,10 +116,11 @@ class CascadedTalker(Talker):
         self.http: aiohttp.ClientSession | None = None
         self.stt: HttpSTT | None = None
         self.session = {"model": self.name, "x_clients": 1}
+        self.prepared: _Prepared | None = None  # a reply made ahead (prepare_response), until released
 
     async def connect(self, timeout=15):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=timeout))
-        self.stt = HttpSTT(self.stt_url, self.stt_model)
+        self.stt = HttpSTT(self.stt_url, self.stt_model, language=self.stt_language, node_auth=self.node_auth)
         self._emit("ready")
 
     async def close(self):
@@ -105,6 +132,105 @@ class CascadedTalker(Talker):
         if self.http is not None:
             await self.http.close()
         self._emit("closed")
+
+    # -- warming --------------------------------------------------------------
+    async def warm(self) -> dict:
+        """Prime the chat model's prompt cache and wake TTS while the call rings.
+
+        The chat request is the exact prefix the opening will send: the
+        system message, then the pending system items as the note they
+        become (respond() merges them the same way), for one token, so
+        llama.cpp's prompt cache (`cache_prompt`, on by default; its server
+        README) holds it when the opening comes. Nothing is added to the
+        conversation and no event is emitted. Seconds per part, or "error";
+        never raises: a cold opening is slower, not broken.
+        https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+        """
+        import time  # noqa: PLC0415
+
+        out: dict = {}
+        messages = [{"role": "system", "content": self.instructions}, *self.messages]
+        if self.pending_notes:
+            messages.append({"role": "user", "content": "\n".join(SYSTEM_NOTE.format(text=n) for n in self.pending_notes)})
+        body = {"model": self.llm_model, "stream": False, "max_tokens": 1, "temperature": 0.7, "cache_prompt": True,
+                "chat_template_kwargs": NO_THINKING, "messages": messages}
+        try:
+            t0 = time.monotonic()
+            async with self.http.post(f"{self.llm_url}/chat/completions", json=body) as resp:
+                resp.raise_for_status()
+                await resp.read()
+            out["llm_secs"] = round(time.monotonic() - t0, 3)
+            t0 = time.monotonic()
+            tts = {"model": self.tts_model, "voice": self.voice, "input": self.warm_text, "response_format": "pcm"}
+            async with self.http.post(f"{self.tts_url}/audio/speech", json=tts,
+                                      headers=self.node_auth.headers(self.tts_url)) as resp:
+                self.node_auth.check(resp.status, self.tts_url)
+                resp.raise_for_status()
+                await resp.read()
+            out["tts_secs"] = round(time.monotonic() - t0, 3)
+        except Exception as e:  # noqa: BLE001 - reported to the caller, see above
+            out["error"] = f"{type(e).__name__}: {e}"[:300]
+        return out
+
+    # -- a prepared reply (Voice-Channel.md, "The prepared opening") -----------
+    def _emit(self, kind, **kw):
+        """As Talker._emit, except inside a prepared reply not yet released: held back."""
+        holder = _PREPARING.get()
+        if holder is not None and not holder.live:
+            holder.events.append(TalkerEvent(kind, **kw))
+            return
+        super()._emit(kind, **kw)
+
+    async def prepare_response(self):
+        """Make the next reply now, unheard: the chat model and TTS run as for respond(),
+        but no event reaches the conductor until release_prepared(). The call's opening
+        is made this way while the call rings (question 17, A, approved 2026-11-28), so it
+        plays the instant the user answers. Its words join the conversation when made,
+        as any reply's do, so the call goes on from the opening."""
+        if self.active is not None and not self.active.done():
+            self._emit("error", text="Conversation already has an active response")
+            return
+        holder = _Prepared()
+        token = _PREPARING.set(holder)
+        try:
+            await self.respond()  # the reply's task copies this context, so its events are held
+        finally:
+            _PREPARING.reset(token)
+        holder.task = self.active
+        self.prepared = holder
+
+    def prepared_done(self) -> bool:
+        """Whether a prepared reply exists and is fully made (its audio included)."""
+        p = self.prepared
+        return p is not None and p.task is not None and p.task.done()
+
+    def prepared_failed(self) -> bool:
+        """Whether the prepared reply was made and failed (no reply, or a failed one)."""
+        p = self.prepared
+        if not self.prepared_done():
+            return False
+        done = next((e for e in reversed(p.events) if e.kind == "response_done"), None)
+        return done is None or done.status != "completed"
+
+    async def release_prepared(self) -> bool:
+        """Play the prepared reply: its held events go to the conductor in order, and
+        what is still being made follows live. A prepared reply that failed is made
+        again, live, from the same conversation (the opening's note is already in it).
+        False when nothing was prepared; each prepared reply is released once."""
+        p, self.prepared = self.prepared, None
+        if p is None:
+            return False
+        done = p.task is not None and p.task.done()
+        failed = done and not any(e.kind == "response_done" and e.status == "completed" for e in p.events)
+        if failed:
+            p.events = []
+            await self.respond()
+            return True
+        for event in p.events:
+            self.queue.put_nowait(event)
+        p.events = []
+        p.live = True  # no await since the flush: nothing can slip in between
+        return True
 
     # -- the user's turn ------------------------------------------------------
     async def begin_user_audio(self):
@@ -120,7 +246,7 @@ class CascadedTalker(Talker):
         text = ""
         if pcm:
             try:
-                text = (await self.stt.transcribe(pcm)).strip()
+                text = (await self.stt.transcribe(pcm, prompt=self.stt_prompt)).strip()
             except Exception as e:  # noqa: BLE001 - reported as the talker's error; the turn is empty
                 self._emit("error", text=f"STT failed: {e}")
         if text:
@@ -215,7 +341,9 @@ class CascadedTalker(Talker):
                     "stream": True}
             first = True
             carry = b""
-            async with self.http.post(f"{self.tts_url}/audio/speech", json=body) as resp:
+            async with self.http.post(f"{self.tts_url}/audio/speech", json=body,
+                                      headers=self.node_auth.headers(self.tts_url)) as resp:
+                self.node_auth.check(resp.status, self.tts_url)
                 resp.raise_for_status()
                 async for chunk in resp.content.iter_chunked(AUDIO_CHUNK):
                     data = carry + chunk

@@ -7,7 +7,7 @@
 //! item 9, option (b); `specs/Agent-Notification-Channel.md` § "The drain
 //! endpoint").
 //!
-//! `ah agent notification-hook` and the session's own `ah agent monitor` run
+//! `ah agent notification-hook` and the session's own `ah agent notifications` run
 //! inside the agent's sandbox, which never holds the daemon key: they must not
 //! open `daemon.sqlite` there. When the launch bound no drain endpoint for
 //! them, or it is gone, they speak the same drain protocol
@@ -22,8 +22,9 @@
 //! - the **organization** is the daemon's (a single-user daemon only), and
 //!   the session is resolved within it;
 //! - the **reader** is the path's, one of the two stateless readers
-//!   (`native-hook`, `monitor`); the two-phase readers keep per-endpoint
-//!   state and are served only by their launch's endpoint;
+//!   (`native-hook`, `monitor`), or `tui-inject` for its wait alone (RA-M7a):
+//!   the two-phase readers keep per-endpoint state, so their peeks and
+//!   claims are served only by their launch's endpoint;
 //! - the **request** is the endpoint's [`DrainRequest`], whose
 //!   `deny_unknown_fields` refuses any key that would choose a session, an
 //!   organization, a database, a reader or a limit.
@@ -72,6 +73,11 @@ fn stateless(reader: DaemonQueueReader) -> StatelessReader<'static> {
             batch: HOOK_BATCH,
         },
         DaemonQueueReader::Monitor => StatelessReader::Monitor,
+        // Waits only (RA-M7a, 3a): it peeks and claims on its launch's
+        // endpoint.
+        DaemonQueueReader::TuiInject => StatelessReader::Waiter {
+            name: ah_domain_types::tui_inject::TUI_INJECT_READER,
+        },
     }
 }
 
@@ -98,7 +104,8 @@ pub async fn answer(
     let session = session_of(principal)?;
     let reader = DaemonQueueReader::from_segment(&reader).ok_or_else(|| {
         ServerError::NotFound(format!(
-            "the session queue serves the readers `native-hook` and `monitor`, not `{reader}`"
+            "the session queue serves the readers `native-hook`, `monitor` and `tui-inject` (its \
+             wait only), not `{reader}`"
         ))
     })?;
     let refuse = |reason: String| {
@@ -151,6 +158,9 @@ pub async fn answer(
             queue: &queue,
             presence: &presence,
             target: &target,
+            // The daemon writes the session's queue (RA-M7a): a monitor's
+            // wait is held on this process's change signals.
+            signals: Some(ah_notification_routing::queue_signal::QueueSignals::global()),
         },
         reader_kind,
         phase,
@@ -180,4 +190,33 @@ pub async fn answer(
         }
         Err(reason) => Ok(refuse(reason)),
     }
+}
+
+/// The **queue foreign-write watch** (RA-M7a): wake the monitors waiting
+/// on this route for queue writes the daemon did not make. One it declined
+/// with "write it yourself" (`RefusalKind::falls_back_to_direct_write`) is
+/// written straight to the file, and its writer's process cannot signal
+/// this one.
+///
+/// [`ForeignQueueWrites::watch`](ah_notification_routing::queue_signal::ForeignQueueWrites::watch)
+/// on the notification store's SQLite pool, which holds the queue whatever
+/// the daemon's main database is, once a second, for the process's
+/// lifetime.
+///
+/// This is not the account-limits `data_version` watcher
+/// (`ah_local_db::account_limit_changes`, which runs only while something
+/// subscribes, and which RA-M1b S4 removes). It has its own connection and
+/// does not depend on that one. Remove it only once a declined write can no
+/// longer fall back to a direct write while the daemon is up: until then a
+/// waiting monitor learns of such a write only from this watch, or else
+/// after its backstop (90 s).
+pub fn spawn_foreign_queue_write_watch(pool: sqlx::SqlitePool) -> tokio::task::JoinHandle<()> {
+    use ah_notification_routing::queue_signal::{
+        FOREIGN_WRITE_LOOK_INTERVAL, ForeignQueueWrites, QueueSignals,
+    };
+    tokio::spawn(ForeignQueueWrites::watch(
+        pool,
+        QueueSignals::global(),
+        FOREIGN_WRITE_LOOK_INTERVAL,
+    ))
 }

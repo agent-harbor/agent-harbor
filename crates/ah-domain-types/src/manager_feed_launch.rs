@@ -42,6 +42,12 @@ use serde_json::Value;
 /// The `settings` key the Manager host names a baseline launch with.
 pub const SETTING_MANAGER_FEED: &str = "managerFeed";
 
+/// The variable every process of a seeded Manager learns its part from:
+/// `baseline` for S, `event` for a fork the host starts at an event,
+/// `operator` for the fork the terminal is attached to
+/// (`specs/Manager-Agent.md` § "The seed script").
+pub const MANAGER_FORK_ROLE_ENV: &str = "AH_MANAGER_FORK_ROLE";
+
 /// Which process of a baseline conversation a launch is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerFeedLaunchKind {
@@ -116,6 +122,56 @@ pub struct ManagerLaunchConfig {
     /// executor selection: a resume or fork finds the baseline's transcript
     /// only on the host and in the directory that wrote it.
     pub pinned_executor: Option<String>,
+    /// How every process of the baseline is sandboxed (`sandbox`).
+    pub sandbox: ManagerSandbox,
+    /// The stored account every process of the baseline runs on
+    /// (`account`), as `--account` takes it: Claude Code's native fork works
+    /// only on one account (`specs/Manager-Agent.md` § "The native fork
+    /// works only on one account"). `None`: each launch chooses its own.
+    pub account: Option<String>,
+}
+
+/// How every process of one baseline (S and each fork of it) is sandboxed
+/// (`launchConfig.sandbox`; `specs/Manager-Agent.md` § "The seed script",
+/// "The sandbox"). Operator ruling 2026-12-04: the default is the local
+/// sandbox with the network allowed, which remote mode needs too; a
+/// launch may turn the sandbox off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ManagerSandbox {
+    /// The launcher's `local` sandbox with the network allowed (`"local"`).
+    #[default]
+    LocalWithNetwork,
+    /// No sandbox (`"none"`).
+    Disabled,
+}
+
+impl ManagerSandbox {
+    /// The name `launchConfig.sandbox` and `[manager_agent.seed] sandbox`
+    /// spell it with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalWithNetwork => "local",
+            Self::Disabled => "none",
+        }
+    }
+
+    /// The posture `name` spells, if any.
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::LocalWithNetwork, Self::Disabled]
+            .into_iter()
+            .find(|sandbox| sandbox.as_str() == name)
+    }
+
+    /// The flags a direct launcher (`ah claude`, …) takes for this posture,
+    /// ahead of the `--` that starts the agent's own arguments.
+    pub fn launcher_args(self) -> Vec<String> {
+        match self {
+            Self::LocalWithNetwork => ["--sandbox-profile", "local", "--allow-network", "true"]
+                .map(String::from)
+                .to_vec(),
+            Self::Disabled => vec!["--no-sandbox".to_string()],
+        }
+    }
 }
 
 /// Whether `name` can be an environment variable's name.
@@ -126,12 +182,24 @@ fn is_env_name(name: &str) -> bool {
 }
 
 impl ManagerLaunchConfig {
-    fn from_value(value: &Value) -> Result<Self, ManagerFeedLaunchError> {
+    /// The configuration from its JSON form (`launchConfig`), validated.
+    ///
+    /// # Errors
+    ///
+    /// The part that is not usable ([`ManagerFeedLaunchError::InvalidLaunchConfig`]).
+    pub fn from_value(value: &Value) -> Result<Self, ManagerFeedLaunchError> {
         let bad = |what: &'static str| ManagerFeedLaunchError::InvalidLaunchConfig(what);
         let object = value.as_object().ok_or(bad("must be an object"))?;
         for key in object.keys() {
-            if !["workdir", "env", "appendSystemPromptFile", "pinnedExecutor"]
-                .contains(&key.as_str())
+            if ![
+                "workdir",
+                "env",
+                "appendSystemPromptFile",
+                "pinnedExecutor",
+                "sandbox",
+                "account",
+            ]
+            .contains(&key.as_str())
             {
                 return Err(bad("has an unknown key"));
             }
@@ -176,15 +244,35 @@ impl ManagerLaunchConfig {
                     .to_string(),
             ),
         };
+        let sandbox = match object.get("sandbox") {
+            None | Some(Value::Null) => ManagerSandbox::default(),
+            Some(value) => value
+                .as_str()
+                .and_then(ManagerSandbox::parse)
+                .ok_or(bad("sandbox must be \"local\" or \"none\""))?,
+        };
+        let account = match object.get("account") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty() && !name.contains('\0'))
+                    .ok_or(bad("account must be a non-empty string"))?
+                    .to_string(),
+            ),
+        };
         Ok(Self {
             workdir,
             env,
             append_system_prompt_file,
             pinned_executor,
+            sandbox,
+            account,
         })
     }
 
-    fn to_value(&self) -> Value {
+    /// Its JSON form (`launchConfig`).
+    pub fn to_value(&self) -> Value {
         let mut value = serde_json::json!({});
         if let Some(workdir) = &self.workdir {
             value["workdir"] = Value::String(workdir.to_string_lossy().into_owned());
@@ -197,6 +285,10 @@ impl ManagerLaunchConfig {
         }
         if let Some(executor) = &self.pinned_executor {
             value["pinnedExecutor"] = Value::String(executor.clone());
+        }
+        value["sandbox"] = Value::String(self.sandbox.as_str().to_string());
+        if let Some(account) = &self.account {
+            value["account"] = Value::String(account.clone());
         }
         value
     }
@@ -342,6 +434,7 @@ impl ManagerFeedLaunch {
             state_dir: self.state_dir.clone(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         }
         .validated()
     }
@@ -404,6 +497,20 @@ impl ManagerFeedLaunch {
     /// executor selection.
     pub fn pinned_executor(&self) -> Option<&str> {
         self.launch_config.as_ref()?.pinned_executor.as_deref()
+    }
+
+    /// How the process is sandboxed, when the launch configuration says
+    /// (every launch configuration does: its default is
+    /// [`ManagerSandbox::LocalWithNetwork`]). `None` without one: the host's
+    /// own Manager launches as it always did.
+    pub fn sandbox(&self) -> Option<ManagerSandbox> {
+        self.launch_config.as_ref().map(|launch| launch.sandbox)
+    }
+
+    /// The stored account its launch configuration pins every process to,
+    /// if any.
+    pub fn account(&self) -> Option<&str> {
+        self.launch_config.as_ref()?.account.as_deref()
     }
 
     /// The working directory its launch configuration names, if any.
@@ -801,6 +908,8 @@ mod tests {
             serde_json::json!({ "env": ["PATH"] }),
             serde_json::json!({ "pinnedExecutor": "" }),
             serde_json::json!({ "cwd": "/x" }),
+            serde_json::json!({ "sandbox": "seatbelt" }),
+            serde_json::json!({ "sandbox": false }),
         ] {
             let setting = settings(serde_json::json!({
                 "conversation": ID, "launch": "start", "stateDir": "/state",
@@ -812,6 +921,79 @@ mod tests {
                 "{config}: {error:?}"
             );
             assert!(error.to_string().starts_with("settings.managerFeed: launchConfig: "));
+        }
+    }
+
+    /// A launch configuration without `sandbox` is sandboxed locally with the
+    /// network allowed (operator ruling 2026-12-04); `"none"` turns the
+    /// sandbox off; each posture survives the round trip and renders as the
+    /// direct launcher's flags.
+    #[test]
+    fn the_sandbox_defaults_to_local_with_the_network() {
+        let launch = |config: serde_json::Value| {
+            ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+                "conversation": ID, "launch": "start", "stateDir": "/state",
+                "launchConfig": config,
+            })))
+            .unwrap()
+            .unwrap()
+        };
+        let default = launch(serde_json::json!({ "workdir": "/w" }));
+        assert_eq!(default.sandbox(), Some(ManagerSandbox::LocalWithNetwork));
+        assert_eq!(default.to_setting()["launchConfig"]["sandbox"], "local");
+        assert_eq!(
+            ManagerSandbox::LocalWithNetwork.launcher_args(),
+            ["--sandbox-profile", "local", "--allow-network", "true"]
+        );
+        let off = launch(serde_json::json!({ "workdir": "/w", "sandbox": "none" }));
+        assert_eq!(off.sandbox(), Some(ManagerSandbox::Disabled));
+        assert_eq!(
+            ManagerFeedLaunch::from_settings(&settings(off.to_setting())),
+            Ok(Some(off.clone()))
+        );
+        assert_eq!(ManagerSandbox::Disabled.launcher_args(), ["--no-sandbox"]);
+        let none = ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+            "conversation": ID, "launch": "start", "stateDir": "/state",
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(none.sandbox(), None);
+    }
+
+    /// A launch configuration may pin every process of the baseline to one
+    /// stored account (`account`), which survives the round trip; an empty
+    /// name is refused, and a configuration without one pins nothing.
+    #[test]
+    fn a_launch_configuration_may_pin_one_account() {
+        let launch = |config: serde_json::Value| {
+            ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+                "conversation": ID, "launch": "fork", "stateDir": "/state",
+                "launchConfig": config,
+            })))
+        };
+        let pinned = launch(serde_json::json!({ "workdir": "/w", "account": "work_a" }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.account(), Some("work_a"));
+        assert_eq!(pinned.to_setting()["launchConfig"]["account"], "work_a");
+        assert_eq!(
+            ManagerFeedLaunch::from_settings(&settings(pinned.to_setting())),
+            Ok(Some(pinned.clone()))
+        );
+        let unpinned = launch(serde_json::json!({ "workdir": "/w" })).unwrap().unwrap();
+        assert_eq!(unpinned.account(), None);
+        assert!(unpinned.to_setting()["launchConfig"].get("account").is_none());
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!(" "),
+            serde_json::json!(7),
+        ] {
+            assert_eq!(
+                launch(serde_json::json!({ "workdir": "/w", "account": bad })),
+                Err(ManagerFeedLaunchError::InvalidLaunchConfig(
+                    "account must be a non-empty string"
+                ))
+            );
         }
     }
 }

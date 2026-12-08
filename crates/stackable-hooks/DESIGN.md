@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees spawnattr setflags -->
 
 # stackable-hooks Design Document
 
@@ -43,8 +43,7 @@ On macOS, we use the dyld interposition mechanism via `__DATA,__interpose` secti
 
 **Key Benefits:**
 
-- Deterministic ordering (by priority, then registration order)
-- Resilient to libraries loading/unloading
+- Deterministic ordering, by the rule of § Priority System
 - Only one actual interpose needed (the dispatcher)
 
 ##### Dispatcher Selection Mechanism
@@ -113,7 +112,7 @@ This design ensures that:
 - No coordination between libraries is needed at compile time
 - Libraries can be loaded in any order
 - All hooks execute regardless of which library won the interpose slot
-- The hook execution order is deterministic (based on priorities, not load order)
+- The hook execution order follows the rule of § Priority System
 
 #### macOS: several copies of one library
 
@@ -375,7 +374,12 @@ Hooks can specify a priority (integer value):
 - Default priority is 0
 - Auto-propagation hooks use priority 1000 (run last)
 
-Priorities ensure predictable hook ordering even when libraries load in different orders.
+Hooks of distinct priorities run in priority order whatever the load order.
+Among equal priorities the later-registered hook runs first, so their order
+follows the load order
+([Stackable-Hooks-Coordination-ABI.md](../../specs/Stackable-Hooks-Coordination-ABI.md)
+§ 1). A library whose hook must run before or after another library's gives it
+a distinct priority.
 
 ### Reentrancy Protection
 
@@ -412,8 +416,15 @@ yet our shim must allocate, log, and potentially open sockets in that window. Th
 result was parent corruption and crashes on Linux. We now:
 
 1. Avoid interposing `vfork` entirely.
-2. Force glibc’s `posix_spawn` implementation to fall back to `fork` by setting
-   `POSIX_SPAWN_USEVFORK=0` when the shim initializes.
+2. Run allocation, logging and socket work only where the caller's memory is
+   its own. glibc's `posix_spawn` always creates its child with
+   `clone(CLONE_VM | CLONE_VFORK)`, and no environment variable changes that
+   (`POSIX_SPAWN_USEVFORK` is a `posix_spawnattr_setflags` flag, not a
+   variable glibc reads), so the shim sets no such variable. The
+   `posix_spawn*` hooks run in the caller, before the clone, and may
+   allocate. A hook that can run in a child sharing its parent's memory (an
+   `exec*` hook called after `vfork`) allocates nothing, takes no lock and
+   makes only async-signal-safe calls.
 3. Continue to interpose every `exec*` and `posix_spawn*` entry point so child
    processes are recorded once they `exec`, even if user code manually calls
    `vfork` first.
@@ -441,9 +452,15 @@ struct PropagationNode {
     enabled: AtomicBool,
 }
 
+/// `lock` serialises writers; readers walk without it. A writer fills in the
+/// node (including `next`) and only then publishes it with
+/// `head.store(node, Release)`; readers load `head` with `Acquire`, so they
+/// see a fully written node and a consistent prefix of the list. Published
+/// nodes are never modified or unlinked.
+#[repr(C)]
 struct PropagationRegistry {
     lock: libc::pthread_mutex_t,
-    head: *mut PropagationNode,
+    head: AtomicPtr<PropagationNode>, // same layout as *mut PropagationNode
 }
 ```
 
@@ -455,7 +472,10 @@ second time and linked it to itself, and every walk of the registry (each
 memory. Every walk also stops after 64 nodes, which keeps this version's walks
 finite when two older copies (which still export their node) have linked the
 registry into a loop; those older copies' own walks still loop, so two older
-copies must not be loaded together. During library
+copies must not be loaded together. The cap also bounds propagation: a
+registration prepends its node, so a walk sees the 64 most recently registered
+libraries, and in a process that loads more than 64 participating libraries the
+earliest-loaded ones are not propagated to its children. During library
 initialization (`#[ctor::ctor]`):
 
 1. **Capture Library Path**: Use `dladdr()` on a symbol from the library to get
@@ -464,7 +484,20 @@ initialization (`#[ctor::ctor]`):
 2. **Register in Shared Registry**: Get the canonical registry via `canonical_symbol()`
    (macOS) or `dlsym(RTLD_DEFAULT)` (Linux), lock it, and prepend our node to the list
 
-3. **Node Stays Resident**: The node lives in static memory for the library's lifetime
+3. **Node Stays Resident**: The node lives in static memory for the library's lifetime,
+   which is the life of the process (see "Library lifetime" below)
+
+#### Library lifetime
+
+A library that registers a hook or a propagation node stays loaded until the
+process exits. The canonical registries, the hook and propagation nodes and the
+cached real-function pointers live in participating libraries, and readers walk
+them without a lock, so an unloaded participant would leave dangling nodes and
+function pointers that nothing can retract safely. Libraries loaded through
+`LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` are never unloaded by the loader. A
+participant loaded with `dlopen` is pinned before it registers anything (its
+constructor reopens itself with `RTLD_NOLOAD | RTLD_NODELETE`), so a later
+`dlclose` does not unmap it. Hooks are never unregistered.
 
 #### Enabling Auto-Propagation
 
@@ -569,11 +602,9 @@ With 3 hooks, typical overhead: ~50-100ns (vs ~10ns for direct call).
 
 Per subprocess spawn:
 
-1. Lock acquisition
-2. Linked list traversal (M libraries)
-3. String concatenation
-4. Environment array duplication (K environment variables)
-5. Unlock
+1. Linked list traversal (M libraries, no lock)
+2. String concatenation
+3. Environment array duplication (K environment variables)
 
 Typical overhead for 3 libraries, 50 env vars: ~10-20μs.
 This is negligible compared to process spawn time (~1-10ms).
@@ -625,7 +656,7 @@ Potential improvements:
 2. **Hook statistics**: Track call counts, timing per hook
 3. **Conditional hooks**: Enable/disable hooks based on runtime conditions
 4. **Windows support**: Implement using Detours or similar
-5. **Hot patching**: Add/remove hooks at runtime (currently only via library load/unload)
+5. **Hot patching**: Add hooks at runtime without loading a new library
 
 ## References
 

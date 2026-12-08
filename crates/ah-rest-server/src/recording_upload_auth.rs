@@ -40,8 +40,9 @@
 //! It names no session. Its claims carry the executor id and organization of
 //! the SVID, as for `recording_upload`, plus the SVID's `owner_user_id`, the
 //! user the imported sessions belong to. The tenant middleware accepts it, in
-//! both deployment modes, on `POST /api/v1/sessions/import`
-//! ([`session_import_route`]) and on the recording routes; the recording
+//! both deployment modes, on `POST /api/v1/sessions/import` and the read-only
+//! `POST /api/v1/sessions/import/held` ([`session_import_route`]) and on the
+//! recording routes; the recording
 //! handlers then admit it only for a session that executor imported
 //! ([`authorize_recording_upload`]).
 //!
@@ -391,11 +392,13 @@ pub async fn authorize_continuation_source_download(
     Ok(())
 }
 
-/// Whether `method` + `path` is the import registration route
-/// (`POST /api/v1/sessions/import`), the one route besides the recording
-/// routes that a `session_import` token is accepted on.
+/// Whether `method` + `path` is an import route: the registration
+/// (`POST /api/v1/sessions/import`) or the held lookup of the caller's own
+/// keys (`POST /api/v1/sessions/import/held`), the routes besides the
+/// recording routes that a `session_import` token is accepted on.
 pub fn session_import_route(method: &Method, path: &str) -> bool {
-    method == Method::POST && path == "/api/v1/sessions/import"
+    method == Method::POST
+        && (path == "/api/v1/sessions/import" || path == "/api/v1/sessions/import/held")
 }
 
 /// The validated claims a recording-upload request carried, inserted as a
@@ -840,6 +843,8 @@ mod tests {
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
                 priority: Default::default(),
+                origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             })
             .await

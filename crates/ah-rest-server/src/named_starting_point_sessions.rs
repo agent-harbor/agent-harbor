@@ -23,7 +23,7 @@
 //!    root becomes the session's workspace.
 //! 3. **Release** ends the instance ([`NamedSessions::end_session`]).
 //!
-//! The preparer, its cache backend and the copy-on-write provider run on a
+//! The preparer, its cache backend and the subset operations run on a
 //! blocking thread with a runtime of their own (the preparer is not `Send`),
 //! as the maintenance worker runs them
 //! (`crate::named_starting_point_maintenance`).
@@ -45,18 +45,24 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer,
 };
 use ah_rest_api_contract::ContractContraction;
-use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use ah_session_view::ZfsDaemonProvider;
+use ah_session_subset::{ExecutorPlacement, SessionSubsetStore, SubsetOperations};
 
 use crate::config::DeploymentMode;
 use crate::state::AppState;
+use crate::subset_operations::AhSubsetOperations;
 use crate::workspace_materializers::builtin_plain_git;
 
-/// How long an instance lease of the snapshots provider lasts: a crashed
-/// session's instance is reclaimed by the daemon's reaper after it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const PROVIDER_LEASE_SECS: u64 = 3600;
+/// The `ah` executable the built-in plain Git materializer runs, which also
+/// runs the session subsets' snapshot and branch operations.
+pub(crate) fn ah_executable(
+    materializer: &ProjectMaterializerDescriptor,
+) -> Result<PathBuf, String> {
+    materializer.argv.first().map(PathBuf::from).ok_or_else(|| {
+        "the plain Git materializer names no `ah` executable to run the session subset's \
+         operations with"
+            .to_string()
+    })
+}
 
 /// What admission reads about a named starting point.
 #[derive(Clone, Debug)]
@@ -223,8 +229,8 @@ impl NamedSessions {
 
     /// Run `work` with a preparer over `org_id`'s state and `key`'s current
     /// publication, on a blocking thread with a runtime of its own.
-    /// `copy_on_write`: whether the snapshots daemon's provider is attached
-    /// (sessions need it; planning does not).
+    /// `copy_on_write`: whether the subset operations are composed (sessions
+    /// need them; planning does not).
     async fn on_preparer<T, F, Fut>(
         &self,
         org_id: &str,
@@ -290,36 +296,18 @@ fn open_preparer(
         })?;
     let backend =
         shipped_backend(&state, publication.backend.mode).map_err(|error| error.to_string())?;
-    // `ZfsDaemonProvider` is the only `CowProvider` implemented so far, and
-    // it is `#[cfg(any(target_os = "linux", target_os = "macos"))]`-gated in
-    // `ah-session-view` (see its module doc's "Known defect": session views
-    // are not yet wired to the platform's real providers, so a host without
-    // the ZFS daemon client — Windows included — takes the fallback path
-    // below regardless of what the caller asked for).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let provider: Option<Arc<dyn CowProvider>> = if copy_on_write {
-        let owner = std::env::var("AH_DEPLOYMENT_ID")
-            .ok()
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| "ah-local".to_string());
-        Some(Arc::new(ZfsDaemonProvider::new(
-            ah_fs_snapshots_daemon::client::DaemonClient::new(),
-            owner,
-            PROVIDER_LEASE_SECS,
-        )))
+    // Sessions compose the shared snapshot and branch operations through
+    // `ah` (WA3b); planning composes none. The provider is whatever the
+    // shared selection picks for the baseline's root, on every platform.
+    let ops: Option<Arc<dyn SubsetOperations>> = if copy_on_write {
+        Some(Arc::new(AhSubsetOperations::new(ah_executable(
+            &materializer,
+        )?)))
     } else {
         None
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let provider: Option<Arc<dyn CowProvider>> = {
-        // No `CowProvider` exists for this platform yet, so a caller's
-        // request is honored the same way a request without one is: the
-        // fallback path in `SessionViewStore::new` below.
-        let _ = copy_on_write;
-        None
-    };
     let views =
-        SessionViewStore::new(state.views_dir(), provider).map_err(|error| error.to_string())?;
+        SessionSubsetStore::new(state.subsets_dir(), ops).map_err(|error| error.to_string())?;
     let client = ProjectMaterializerClient::new(materializer)
         .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
     let options = PreparerOptions {

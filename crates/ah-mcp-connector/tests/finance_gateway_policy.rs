@@ -3,7 +3,7 @@
 
 //! The packaged `stripe-finance` policy enforced on the real connector
 //! (milestone M4): the production Connector Tool Gateway proxy
-//! (`ah_cli::extras::gateway::run_proxy`, with the policy loaded the way
+//! (`ah_cli::extensions::gateway::run_proxy`, with the policy loaded the way
 //! `ah extensions connector-gateway` loads it, from the built-in Extension)
 //! in front of the built `ah-mcp-connector stripe --mode write-gated`
 //! binary. A read passes through to the Stripe API, a forbidden tool is
@@ -44,7 +44,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{Interceptor, ProposalSink, load_connector_policy, run_proxy};
+use ah_cli::extensions::gateway::{
+    HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
+};
+use ah_cli::extensions::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use ah_rest_server::ServerConfig;
@@ -66,8 +69,28 @@ struct ServerSink {
 }
 
 impl ProposalSink for ServerSink {
-    async fn hold(&self, request: CreateProposalRequest) -> Result<CreateProposalResponse, String> {
-        self.client.create_proposal(&request).await.map_err(|error| error.to_string())
+    async fn hold(
+        &self,
+        request: CreateProposalRequest,
+    ) -> Result<CreateProposalResponse, HoldRefusal> {
+        self.client
+            .create_proposal(&request)
+            .await
+            .map_err(|error| hold_refusal(&error))
+    }
+}
+
+/// The gateway's read of its session's effective capability policy
+/// (`GET /api/v1/sessions/{id}/capability-policy`), on the same client.
+impl PolicySource for ServerSink {
+    async fn effective_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_rest_api_contract::SessionEffectivePolicy, String> {
+        self.client
+            .session_capability_policy(session_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -160,7 +183,7 @@ impl Rig {
     ) -> Vec<Value> {
         let policy = load_connector_policy(extension)
             .unwrap_or_else(|error| panic!("the built-in {extension} resolves: {error:#}"));
-        let interceptor = Interceptor::new(extension, policy, Some(SESSION.to_string()));
+        let interceptor = Interceptor::new(extension, policy, SESSION).expect("a session");
         let (mut agent_writes, proxy_reads) = tokio::io::duplex(1 << 20);
         let (proxy_writes, agent_reads) = tokio::io::duplex(1 << 20);
         let mut answers = BufReader::new(agent_reads).lines();

@@ -44,6 +44,7 @@
 //! idempotency key), however many siblings trip it.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 
 use ah_domain_types::spend::SpendWindowKind;
 use ah_notification_routing::{
@@ -54,8 +55,14 @@ use ah_org_context::{MonthlyUsd, OrgContext, RequestCategory};
 use ah_rest_api_contract::{BudgetPauseState, Session, SessionStatus};
 use serde_json::json;
 
+use crate::dependencies::AgentProcessOwnership;
 use crate::inbox::{BudgetTrip, WaitFold};
 use crate::state::AppState;
+
+/// How often the server looks for the agent processes of sessions paused by
+/// budget whose grace period has run out ([`retire_paused_processes`]).
+pub const PAUSED_PROCESS_RETIRE_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 /// The notification kind of a budget-approval page. The routing contract's
 /// kind for an exhausted quota or budget; the payload's `extras.type` says
@@ -246,6 +253,169 @@ pub fn start_budget_pause_coordinator(state: &AppState) -> tokio::task::JoinHand
     })
 }
 
+/// Start the paused-process retirement worker
+/// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`",
+/// the paused-process retirement): every
+/// [`PAUSED_PROCESS_RETIRE_POLL_INTERVAL`] it runs
+/// [`retire_paused_processes`] at the wall clock. It runs for the server's
+/// lifetime.
+pub fn start_paused_process_retirer(state: &AppState) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PAUSED_PROCESS_RETIRE_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = Box::pin(retire_paused_processes(&state, now_ms)).await {
+                tracing::warn!(
+                    "the paused-process retirement could not list the paused sessions: {error}"
+                );
+            }
+        }
+    })
+}
+
+/// Retire the idle agent process of every session paused by budget whose
+/// grace period, `[spend] paused_process_retire_after_secs` of its effective
+/// policy (default 5400), has run out since its trip with no approval
+/// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`").
+///
+/// Only a process this server's task controller runs
+/// ([`AgentProcessOwnership::DaemonManaged`]) is retired, through
+/// [`crate::dependencies::TaskController::retire_agent_process`], which
+/// keeps the session's workspace, snapshots and history and writes no
+/// status: the session stays `paused_by_budget`, and an approval resumes it
+/// through the dormant continuation on a fresh process
+/// (`crate::budget_approval`'s wake). A session with no live process, or one
+/// launched outside this server (`External`), is left as it is, so each
+/// process is retired once. A server with no task controller runs no agent
+/// processes and retires nothing. Returns the sessions whose process was
+/// retired; one that fails is logged and tried again at the next pass.
+pub async fn retire_paused_processes(state: &AppState, now_ms: i64) -> anyhow::Result<Vec<String>> {
+    let Some(controller) = state.task_controller.clone() else {
+        return Ok(Vec::new());
+    };
+    let paused = state
+        .session_store
+        .list_sessions(&ah_rest_api_contract::FilterQuery {
+            status: Some(SessionStatus::PausedByBudget.to_string()),
+            ..ah_rest_api_contract::FilterQuery::default()
+        })
+        .await?;
+    let mut retired = Vec::new();
+    for session in paused.iter().filter(|session| session.status == SessionStatus::PausedByBudget) {
+        match Box::pin(retire_if_due(state, controller.as_ref(), session, now_ms)).await {
+            Ok(true) => retired.push(session.id.clone()),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                session_id = %session.id,
+                "the agent process of a session paused by budget could not be retired: {error:#}"
+            ),
+        }
+    }
+    Ok(retired)
+}
+
+/// The lock that serializes, for one session, the retirement of its agent
+/// process ([`retire_paused_processes`]) against an approval's resume of it
+/// (`crate::budget_approval`, which holds it from reading the process's
+/// ownership until it has moved the session out of `paused_by_budget`).
+///
+/// Without it an approval landing between the retirement's read of the
+/// session and its retirement of the process would resume the session into
+/// its live process, which the retirement then ends: the approved session
+/// would be `running` with no process. Under the lock, either the retirement
+/// ends the process first and the approval finds none and resumes the session
+/// through the dormant continuation, or the approval moves the session first
+/// and the retirement, re-reading it, leaves the process alone.
+pub(crate) async fn process_retirement_lock(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let lock = {
+        let mut registry = LOCKS
+            .get_or_init(|| StdMutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Forget the locks nobody holds or waits for (the registry's own
+        // reference is their only one), so the registry holds only the
+        // sessions being retired or resumed right now.
+        registry.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(registry.entry(session_id.to_string()).or_default())
+    };
+    lock.lock_owned().await
+}
+
+/// [`retire_paused_processes`] for one session: whether its process was
+/// retired now.
+async fn retire_if_due(
+    state: &AppState,
+    controller: &dyn crate::dependencies::TaskController,
+    session: &Session,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    // Everything below runs under the session's retirement lock, so an
+    // approval's resume of this session is either wholly before it (and the
+    // status read below sees it) or wholly after it (and finds no process).
+    let _serialized = process_retirement_lock(&session.id).await;
+    // A session with no live process of this server's (already retired,
+    // never launched here, or held by a terminal) has nothing to retire.
+    if controller.agent_process_ownership(&session.id).await != AgentProcessOwnership::DaemonManaged
+    {
+        return Ok(false);
+    }
+    // The listing may be stale: an approval may have resumed the session
+    // before this pass took the lock. Its process is then the approved
+    // session's, and is kept.
+    let still_paused = state
+        .session_store
+        .get_session(&session.id)
+        .await?
+        .is_some_and(|now| now.session.status == SessionStatus::PausedByBudget);
+    if !still_paused {
+        return Ok(false);
+    }
+    let history = crate::handlers::sessions::load_session_history(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        &session.id,
+        "budget_pause_retire",
+    )
+    .await;
+    let Some(pause) = WaitFold::of(&history)
+        .waiting_in(Some(&session.status))
+        .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::BudgetApprovalRequired)
+        .and_then(|waiting| waiting.budget.clone())
+    else {
+        return Ok(false);
+    };
+    let target = crate::spend_dispatch::session_target(state, session)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let caps = Box::pin(crate::spend_dispatch::scope_caps(state, &target, &[]))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let grace_ms = i64::try_from(caps.paused_process_retire_after_secs.saturating_mul(1_000))
+        .unwrap_or(i64::MAX);
+    let tripped_at_ms = i64::try_from(pause.tripped_at_ms).unwrap_or(i64::MAX);
+    if now_ms < tripped_at_ms.saturating_add(grace_ms) {
+        return Ok(false);
+    }
+    let retired = controller.retire_agent_process(&session.id).await?;
+    if retired {
+        tracing::info!(
+            session_id = %session.id,
+            scope = %pause.scope,
+            window = %pause.window,
+            tripped_at_ms,
+            grace_secs = caps.paused_process_retire_after_secs,
+            "retired the idle agent process of a session paused by budget; an approval resumes it \
+             on a fresh process"
+        );
+    }
+    Ok(retired)
+}
+
 /// What [`handle_trip`] did, for its caller's log and its tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TripOutcome {
@@ -270,6 +440,7 @@ pub async fn handle_trip(state: &AppState, trip: &BudgetTrip) -> anyhow::Result<
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &trip.session_id,
+        "budget_pause_trip",
     )
     .await;
     let Some(pause) = WaitFold::of(&history)

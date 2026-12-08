@@ -1349,6 +1349,11 @@ pub(crate) struct DiscoveryWake {
     /// in place of its own watcher (`specs/AHR-Event-Fusion.md`
     /// § "Discovery wakeups through the daemon").
     daemon: Option<DaemonLink>,
+    /// Counts the times the watch began to cover something it did not
+    /// ([`Self::coverage_epoch`]).
+    coverage_epoch: u64,
+    /// The interest last set on [`Shared`].
+    interest: InterestSet,
 }
 
 /// A subscription to the daemon's native-watch hub: its connection's reader
@@ -1406,8 +1411,11 @@ impl DiscoveryWake {
             side_dirs: side_dirs.to_vec(),
             fallback: None,
             daemon: None,
+            coverage_epoch: 0,
+            interest: InterestSet::default(),
         };
-        wake.shared.set_interest(wake.interest(&[]));
+        let interest = wake.interest(&[]);
+        wake.set_interest(interest);
         match force_polling {
             Some(reason) => wake.fallback = Some(reason),
             None => match backend::Backend::new(&wake.shared) {
@@ -1419,6 +1427,27 @@ impl DiscoveryWake {
         }
         wake.warn_fallback();
         wake
+    }
+
+    /// Changes whenever the watch begins to cover something it did not: a
+    /// watch added (or walked again after lost events), a wider interest,
+    /// the daemon taking over or giving back the watch. A change made there
+    /// before was not reported, so discovery's index of the files under its
+    /// roots is rebuilt by a full walk (`specs/AHR-Event-Fusion.md` §
+    /// "Discovery wakeups", "the index of native files"). It does not change
+    /// while the watch stays as it is.
+    pub(crate) fn coverage_epoch(&self) -> u64 {
+        self.coverage_epoch
+    }
+
+    /// Set the interest the watch reports changes for; a different one
+    /// moves the coverage epoch.
+    fn set_interest(&mut self, interest: InterestSet) {
+        if interest != self.interest {
+            self.coverage_epoch += 1;
+            self.interest = interest.clone();
+        }
+        self.shared.set_interest(interest);
     }
 
     /// Whether discovery must run on its timer.
@@ -1553,6 +1582,7 @@ impl DiscoveryWake {
         // The hub watches now: this discovery's own watches are released.
         self.backend = None;
         self.watched.clear();
+        self.coverage_epoch += 1;
         self.daemon = Some(DaemonLink {
             lost,
             updates,
@@ -1565,7 +1595,7 @@ impl DiscoveryWake {
     }
 
     /// The paths watched now, and how (for tests and logs).
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn watched(&self) -> Vec<(PathBuf, WatchMode)> {
         let mut watched = self
             .watched
@@ -1618,6 +1648,7 @@ impl DiscoveryWake {
         // Dropping the backend releases every watch it holds.
         self.backend = None;
         self.watched.clear();
+        self.coverage_epoch += 1;
         self.fallback = Some(reason);
         self.warn_fallback();
     }
@@ -1676,7 +1707,8 @@ impl DiscoveryWake {
         self.roots = roots.to_vec();
         self.side_dirs = side_dirs.to_vec();
         self.learned.clear();
-        self.shared.set_interest(self.interest(&[]));
+        let interest = self.interest(&[]);
+        self.set_interest(interest);
     }
 
     /// What should be watched now, and the project directories found:
@@ -1770,9 +1802,11 @@ impl DiscoveryWake {
                         let _ = link.updates.send(update);
                         link.sent_learned = learned;
                     }
+                    self.coverage_epoch += 1;
                 }
             }
-            self.shared.set_interest(self.interest(&[]));
+            let interest = self.interest(&[]);
+            self.set_interest(interest);
             return false;
         }
         if self.daemon.is_some() {
@@ -1780,6 +1814,7 @@ impl DiscoveryWake {
             // a full pass (the reader asked for it).
             warn!("recorder session watcher: lost the daemon's native watch; watching for itself");
             self.daemon = None;
+            self.coverage_epoch += 1;
             match backend::Backend::new(&self.shared) {
                 Ok(backend) => self.backend = Some(backend),
                 Err(error) => {
@@ -1805,6 +1840,7 @@ impl DiscoveryWake {
             // walk. Re-adding a watched directory keeps its watch.
             let rewalk = std::mem::take(&mut self.shared.lock().rewalk);
             if rewalk {
+                self.coverage_epoch += 1;
                 for (path, mode) in &self.watched {
                     if *mode != WatchMode::Recursive {
                         continue;
@@ -1822,7 +1858,8 @@ impl DiscoveryWake {
         let (targets, found) = self.targets();
         // Interest first: a change in a directory about to be watched is
         // one discovery cares about as soon as it can be reported.
-        self.shared.set_interest(self.interest(&found));
+        let interest = self.interest(&found);
+        self.set_interest(interest);
         if targets == self.watched {
             return false;
         }
@@ -1849,6 +1886,7 @@ impl DiscoveryWake {
                     debug!(path = %path.display(), ?mode,
                         "recorder session watcher: watching native session path");
                     self.watched.insert(path, mode);
+                    self.coverage_epoch += 1;
                 }
                 // Removed since `targets` looked: its parent's watch reports
                 // whatever replaces it, and the next pass looks again.
@@ -1992,6 +2030,7 @@ mod tests {
     const REPORTED_WITHIN: Duration = Duration::from_secs(4);
 
     /// A root of Claude Code's shape, narrowed to `names`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn narrowed(path: PathBuf, names: &[&str]) -> DiscoveryRoot {
         DiscoveryRoot {
             path,

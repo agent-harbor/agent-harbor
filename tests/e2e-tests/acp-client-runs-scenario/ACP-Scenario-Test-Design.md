@@ -777,8 +777,22 @@ let results = run_matrix_test(&agents, &scenario_path, |agent, path| async move 
     run_agent_scenario_test(agent, path).await
 }).await;
 
-assert!(results.has_passes() || results.all_skipped());
+// Every listed agent must pass: a failed cell, a missing binary or an
+// incompatible scenario fails the test.
+ensure_matrix_results_all_passed(&results, &agents)?;
 ```
+
+A matrix lists its agents explicitly, and every listed agent is required.
+`ensure_matrix_results_all_passed` fails the test on a failed cell, on any
+skip, and on fewer passes than listed agents. The one tolerated skip is a host
+that cannot run the agent's binary: the runner's pre-flight probe sets the
+agent's variable from `matrix_tracked_skip_env_vars` (for example
+`AH_TEST_OPENCODE_INCOMPATIBLE`), and the skip is recorded through
+`ci_skip_tracker`, so CI reports it rather than counting it as coverage. A
+matrix that may run where some agents are not installed (an extension proof
+that needs one real cell) instead requires at least one passing cell and
+accepts only `AgentNotAvailable` skips. No matrix passes with every cell
+skipped.
 
 ### Harness Matrix (`harness_matrix.rs`)
 
@@ -802,7 +816,9 @@ pub struct HarnessMatrixResults {
 
 **Parity Checking**:
 
-- Same number of events (within acceptable threshold, ~20%)
+- Event counts within tolerance: the largest count exceeds the smallest by at
+  most half the smallest, or by 4 when that is more, to absorb architectural
+  differences between harnesses (`src/harness_matrix.rs`)
 - Same event types in similar order
 - Same tool calls and execution IDs
 - Same final stop reason
@@ -823,7 +839,6 @@ assert!(results.has_parity());
 
 - Parity tests pass for **LocalTask** and **RestTask** harnesses with MockAgent
 - **AcpClient is skipped** when using MockAgent (requires real agents)
-- Event count threshold is 50% to accommodate architectural differences between harnesses
 
 ### Sandboxed Matrix Runner (`sandboxed_matrix_runner.rs`)
 
@@ -1005,25 +1020,43 @@ different dimensions based on what they're testing:
 
 #### Current Test Scope Decisions
 
-| Test Category       | Agents Used | Execution Modes     | Reasoning                                                       |
-| ------------------- | ----------- | ------------------- | --------------------------------------------------------------- |
-| FS Isolation        | MockAgent   | RestApi             | FS isolation is agent-independent; RestApi tests full path      |
-| Sandbox Properties  | MockAgent   | RestApi             | Sandbox enforcement is agent-independent                        |
-| Working Copy Modes  | MockAgent   | RestApi             | Mode provisioning is agent-independent                          |
-| TTY + Command Trace | Real agents | RestApi             | Tests production capture path (TTY output + command trace shim) |
-| Agent Behavior      | Real agents | RestApi + NativeTui | Agent-specific behavior requires real agents                    |
+| Test Category       | Agents Used                  | Execution Modes     | Reasoning                                                       |
+| ------------------- | ---------------------------- | ------------------- | --------------------------------------------------------------- |
+| FS Isolation        | MockAgent + one native agent | RestApi             | One run per execution authority (see below)                     |
+| Sandbox Properties  | MockAgent + one native agent | RestApi             | One run per execution authority (see below)                     |
+| Working Copy Modes  | MockAgent                    | RestApi             | Mode provisioning is agent-independent                          |
+| TTY + Command Trace | Real agents                  | RestApi             | Tests production capture path (TTY output + command trace shim) |
+| Agent Behavior      | Real agents                  | RestApi + NativeTui | Agent-specific behavior requires real agents                    |
 
-**Why MockAgent is sufficient for some infrastructure tests:**
+**Isolation is tested once per execution authority, not once per agent:**
 
-1. **Sandbox enforcement** happens at the process level (cgroups, namespaces, seccomp).
-   The sandbox (`ah-sandbox`) doesn't know or care which agent binary is inside - it
-   applies the same restrictions regardless of agent type.
+A tool call is executed by one of two authorities, and each enforces isolation
+on its own path:
 
-2. **FS isolation** happens at the filesystem level (git worktrees, overlay mounts,
+- **Host-delegated ACP.** In ACP mode the REST server's ACP client executes file
+  and terminal operations on the agent's behalf and checks each path against the
+  workspace itself (`crates/ah-rest-server/src/acp_client.rs`). MockAgent drives
+  this authority.
+- **Native process tree.** A native agent executes tools in its own process and
+  its children, contained only by `ah-sandbox` and the working-copy layer. One
+  real agent in native mode drives this authority; which agent it is does not
+  matter, because `ah-sandbox` applies the same restrictions to every agent
+  binary.
+
+Each authority runs the same isolation cases, each checking both the denial and
+that nothing changed outside the sandbox: a read and a write of a sibling
+task's workspace, a symlink inside the workspace that points outside it, access
+to secrets the launcher could pass down (environment variables and inherited
+file descriptors), and prohibited network egress. Adding agents beyond one per
+authority adds no isolation coverage.
+
+**Why MockAgent is sufficient for working-copy tests:**
+
+1. **FS isolation** happens at the filesystem level (git worktrees, overlay mounts,
    ZFS/Btrfs snapshots). The isolation layer doesn't know what process is writing
    files - it isolates writes regardless of source.
 
-3. **Working copy provisioning** happens before the agent starts. The REST server
+2. **Working copy provisioning** happens before the agent starts. The REST server
    creates the worktree/overlay/snapshot, then spawns the agent inside it.
 
 **Why Real Agents are needed for TTY + Command Trace tests:**
@@ -1060,7 +1093,7 @@ Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
 | ------------------------------------- | ------------------------------------------------------------ |
 | DirectAcp + Real Agents               | Would need proxy setup; RestApi provides equivalent coverage |
 | NativeTui + MockAgent                 | MockAgent has no native TUI; it's an ACP-only test agent     |
-| All agents × All modes × All profiles | Combinatorial explosion; infrastructure is agent-independent |
+| All agents × All modes × All profiles | Isolation is covered once per execution authority            |
 
 #### Required Test Coverage
 
@@ -1072,7 +1105,8 @@ The following combinations MUST be tested to ensure production code paths work:
 | TTY Capture                   | RestApi + Real Agent   | PTY spawn, output capture, SSE events       |
 | Command Trace Shim            | RestApi + Real Agent   | Shim injection, process tracing, SSE        |
 | Session File Capture          | NativeTui + Real Agent | Session watchers, file format parsing       |
-| Sandbox + FS Isolation        | RestApi + MockAgent    | ah-sandbox, worktrees, overlays (any agent) |
+| Sandbox + FS Isolation        | RestApi + MockAgent    | ACP client path checks, worktrees, overlays |
+| Sandbox + FS Isolation        | RestApi + native agent | ah-sandbox containment of the process tree  |
 
 #### Future Expansion
 

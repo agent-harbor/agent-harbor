@@ -1,0 +1,40 @@
+#+TITLE: The title bar overlay colour and the loading page colour differ on agents, so the window-controls test fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03 (agents); also at 1f6ce30800 and in status-bar-m9e
+  :area: electron-app/src/main/window-controls.ts, electron-app/src/main/loading-page.ts, electron-app/src/main/__tests__/window-controls.test.ts
+  :END:
+
+* Observed
+
+  =src/main/__tests__/window-controls.test.ts= ("before the WebUI reports, the
+  overlay is the loading page colour") expects
+  =DEFAULT_TITLE_BAR_COLORS.color= from =window-controls.ts= to equal
+  =LOADING_PAGE_BACKGROUND= from =loading-page.ts=. On the agents tip
+  =061ffb0a03= the two differ: =window-controls.ts= carries =#05070d= and
+  =loading-page.ts= carries =#181818=. The test fails with
+  =Expected: "#181818" / Received: "#05070d"=.
+
+  The two values are the same on the base =1f6ce30800=, so the failure is not
+  from the status-bar-m9e merge.
+
+  Verified by reading the files at each commit, not by running the test on an
+  agents checkout: both constants are present in the named files at
+  =061ffb0a03=, and the test compares them.
+
+* Expected
+
+  The title bar overlay colour before the WebUI reports is the loading page
+  colour, as the test states. Which constant changes is the owner's decision:
+  both colours are user-visible, so changing either one silently is not this
+  issue's fix.
+
+* Evidence
+
+  - Test log: =~/m9e-ts-full.log= on arch, =[unit] window-controls.test.ts:52=.
+  - Constants: =git show 061ffb0a03:electron-app/src/main/window-controls.ts=
+    (=05070d=) and =git show 061ffb0a03:electron-app/src/main/loading-page.ts=
+    (=181818=).

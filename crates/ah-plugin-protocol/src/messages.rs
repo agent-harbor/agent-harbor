@@ -511,8 +511,10 @@ pub struct SlotForm {
 
 /// What a click on a `slot/upsert` widget does: `kind` is `panel` (open the
 /// plugin's `panel` contribution `panel` as a popup above the widget),
-/// `command` (run the plugin's input command `command`) or `link` (open
-/// `href`).
+/// `command` (run the plugin's input command `command`), `link` (open
+/// `href`) or, from protocol 1.5, `intent` (send the `agent-harbor://` intent
+/// `url` with the plugin's Extension as its origin, `specs/Intents.md` § A
+/// status row widget's `intent` action).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotAction {
@@ -523,6 +525,9 @@ pub struct SlotAction {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub href: Option<String>,
+    /// The intent URL of an `intent` action (protocol 1.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -730,6 +735,122 @@ pub fn is_status_word(status: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+// ---------------------------------------------------------------------------
+// Protocol 1.5 — a plugin's intent request (`specs/Intents.md` § Capabilities,
+// "Using", D5).
+// ---------------------------------------------------------------------------
+
+/// The Host→Core request method a plugin's `ctx.intents.run(url)` becomes
+/// (protocol 1.5, `specs/Intents.md` § Capabilities, D5).
+pub const INTENT_RUN_METHOD: &str = "intent/run";
+/// The Core→Host reply to an [`INTENT_RUN_METHOD`] request (protocol 1.5).
+pub const INTENT_RESULT_METHOD: &str = "intent/result";
+
+/// [`IntentRunError::code`]: the Extension holds no grant covering the
+/// intent, or the form is not offered to Extensions, or the request came from
+/// a shared-tier execution (which holds no tenant's grants).
+pub const INTENT_ERROR_NOT_GRANTED: &str = "not-granted";
+/// [`IntentRunError::code`]: not a known intent form, or malformed.
+pub const INTENT_ERROR_INVALID: &str = "invalid";
+/// [`IntentRunError::code`]: the target surface or session is not there, or
+/// the core does not answer intents (a core of an older minor drops the
+/// method, and the host answers this itself).
+pub const INTENT_ERROR_UNAVAILABLE: &str = "unavailable";
+/// [`IntentRunError::code`]: the target refused it (for example a pinned
+/// session's account switch).
+pub const INTENT_ERROR_REFUSED: &str = "refused";
+
+/// The longest intent URL a plugin may send, in bytes
+/// (`specs/Intents.md` § A status row widget's `intent` action).
+pub const INTENT_URL_MAX_BYTES: usize = 2048;
+
+/// `intent/run` — Host→Core (protocol 1.5): a plugin asks the intents layer
+/// to run `url`, with its Extension as the origin. The envelope's routing tag
+/// names the tenant (`scope: "tenant"`, `tenant`); a shared-tier envelope is
+/// refused. The core resolves the Extension from its installed record,
+/// checks the grant for the URL's form and answers with one
+/// [`IntentResultParams`] echoing `requestId`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRunParams {
+    /// Chosen by the host, unique among its pending requests; echoed back.
+    pub request_id: String,
+    /// The plugin asking (its manifest `id`).
+    pub plugin: String,
+    /// The `agent-harbor://` URL, at most [`INTENT_URL_MAX_BYTES`].
+    pub url: String,
+    /// The viewer the plugin acts for, when it acts for one it was told of in
+    /// `contribution/open`: a `sessions: "viewed"` grant covers only the
+    /// session that viewer shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Why an `intent/run` was refused or failed (protocol 1.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRunError {
+    /// One of `not-granted`, `invalid`, `unavailable`, `refused`
+    /// ([`INTENT_ERROR_NOT_GRANTED`] and the others); a newer minor may add
+    /// codes, which a reader treats as `refused`.
+    pub code: String,
+    /// A sentence for a person, naming the plugin and the reason.
+    pub message: String,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `intent/result` — Core→Host (protocol 1.5): the answer to one
+/// [`IntentRunParams`]. `ok` is true exactly when `error` is absent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentResultParams {
+    /// The request's `requestId`.
+    pub request_id: String,
+    /// The request's `plugin`.
+    pub plugin: String,
+    /// Whether the intent ran.
+    pub ok: bool,
+    /// Why it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<IntentRunError>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl IntentResultParams {
+    /// The intent ran.
+    pub fn ran(request: &IntentRunParams) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            plugin: request.plugin.clone(),
+            ok: true,
+            error: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// A refusal or failure with `code` and a message for a person.
+    pub fn refused(request_id: &str, plugin: &str, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            plugin: plugin.to_string(),
+            ok: false,
+            error: Some(IntentRunError {
+                code: code.to_string(),
+                message: message.into(),
+                extra: Map::new(),
+            }),
+            extra: Map::new(),
+        }
+    }
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
@@ -743,7 +864,7 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 3. Minor 1
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 8. Minor 1
 /// is the `slot/upsert` method and the manifest's slot `location`
 /// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
 /// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
@@ -754,8 +875,28 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// `sessions/query` / `sessions/result` pair ([`SessionsQueryParams`],
 /// [`SessionsResultParams`]); minor 4 is the 2026-11-23 per-viewer status row
 /// content: `session` and `view` on [`ContributionOpenParams`] and `viewer`
-/// on [`ContributionCloseParams`].
-pub const PROTOCOL_MINOR: u32 = 4;
+/// on [`ContributionCloseParams`]; minor 5 is the 2026-11-25 intents layer
+/// (`specs/Intents.md`): the `intent/run` / `intent/result` pair
+/// ([`IntentRunParams`], [`IntentResultParams`]) and the `intent` kind of a
+/// widget's [`SlotAction`] (`url`); minor 6 is the 2026-11-22 core providers: a
+/// `service/invoke` whose provider is the core (`core:github`, the server's
+/// own `forge.provider@1.1` for GitHub) travels Host→Core tagged with the
+/// consumer's tenant and carries the calling `plugin` and the `provider`, and
+/// the core answers with one `service/result` that echoes the `plugin` and
+/// names a failure's `code` ([`crate::services::ServiceInvokeParams`],
+/// [`crate::services::ServiceResultParams`]); minor 7 is the
+/// `repositories.read` capability (RSF-M3, `specs/Repository-State-Fetcher.md`
+/// § "Promotion monitor"): the manifest's `capabilities.repositories` and the
+/// `repositories/query` / `repositories/result` pair
+/// ([`crate::repositories::RepositoriesQueryParams`],
+/// [`crate::repositories::RepositoriesResultParams`]); minor 8 is its
+/// extension (RSF-M4, § "Promotion monitor, part two"): the query's optional
+/// `branchPrefix`, the `repositories/compare` / `repositories/compare-result`
+/// pair ([`crate::repositories::RepositoriesCompareParams`],
+/// [`crate::repositories::RepositoriesCompareResultParams`]) and the
+/// `repositories/changed` notification
+/// ([`crate::repositories::RepositoriesChangedParams`]).
+pub const PROTOCOL_MINOR: u32 = 8;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

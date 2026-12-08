@@ -26,11 +26,11 @@ use std::collections::BTreeMap;
 use ah_local_db::chat_history::{
     AccountSighting, BundleExportFilter, BundleHeader, BundleTrust, ChatAeadCipher, ChatCitation,
     ChatConversationPayload, ChatHistoryError, ChatHistoryFilter, ChatHistoryHasFeature,
-    ChatModelFacetCache, ChatOrigin, ChatOriginFilter, ChatOriginKind, ChatRole, ChatSearchQuery,
-    ChatSessionAccount, ChatSourceCapture, ChatSurface, ChatTurn, CodingSessionIndexInput,
-    CompleteListing, EncryptedChatHistoryStore, EnvelopeInput, EnvelopePage, HistoryScope,
-    ParsedBundle, SessionKind, SessionKindFilter, SyncFailureKind, SyncQueueOptions,
-    SyncReadFailure, SyncReadWrite, UpsertChatSessionRequest, export_bundle_from,
+    ChatModelFacetCache, ChatOrigin, ChatOriginFilter, ChatOriginKind, ChatRole, ChatSearchHit,
+    ChatSearchQuery, ChatSessionAccount, ChatSourceCapture, ChatSurface, ChatTurn,
+    CodingSessionIndexInput, CompleteListing, EncryptedChatHistoryStore, EnvelopeInput,
+    EnvelopePage, HistoryScope, ParsedBundle, SessionKind, SessionKindFilter, SyncFailureKind,
+    SyncQueueOptions, SyncReadFailure, SyncReadWrite, UpsertChatSessionRequest, export_bundle_from,
     import_bundle_into,
 };
 use ah_local_db::history::conversation::{LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE};
@@ -121,6 +121,21 @@ async fn open_stores() -> Stores {
         legacy,
         sds3,
     }
+}
+
+/// A chat-history search's hits as the two stores must agree on them: the
+/// same sessions, snippets and matched turns. Since SDS30 the SDS8 store has
+/// no index and scores BM25 over the sessions it scans, while the SDS3 store
+/// scores over its segment index's candidates, so the scores, and with them
+/// the order of the hits, differ by design
+/// (`specs/Encrypted-Chat-History-Database.md`, "Dropping the blind indices
+/// (SDS30)").
+fn same_hits(mut hits: Vec<ChatSearchHit>) -> Vec<ChatSearchHit> {
+    for hit in &mut hits {
+        hit.bm25_score = 0.0;
+    }
+    hits.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    hits
 }
 
 fn turn(index: u32, role: ChatRole, content: &str, model: Option<&str>) -> ChatTurn {
@@ -610,8 +625,8 @@ async fn assert_same_reads(
                         limit: 5,
                     };
                     assert_eq!(
-                        left.search_unified(&search, kind).await.expect("search"),
-                        right.search_unified(&search, kind).await.expect("search"),
+                        same_hits(left.search_unified(&search, kind).await.expect("search")),
+                        same_hits(right.search_unified(&search, kind).await.expect("search")),
                         "search {query:?} {kind:?} {origin:?} {provider:?} {profile:?}"
                     );
                 }
@@ -623,8 +638,8 @@ async fn assert_same_reads(
             ..ChatSearchQuery::default()
         };
         assert_eq!(
-            left.search(&all).await.expect("search"),
-            right.search(&all).await.expect("search")
+            same_hits(left.search(&all).await.expect("search")),
+            same_hits(right.search(&all).await.expect("search"))
         );
     }
     assert_eq!(
@@ -883,7 +898,31 @@ async fn the_own_source_conversations_follow_the_records() {
             let query = HistoryQuery::parse(text).expect("query");
             let left = legacy.search(&query, filter, 10, &Unfiltered).await.expect("search");
             let right = sds3.search(&query, filter, 10, &Unfiltered).await.expect("search");
-            assert_eq!(left.hits, right.hits, "history search {text:?}");
+            // Since SDS30 the SDS8 store ranks the conversations it lists
+            // (no index narrows them) while the SDS3 store ranks its index's
+            // candidates, so the scores, and the order they give, differ by
+            // design; the hits themselves must not.
+            let found = |hits: &[_]| {
+                let mut found: Vec<(String, String, String)> = hits
+                    .iter()
+                    .map(
+                        |hit: &ah_local_db::history::conversation::HistorySearchHit| {
+                            (
+                                format!("{:?}", hit.conversation),
+                                format!("{:?}", hit.matched_message),
+                                hit.snippet.clone(),
+                            )
+                        },
+                    )
+                    .collect();
+                found.sort();
+                found
+            };
+            assert_eq!(
+                found(&left.hits),
+                found(&right.hits),
+                "history search {text:?}"
+            );
         }
     }
 }
@@ -1154,7 +1193,15 @@ async fn structured_reads_facets_and_status_counts_match() {
             "   ",
         ] {
             let pairs = |hits: Vec<ah_local_db::chat_history::ChatStructuredSearchHit>| {
-                hits.into_iter().map(|h| (h.hit, h.session)).collect::<Vec<_>>()
+                let mut pairs = hits
+                    .into_iter()
+                    .map(|mut h| {
+                        h.hit.bm25_score = 0.0;
+                        (h.hit, h.session)
+                    })
+                    .collect::<Vec<_>>();
+                pairs.sort_by(|a, b| a.0.session_id.cmp(&b.0.session_id));
+                pairs
             };
             assert_eq!(
                 pairs(left.search_sessions_structured(text, &filter, 10).await.expect("search")),
@@ -1193,7 +1240,8 @@ async fn structured_reads_facets_and_status_counts_match() {
         left.conflicting_account_conversations().await.expect("conflicts"),
         right.conflicting_account_conversations().await.expect("conflicts")
     );
-    // After a backfill saves its snapshot, the summaries agree.
+    // What a backfill's snapshot call returns, and what search covers,
+    // agree: neither store keeps a snapshot (SDS30).
     assert_eq!(
         left.save_fts_snapshot("latest").await.expect("save"),
         right.save_fts_snapshot("latest").await.expect("save")

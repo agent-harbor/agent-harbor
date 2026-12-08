@@ -245,15 +245,21 @@ impl MockServerDependencies {
                 .clone()
                 .unwrap_or_else(|| SymbolTable::from_env_var("AH_SCENARIO_DEFINES"));
             match ScenarioLoader::from_sources_with_symbols(sources, symbols) {
-                Ok(loader) => Arc::new(ScenarioSessionStore::new(
-                    loader,
-                    options.speed_multiplier,
-                    options.linger_after_timeline_secs,
-                    // Same `Arc<Database>` that becomes `AppState::db`: the
-                    // scenario store needs it for the durable session-delivery
-                    // inbox its session-bound endpoints require.
-                    Arc::clone(&db),
-                )?),
+                Ok(loader) => {
+                    let store = ScenarioSessionStore::new(
+                        loader,
+                        options.speed_multiplier,
+                        options.linger_after_timeline_secs,
+                        // Same `Arc<Database>` that becomes `AppState::db`: the
+                        // scenario store needs it for the durable session-delivery
+                        // inbox its session-bound endpoints require.
+                        Arc::clone(&db),
+                    )?;
+                    // A fleet scenario plays from now, on the clock
+                    // `GET /__mock__/state` reports.
+                    store.start_fleets(mock_control_state.fleet_clock());
+                    Arc::new(store)
+                }
                 Err(err) => {
                     tracing::warn!(
                         "Falling back to in-memory session store; failed to load scenarios: {err}"
@@ -318,6 +324,7 @@ impl MockServerDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -352,6 +359,7 @@ impl MockServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -363,19 +371,24 @@ impl MockServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
@@ -505,6 +518,9 @@ impl MockServerDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -578,6 +594,9 @@ impl MockServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);
@@ -721,6 +740,19 @@ struct ScenarioSessionStoreInner {
     /// Using DashMap eliminates the dual-RwLock acquisition pattern.
     sessions: DashMap<String, ScenarioSessionWithBroadcaster>,
     scenarios: Vec<ScenarioRecord>,
+    /// The fleet scenarios among the sources (`specs/Scenario-Format.md`
+    /// § Fleet scenarios), each played on its own clock by
+    /// [`ScenarioSessionStore::start_fleets`].
+    fleets: Vec<ah_scenario_format::FleetScenarioRecord>,
+    /// The lifecycle feed of the sessions this store plays
+    /// (`GET /api/v1/session-lifecycle/events`), so a front-end following a
+    /// scenario-backed mock sees sessions appear, change and go (FES-M1).
+    lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// Who sees every event this store plays, as a server's session store
+    /// reports them ([`SessionStore::add_event_observer`]): the inbox tracker,
+    /// so the inbox feed (`GET /api/v1/inbox/events`) of a scenario-backed
+    /// mock moves as a server's does.
+    observers: std::sync::Mutex<Vec<Arc<dyn crate::models::SessionEventObserver>>>,
     speed_multiplier: f64,
     linger_after_timeline_secs: Option<f64>,
     /// Bridge to the surrounding `AppState`'s database, giving this store the
@@ -771,6 +803,15 @@ impl ah_local_db::session_git_state::Store for ScenarioSessionStore {
 
 #[async_trait]
 impl SessionStore for ScenarioSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn crate::models::SessionEventObserver>) -> bool {
+        if let Ok(mut observers) = self.inner.observers.lock() {
+            observers.push(observer);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn publish_recorder_terminal_status(
         &self,
         id: &str,
@@ -860,6 +901,11 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -907,18 +953,21 @@ impl SessionStore for ScenarioSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    origin_front_end: request.origin_front_end.clone().unwrap_or_default(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
-                        request.extras.as_ref(),
+                    created_from_request: true,
+                    extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+                        request.extensions.as_ref(),
                     ),
                     manager_request: None,
                     provisioned_workspace_cleanup: None,
@@ -928,12 +977,14 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
 
                 // Single DashMap insert (no dual-lock acquisition)
+                let created = internal_session.session.clone();
                 self.inner.sessions.insert(
                     session_id.clone(),
                     ScenarioSessionWithBroadcaster {
@@ -947,6 +998,7 @@ impl SessionStore for ScenarioSessionStore {
                         broadcaster: tx,
                     },
                 );
+                self.inner.lifecycle.session_created(&created, Some(None));
 
                 // Select the best-matching scenario based on Levenshtein distance
                 // between the request prompt and each scenario's initial prompt.
@@ -1028,7 +1080,9 @@ impl SessionStore for ScenarioSessionStore {
         stamped.touch();
         let session = &stamped;
         // Update session data
+        let mut previous = None;
         if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
+            previous = Some(entry.session.internal.session.status.clone());
             entry.session.internal = session.clone();
             entry.session.events = Vec::new();
             entry.session.logs = Vec::new();
@@ -1041,6 +1095,9 @@ impl SessionStore for ScenarioSessionStore {
         // (`SessionDeliveryOperation::enqueued_status`), so a cache-only status
         // update would route delivery on a status the session already left.
         self.inner.durable.persist_status(session_id, &session.session).await;
+        self.inner
+            .lifecycle
+            .session_updated(&session.session, previous.as_ref(), Some(None));
 
         self.push_event(
             session_id,
@@ -1053,8 +1110,18 @@ impl SessionStore for ScenarioSessionStore {
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         // Single DashMap remove (session and broadcaster are co-located)
-        self.inner.sessions.remove(session_id);
+        let removed = self.inner.sessions.remove(session_id);
+        self.inner.lifecycle.session_removed(
+            session_id,
+            removed.as_ref().map(|(_, entry)| &entry.session.internal.session),
+            None,
+            Some(None),
+        );
         Ok(())
+    }
+
+    fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
+        Some(self.inner.lifecycle.clone())
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
@@ -1068,7 +1135,7 @@ impl SessionStore for ScenarioSessionStore {
 
         if let Some(status) = &filters.status {
             items.retain(|session| {
-                session.status.to_string().to_lowercase() == status.to_lowercase()
+                ah_rest_api_contract::session_status_filter_matches(status, &session.status)
             });
         }
 
@@ -1080,7 +1147,9 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => {
                         self.push_event(session_id, diff_event)?;
                     }
@@ -1155,17 +1224,39 @@ impl ScenarioSessionStore {
         linger_after_timeline_secs: Option<f64>,
         db: Arc<Database>,
     ) -> Result<Self> {
-        let scenarios = loader.into_records();
-        if scenarios.is_empty() {
+        let (scenarios, fleets) = loader.into_parts();
+        if scenarios.is_empty() && fleets.is_empty() {
             return Err(anyhow::anyhow!(
                 "No scenarios were loaded for the mock REST server"
             ));
+        }
+        // A fleet's agents are checked before anything plays, so a scenario
+        // naming an agent the mock cannot list fails at start-up.
+        for fleet in &fleets {
+            for session in &fleet.scenario.sessions {
+                crate::mock_fleet::fleet_agent(session)
+                    .map_err(|error| anyhow::anyhow!("{}: {error}", fleet.path.display()))?;
+            }
+            for (index, entry) in fleet.scenario.fleet.iter().enumerate() {
+                if let ah_scenario_format::FleetEvent::StatusChanged { status, .. } = entry.event()
+                {
+                    if SessionStatus::from_wire_str(status).is_none() {
+                        anyhow::bail!(
+                            "{}: fleet event {index} names unknown status {status:?}",
+                            fleet.path.display()
+                        );
+                    }
+                }
+            }
         }
 
         Ok(Self {
             inner: Arc::new(ScenarioSessionStoreInner {
                 sessions: DashMap::new(),
                 scenarios,
+                fleets,
+                lifecycle: Default::default(),
+                observers: Default::default(),
                 speed_multiplier,
                 linger_after_timeline_secs,
                 durable: DurableSessionStatusMirror::new(db, "scenario playback store"),
@@ -1212,6 +1303,188 @@ impl ScenarioSessionStore {
         });
     }
 
+    /// Play every fleet scenario among the sources, each on a clock of its
+    /// own that starts now (`specs/Scenario-Format.md` § Fleet scenarios).
+    /// The last fleet's clock is the one `GET /__mock__/state` reports; a mock
+    /// is normally given one fleet.
+    fn start_fleets(&self, shared_clock: &crate::mock_fleet::SharedFleetClock) {
+        for record in self.inner.fleets.clone() {
+            let clock = Arc::new(crate::mock_fleet::FleetClock::start(
+                record.scenario.name.clone(),
+                self.inner.speed_multiplier,
+            ));
+            shared_clock.set(Arc::clone(&clock));
+            let store = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = store.play_fleet(&record.scenario, &clock).await {
+                    tracing::error!(
+                        fleet = %record.path.display(),
+                        "fleet scenario playback failed: {error:#}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Play `fleet` on `clock`: each session appears at its time and plays
+    /// its own timeline from then; each fleet event applies at its time. A
+    /// session's appearance comes before the fleet events of the same
+    /// millisecond, so an event at a session's start finds it.
+    async fn play_fleet(
+        &self,
+        fleet: &ah_scenario_format::FleetScenario,
+        clock: &crate::mock_fleet::FleetClock,
+    ) -> Result<()> {
+        use ah_scenario_format::FleetEvent;
+        enum Step<'a> {
+            Appear(&'a ah_scenario_format::FleetSession),
+            Event(&'a FleetEvent),
+        }
+        let mut steps: Vec<(u64, u8, Step<'_>)> = fleet
+            .sessions_in_order()
+            .into_iter()
+            .map(|(at, session)| (at, 0, Step::Appear(session)))
+            .collect();
+        steps.extend(
+            fleet
+                .events_in_order()
+                .into_iter()
+                // A `sessionStarted` is the appearance above.
+                .filter(|entry| !matches!(entry.event(), FleetEvent::SessionStarted { .. }))
+                .map(|entry| (entry.at_ms(), 1, Step::Event(entry.event()))),
+        );
+        steps.sort_by_key(|(at, order, _)| (*at, *order));
+        for (at, _, step) in steps {
+            sleep(clock.until(at)).await;
+            match step {
+                Step::Appear(session) => self.fleet_session_appears(&fleet.name, session)?,
+                Step::Event(event) => self.apply_fleet_event(event).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Fleet session `session` appears: listed, announced on the lifecycle
+    /// feed, and its timeline played (not a direct session's, whose recording
+    /// is its origin machine's).
+    fn fleet_session_appears(
+        &self,
+        fleet_name: &str,
+        session: &ah_scenario_format::FleetSession,
+    ) -> Result<()> {
+        let agent = crate::mock_fleet::fleet_agent(session)?;
+        let created = crate::mock_fleet::fleet_session(session, agent);
+        let now_ms = current_timestamp();
+        let (tx, _) = broadcast::channel(128);
+        self.inner.sessions.insert(
+            session.id.clone(),
+            ScenarioSessionWithBroadcaster {
+                session: ScenarioSession {
+                    internal: InternalSession {
+                        created_from_request: false,
+                        extensions_request: None,
+                        manager_request: None,
+                        provisioned_workspace_cleanup: None,
+                        session: created.clone(),
+                        logs: vec![],
+                        events: vec![SessionEvent::status(SessionStatus::Running, now_ms)],
+                        observed_timeline: None,
+                        output: None,
+                        fleet_assignment: None,
+                        completion_criteria: None,
+                    },
+                    events: vec![],
+                    logs: vec![],
+                    tool_counter: 0,
+                    active_tool: None,
+                },
+                broadcaster: tx,
+            },
+        );
+        self.inner.lifecycle.session_created(&created, Some(None));
+        if !session.direct && !session.timeline.is_empty() {
+            self.spawn_playback(
+                session.id.clone(),
+                Scenario {
+                    name: format!("{fleet_name}/{}", session.id),
+                    tags: Vec::new(),
+                    terminal_ref: None,
+                    initial_prompt: None,
+                    participants: Vec::new(),
+                    repo: None,
+                    ah: None,
+                    server: None,
+                    acp: None,
+                    rules: None,
+                    fleet: None,
+                    timeline: session.timeline.clone(),
+                    expect: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Apply one fleet event. An inbox item parks the session on a question
+    /// (the events a real agent's park emits); answering it resumes the
+    /// session.
+    async fn apply_fleet_event(&self, event: &ah_scenario_format::FleetEvent) -> Result<()> {
+        use ah_scenario_format::FleetEvent;
+        let now_ms = current_timestamp();
+        match event {
+            FleetEvent::SessionStarted { .. } => Ok(()),
+            FleetEvent::StatusChanged { session, status } => {
+                let status = SessionStatus::from_wire_str(status)
+                    .ok_or_else(|| anyhow::anyhow!("unknown status {status:?}"))?;
+                self.update_status(session, status, now_ms).await
+            }
+            FleetEvent::SessionRemoved { session } => self.delete_session(session).await,
+            FleetEvent::InboxItem {
+                session,
+                kind,
+                text,
+            } => {
+                let request = format!("fleet-{session}-{now_ms}");
+                for park in SessionEvent::awaiting_input_pair(
+                    request.clone(),
+                    AwaitingInputKind::QuestionPending,
+                    now_ms,
+                ) {
+                    self.push_event(session, park)?;
+                }
+                tracing::debug!(session = %session, kind = %kind, "fleet inbox item");
+                self.push_event(
+                    session,
+                    SessionEvent::agent_question(
+                        request,
+                        ah_domain_types::SessionAgentQuestionKind::FreeForm,
+                        text.clone(),
+                        &[],
+                        now_ms,
+                    ),
+                )
+            }
+            // The answer reaches the session as a person's answer does: as its
+            // input, which ends the question's wait (a question outlives its
+            // agent's run, so a status alone ends none: `inbox::status_ends_wait`),
+            // and the agent runs on. Issue
+            // 2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.
+            FleetEvent::InboxItemAnswered { session } => {
+                self.push_event(
+                    session,
+                    SessionEvent::user_input(
+                        "(answered by the fleet scenario)".to_string(),
+                        "text",
+                        None,
+                        None,
+                        now_ms,
+                    ),
+                )?;
+                self.update_status(session, SessionStatus::Running, now_ms).await
+            }
+        }
+    }
+
     async fn playback_loop(&self, session_id: String, scenario: Scenario) -> Result<()> {
         let iterator = PlaybackIterator::new(
             &scenario,
@@ -1246,8 +1519,10 @@ impl ScenarioSessionStore {
         // Take a snapshot under the shard guard and drop it before awaiting:
         // the durable write below must not hold a `DashMap` guard across an
         // await point, and `push_event` needs the same shard afterwards.
+        let mut previous = None;
         let updated = match self.inner.sessions.get_mut(session_id) {
             Some(mut entry) => {
+                previous = Some(entry.session.internal.session.status.clone());
                 entry.session.internal.session.status = status.clone();
                 if status == SessionStatus::Running
                     && entry.session.internal.session.started_at.is_none()
@@ -1269,6 +1544,7 @@ impl ScenarioSessionStore {
         // its timeline had advanced.
         if let Some(session) = updated {
             self.inner.durable.persist_status(session_id, &session).await;
+            self.inner.lifecycle.session_updated(&session, previous.as_ref(), Some(None));
         }
 
         self.push_event(session_id, SessionEvent::status(status, timestamp_ms))
@@ -1667,7 +1943,20 @@ impl ScenarioSessionStore {
                 }
             }
             // Broadcast the event (co-located broadcaster)
-            let _ = entry.broadcaster.send(event);
+            let _ = entry.broadcaster.send(event.clone());
+        } else {
+            return Ok(());
+        }
+        // Report it as a server's store does, once the session's entry is
+        // released.
+        let observers = self
+            .inner
+            .observers
+            .lock()
+            .map(|observers| observers.clone())
+            .unwrap_or_default();
+        for observer in observers {
+            observer.observe(session_id, &event);
         }
         Ok(())
     }
@@ -2274,6 +2563,7 @@ impl RealAgentDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2308,6 +2598,7 @@ impl RealAgentDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2319,19 +2610,24 @@ impl RealAgentDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
+            session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
@@ -2461,6 +2757,9 @@ impl RealAgentDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -2515,6 +2814,9 @@ impl RealAgentDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+        // The inbox follows the store's events, as a server's does, so its
+        // feed moves when a scenario parks or releases a session.
+        state.inbox.watch_store(&state.session_store);
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
         crate::recording_summaries::start(&state);

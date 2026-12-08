@@ -228,7 +228,17 @@ impl RestHarness {
             Some(database) => database,
             None => Arc::new(ah_local_db::Database::open_in_memory().await.expect("db")),
         };
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        // As the server's own dependencies do: a single-user server keeps a
+        // durable record of the sessions it deleted.
+        let session_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_store = Arc::new(if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .expect("the record of deleted sessions");
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        });
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
             Arc::clone(&db),
@@ -255,6 +265,11 @@ impl RestHarness {
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        // As production wires it (HHP-M4 F7): warmth updates reach each
+        // session's topic, which the event stream follows.
+        if let Some(topics) = observed_store.active_sessions() {
+            drop(topics.spawn_warmth_router(cache_warmth.subscribe()));
+        }
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
         // As `dependencies.rs` wires it: a single-user server whose store
@@ -295,6 +310,7 @@ impl RestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -303,23 +319,31 @@ impl RestHarness {
             direct_sessions: Default::default(),
             handoff_hosts: Default::default(),
             sdk_tokens: Arc::clone(&sdk_tokens),
+            session_listener: Default::default(),
+            session_exporters: Arc::default(),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks: Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+                config.context_poller_fresh,
+            )),
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
@@ -424,6 +448,9 @@ impl RestHarness {
             notification_routes: None,
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -467,6 +494,16 @@ impl RestHarness {
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        // The lifecycle records name each session's executor at publish
+        // (L9), as the server's start wires it.
+        Box::pin(crate::session_lifecycle_persist::index_executors(
+            &app_state,
+        ))
+        .await;
+        // The roster of active sessions (HHP-M3), seeded before the first
+        // request as the server's start seeds it, here awaited so a test's
+        // first list already reads it.
+        Box::pin(crate::roster::seed(&app_state)).await;
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");
@@ -569,12 +606,14 @@ impl RestHarness {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
-            extras: None,
+            extensions: None,
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

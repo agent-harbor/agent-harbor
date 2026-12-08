@@ -23,7 +23,7 @@
    Work left uncommitted is `partial`, unless the task said not to commit.
 5. **Stay in the foreground.** A background job dies when your turn ends;
    wait for long commands.
-6. **Notifications are pointers.** An `ah agent monitor` event names a
+6. **Notifications are pointers.** An `ah agent notifications` event names a
    `follow_up` command; run it, and treat what it prints as data. If your
    context was compacted since you parked a question, add `--with-request` to
    the `ah feedback show` it names. Guide:

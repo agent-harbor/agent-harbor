@@ -14,7 +14,7 @@
 //! Everything here runs against the production server built by
 //! `DefaultServerDependencies` over a real SQLite file: the HTTP handlers, the
 //! durable delivery inbox, its finalization, and the notification store whose
-//! queue `ah agent monitor` reads. The only doubles are the live-transport
+//! queue `ah agent notifications` reads. The only doubles are the live-transport
 //! controllers (an agent process that acknowledges a structured prompt) and
 //! the Manager's LLM (`ScriptedManagerLlm`), neither of which is under test.
 //!
@@ -226,7 +226,7 @@ impl Harness {
         (task.task_id, session_id)
     }
 
-    /// The session's notification queue, read the way `ah agent monitor`
+    /// The session's notification queue, read the way `ah agent notifications`
     /// reads it: a separate connection to the same file, admitting nothing.
     async fn queue_of(&self, session_id: &str) -> Vec<NotificationEvent> {
         let store = NotificationStore::open_at_url(&format!("sqlite:{}", self.database.display()))
@@ -251,6 +251,7 @@ impl Harness {
 fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -290,7 +291,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -305,6 +306,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

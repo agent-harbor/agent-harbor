@@ -23,7 +23,12 @@
 //!    terminal action, commits terminal state (SS-2, §8), and only when it is
 //!    bound to the current execution epoch and no authorized input was
 //!    accepted after it. Nothing else closes the obligation: every other
-//!    outcome keeps the desired state open (SS-2, SS-3, SS-6).
+//!    outcome keeps the desired state open (SS-2, SS-3, SS-6). The races of
+//!    a continuation operation are decided here too (§5 "Transition and fork
+//!    evidence", §7.8): a source generation an admitted in-place operation
+//!    fenced is the operation's, so nothing is recovered for it and the
+//!    operation launches its target or rolls back; a stale continuation
+//!    proof is refused and closes nothing. Neither sends any input.
 //! 3. Awaiting-input and suspended sessions stay dormant and receive no
 //!    automatic continuation prompt (§4 step 1). Evidence that is a wait for
 //!    the operator keeps the session dormant awaiting input: a turn end
@@ -55,13 +60,22 @@
 //! capability needs the cause's instruction; `NativeAutoContinue` and
 //! `AttachOnly` need none; `ResumeAwaitingInput` waits for authorized input;
 //! and a non-empty restart capture makes the generation's one instruction be
-//! sent whatever the wake behavior, carrying the capture's summary. An
-//! instruction the capability declares no prompt transport for cannot be
-//! delivered. §5 does not say what then happens, and the question awaits the
-//! specification owner (milestone M3, Outstanding Tasks). Until it is decided
-//! the recovery is blocked ([`BlockReason::InstructionUndeliverable`]): that
-//! keeps the obligation open, starts nothing and makes the gap visible,
-//! instead of resuming without the instruction or dropping it silently.
+//! sent whatever the wake behavior, carrying the capture's summary. Two rules
+//! of SS-10 (operator decisions of 2026-12-05) complete it:
+//!
+//! - **Delivery while awaiting input.** An instruction the capture forces
+//!   under `ResumeAwaitingInput` is delivered just before the next authorized
+//!   input ([`InstructionDeliveryPoint::BeforeNextAuthorizedInput`]), never at
+//!   once: it never starts a turn by itself. Every other instruction is
+//!   delivered with the resume ([`InstructionDeliveryPoint::WithResume`]).
+//! - **No prompt transport.** A required instruction the capability declares
+//!   no prompt transport for is dropped and the session is resumed without
+//!   it. The decision carries the drop
+//!   ([`RecoveryDecision::dropped_instruction`]: the instruction that would
+//!   have been selected and the reason), which the caller records as
+//!   evidence of the session before it resumes (§5 "Persistence"). This
+//!   replaced the provisional block of M3 P2.
+//!
 //! Adopting or reconnecting a surviving execution is no restart,
 //! and never selects an instruction: a process change alone never causes
 //! prompt injection.
@@ -73,9 +87,10 @@
 
 use ah_domain_types::session_supervision::{
     AmbiguityKind, BlockedRecovery, BlockedRecoveryKind, CompletionProof, DesiredProgress,
-    RecoveryCause, RecoveryEvidence, RecoveryEvidenceClass, RecoveryEvidenceRecord,
-    RecoveryInstruction, RecoveryInstructionIdentity, RecoveryInstructionTemplate,
-    RestartCaptureSummary, TerminalActionKind, TerminalObservation, WakeBehavior,
+    DroppedRecoveryInstruction, InstructionDropReason, RecoveryCause, RecoveryEvidence,
+    RecoveryEvidenceClass, RecoveryEvidenceRecord, RecoveryInstruction,
+    RecoveryInstructionIdentity, RestartCaptureSummary, StaleContinuationTarget,
+    TerminalActionKind, TerminalObservation, WakeBehavior,
 };
 use ah_recovery_capability::{
     CompletionVerdict, PromptTransport, RecordedRemoteIdentity, RecoveryCapability, Refusal,
@@ -238,14 +253,6 @@ pub enum BlockReason {
     /// An attach-only capability cannot restore and resume a lost execution
     /// (§4 step 10: never a blind fresh start).
     AttachOnlyCannotRestart,
-    /// The generation's instruction is required (by the wake behavior or a
-    /// non-empty restart capture), but the capability declares no prompt
-    /// transport to deliver it. Provisional: §5 does not settle this case,
-    /// and blocking is the conservative hold until it does (M3, Outstanding
-    /// Tasks).
-    InstructionUndeliverable {
-        template: RecoveryInstructionTemplate,
-    },
     /// The instruction could not be built from the evidence.
     InstructionInvalid { reason: String },
     /// An earlier generation's instruction was consumed and its delivery
@@ -279,14 +286,6 @@ impl BlockReason {
             Self::AttachOnlyCannotRestart => (
                 BlockedRecoveryKind::CapabilityUnproven,
                 "the capability is attach-only and cannot resume a lost execution".to_string(),
-            ),
-            Self::InstructionUndeliverable { template } => (
-                BlockedRecoveryKind::CapabilityUnproven,
-                format!(
-                    "the recovery instruction {} is required but the capability declares no \
-                     prompt transport",
-                    template.id()
-                ),
             ),
             Self::InstructionInvalid { reason } => (
                 BlockedRecoveryKind::CorruptNativeState,
@@ -380,6 +379,19 @@ pub enum RecoveryAction {
     /// §5 last row: preserve state, reconcile, fence and confirm exclusivity
     /// before any replacement.
     PreserveAndReconcile { reason: ReconcileReason },
+    /// §5 "Transition and fork evidence": an admitted in-place continuation
+    /// operation fenced the source generation. Nothing is recovered for that
+    /// generation; the operation owns the session until it commits its
+    /// target or rolls back durably (§7.8), and its target consumes the
+    /// operation's launch spec.
+    DeferToContinuationOperation {
+        operation_id: String,
+        fenced_execution_epoch: u64,
+    },
+    /// §5 "Transition and fork evidence": a completion proof or terminal end
+    /// presented for a generation a transition superseded, or for a fork
+    /// child. It is refused and recorded, and closes nothing.
+    RefuseStaleContinuationProof { target: StaleContinuationTarget },
     /// Recovery cannot proceed safely; the obligation stays open (SS-3).
     Blocked { reason: BlockReason },
     /// The specification leaves the decision open; the obligation stays open
@@ -401,6 +413,31 @@ pub enum NoInstructionReason {
     /// The capability's wake behavior sends no input and the restart capture
     /// is empty.
     WakeBehaviorSendsNone { wake: WakeBehavior },
+    /// An admitted continuation operation owns the session: its target
+    /// consumes the operation's launch spec, and the supervisor sends nothing
+    /// (§5 "Transition and fork evidence").
+    ContinuationOperationOwnsSession,
+    /// The instruction was required, but the capability declares no prompt
+    /// transport: it is dropped and recorded
+    /// ([`RecoveryDecision::dropped_instruction`], SS-10 "No prompt
+    /// transport").
+    NoPromptTransport,
+}
+
+/// When the selected instruction is delivered (§5 SS-10, SS-12). The
+/// delivery itself is the production caller's (milestone M5); the decision
+/// names the point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionDeliveryPoint {
+    /// With the resume, under SS-12: an argv transport consumes it just
+    /// before the spawn, any other once the replacement's launch began.
+    WithResume,
+    /// Just before the next authorized input, and never at once: the
+    /// instruction never starts a turn by itself (SS-10 "Delivery while
+    /// awaiting input", operator decision 2026-12-05). The point of an
+    /// instruction a non-empty capture forces under `ResumeAwaitingInput`.
+    BeforeNextAuthorizedInput,
 }
 
 /// The continuation input of the decision (§5 third column).
@@ -412,11 +449,12 @@ pub enum ContinuationInput {
     },
     /// Nothing is sent until authorized input arrives.
     AwaitAuthorizedInput,
-    /// The generation's one system-authored instruction, and the transport
-    /// the capability declares for it.
+    /// The generation's one system-authored instruction, the transport the
+    /// capability declares for it, and when it is delivered.
     SystemInstruction {
         instruction: Box<RecoveryInstruction>,
         transport: PromptTransport,
+        delivery: InstructionDeliveryPoint,
     },
 }
 
@@ -427,6 +465,13 @@ pub struct RecoveryDecision {
     pub action: RecoveryAction,
     pub continuation: ContinuationInput,
     pub next_desired: DesiredProgress,
+    /// A required instruction dropped because the capability declares no
+    /// prompt transport (SS-10 "No prompt transport"): the instruction that
+    /// would have been selected and the reason. Only a resume carries one.
+    /// The caller records it as evidence of the session before it resumes
+    /// (§5 "Persistence"); the record type is `ah-domain-types`'
+    /// [`DroppedRecoveryInstruction`], so it can be stored.
+    pub dropped_instruction: Option<DroppedRecoveryInstruction>,
 }
 
 impl RecoveryDecision {
@@ -476,6 +521,7 @@ fn decision(
         action,
         continuation,
         next_desired,
+        dropped_instruction: None,
     }
 }
 
@@ -578,6 +624,34 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
                 return reconcile(ReconcileReason::StaleTerminalEvidence, desired);
             }
             return commit(TerminalBasis::AuthorizedAction { kind: action.kind });
+        }
+        // The races of a continuation operation (§5 "Transition and fork
+        // evidence", §7.8). They are decided before dormancy, claims and
+        // survivors: whatever the desired state, a fenced source generation is
+        // the operation's and a stale proof is refused, and neither starts a
+        // recovery or sends input.
+        RecoveryEvidenceRecord::ContinuationSourceFenced {
+            operation_id,
+            fenced_execution_epoch,
+        } => {
+            return decision(
+                RecoveryAction::DeferToContinuationOperation {
+                    operation_id: operation_id.clone(),
+                    fenced_execution_epoch: *fenced_execution_epoch,
+                },
+                ContinuationInput::None {
+                    reason: NoInstructionReason::ContinuationOperationOwnsSession,
+                },
+                desired,
+            );
+        }
+        RecoveryEvidenceRecord::StaleContinuationProof { presented_for, .. } => {
+            return unresolved(
+                RecoveryAction::RefuseStaleContinuationProof {
+                    target: presented_for.clone(),
+                },
+                desired,
+            );
         }
         _ => {}
     }
@@ -729,11 +803,13 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
     if capability.wake == WakeBehavior::AttachOnly {
         return blocked(BlockReason::AttachOnlyCannotRestart, desired);
     }
-    let continuation =
-        match select_instruction(obligation, capability, &classified, restart_capture) {
-            Ok(continuation) => continuation,
-            Err(reason) => return blocked(reason, desired),
-        };
+    let Selection {
+        continuation,
+        dropped,
+    } = match select_instruction(obligation, capability, &classified, restart_capture) {
+        Ok(selection) => selection,
+        Err(reason) => return blocked(reason, desired),
+    };
     let deadlines = [
         observations.backoff_not_before_ms,
         (classified.class() == RecoveryEvidenceClass::VanishedProcess)
@@ -744,15 +820,18 @@ pub fn decide_recovery(input: RecoveryDecisionInput<'_>) -> RecoveryDecision {
         .flatten()
         .filter(|deadline| *deadline > observations.now_ms)
         .max();
-    decision(
-        RecoveryAction::FenceRestoreResume {
-            cause,
-            apply_resource_policy: cause == RecoveryCause::ConfirmedOom,
-            not_before_ms,
-        },
-        continuation,
-        desired,
-    )
+    RecoveryDecision {
+        dropped_instruction: dropped,
+        ..decision(
+            RecoveryAction::FenceRestoreResume {
+                cause,
+                apply_resource_policy: cause == RecoveryCause::ConfirmedOom,
+                not_before_ms,
+            },
+            continuation,
+            desired,
+        )
+    }
 }
 
 /// The block of a new generation while an earlier generation's instruction
@@ -871,10 +950,13 @@ fn decide_remote(
                 return blocked(reason, desired);
             }
             let cause = classified.recovery_cause();
-            let continuation = match cause {
+            let Selection {
+                continuation,
+                dropped,
+            } = match cause {
                 Some(_) => {
                     match select_instruction(obligation, capability, classified, restart_capture) {
-                        Ok(continuation) => continuation,
+                        Ok(selection) => selection,
                         Err(reason) => return blocked(reason, desired),
                     }
                 }
@@ -889,40 +971,64 @@ fn decide_remote(
                         desired,
                     );
                 }
-                None => ContinuationInput::AwaitAuthorizedInput,
-            };
-            decision(
-                RecoveryAction::ContinueRemote {
-                    remote_identity,
-                    cause,
+                None => Selection {
+                    continuation: ContinuationInput::AwaitAuthorizedInput,
+                    dropped: None,
                 },
-                continuation,
-                desired,
-            )
+            };
+            RecoveryDecision {
+                dropped_instruction: dropped,
+                ..decision(
+                    RecoveryAction::ContinueRemote {
+                        remote_identity,
+                        cause,
+                    },
+                    continuation,
+                    desired,
+                )
+            }
         }
+    }
+}
+
+/// What [`select_instruction`] selected: the continuation input, and a
+/// required instruction it had to drop.
+struct Selection {
+    continuation: ContinuationInput,
+    dropped: Option<DroppedRecoveryInstruction>,
+}
+
+/// The input a resume sends when it carries no instruction: none, or (for
+/// `ResumeAwaitingInput`) nothing until authorized input arrives.
+fn input_without_instruction(wake: WakeBehavior) -> ContinuationInput {
+    match wake {
+        WakeBehavior::ResumeAwaitingInput => ContinuationInput::AwaitAuthorizedInput,
+        wake => ContinuationInput::None {
+            reason: NoInstructionReason::WakeBehaviorSendsNone { wake },
+        },
     }
 }
 
 /// The continuation input of a resume with a proven cause (§5, SS-10).
 ///
 /// The instruction is needed when the capability resumes with a prompt, and
-/// is always sent when the restart capture is not empty. A required
-/// instruction the capability has no transport for is, provisionally, a
-/// blocker and never a silent drop (module documentation).
+/// is always sent when the restart capture is not empty. Under
+/// `ResumeAwaitingInput` it is delivered just before the next authorized
+/// input; otherwise with the resume. A required instruction the capability
+/// has no prompt transport for is dropped and returned for recording, and
+/// the session resumes without it (module documentation).
 fn select_instruction(
     obligation: &ObligationSnapshot,
     capability: &RecoveryCapability,
     classified: &RecoveryEvidence,
     restart_capture: Option<&RestartCaptureSummary>,
-) -> Result<ContinuationInput, BlockReason> {
+) -> Result<Selection, BlockReason> {
     let needed = capability.wake == WakeBehavior::ResumeWithPrompt;
     let forced = restart_capture.is_some();
     if !needed && !forced {
-        return Ok(match capability.wake {
-            WakeBehavior::ResumeAwaitingInput => ContinuationInput::AwaitAuthorizedInput,
-            wake => ContinuationInput::None {
-                reason: NoInstructionReason::WakeBehaviorSendsNone { wake },
-            },
+        return Ok(Selection {
+            continuation: input_without_instruction(capability.wake),
+            dropped: None,
         });
     }
     if capability.wake == WakeBehavior::AttachOnly {
@@ -940,12 +1046,31 @@ fn select_instruction(
         reason: error.to_string(),
     })?;
     if capability.prompt_transport == PromptTransport::Undeclared {
-        return Err(BlockReason::InstructionUndeliverable {
-            template: instruction.template().template,
+        let continuation = match capability.wake {
+            WakeBehavior::ResumeAwaitingInput => ContinuationInput::AwaitAuthorizedInput,
+            _ => ContinuationInput::None {
+                reason: NoInstructionReason::NoPromptTransport,
+            },
+        };
+        return Ok(Selection {
+            continuation,
+            dropped: Some(DroppedRecoveryInstruction {
+                instruction,
+                reason: InstructionDropReason::NoPromptTransport,
+            }),
         });
     }
-    Ok(ContinuationInput::SystemInstruction {
-        instruction: Box::new(instruction),
-        transport: capability.prompt_transport,
+    let delivery = if capability.wake == WakeBehavior::ResumeAwaitingInput {
+        InstructionDeliveryPoint::BeforeNextAuthorizedInput
+    } else {
+        InstructionDeliveryPoint::WithResume
+    };
+    Ok(Selection {
+        continuation: ContinuationInput::SystemInstruction {
+            instruction: Box::new(instruction),
+            transport: capability.prompt_transport,
+            delivery,
+        },
+        dropped: None,
     })
 }

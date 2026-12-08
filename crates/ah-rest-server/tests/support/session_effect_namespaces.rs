@@ -243,6 +243,15 @@ async fn test_session_supervision_effect_namespaces_signed_request_role_pg() {
                 })?,
                 None,
             )?;
+            // The instruction refers to its evidence's record, stored first
+            // (Agent Session Supervision §5 "Persistence").
+            store.record_recovery_evidence(&ah_local_db::NewRecoveryEvidence {
+                evidence_record_id: format!("crash-evidence:{recovery_session}"),
+                session_id: recovery_session.clone(),
+                execution_epoch: 0,
+                source: "test-supervisor".to_string(),
+                evidence: instruction.evidence().clone(),
+            }).await?;
             let attempt = store.record_recovery_attempt(&recovery_session, &authority, RecoveryCause::AgentCrash, "identical-provider-root", Some(&instruction)).await?;
             ensure!(attempt.provider_effect_id != "identical-provider-root");
             ensure!(keys.insert(attempt.recovery_attempt_id.clone()) && keys.insert(attempt.provider_effect_id.clone()));

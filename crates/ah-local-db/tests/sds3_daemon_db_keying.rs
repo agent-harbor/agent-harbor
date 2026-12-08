@@ -5,11 +5,11 @@
 //! (`specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
 //! (SDS3)", decision 3b, and § "Who loads the daemon key", decision 3c').
 //!
-//! - The plaintext file is converted only when no other process has it open
-//!   ([`Database::open_daemon_database`]): while another process holds it the
-//!   daemon opens it as it is, and the next start converts it.
-//! - The converted file holds no plaintext, and neither does the replaced
-//!   inode a stale descriptor still names.
+//! - No start converts an existing plaintext file (SDS-AREQ14,
+//!   [`Database::open_daemon_database`]): the daemon opens it as it is and
+//!   serves it, and an explicitly keyed open refuses it. The gated
+//!   conversion and the replaced inode are measured in
+//!   `sds30_gated_conversion.rs`.
 //! - An opener without the key fails clearly and changes nothing.
 //! - A key the daemon installed keys every open of that file in the process,
 //!   and a child the daemon starts is handed it through an inherited pipe.
@@ -24,11 +24,10 @@
 //! directory and every key a fixed test constant, passed directly or written
 //! to a test-owned injected key directory (`AH_TEST_INJECTED_KEYS_DIR`,
 //! decision 3a); no test reaches the OS credential store. The "other process"
-//! is this test binary started again (the `holder_process_entry`,
-//! `handoff_child_entry` and `self_load_child_entry` functions, which do
-//! nothing unless their variable is set), so the lock, the descriptor
-//! inheritance and the environment a process reads are the real ones between
-//! two processes.
+//! is this test binary started again (the `handoff_child_entry` and
+//! `self_load_child_entry` functions, which do nothing unless their variable
+//! is set), so the descriptor inheritance and the environment a process reads
+//! are the real ones between two processes.
 //!
 //! One test double, justified: the self-loading child installs a counting
 //! loader factory (`counting_loader`, through the production hook
@@ -39,9 +38,9 @@
 //! process that does not call the loader and one whose loader fails look the
 //! same from outside.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 
 #[cfg(unix)]
 use ah_process_output::ReliableOutput as _;
@@ -57,7 +56,6 @@ use sqlx::Row as _;
 
 const DAEMON_KEY: [u8; 32] = [0x5a; 32];
 const SENTINEL: &str = "fixture-sentinel-keying-4c9e";
-const HOLD_ENV: &str = "AH_TEST_SDS3_HOLD_DATABASE";
 const CHILD_ENV: &str = "AH_TEST_SDS3_HANDOFF_DATABASE";
 
 fn key() -> SymmetricKey {
@@ -100,6 +98,23 @@ async fn plaintext_fixture(dir: &Path) -> PathBuf {
     path
 }
 
+/// A `daemon.sqlite` created encrypted under [`DAEMON_KEY`], with the
+/// sentinel, closed. (Created, not converted: no open converts a plaintext
+/// file, SDS-AREQ14.)
+async fn keyed_fixture(dir: &Path) -> PathBuf {
+    let path = dir.join("daemon.sqlite");
+    let db = Database::open_sqlite_path_keyed(&path, &PoolConfig::default(), key())
+        .await
+        .expect("create the keyed file");
+    write_sentinel(&db).await;
+    db.close().await;
+    assert!(
+        !sqlite_file_is_plaintext(&path).expect("header"),
+        "the fixture is encrypted"
+    );
+    path
+}
+
 /// Whether `needle` occurs in the file or its `-wal`.
 fn on_disk(path: &Path, needle: &str) -> bool {
     ["", "-wal"].iter().any(|suffix| {
@@ -118,143 +133,59 @@ fn this_binary(entry: &str) -> Command {
     command
 }
 
-/// Start a process that opens `path` as an ordinary opener does and keeps it
-/// open until its standard input closes; returns once it holds the file.
-fn hold_open_in_another_process(path: &Path) -> Child {
-    let mut child = this_binary("holder_process_entry")
-        .env(HOLD_ENV, path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start the holder");
-    let stdout = child.stdout.take().expect("holder stdout");
-    let mut lines = BufReader::new(stdout).lines();
-    loop {
-        let line = lines
-            .next()
-            .expect("the holder ended before holding the file")
-            .expect("read the holder");
-        // libtest prints `test holder_process_entry ... ` before the test's
-        // own output, on the same line.
-        if line.trim_end().ends_with("HOLDING") {
-            break;
+/// SDS-AREQ14: the daemon's start-time open never converts an existing
+/// plaintext file. It opens it as it is and serves it
+/// ([`DaemonDatabaseKeying::LeftPlaintext`], naming the gated step), the file
+/// stays plaintext, and a second start does the same; an explicitly keyed
+/// open refuses it and leaves it byte-identical. Control: a new file is
+/// created encrypted.
+#[tokio::test]
+async fn a_daemon_start_never_converts_an_existing_plaintext_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = plaintext_fixture(dir.path()).await;
+
+    for start in ["first", "second"] {
+        let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
+            .await
+            .expect("the daemon opens a plaintext file");
+        match &keying {
+            DaemonDatabaseKeying::LeftPlaintext(reason) => assert!(
+                reason.contains("ah server encrypt-database"),
+                "the reason names the gated step: {reason}"
+            ),
+            DaemonDatabaseKeying::Keyed => panic!("the {start} start converted the file"),
         }
-    }
-    // Keep reading what the holder prints after (libtest's result line), so
-    // its standard output never meets a closed pipe.
-    std::thread::spawn(move || lines.for_each(drop));
-    child
-}
-
-/// The holder: does nothing unless [`HOLD_ENV`] is set.
-#[tokio::test]
-async fn holder_process_entry() {
-    let Some(path) = std::env::var_os(HOLD_ENV) else {
-        return;
-    };
-    let db = Database::open_sqlite_path(Path::new(&path), &PoolConfig::default())
-        .await
-        .expect("the holder opens the file");
-    assert_eq!(read_sentinel(db.pool()).await, SENTINEL);
-    writeln!(std::io::stdout(), "HOLDING").expect("write to the parent");
-    std::io::stdout().flush().expect("flush");
-    // Hold until the parent closes our standard input.
-    let mut sink = String::new();
-    let _ = std::io::stdin().read_line(&mut sink);
-    db.close().await;
-}
-
-/// Decision 3b: while another process holds the plaintext file, the daemon's
-/// open leaves it plaintext and still serves it; the next start, with the
-/// holder gone, converts it, and the result holds no plaintext.
-#[tokio::test]
-async fn conversion_waits_for_a_daemon_start_that_finds_the_file_unused() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = plaintext_fixture(dir.path()).await;
-
-    let mut holder = hold_open_in_another_process(&path);
-    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("the daemon opens a held file");
-    assert!(
-        matches!(keying, DaemonDatabaseKeying::LeftPlaintext(_)),
-        "a held file is not converted: {keying:?}"
-    );
-    assert!(
-        sqlite_file_is_plaintext(&path).expect("header"),
-        "still plaintext"
-    );
-    assert_eq!(read_sentinel(db.pool()).await, SENTINEL, "and still served");
-    db.close().await;
-
-    drop(holder.stdin.take());
-    assert!(holder.wait().expect("the holder ends").success());
-
-    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("the next start");
-    assert_eq!(keying, DaemonDatabaseKeying::Keyed);
-    assert_eq!(read_sentinel(db.pool()).await, SENTINEL, "the rows survive");
-    assert_eq!(
-        read_sentinel(db.read_pool()).await,
-        SENTINEL,
-        "the read pool is keyed"
-    );
-    db.close().await;
-    assert!(
-        !sqlite_file_is_plaintext(&path).expect("header"),
-        "no plaintext header"
-    );
-    assert!(
-        !on_disk(&path, SENTINEL),
-        "the sentinel is nowhere in the file or its WAL"
-    );
-    for leftover in [".sds3-enc.tmp", "-shm"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(leftover);
-        assert!(!Path::new(&name).exists(), "no {leftover} is left behind");
+        assert_eq!(read_sentinel(db.pool()).await, SENTINEL, "and serves it");
+        db.close().await;
+        assert!(
+            sqlite_file_is_plaintext(&path).expect("header"),
+            "the {start} start left it plaintext"
+        );
     }
 
-    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
+    let before = std::fs::read(&path).expect("read the plaintext file");
+    let error = Database::open_sqlite_path_keyed(&path, &PoolConfig::default(), key())
         .await
-        .expect("a later start");
+        .expect_err("a keyed open never converts");
+    assert!(
+        matches!(&error, Error::PlaintextNotConverted { path: refused } if refused == &path),
+        "{error}"
+    );
     assert_eq!(
-        keying,
-        DaemonDatabaseKeying::Keyed,
-        "a keyed file stays keyed"
+        std::fs::read(&path).expect("read again"),
+        before,
+        "unchanged"
     );
-    db.close().await;
-}
 
-/// A descriptor that still names the replaced plaintext inode reads only a
-/// marker that is not a database: no plaintext remains behind it, and a
-/// SQLite connection on it would fail rather than write where nothing reads.
-#[cfg(unix)]
-#[tokio::test]
-async fn the_replaced_plaintext_inode_holds_no_plaintext() {
-    use std::io::Read as _;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = plaintext_fixture(dir.path()).await;
-    // A plain descriptor takes no SQLite lock, so the conversion proceeds.
-    let mut stale = std::fs::File::open(&path).expect("open the plaintext inode");
-
-    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
+    let new = dir.path().join("new").join("daemon.sqlite");
+    let (db, keying) = Database::open_daemon_database(&new, &PoolConfig::default(), key())
         .await
-        .expect("convert");
-    assert_eq!(keying, DaemonDatabaseKeying::Keyed);
+        .expect("a new file");
+    assert_eq!(keying, DaemonDatabaseKeying::Keyed, "a new file is keyed");
     db.close().await;
-
-    let mut old = Vec::new();
-    stale.read_to_end(&mut old).expect("read the replaced inode");
-    assert!(!old.is_empty(), "the replaced inode holds the marker");
     assert!(
-        !old.starts_with(b"SQLite format 3\0"),
-        "it is not a database"
-    );
-    assert!(
-        !old.windows(SENTINEL.len()).any(|w| w == SENTINEL.as_bytes()),
-        "no plaintext row is left in the replaced inode"
+        !sqlite_file_is_plaintext(&new).expect("header"),
+        "created encrypted"
     );
 }
 
@@ -264,11 +195,7 @@ async fn the_replaced_plaintext_inode_holds_no_plaintext() {
 #[tokio::test]
 async fn an_opener_without_the_key_fails_clearly_and_changes_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = plaintext_fixture(dir.path()).await;
-    let (db, _) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("convert");
-    db.close().await;
+    let path = keyed_fixture(dir.path()).await;
     let before = std::fs::read(&path).expect("read the keyed file");
 
     let error = Database::open_sqlite_path(&path, &PoolConfig::default())
@@ -308,11 +235,7 @@ async fn an_opener_without_the_key_fails_clearly_and_changes_nothing() {
 #[tokio::test]
 async fn an_installed_key_keys_every_open_of_that_file_only() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = plaintext_fixture(dir.path()).await;
-    let (db, _) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("convert");
-    db.close().await;
+    let path = keyed_fixture(dir.path()).await;
 
     // Another spelling of the same file finds the key.
     install_daemon_database_key(&dir.path().join(".").join("daemon.sqlite"), key());
@@ -376,11 +299,7 @@ async fn handoff_child_entry() {
 #[tokio::test]
 async fn a_child_handed_the_key_opens_the_keyed_file() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = plaintext_fixture(dir.path()).await;
-    let (db, _) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("convert");
-    db.close().await;
+    let path = keyed_fixture(dir.path()).await;
 
     let mut without = this_binary("handoff_child_entry");
     without.env(CHILD_ENV, &path).env_remove(DAEMON_DB_KEY_FD_ENV);
@@ -414,22 +333,59 @@ async fn a_child_handed_the_key_opens_the_keyed_file() {
     );
 }
 
-/// The production gate: keying is off in every release build whatever the
-/// environment says, and in a debug build only the test hook turns it on.
+/// The production gate (plan step 6): a release build keys on a platform
+/// whose release builds key the file (Linux, Windows, macOS) and not elsewhere,
+/// whatever the environment says; a debug build keys only when the test hook
+/// asks.
 #[test]
-fn keying_is_off_in_release_builds_and_on_only_by_the_test_hook() {
-    use ah_local_db::daemon_db_key::{TEST_DAEMON_DB_KEYING_ENV, keying_enabled_in};
+fn keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds() {
+    use ah_local_db::daemon_db_key::{
+        RELEASE_BUILD_KEYS_DAEMON_DATABASE, TEST_DAEMON_DB_KEYING_ENV, keying_enabled_in,
+    };
     let on = |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV).then(|| "1".into());
-    assert!(!keying_enabled_in(false, on), "a release build never keys");
+    let off = |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV).then(|| "0".into());
+    // Release builds follow the platform alone.
     assert!(
-        keying_enabled_in(true, on),
-        "the test hook keys a debug build"
+        keying_enabled_in(false, true, |_| None),
+        "a keying platform's release build keys"
     );
-    assert!(!keying_enabled_in(true, |_| None), "off without the hook");
     assert!(
-        !keying_enabled_in(true, |name: &str| (name == TEST_DAEMON_DB_KEYING_ENV)
-            .then(|| "yes".into())),
-        "only `1` turns it on"
+        keying_enabled_in(false, true, off),
+        "the test hook cannot turn a release build off"
+    );
+    assert!(
+        !keying_enabled_in(false, false, |_| None),
+        "other platforms' release builds do not key"
+    );
+    assert!(
+        !keying_enabled_in(false, false, on),
+        "the test hook cannot turn a release build on"
+    );
+    // Debug builds follow the test hook alone, on every platform.
+    for platform_keys in [true, false] {
+        assert!(
+            keying_enabled_in(true, platform_keys, on),
+            "the test hook keys a debug build"
+        );
+        assert!(
+            !keying_enabled_in(true, platform_keys, |_| None),
+            "off without the hook"
+        );
+        assert!(
+            !keying_enabled_in(true, platform_keys, |name: &str| (name
+                == TEST_DAEMON_DB_KEYING_ENV)
+                .then(|| "yes".into())),
+            "only `1` turns it on"
+        );
+    }
+    // Linux, Windows and macOS are the keying platforms since step 6.
+    assert_eq!(
+        RELEASE_BUILD_KEYS_DAEMON_DATABASE,
+        cfg!(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        ))
     );
 }
 
@@ -544,18 +500,6 @@ fn injected_keys_with_daemon_key(dir: &Path) -> PathBuf {
     keys
 }
 
-/// An encrypted daemon database under [`DAEMON_KEY`], with the sentinel.
-#[cfg(unix)]
-async fn encrypted_fixture(dir: &Path) -> PathBuf {
-    let path = plaintext_fixture(dir).await;
-    let (db, keying) = Database::open_daemon_database(&path, &PoolConfig::default(), key())
-        .await
-        .expect("convert");
-    assert_eq!(keying, DaemonDatabaseKeying::Keyed);
-    db.close().await;
-    path
-}
-
 /// What the self-loading child reported.
 #[cfg(unix)]
 struct ChildReport {
@@ -623,7 +567,7 @@ fn run_self_load_child(
 #[tokio::test]
 async fn a_process_the_daemon_did_not_start_loads_the_key_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = encrypted_fixture(dir.path()).await;
+    let path = keyed_fixture(dir.path()).await;
     let keys = injected_keys_with_daemon_key(dir.path());
 
     let report = run_self_load_child(&path, &path, Some(&keys), None);
@@ -669,7 +613,7 @@ async fn a_process_the_daemon_did_not_start_loads_the_key_itself() {
 #[tokio::test]
 async fn a_sandboxed_process_never_calls_the_loader() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = encrypted_fixture(dir.path()).await;
+    let path = keyed_fixture(dir.path()).await;
     let keys = injected_keys_with_daemon_key(dir.path());
     let before = std::fs::read(&path).expect("read the keyed file");
 
@@ -705,7 +649,7 @@ async fn a_sandboxed_process_never_calls_the_loader() {
 
 /// Plan step 1: a plaintext daemon database (not yet converted) opens
 /// without a key and without a load, with keying on, and stays plaintext:
-/// only the daemon converts.
+/// no open converts it (SDS-AREQ14).
 #[cfg(unix)]
 #[tokio::test]
 async fn a_plaintext_daemon_database_opens_without_a_key_load() {
@@ -730,7 +674,7 @@ async fn a_plaintext_daemon_database_opens_without_a_key_load() {
 #[tokio::test]
 async fn a_file_that_is_not_the_daemon_database_is_never_loaded_for() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = encrypted_fixture(dir.path()).await;
+    let path = keyed_fixture(dir.path()).await;
     let keys = injected_keys_with_daemon_key(dir.path());
     let elsewhere = dir.path().join("elsewhere").join("daemon.sqlite");
 
@@ -769,8 +713,7 @@ async fn a_daemon_database_created_while_keying_is_on_is_encrypted() {
 }
 
 /// A key installed for a file that is plaintext (not yet converted) is not
-/// used, so it never converts the file: only the daemon's explicit keyed
-/// open does.
+/// used, so it never converts the file; no open does (SDS-AREQ14).
 #[tokio::test]
 async fn an_installed_key_never_converts_a_plaintext_file() {
     let dir = tempfile::tempdir().expect("tempdir");

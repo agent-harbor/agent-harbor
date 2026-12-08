@@ -8,7 +8,7 @@
 //! whose command stalls: the recorder injects the shim, the shim reports the
 //! command to the recorder's bridge, the bridge's monitor diagnoses and
 //! concludes the stall, and the conclusion is published to the session's
-//! queue in the daemon database the session's `ah agent monitor` reads. The
+//! queue in the daemon database the session's `ah agent notifications` reads. The
 //! agent then unblocks its command, which exits 0: the standing line is
 //! retracted, and the recovery is recorded in the session's recording as
 //! `AntiHaltingResumeConfirmed` — which only an end **with exit code 0**
@@ -76,9 +76,10 @@ use ah_test_process_tree::{MarkedProcess, ProcessTree, marked_processes};
 #[path = "common/takeover_session.rs"]
 mod takeover_session;
 use takeover_session::{
-    Fixture, HarnessShape, ORG, TestLog, ToolCall, make_executable, poll_for,
-    prepare_session_database, process_gone, queue_events, require_fresh_helper_binaries,
-    strip_ansi, tool_from_path, write_harness, write_takeover_config,
+    Fixture, HarnessShape, ORG, TestLog, ToolCall, assert_harness_names_runnable_programs,
+    make_executable, poll_for, prepare_session_database, process_gone, queue_events,
+    require_fresh_helper_binaries, strip_ansi, tool_from_path, write_harness,
+    write_takeover_config,
 };
 
 /// The command every stand-in agent stalls in.
@@ -385,7 +386,7 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              \x20   cwd: MCP_PROJECT, stdio: ['pipe', 'pipe', 'ignore'],\n\
              \x20   env: {{ ...process.env, npm_config_cache: MCP_PROJECT + '/.npm', npm_config_update_notifier: 'false', npm_config_offline: 'true' }},\n\
              \x20 }}));\n\
-             \x20 const direct = spawn('/bin/bash', ['-c', 'exec \"$0\" \"$1\"', {node_js}, MCP_SERVER], {{ stdio: ['pipe', 'pipe', 'ignore'] }});\n\
+             \x20 const direct = spawn({bash_js}, ['-c', 'exec \"$0\" \"$1\"', {node_js}, MCP_SERVER], {{ stdio: ['pipe', 'pipe', 'ignore'] }});\n\
              \x20 direct.stdin.write(JSON.stringify({{ jsonrpc: '2.0', id: 0, method: 'initialize', params: {{}} }}) + '\\n');\n\
              \x20 helpers.push(direct);\n\
              \x20 // Shells the agent runs for itself, idling past every deadline:\n\
@@ -418,6 +419,10 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              }});\n",
         node_js = js(&node),
         npx = js(&npx),
+        // Only an `exec` trampoline for the MCP server, so it is resolved
+        // per host; `shell` below is the program under test and stays as the
+        // caller named it.
+        bash_js = js(&tool_from_path("bash")),
         sleep_helpers = node_sleep_pid_helpers(&sleep_pid_shim(unblock)),
         unblock = js(unblock),
         shell = serde_json::to_string(shell).expect("JSON"),
@@ -869,6 +874,10 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 env!("CARGO_BIN_EXE_ah").into(),
                 "agent".into(),
                 "start".into(),
+                // Unsandboxed, as before SBP-M3 made `local` the default of
+                // `ah agent start`: the executor's launch shape without a
+                // sandbox request.
+                "--no-sandbox".into(),
                 "--agent".into(),
                 "claude".into(),
                 "--no-record".into(),
@@ -1310,10 +1319,10 @@ async fn test_an_agent_started_through_npx_is_monitored() {
 
 // ---------------------------------------------------------------------------
 // Agent Notification Channel M11: `[anti_halting.process_timeouts]` — a stalled
-// command's backoff reminders on a real `ah agent monitor` stream.
+// command's backoff reminders on a real `ah agent notifications` stream.
 // ---------------------------------------------------------------------------
 
-/// The read side of a real `ah agent monitor` process, a root of the test's
+/// The read side of a real `ah agent notifications` process, a root of the test's
 /// process tree: every line it prints, as it prints it.
 struct MonitorStream {
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -1335,7 +1344,7 @@ impl MonitorStream {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null()),
             )
-            .expect("spawn ah agent monitor");
+            .expect("spawn ah agent notifications");
         let stdout = child.stdout.take().expect("the monitor's stdout");
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&lines);
@@ -1395,7 +1404,7 @@ fn appended_at(event: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
 /// A real `ah agent record` session, configured with
 /// `[anti_halting.process_timeouts] mode = "monitor"`, `initial_timeout =
 /// "1s"`, `backoff_multiplier = 2.0`, `max_notification_interval = "4s"`:
-/// the stand-in agent's command stalls, and a real `ah agent monitor`
+/// the stand-in agent's command stalls, and a real `ah agent notifications`
 /// streaming the session prints the conclusion and then, while the command
 /// stays stuck, reminders due 1 s, 3 s and 7 s after it (intervals of 1 s,
 /// 2 s, then 4 s — capped) — each a fresh `process.timeout` line superseding
@@ -1689,7 +1698,7 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
 
 // ---------------------------------------------------------------------------
 // Agent Notification Channel M12: the agent **loop detector** on a real
-// `ah agent monitor` stream — one line for a standing loop, retracted when
+// `ah agent notifications` stream — one line for a standing loop, retracted when
 // the agent does something else.
 // ---------------------------------------------------------------------------
 
@@ -1700,7 +1709,7 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
 /// reports each command the agent spawns, the session's behavioural detectors
 /// (`AntiHaltingMonitor`'s `LoopDetector`, fed by `LiveCommands`) conclude a
 /// `command_loop`, and the class-1 producer publishes it onto the session's
-/// queue — which a real `ah agent monitor` process is streaming.
+/// queue — which a real `ah agent notifications` process is streaming.
 ///
 /// What it pins:
 ///
@@ -2368,7 +2377,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
         "the taken-over command keeps running after the call returned: {}",
         diagnostics(&log)
     );
-    let session = Command::new("/bin/ps")
+    let session = Command::new(ah_test_process_tree::ps_program())
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
         .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -2467,6 +2476,9 @@ async fn test_an_opencode_shell_call_is_released_by_the_takeover() {
 ///   case the relay refuses to interpose on.
 fn write_probe_harness(dir: &Path) -> PathBuf {
     let node = tool_from_path("node");
+    // Resolved per host, never `/bin/bash`: see
+    // `assert_harness_names_runnable_programs`.
+    let bash = tool_from_path("bash");
     let path = dir.join("probe-harness.js");
     std::fs::write(
         &path,
@@ -2494,7 +2506,7 @@ function next(index) {{
   if (call.shape === 'bash_tool' || call.shape === 'timeout_kill') {{
     const outputFile = spec.dir + '/out-' + call.id;
     const out = fs.openSync(outputFile, 'w');
-    const child = spawn('/bin/bash', ['-c', '-l', "eval '" + call.command + "' < /dev/null"], {{
+    const child = spawn('{bash}', ['-c', '-l', "eval '" + call.command + "' < /dev/null"], {{
       detached: true, stdio: ['pipe', out, out], env: TOOL_ENV,
     }});
     let killed = false;
@@ -2517,7 +2529,7 @@ function next(index) {{
   }} else if (call.shape === 'goose_shell') {{
     // No `detached`: the command stays in the agent's session and process
     // group, so it inherits the agent's controlling terminal.
-    const child = spawn('/bin/bash', ['-c', call.command], {{
+    const child = spawn('{bash}', ['-c', call.command], {{
       stdio: ['ignore', 'pipe', 'pipe'],
     }});
     let text = '';
@@ -2529,7 +2541,7 @@ function next(index) {{
     }});
   }} else if (call.shape === 'monitor_tool') {{
     // The Monitor tool watches a command's output as it is written: pipes.
-    const child = spawn('/bin/bash', ['-c', '-l', call.command], {{
+    const child = spawn('{bash}', ['-c', '-l', call.command], {{
       detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: TOOL_ENV,
     }});
     let text = '';
@@ -2545,12 +2557,30 @@ function next(index) {{
 
 next(0);
 "#,
-            node = node.display()
+            node = node.display(),
+            bash = bash.display()
         ),
     )
     .expect("write the probe harness");
     make_executable(&path);
     path
+}
+
+/// The regression test for the probe harness's hardcoded `/bin/bash` spawns,
+/// the counterpart of `the_stand_in_harness_names_programs_that_exist` in the
+/// harness crate.
+///
+/// This harness is generated here rather than in that crate, so its three
+/// spawns were a second copy of the same mistake and needed their own guard.
+/// Before the fix, `test_a_relayed_sessions_ordinary_commands_are_unchanged`
+/// died at "every probe call completes" on any NixOS host, naming neither the
+/// shell nor the path that was missing.
+#[test]
+fn the_probe_harness_names_programs_that_exist() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let harness = write_probe_harness(dir.path());
+    let script = std::fs::read_to_string(&harness).expect("read the probe harness back");
+    assert_harness_names_runnable_programs(&script, "the probe harness");
 }
 
 /// A session whose commands run under the takeover relay is otherwise exactly

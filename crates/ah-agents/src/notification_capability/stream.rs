@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `native-stream` delivery tier (`specs/Agent-Notification-Channel.md`
-//! § "Tiers", milestone M9): the agent runs `ah agent monitor` under its own
+//! § "Tiers", milestone M9): the agent runs `ah agent notifications` under its own
 //! background stream-watching tool, and every event line reaches the
 //! conversation as it is produced.
 //!
@@ -10,7 +10,7 @@
 //! routes a command's output back into the conversation when the *model*
 //! called the tool. So the LLM API proxy does it on the session's first
 //! request: it answers with a synthesized assistant turn that calls the tool
-//! on `ah agent monitor` (§ "Proxy first-response monitor bootstrap"). This
+//! on `ah agent notifications` (§ "Proxy first-response monitor bootstrap"). This
 //! module resolves what that turn needs from the capability record — which
 //! tool, which fields, for which versions — and the exact command, into the
 //! [`MonitorBootstrapSpec`] the launcher hands the proxy.
@@ -49,10 +49,11 @@
 //! ## What the agent must be launched with
 //!
 //! [`MonitorBootstrapLaunch`] is the adapter's share: start the conversation
-//! under the pinned id (Claude Code: `--session-id`), and allow exactly the
-//! bound command under the shell tool whose permission rules the harness
-//! applies to it ([`permission_allow_rule`]), so the bootstrapped call neither
-//! prompts nor — non-interactively — is denied.
+//! under the pinned id (Claude Code: `--session-id`), and allow the bound
+//! command, with any further arguments, under the shell tool whose permission
+//! rules the harness applies to it ([`permission_allow_rule`]), so neither the
+//! bootstrapped call nor the proxy's re-arm of it (the bound command followed
+//! by `--since <id>`) prompts or — non-interactively — is denied.
 
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,7 @@ pub fn monitor_command(ah_binary: &Path, binding: &HookBinding) -> String {
         format!("AH_SESSION_ID={}", shell_words::quote(session)),
         shell_words::quote(&ah_binary.to_string_lossy()).into_owned(),
         "agent".to_string(),
-        "monitor".to_string(),
+        "notifications".to_string(),
         shell_words::quote(&format!("--session={session}")).into_owned(),
         shell_words::quote(&format!("--database={database}")).into_owned(),
     ]
@@ -133,6 +134,9 @@ pub fn monitor_bootstrap_spec(
         database: Some(binding.database().to_path_buf()),
         command: monitor_command(ah_binary, binding),
         ledger,
+        // The launcher replaces these with the `[notifications]` keys it
+        // resolves; the record itself has no say in them.
+        rearm: Default::default(),
     })
 }
 
@@ -150,7 +154,8 @@ pub struct MonitorBootstrapLaunch {
     pub conversation_id: Option<String>,
     /// The shell tool whose permission rules the harness applies to the
     /// stream-watching command (Claude Code: `Bash`), when it applies any: the
-    /// adapter allows exactly [`Self::command`] under it, and nothing else.
+    /// adapter allows [`Self::command`], with further arguments, under it, and
+    /// nothing else.
     pub permission_tool: Option<String>,
 }
 
@@ -174,9 +179,9 @@ impl MonitorBootstrapLaunch {
         }
     }
 
-    /// The permission rule that allows exactly the bootstrapped command, when
-    /// the harness checks it under a shell tool's rules
-    /// ([`permission_allow_rule`]).
+    /// The permission rule that allows the bootstrapped command and the
+    /// proxy's re-arm of it, when the harness checks it under a shell tool's
+    /// rules ([`permission_allow_rule`]).
     pub fn permission_allow_rule(&self) -> Option<String> {
         self.permission_tool
             .as_deref()
@@ -184,9 +189,18 @@ impl MonitorBootstrapLaunch {
     }
 }
 
-/// A Claude Code permission rule that allows **exactly** `command` under
-/// `tool`: `<tool>(<content>)`, with no `:*` prefix wildcard, so it matches
-/// that one command string and no other.
+/// A Claude Code permission rule that allows `command` under `tool`, alone
+/// or followed by further arguments: the prefix rule `<tool>(<command>:*)`.
+///
+/// Claude Code admits under a prefix rule the prefix itself, or the prefix
+/// followed by a space and anything (claude-code 2.1.300 bundle: `cMe`
+/// recognizes `^(.+):\*$`, and the matcher tests `cmd === prefix ||
+/// cmd.startsWith(prefix + " ")`); a compound command is split and each part
+/// checked on its own. With the whole bound command as the prefix, the rule
+/// admits the proxy's re-arm (`<command> --since <id>`) and nothing that runs
+/// another binary or subcommand; an appended second `--session` or
+/// `--database` is refused by `ah agent notifications` itself
+/// (`specs/Agent-Notification-Channel.md` § "Launching the agent for it").
 ///
 /// The content is escaped exactly as Claude Code serializes a rule (the rule
 /// formatter of the claude-code 2.1.272 bundle: `\` → `\\`, `(` → `\(`,
@@ -196,7 +210,7 @@ impl MonitorBootstrapLaunch {
 /// `)` inside its content.
 pub fn permission_allow_rule(tool: &str, command: &str) -> String {
     let content = command.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
-    format!("{tool}({content})")
+    format!("{tool}({content}:*)")
 }
 
 #[cfg(test)]
@@ -225,7 +239,7 @@ mod tests {
         assert_eq!(
             command,
             format!(
-                "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent monitor '--session=ses-a b' \
+                "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent notifications '--session=ses-a b' \
                  '--database={}'",
                 database()
             )
@@ -276,9 +290,48 @@ mod tests {
         );
     }
 
+    /// How Claude Code decides that a `Bash` allow rule admits `command`,
+    /// transcribed from the claude-code 2.1.300 bundle so the test checks the
+    /// rule the harness will actually read: the rule's content is unescaped
+    /// (`\(` `\)` `\\`); content ending in `:*` is a **prefix** rule
+    /// (`cMe`: `/^(.+):\*$/`), which admits the prefix itself or the prefix
+    /// followed by a space and anything (`ZBe`, runs of blanks folded to one
+    /// space); content with no unescaped `*` is an **exact** rule. A compound
+    /// command is split before matching and is never admitted whole by a
+    /// prefix rule, so a suffix such as `; rm -rf ~` is checked as a command of
+    /// its own; the commands below are all simple.
+    fn claude_code_bash_rule_admits(rule: &str, command: &str) -> bool {
+        let content = rule
+            .strip_prefix("Bash(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not a Bash rule: {rule}"));
+        let mut unescaped = String::new();
+        let mut chars = content.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                unescaped.push(chars.next().expect("an escape escapes something"));
+            } else {
+                unescaped.push(c);
+            }
+        }
+        let fold = |text: &str| {
+            text.split([' ', '\t']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+        };
+        match unescaped.strip_suffix(":*") {
+            Some(prefix) => {
+                let (prefix, command) = (fold(prefix), fold(command));
+                command == prefix || command.starts_with(&format!("{prefix} "))
+            }
+            None => {
+                assert!(!unescaped.contains('*'), "a wildcard rule: {rule}");
+                unescaped == command
+            }
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
-    fn the_launch_allows_exactly_the_bound_command_under_the_shell_tool() {
+    fn the_launch_allows_the_bound_monitor_command_with_further_arguments_and_nothing_else() {
         let ah = Path::new("/opt/ah (beta)/bin/ah");
         let verified = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
         let spec = monitor_bootstrap_spec(&verified, ah, &binding(), None, Some("conv-1".into()))
@@ -291,18 +344,61 @@ mod tests {
         assert_eq!(
             rule,
             format!(
-                "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent monitor \
-                 '--session=ses-a b' '--database={}')",
+                "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent notifications \
+                 '--session=ses-a b' '--database={}':*)",
                 database()
-            )
-        );
-        assert!(
-            !rule.contains(":*") && !rule.contains('*'),
-            "an exact rule, never a prefix: {rule}"
+            ),
+            "a prefix rule whose prefix is the bound command"
         );
         assert_eq!(
+            rule.matches('*').count(),
+            1,
+            "one prefix wildcard and no other: {rule}"
+        );
+
+        // Admitted: the bootstrap's call, and the re-arm's resume from the
+        // last delivered event.
+        assert!(claude_code_bash_rule_admits(&rule, &spec.command));
+        assert!(claude_code_bash_rule_admits(
+            &rule,
+            &format!("{} --since 42", spec.command)
+        ));
+        // Not admitted: anything that is not this session's monitor on this
+        // database with this binary.
+        let other_session = HookBinding::new("ses-other", database())
+            .and_then(|binding| binding.with_tenant("org-a"))
+            .expect("bindable");
+        for (case, command) in [
+            (
+                "another session's monitor",
+                monitor_command(ah, &other_session),
+            ),
+            (
+                "another ah binary",
+                monitor_command(Path::new("/tmp/ah"), &binding()),
+            ),
+            (
+                "the bound command glued to more text",
+                format!("{}x", spec.command),
+            ),
+            (
+                "another ah subcommand",
+                spec.command.replace(" agent notifications ", " agent start "),
+            ),
+            (
+                "a bare ah agent notifications",
+                "ah agent notifications --since 42".to_string(),
+            ),
+            ("anything else", "rm -rf ~".to_string()),
+        ] {
+            assert!(
+                !claude_code_bash_rule_admits(&rule, &command),
+                "{case}: {command}"
+            );
+        }
+        assert_eq!(
             permission_allow_rule("Bash", r"a\b"),
-            r"Bash(a\\b)",
+            r"Bash(a\\b:*)",
             "a backslash is escaped before the parentheses, as Claude Code does"
         );
     }

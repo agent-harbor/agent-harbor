@@ -1,0 +1,35 @@
+#+TITLE: The hosted request role can UPDATE the append-only recovery-evidence ledger
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agents e4262e12fd (M3 deliverable 1 review)
+  :area: crates/ah-migrate/src/lib.rs (session-supervision ledger convergence); crates/ah-rest-server/src/dependencies.rs (boot posture check); crates/ah-local-db/migrations/postgres/20261207000100_session_recovery_evidence.up.sql
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Agent-Session-Supervision.md §5 "Persistence": each piece of
+  evidence is a durable, append-only record of the session.
+
+* Observed
+
+  =session_recovery_evidence= joined =HOSTED_SESSION_SUPERVISION_LEDGER_TABLES=.
+  =ah-migrate= converges every table on that list to the same posture, and
+  the =ah-rest-server= boot check asserts it: request SELECT, INSERT and
+  UPDATE, never DELETE. So on hosted PostgreSQL the request role may update
+  an evidence row. Append-only holds only because =SessionObligationStore=
+  has no update path; the migration comment says so. A refusing trigger was
+  not used because the migration range check admits no trigger that raises
+  (docs/Database-Migrations.md, "The range check").
+
+  The other ledger tables need UPDATE (their rows advance); this one does
+  not.
+
+* What would close it
+
+  A per-table privilege for the evidence ledger (request SELECT and INSERT
+  only), converged by =ah-migrate= and asserted by the boot posture check,
+  with a hosted test in which an UPDATE as the request role is refused.

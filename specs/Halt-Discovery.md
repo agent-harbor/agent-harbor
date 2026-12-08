@@ -151,7 +151,9 @@ it. Both versions re-send a retryable server error (`code: server_error`), and
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), "Rate-limit
   absorbed"): the proxy publishes one episode per request (or WebSocket turn)
   on its notification socket, and the recorder writes it to the session's AHR
-  file as a `ProxyRateLimitAbsorbed` event. A transparent retry and a
+  file as a `ProxyRateLimitAbsorbed` event, followed by the
+  `ProxyRateLimitAbsorbedReason` that records the held answer as an overload,
+  so the metric counts it as `proxy.overload`. A transparent retry and a
   rewrite after output each count; a hand-off at the end of the budget does
   not, because the overload then reaches the agent, and neither do the
   retries of a request (or WebSocket turn) that then fails or is abandoned.
@@ -209,21 +211,28 @@ Serves: HD-AREQ2.
 
 ### Classifying silence
 
-The proxy tracks each session's last LLM exchange. When no new request has
-arrived for `threshold`, it classifies the silence by how that exchange ended:
+The proxy tracks each session's last LLM exchange. When nothing has passed for
+`threshold` (no new request, and no response byte of a request in flight), it
+classifies the silence by how that exchange ended. A session that has sent no
+request yet is measured from the opening of its capture session:
 
-| Class               | Last exchange                                         | Usual meaning                                                                    |
-| ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `awaiting_upstream` | a request is still in flight, with no response bytes  | the provider or the network hung                                                 |
-| `awaiting_tool`     | the response ended by asking for a tool call          | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
-| `error_returned`    | the proxy returned an error status or a failed stream | the agent gave up after an error (Codex's "at capacity" is one)                  |
-| `turn_ended`        | the response ended the turn normally                  | the agent is waiting for input                                                   |
+| Class                    | Last exchange                                                | Usual meaning                                                                    |
+| ------------------------ | ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `awaiting_first_request` | none: the capture session was opened and no request followed | the agent is stuck at startup (a prompt, a login, a crash loop)                  |
+| `awaiting_upstream`      | a request is still in flight, its response unfinished        | the provider or the network hung                                                 |
+| `awaiting_tool`          | the response ended by asking for a tool call                 | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
+| `error_returned`         | the proxy returned an error status or a failed stream        | the agent gave up after an error (Codex's "at capacity" is one)                  |
+| `turn_ended`             | the response ended the turn normally                         | the agent is waiting for input                                                   |
 
 `turn_ended` is a halt only in an unattended session: one started with a task
 or `/goal` (for example by `ah agent start`, or a fleet driver), or one marked
 non-interactive. It is not a halt when a human has typed into the session
 after that turn ended. For that, the recorder's input stream is the source of
-truth.
+truth. `awaiting_first_request`, like `turn_ended`, is a halt only in an
+unattended session.
+
+☐ Not implemented: `awaiting_first_request`
+([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org), H6).
 
 ### Configuration
 
@@ -232,7 +241,7 @@ truth.
 enabled = false            # opt-in
 threshold = "10m"          # humantime; a bare number is refused
 on_silence = "notify"      # "notify" | "investigate"
-unattended_only = true     # suppress turn_ended in attended sessions
+unattended_only = true     # suppress turn_ended and awaiting_first_request in attended sessions
 ```
 
 ### What happens on silence
@@ -326,8 +335,12 @@ The investigator gets read access to:
   repository's open issues.
 
 It runs sandboxed. It has no write access to the stalled session's workspace,
-and none of that session's credentials. It cannot send input to the stalled
-session, resume it or end it.
+and none of that session's credentials: it gets its own managed home and its
+own credential selection, inherits none of the stalled session's credential
+environment, and the stalled session's managed home and the credential store
+are hidden from its sandbox, not merely read-only. A launcher that cannot hide
+them refuses the investigation. It cannot send input to the stalled session,
+resume it or end it.
 
 That last sentence is **enforced, not asserted**, in three independent places:
 
@@ -377,13 +390,42 @@ That last sentence is **enforced, not asserted**, in three independent places:
 
   What a sandboxed agent is handed this socket for — its own events, its
   prompt subscription, and the reads — is untouched. Requests that **start**
-  work, or write state no session depends on, are a separate boundary which
-  this one does not claim to own: `LaunchTask`, `LaunchCommands`,
-  `PrepareWorkspace` (resource creation at a caller-chosen path),
-  `SetMcpConfigPath` (daemon-wide, and so a poisoning primitive for every
-  future launch) and `SaveDraftTask` (a dashboard composition nobody has
-  launched, under a caller-chosen id). See
-  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+  work, or write state no session depends on, are a separate boundary, the
+  **launch boundary**, decided on 2026-11-25 (manager ruling on
+  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session`
+  and `2026-11-25-a-sandboxed-workload-sees-all-of-a-visible-ah-home-daemon-sock-included-and-may-repoint-the-next-agents-mcp-config`,
+  both removed with the change). The same gate, on the same kernel
+  attestation, refuses four of them to a peer that does not attest
+  unsandboxed, with a refusal of its own that names the launch boundary:
+  - `SetMcpConfigPath` replaces the daemon-wide MCP configuration path,
+    which every session the daemon prepares afterwards is started with
+    (`--mcp-config`). An MCP configuration names programs the next agent
+    starts, outside the sandbox the request came from.
+  - `LaunchTask` starts work. Locally it fails today, but a launch whose
+    `fleet` names a connected server is created on that server through the
+    daemon's credentialed connection (Self-Hosted-Fleet M14), before the
+    task manager is consulted.
+  - `SaveDraftTask` upserts a draft under a caller-chosen id, defacing
+    someone's unsent composition.
+  - `PrepareWorkspace` creates a workspace at a caller-chosen path; the
+    daemon is unsandboxed, so it would let a sandboxed workload create files
+    outside its sandbox (manager ruling of 2026-11-26).
+
+  No sandboxed caller needs any of them: they are sent by the dashboard,
+  the TUI and the CLI, which create sandboxes. Their refusals use each
+  request's own response shape (`SetMcpConfigPath`'s acknowledgement
+  carries no result, so it is refused as a control-plane error).
+
+  One request of the same kind stays answered, with its reason written
+  beside the gate: `LaunchCommands` computes the argv a launch would use
+  from the caller's own parameters and mutates nothing.
+
+  The filesystem half of the same path is closed by the sandbox: on Linux
+  and macOS the daemon's control socket in a state root, `$AH_HOME`
+  included, is hidden from the workload
+  ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS1, note of
+  2026-11-25), so the gate holds for a peer that reaches the socket by
+  another route.
 
   Each of those verdicts is written out per request beside the gate's own
   classification, rather than implied by a request's position in a list.
@@ -473,7 +515,7 @@ spec section of the detector that covers it. The list is assembled from
 and this spec. It lives in [Halt-Mechanisms.md](Halt-Mechanisms.md), and an
 accepted `novel` issue adds an entry when its fix lands.
 
-The four silence classes above are **not** entries: a class is what the
+The silence classes above are **not** entries: a class is what the
 cause-agnostic detector could see before anyone knew the cause — the
 investigation's input — and every entry can present as more than one class.
 `Halt-Mechanisms.md` says so, and a verdict naming a `silence.*` id is
@@ -481,15 +523,6 @@ refused with that reason rather than as an unknown id.
 
 ### Coverage notes
 
-- **Credential isolation is by provisioning, not by the filesystem.** The
-  investigation gets its own managed home and its own credential selection,
-  and inherits none of the stalled session's credential environment. It does
-  **not** have the stalled session's credential files hidden from it: the
-  direct launchers expose no path-hiding flag, and a static-mode sandbox seals
-  the tree read-only rather than removing it. "None of that session's
-  credentials" therefore holds for what the investigating agent is _given_ and
-  not for what a determined one could read off disk. Closing that needs a
-  launcher flag for the sandbox's existing blacklist, which is its own change.
 - The investigation tests run on **Linux and macOS**. Measured on `m4`
   (macOS 25.5.0, arm64) at 2026-11-02, every count equal to the Linux one:
   `ah-tui` `silence_investigation.rs` 18 passed (its two `#[cfg(unix)]`
@@ -666,10 +699,11 @@ record` supervises Codex directly — the `rewriting` and
     retryable error with `Retry-After`, and Codex's own retries complete the
     turn that the same overloads end without the proxy.
   - Each non-transient class reaches Codex unchanged and is never retried.
-- **Silence classification**: scenario sessions end in each of the four
+- **Silence classification**: scenario sessions end in each of the five
   classes with a short threshold, and each produces exactly one incident with
   the right class. An attended session whose human types after `turn_ended`
-  produces none.
+  produces none, and neither does an attended session nobody has typed into
+  before its first request.
 - **Investigation**: a scripted investigator stands in for the real agent. The
   tests prove that launch, the read-only boundary (an attempt to send input to
   the stalled session is refused), verdict recording, issue filing into a

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Storybook stories for the OSS Marketplace FRAMEWORK (EX17), over the
- * stand-in Extras surface (`stand-ins/marketplace.ts`): the offered catalog,
+ * stand-in Extensions surface (`stand-ins/marketplace.ts`): the offered catalog,
  * the ONE install path, and an effective default set that Install changes, so
  * Install round-trips into the "installed" badge and the effective-set panel.
  */
@@ -23,7 +23,7 @@ export default {
 type Story = StoryObj<typeof MarketplaceFramework>;
 
 /**
- * Loaded catalog: two offered Extras (agent pieces + `[[ui_plugins]]`) with an
+ * Loaded catalog: two offered Extensions (agent pieces + `[[ui_plugins]]`) with an
  * empty effective set, so both show the Install action. Installing round-trips
  * into the "installed" badge and the effective-set panel.
  */
@@ -32,7 +32,7 @@ export const Default: Story = {
 };
 
 /**
- * One Extra already installed: it renders the "installed" badge and appears in
+ * One Extension already installed: it renders the "installed" badge and appears in
  * the effective default set, while the other still offers Install.
  */
 export const WithInstalled: Story = {
@@ -48,11 +48,16 @@ export const Loading: Story = {
   render: () => <MarketplaceFramework api={createStandInMarketplaceApi({ browse: 'pending' })} />,
 };
 
-/** Empty: the registry offers no Extras. */
+/** Empty: the registry offers no Extensions. */
 export const Empty: Story = {
   render: () => (
     <MarketplaceFramework
-      api={createStandInMarketplaceApi({ browse: { registry: '/srv/market', extras: [] } })}
+      api={createStandInMarketplaceApi({ browse: { registry: '/srv/market', extensions: [] } })}
     />
   ),
+};
+
+/** The registry could not be read: the catalog's error. */
+export const CatalogError: Story = {
+  render: () => <MarketplaceFramework api={createStandInMarketplaceApi({ browse: 'fails' })} />,
 };

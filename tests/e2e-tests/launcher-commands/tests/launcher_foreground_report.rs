@@ -21,7 +21,7 @@
 //! proxy, so nothing can reach a provider. Nothing in Agent Harbor is mocked.
 //!
 //! The result is read the way a caller reads it: the report file in the store,
-//! `ah session report <id>`, and `ah agent monitor --session <id>` for the
+//! `ah session report <id>`, and `ah agent notifications --session <id>` for the
 //! `session.finished` event.
 //!
 //! @tag ah-cli
@@ -248,6 +248,15 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.root.path().join(".config"))
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`),
+            // so a host whose file declares a fleet server does not have this
+            // fixture's daemon sign in to it with the host's declared API key
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist).
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
             .env("AH_SOCKET_DIR", self.root.path().join("sockets"))
@@ -450,13 +459,13 @@ impl Fixture {
         }
     }
 
-    /// The one `session.finished` event `ah agent monitor` reads for the
+    /// The one `session.finished` event `ah agent notifications` reads for the
     /// session: a launch publishes it once, not once per layer that settles it.
     fn finished_event(&self, session_id: &str) -> serde_json::Value {
         let monitored = self.ah(&["agent", "monitor", "--session", session_id]);
         assert!(
             monitored.status.success(),
-            "`ah agent monitor --session {session_id}` drains the ended session's queue:\n{}",
+            "`ah agent notifications --session {session_id}` drains the ended session's queue:\n{}",
             self.describe(&monitored)
         );
         let mut finished: Vec<serde_json::Value> = String::from_utf8_lossy(&monitored.stdout)

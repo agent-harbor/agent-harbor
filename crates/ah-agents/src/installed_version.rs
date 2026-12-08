@@ -48,6 +48,11 @@ pub enum VersionProbeError {
 
     #[error("`{} --version` printed no version{}", .binary.display(), output_note(.output))]
     Unparseable { binary: PathBuf, output: String },
+
+    /// The binary was not run because running it would start a desktop GUI
+    /// (the ZCode desktop app, `crate::zcode_probe`).
+    #[error("`{}` was not run: {reason}", .binary.display())]
+    Refused { binary: PathBuf, reason: String },
 }
 
 fn output_note(output: &str) -> String {
@@ -149,7 +154,13 @@ pub(crate) async fn detect_version_output_within(
     timeout: Duration,
 ) -> crate::traits::AgentResult<std::process::Output> {
     use crate::traits::AgentError;
-    bounded_probe_output(command, timeout).await.map_err(|error| match error {
+    // Once per binary in this process and on this host
+    // (`crate::version_probe_cache`, RA-M8).
+    let output = crate::version_probe_cache::cached_output(command, |command| {
+        bounded_probe_output(command, timeout)
+    })
+    .await;
+    output.map_err(|error| match error {
         BoundedOutputError::Spawn(source) if source.kind() == std::io::ErrorKind::NotFound => {
             AgentError::AgentNotFound(binary.to_string())
         }
@@ -176,9 +187,23 @@ pub(crate) async fn detect_version_output_within(
 /// A non-zero exit, no version in the output, a spawn failure or a timeout is
 /// an error; nothing is guessed.
 pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, VersionProbeError> {
+    // A `zcode` may be the ZCode desktop app, which opens its window for any
+    // argument (`crate::zcode_probe`); it is inspected, not run.
+    if is_zcode_executable(binary) {
+        if let Err(reason) = crate::zcode_probe::check_probe_target(binary) {
+            return Err(VersionProbeError::Refused {
+                binary: binary.to_path_buf(),
+                reason,
+            });
+        }
+    }
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
     command.arg("--version");
-    let output = match bounded_probe_output(command, timeout).await {
+    let output = match crate::version_probe_cache::cached_output(command, |command| {
+        bounded_probe_output(command, timeout)
+    })
+    .await
+    {
         Ok(output) => output,
         Err(BoundedOutputError::Spawn(source) | BoundedOutputError::Wait(source)) => {
             return Err(VersionProbeError::Spawn {
@@ -217,6 +242,14 @@ pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, Vers
             output: combined,
         }
     })
+}
+
+/// Whether `binary` is named `zcode` (`zcode.exe`, `zcode.cmd`, … on Windows).
+fn is_zcode_executable(binary: &Path) -> bool {
+    binary
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(crate::zcode_probe::ZCODE_EXECUTABLE_NAME))
 }
 
 /// [`version_of`] for synchronous callers such as a session writer.

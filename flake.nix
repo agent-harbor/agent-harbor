@@ -147,6 +147,40 @@
     # prebuilt binary (fetchurl), so the extra nixpkgs is only eval overhead.
     llm-agents.url = "github:numtide/llm-agents.nix";
 
+    # MiniMax Code (`mcode`) is packaged by `llm-agents.nix` from a revision
+    # newer than the `llm-agents` pin above. Moving that pin would also move the
+    # dev shell's `grok` (0.2.82 -> 1.0.77), so this input takes the newer
+    # revision's source only (`flake = false`, no transitive inputs) and
+    # nix/package-sets/tools.nix builds its `packages/minimax-code/package.nix`
+    # with our nixpkgs. That expression rebuilds the native `better-sqlite3`
+    # addon, which a plain `--ignore-scripts` npm install leaves unbuilt.
+    llm-agents-minimax-code = {
+      url = "github:numtide/llm-agents.nix/3c4f3e7ccf54c7279659536160f9c58de38073c1";
+      flake = false;
+    };
+
+    # uv2nix builds the inference node's Python engines (Speaches,
+    # Kokoro-FastAPI, the MiniCPM-o talker) from their own `uv.lock`s, so each
+    # gets exactly the versions its upstream tested, pinned by hash
+    # (specs/Inference-Node.md IN-AREQ10; the operator chose this on
+    # 2026-11-29, inference-node question 7 (a)). See
+    # nix/inference-node-python.nix and https://pyproject-nix.github.io/uv2nix/.
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";

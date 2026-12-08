@@ -22,12 +22,16 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Terminal Status**
 
-- **Definition**: A session status meaning no further events will arrive for
-  that session. `completed`, `failed`, `cancelled`, `stopped`, `finished` and
-  `reclaimed`.
+- **Definition**: A session status meaning no further events of the session's
+  current execution will arrive. `completed`, `failed`, `cancelled`,
+  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `interrupted` end only the execution: the session is `Dormant`, keeps its
+  resources and can be resumed under the same id, and a resumed execution
+  produces events again
+  ([Agent Session Supervision](Agent-Session-Supervision.md) § 2.1).
 - **Code**: `SessionStatus::is_terminal`;
   `ah_notification_routing::agent_session_records::TERMINAL_STATUSES` for the
-  raw column.
+  raw column. Both hold all seven statuses above.
 - **Notes**: Distinct from **Terminal Outcome**. A status omitted from the
   terminal set does not produce an error; it strands every monitor and waiter
   that exits on one.
@@ -149,8 +153,9 @@ refer to the canonical term and include the legacy name in parentheses.
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
   repository's agentic mainline (`agents`, or `latest` in a spec repository).
-  A branch is active while a milestones file declaring it has a milestone that
-  is not completed, or while a live session works on it.
+  When a branch is active is
+  [Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
+  rule.
 - **Notes**: Defined by the operator on 2026-11-19, replacing **initiative**:
   "I'm moving towards dropping the vaguely defined term initiative in favor of
   the precisely defined term 'active branch'. An active branch is a shared
@@ -368,8 +373,8 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Workspace Index**
 
-- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent monitor` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
-- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent monitor`.
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
 **Manager Journal**
@@ -406,6 +411,11 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
 - **Notes**: Flow: record → transcribe → correct → parse intent → read back → OK → route. See [Communication-Channels.md](Communication-Channels.md#voice-channel).
+
+**Rough Note**
+
+- **Definition**: A voice memo recorded on the go that expects no answer; kept as a note draft and later distilled, with other notes, into proposals the user reviews.
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md#rough-notes). _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 **Transcription**
 
@@ -484,9 +494,15 @@ agentic` sits inside.
 
 **Session**
 
-- **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
-- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
-- **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+- **Definition**: The unit of agent work, under one session id, that contributes to task progress. Belongs to exactly one task. A session runs one or more executions: `stopped` and `interrupted` end only the current one (**Terminal Status**), and resuming starts the next under the same id. Each execution has a monotonic execution epoch, and only reports of the current epoch are stored ([Agent Session Supervision](Agent-Session-Supervision.md) § 3, § 3.3).
+- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths; the execution epoch in `crates/ah-local-db/src/session_fence.rs`.
+- **Notes**: Multiple sessions per task. An execution is bounded by the context window and execution time. Not the **Execution ID**, which names a tool or shell execution inside a session.
+
+**Session Subset**
+
+- **Definition**: The narrowed workspace a session runs in: a copy-on-write instance of a full workspace baseline holding only the repositories (and, for a repository, the path prefixes) the session selected, prepared and published as a record rather than a path ([Workspace-Repositories.md § Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
+- **Code**: `crates/ah-session-subset` (`SessionSubsetStore`, `PublishedSessionSubset`, `SessionSubsetRequest`); a preparer keeps its state in `subsets/`.
+- **Notes**: Formerly "session view". Not the session viewer (`ah session view`, the TUI and WebUI session views) nor the REST `SessionView`, which show a session's activity.
 
 **Execution Strategy**
 
@@ -821,9 +837,11 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   [Organizations-and-Teams.md](Organizations-and-Teams.md)). Distinct from
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
-- **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`tenant_id`) stays
-  the RLS key. Do not conflate a Team with an Organization.
+- **Notes**: `team_id` is an ownership **sub-scope** on team-owned resources,
+  never an isolation boundary — the organization (`org_id`) stays the RLS key. A
+  resource that is not a team's belongs to a member's personal profile
+  ([Organizations-and-Teams.md → Resource Ownership](Organizations-and-Teams.md#resource-ownership)).
+  Do not conflate a Team with an Organization.
 
 **Active Team**
 
@@ -1069,7 +1087,32 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   audit, review sweep, test gap or QA session.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
-  It stops when its yield of confirmed issues falls below its floor.
+  It stops when its yield of confirmed issues falls below its floor. It is
+  started by an issue-hunting trigger or by hand, never by a remedy on its
+  own (amended 2026-11-26).
+
+**Issue-Hunting Trigger**
+
+- **Definition**: A trigger binding or scheduled task in a workspace that
+  starts issue-hunting campaigns, set up by the fleet manager with the
+  operator's agreement, for example when ready work falls below a level, at
+  night while the operator is away, or when quota is about to reset unused.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Triggers.md](../ah-lib/guides/Issue-Hunting-Triggers.md)
+  and [Backlog-Remedies.md → Hunt](Fleet-Balance/Backlog-Remedies.md#6-hunt).
+  Recorded in `.ah/manager/issue-hunting.md`.
+
+**Low-Backlog Alert** (`fleet.backlog_low`)
+
+- **Definition**: A default fleet condition raised when ready work runs
+  quite low (by default at most 0.8 times what compute and inference could
+  run, for 4 hours) after a period of plenty (at least 1.5 times, for 24
+  hours within 14 days). It prompts the fleet manager to start a
+  conversation with the operator about hunting triggers.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Backlog-Remedies.md → The low-backlog condition](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low).
+  It never pages a person; it wakes the fleet manager and feeds trigger
+  bindings. A new period of plenty re-arms it.
 
 **Provisional Issue**
 

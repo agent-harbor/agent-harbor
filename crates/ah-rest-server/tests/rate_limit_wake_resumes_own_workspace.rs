@@ -114,6 +114,7 @@ impl TaskController for LaunchRecordingController {
 fn request(working_copy: &str, workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -153,7 +154,7 @@ fn request(working_copy: &str, workspace: &Path) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -168,6 +169,7 @@ fn request(working_copy: &str, workspace: &Path) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

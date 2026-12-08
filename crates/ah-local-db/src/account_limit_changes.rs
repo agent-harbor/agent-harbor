@@ -11,20 +11,20 @@
 //!   [`crate::AccountLimitStore`] ([`crate::AccountLimitStore::for_database`]),
 //!   which reach subscribers at once through an in-process broadcast
 //!   ([`AccountLimitChanges::notify`]);
-//! * writes another process makes, above all `llm-api-proxy`'s passive
-//!   recorder, which writes straight into the daemon database (sink (a)). No
-//!   in-process channel can carry those. A **watcher** therefore runs while
-//!   anyone subscribes ([`crate::Database::watch_account_limit_changes`]) and
-//!   once every [`WATCH_INTERVAL`] compares a fingerprint of the tables:
-//!   SQLite's `PRAGMA data_version` on a connection of its own (it changes
-//!   when *another* connection commits,
-//!   <https://www.sqlite.org/pragma.html#pragma_data_version>; a dedicated
-//!   connection makes every other connection, in-process or not, another
-//!   one), and on PostgreSQL a digest of the account limits tables' row
-//!   versions ([`POSTGRES_FINGERPRINT`]). A fingerprint may also change
-//!   when nothing a subscriber serves did (a store's row-locking no-op
-//!   `UPDATE` on a replay, a write to another organization); that costs
-//!   the subscriber one re-read that finds nothing to send.
+//! * writes another process makes. On **SQLite** there are none while a daemon
+//!   runs (RA-M1b): the daemon is the file's only writer, the proxy's passive
+//!   recorder posts to its ingest route and the `ah credentials` commands send
+//!   their observations through the daemon, and each of those writes goes
+//!   through a notifying store, so no process polls the file. (Before RA-M1b a
+//!   **watcher** compared `PRAGMA data_version` once a second to see the
+//!   proxy's direct writes; it is gone.) On **PostgreSQL**, where a hub's other
+//!   processes write the tables, a watcher still runs while anyone subscribes
+//!   ([`crate::Database::watch_account_limit_changes`]) and once every
+//!   [`WATCH_INTERVAL`] compares a digest of the account limits tables' row
+//!   versions ([`POSTGRES_FINGERPRINT`]). A fingerprint may also change when
+//!   nothing a subscriber serves did (a store's row-locking no-op `UPDATE` on
+//!   a replay, a write to another organization); that costs the subscriber one
+//!   re-read that finds nothing to send.
 //!
 //! A notification says only that something changed (and, from the
 //! broadcast, where). Subscribers re-read the rows they serve and compare
@@ -34,8 +34,8 @@
 //! committed after it would never be newer than any later scan, and would be
 //! missed for good.
 //!
-//! One watcher runs per [`crate::Database`] however many subscribe, and it
-//! stops when the last subscriber is gone.
+//! On PostgreSQL one watcher runs per [`crate::Database`] however many
+//! subscribe, and it stops when the last subscriber is gone.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,6 +73,12 @@ pub struct AccountLimitChange {
     pub org_id: Option<String>,
     /// The account written, when known (in-process writes).
     pub account_id: Option<String>,
+    /// This notice's number: one more than the last notice's, per
+    /// [`AccountLimitChanges`]. A read that began after
+    /// [`AccountLimitChanges::generation`] returned `n` sees every write whose
+    /// notice is numbered `n` or less, since a notice is sent after its write
+    /// commits; subscribers that share reads key them by it.
+    pub seq: u64,
 }
 
 /// The change notifications of one database. Owned by [`crate::Database`],
@@ -84,6 +90,8 @@ pub struct AccountLimitChanges {
     /// with the subscriber count, so a watcher never stops while a new
     /// subscriber counts on it.
     watcher_running: Mutex<bool>,
+    /// The number of the last notice sent ([`AccountLimitChange::seq`]).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for AccountLimitChanges {
@@ -99,7 +107,20 @@ impl AccountLimitChanges {
         Self {
             sender,
             watcher_running: Mutex::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The number of the last notice sent: a read that starts after this
+    /// returns sees every write announced up to it.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next notice's number. Taken when the notice is sent, after its
+    /// write committed.
+    fn next_seq(&self) -> u64 {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 
     /// Announce a write this process made. Without subscribers this does
@@ -110,6 +131,7 @@ impl AccountLimitChanges {
             origin: ChangeOrigin::InProcess,
             org_id: Some(org_id.to_string()),
             account_id: Some(account_id.to_string()),
+            seq: self.next_seq(),
         });
     }
 
@@ -128,11 +150,15 @@ impl AccountLimitChanges {
     ) -> broadcast::Receiver<AccountLimitChange> {
         let mut running = self.lock_running();
         let receiver = self.sender.subscribe();
-        if !*running {
+        // RA-M1b S4b: a SQLite database has one writer while a daemon runs,
+        // and that writer announces what it writes (`notify`), so nothing
+        // polls the file. The watcher is for PostgreSQL, where other
+        // processes of a hub write the tables.
+        if backend == DatabaseBackend::Postgres && !*running {
             *running = true;
             let changes = Arc::clone(self);
             let pool = pool.clone();
-            tokio::spawn(async move { changes.run_watcher(pool, backend).await });
+            tokio::spawn(async move { changes.run_watcher(pool).await });
         }
         receiver
     }
@@ -164,8 +190,8 @@ impl AccountLimitChanges {
         }
     }
 
-    async fn run_watcher(self: Arc<Self>, pool: AnyPool, backend: DatabaseBackend) {
-        let mut probe = FingerprintProbe::new(pool, backend);
+    async fn run_watcher(self: Arc<Self>, pool: AnyPool) {
+        let mut probe = FingerprintProbe::new(pool);
         let mut last = probe.read().await;
         let mut ticker = tokio::time::interval(WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -185,6 +211,7 @@ impl AccountLimitChanges {
                         origin: ChangeOrigin::Watcher,
                         org_id: None,
                         account_id: None,
+                        seq: self.next_seq(),
                     });
                 }
                 last = Some(current);
@@ -193,50 +220,24 @@ impl AccountLimitChanges {
     }
 }
 
-/// Reads the fingerprint of the account limits tables.
+/// Reads the fingerprint of the account limits tables (PostgreSQL).
 struct FingerprintProbe {
     pool: AnyPool,
-    backend: DatabaseBackend,
-    /// SQLite: the watcher's own connection, detached from the pool so that
-    /// `PRAGMA data_version` sees the pool's commits as another connection's.
-    connection: Option<sqlx::AnyConnection>,
 }
 
 impl FingerprintProbe {
-    fn new(pool: AnyPool, backend: DatabaseBackend) -> Self {
-        Self {
-            pool,
-            backend,
-            connection: None,
-        }
+    fn new(pool: AnyPool) -> Self {
+        Self { pool }
     }
 
     async fn read(&mut self) -> Option<Fingerprint> {
-        let result = match self.backend {
-            DatabaseBackend::Sqlite => self.read_sqlite().await,
-            DatabaseBackend::Postgres => self.read_postgres().await,
-        };
-        match result {
+        match self.read_postgres().await {
             Ok(fingerprint) => Some(fingerprint),
             Err(error) => {
                 tracing::debug!(%error, "account limits watcher: could not read the fingerprint");
-                // Reconnect on the next read in case the connection broke.
-                self.connection = None;
                 None
             }
         }
-    }
-
-    async fn read_sqlite(&mut self) -> Result<Fingerprint, sqlx::Error> {
-        if self.connection.is_none() {
-            self.connection = Some(self.pool.acquire().await?.detach());
-        }
-        let connection = self.connection.as_mut().ok_or(sqlx::Error::PoolClosed)?;
-        let version: i64 = sqlx::query("PRAGMA data_version")
-            .fetch_one(&mut *connection)
-            .await?
-            .try_get(0)?;
-        Ok(Fingerprint::DataVersion(version))
     }
 
     async fn read_postgres(&mut self) -> Result<Fingerprint, sqlx::Error> {
@@ -250,15 +251,16 @@ impl FingerprintProbe {
 /// commit changed the tables in between.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fingerprint {
-    /// SQLite: `PRAGMA data_version` of the watcher's own connection.
-    DataVersion(i64),
     /// PostgreSQL: the digest [`POSTGRES_FINGERPRINT`] reads.
     RowVersions(String),
 }
 
 /// The PostgreSQL fingerprint: an MD5 digest of every row's `xmin` in the
-/// windows, credential facts and collector tables, and in the hub's device
-/// rosters and statuses (milestone AL39), each in primary-key order.
+/// windows, credential facts and collector tables, in the hub's device
+/// rosters and statuses (milestone AL39), and in the latest account bindings
+/// (milestone EWS10), each in primary-key order. A table left out is a table
+/// whose writes by another process, such as a second hub replica, nobody
+/// announces until some other table changes.
 ///
 /// `xmin` is the id of the transaction that wrote a row version
 /// (<https://www.postgresql.org/docs/current/ddl-system-columns.html>). Every
@@ -272,7 +274,7 @@ enum Fingerprint {
 /// than the current maximum (two writes within one millisecond, a clock that
 /// stepped back, another device's clock behind this one) keeps both values
 /// unchanged and would never be announced. The tables hold one row per
-/// account and window, device or collector (history is in
+/// account and window, account binding, device or collector (history is in
 /// `account_limit_observations`, which is not read), so digesting every
 /// `xmin` once a second is cheap.
 const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
@@ -288,4 +290,6 @@ const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
                  FROM account_limit_device_rosters), '') || '|' || \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
-                 FROM account_limit_device_status), '')) AS fingerprint";
+                 FROM account_limit_device_status), '') || '|' || \
+       COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, account_id) \
+                 FROM account_limit_latest_bindings), '')) AS fingerprint";

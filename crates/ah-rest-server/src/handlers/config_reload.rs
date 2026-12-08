@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::state::MarketplaceCatalogSnapshot;
-use ah_extras::Registry;
+use ah_extensions::Registry;
 use ah_local_db::{
     ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment, TenantContext,
 };
@@ -71,7 +71,7 @@ pub(crate) fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bo
 
 /// Resolve the signed Marketplace registry directory the reload re-scans:
 /// `AH_EXTRAS_MARKETPLACE` when set (the server's `--marketplace <DIR>`), else
-/// the workspace's org-internal `.ah/org/extras` set relative to the server's
+/// the workspace's org-internal `.ah/org/extensions` set relative to the server's
 /// working directory (the same default the browse endpoint uses).
 fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     if let Some(dir) = std::env::var_os("AH_EXTRAS_MARKETPLACE") {
@@ -79,7 +79,7 @@ fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     }
     let cwd = std::env::current_dir()
         .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
-    Ok(cwd.join(".ah/org/extras"))
+    Ok(cwd.join(".ah/org/extensions"))
 }
 
 /// The `servers` subsystem's reload: re-read the `[servers.<name>]` catalog from
@@ -393,7 +393,7 @@ async fn transition_removed_to_disabled(
             org_id,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
@@ -405,7 +405,7 @@ async fn transition_removed_to_disabled(
         return Ok(None);
     };
     let (mut document, mut enforced) = (fragment.document, fragment.enforced);
-    if !ah_extras::has_enabled_key(&document, name) {
+    if !ah_extensions::has_enabled_key(&document, name) {
         return Ok(None);
     }
 
@@ -425,11 +425,11 @@ async fn transition_removed_to_disabled(
 
     // Set + pin `extensions.<name>.disabled` via the shared EX16 state-machine helper,
     // leaving the enabling key untouched.
-    ah_extras::apply_removed_disabled(
+    ah_extensions::apply_removed_disabled(
         &mut document,
         &mut enforced,
         name,
-        &ah_extras::RemovalRemediation {
+        &ah_extensions::RemovalRemediation {
             reason: Some(REMOVED_REASON.to_string()),
             remediation: remediation.clone(),
             remediation_file: remediation_file.clone(),
@@ -443,7 +443,7 @@ async fn transition_removed_to_disabled(
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced,
                 updated_by: None,
@@ -476,7 +476,7 @@ async fn transition_added_clears_disabled(
             org_id,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
@@ -495,7 +495,7 @@ async fn transition_added_clears_disabled(
         return Ok(());
     }
 
-    ah_extras::clear_disabled(&mut document, &mut enforced, name);
+    ah_extensions::clear_disabled(&mut document, &mut enforced, name);
 
     store
         .upsert_fragment(
@@ -503,7 +503,7 @@ async fn transition_added_clears_disabled(
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced,
                 updated_by: None,

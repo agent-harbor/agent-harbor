@@ -253,6 +253,16 @@ export interface TaskBudget {
   unit?: BudgetUnit;
 }
 
+/**
+ * The part of a task's `sandbox` request this client sends: the profile
+ * selection. The server accepts the other `sandbox` keys too
+ * (`specs/REST-Service/API.md`).
+ */
+export interface TaskSandboxRequest {
+  /** `disabled` runs the task's agents without a sandbox. */
+  profile?: string;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -272,6 +282,12 @@ export interface CreateTaskRequest {
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
   working_copy_mode?: string;
+  /**
+   * The sandbox the task's agents run in. Omitted, they run under the
+   * launcher's default profile, `local`; `{ profile: 'disabled' }` runs them
+   * without a sandbox (`specs/REST-Service/API.md`, `sandbox`).
+   */
+  sandbox?: TaskSandboxRequest;
   /** Delivery configuration */
   delivery?: Delivery;
   /** Output configuration */
@@ -390,13 +406,19 @@ export interface CreateTaskRequest {
    */
   allowedTools?: string[];
   /**
-   * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
+   * Per-task Extension overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
-   * `without` removals the launch dialog assembles from its per-task Extras
+   * `without` removals the launch dialog assembles from its per-task Extensions
    * toggles. Omitted (default) falls through to the layered `[extensions] default`
-   * set, exactly like the Rust `CreateTaskRequest.extras` field.
+   * set, exactly like the Rust `CreateTaskRequest.extensions` field. The key was
+   * `extras` before the Extensions rebrand; the server refuses it now.
    */
-  extras?: ExtrasRequest;
+  extensions?: ExtensionsRequest;
+  /**
+   * The front-end that creates the task, which its sessions record as their
+   * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
 }
 
 /**
@@ -573,6 +595,90 @@ export interface FleetExecutor {
 export interface FleetExecutorsResponse {
   items: FleetExecutor[];
   total: number;
+}
+
+// =============================================================================
+// Session search (`GET /api/v1/search/sessions`)
+// =============================================================================
+//
+// The wire types of `crates/ah-rest-api-contract/src/session_search.rs`: the
+// hit schema of `specs/Federated-Session-Search.md` §5, served by the server's
+// session index (`specs/Fleet-Session-Archive.md` §4, milestone FSA5). Field
+// names are the server's (snake_case), as it serializes them.
+
+/** The parameters of `GET /api/v1/search/sessions`. */
+export interface SessionSearchParams {
+  /** The query text (`specs/Hub-Synced-Session-Search.md`, HSS2 language). */
+  q: string;
+  /** Hits to return, 1 to 100 (the server's default is 20). */
+  limit?: number;
+  /** Only sessions of this agent (`claude-code`, `codex`, …). */
+  agent?: string;
+}
+
+/** An `agent_harbor` hit: a session the server holds (recorded live, or imported). */
+export interface AgentHarborSessionSearchHit {
+  session_kind: 'agent_harbor';
+  session_id: string;
+  task_id?: string | null;
+  title: string;
+  /** `local` for a session that ran on the server itself, else the executor id. */
+  origin_node: string;
+  origin_server?: string | null;
+  agent_type: string;
+  created_at: string;
+  updated_at: string;
+  matched_snippet: string;
+  /** In `[0, 1)`; higher ranks first. */
+  score: number;
+  has_filesystem_snapshots: boolean;
+  /** An imported session's provenance (absent for a session recorded by Agent Harbor). */
+  native_session_id?: string;
+  native_file_path?: string;
+  node_hostname?: string;
+  working_directory?: string;
+  /** Where the best match was found (`user_message`, `tool_call`, …). */
+  matched_in?: string;
+  pull_requests?: string[];
+}
+
+/** An `agent_native` hit: a native session an executor found in place. */
+export interface AgentNativeSessionSearchHit {
+  session_kind: 'agent_native';
+  session_id: string;
+  /** The agent that wrote the session (`claude-code`, `codex`, …). */
+  source_agent: string;
+  title: string;
+  origin_node: string;
+  origin_server?: string | null;
+  node_hostname: string;
+  native_file_path: string;
+  working_directory?: string | null;
+  created_at?: string | null;
+  updated_at: string;
+  matched_snippet: string;
+  score: number;
+  has_filesystem_snapshots: boolean;
+  resumable: boolean;
+  forkable: boolean;
+}
+
+/** One session that matched a search, tagged by `session_kind`. */
+export type SessionSearchHit = AgentHarborSessionSearchHit | AgentNativeSessionSearchHit;
+
+/** `GET /api/v1/search/sessions` without `stream=true`. */
+export interface SessionSearchResponse {
+  query: string;
+  /** Ranked, best first. */
+  hits: SessionSearchHit[];
+  total_hits: number;
+  /** More sessions were candidates than one search verifies. */
+  truncated?: boolean;
+  elapsed_ms: number;
+  index_features?: string[];
+  unserved?: { part: string; needs: string; reason: string }[];
+  /** Did-you-mean suggestions for query words no session holds. */
+  suggestions?: string[];
 }
 
 /**
@@ -1134,6 +1240,20 @@ export interface VcsConfig {
  *
  * Represents a single agent execution session.
  */
+/**
+ * The front-end a session was started from (specs/Session-Lifecycle.md
+ * FES-AREQ10): a built-in value, or the id of a front-end an extension
+ * contributes. `unknown` when it was not recorded; show no label for it.
+ */
+export type OriginFrontEnd =
+  | 'cli'
+  | 'ah-lite'
+  | 'webui'
+  | 'tui'
+  | 'manager'
+  | 'unknown'
+  | (string & Record<never, never>);
+
 export interface Session {
   /** Unique session identifier */
   id: string;
@@ -1232,6 +1352,11 @@ export interface Session {
   contextReconstructionWarning?: string | undefined;
   /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
   priority?: SessionPriority | undefined;
+  /**
+   * The front-end the session was started from (specs/Session-Lifecycle.md
+   * FES-AREQ10). Absent from an older server: read it as `unknown`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
   /**
@@ -1340,7 +1465,15 @@ export type InboxItemKind =
   | 'login_request'
   | 'approval_request'
   | 'async_feedback'
-  | 'budget_approval_required';
+  | 'budget_approval_required'
+  // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
+  | 'security_approval'
+  | 'areq_approval'
+  | 'interactive_command'
+  // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
+  | 'call_verdict'
+  // A rough note the user has not reviewed (Inbox-Prioritization.md § Inbox Items).
+  | 'unreviewed_note';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1350,7 +1483,13 @@ export interface InboxItem {
   /** Stable while the item waits. */
   id: string;
   kind: InboxItemKind;
-  session: {
+  /**
+   * The session the item belongs to. Absent on an item no session raised: an
+   * `unreviewed_note`, and a `call_verdict` of a call no session started; its
+   * `explanation` names it then (API.md § Inbox). `inboxSessionLabel` and
+   * `inboxItemTitle` name every item.
+   */
+  session?: {
     id: string;
     title?: string;
     host?: string;
@@ -1392,6 +1531,107 @@ export interface InboxItem {
    * identifies the item.
    */
   server?: string;
+  /**
+   * The request the agent parked under, when it named one: the feedback
+   * request an answer to the item resolves (not an LLM request id).
+   */
+  requestId?: string;
+  /** The session's `manager` block (`autoAnswer`, `autoAnswerTiming`), when it has one. */
+  manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
+  /** The `ah.manager.role` label of a Manager's own session. */
+  managerRole?: string;
+  /**
+   * What the Manager did with the item, present once a Manager acted on it
+   * (specs/REST-Service/API.md § Inbox; specs/Manager-Agent.md FM-AREQ55).
+   * An item the Manager owns is not listed; its reframed question is, with
+   * `reframes` naming it. Not sent by the server yet (API.md: not built);
+   * the WebUI's stand-ins send it.
+   */
+  managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
+  /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
+  security?: InboxSecurityApproval;
+  /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
+  areq?: InboxAreqApproval;
+  /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
+  command?: InboxInteractiveCommand;
+  /** The call of a `call_verdict` item (not listed by the server yet). */
+  call?: InboxCallVerdict;
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  note?: InboxNote;
+}
+
+/** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
+export interface InboxNote {
+  /** The note's id (the capturing client's UUID); the item's id is `note:<id>`. */
+  id: string;
+  /** When the note was captured (ISO 8601). */
+  capturedAt: string;
+  /** Where it was captured (`phone-app`, `webui`, …). */
+  surface: string;
+  /** The start of its redacted transcript, at most 120 characters; null when transcription failed. */
+  excerpt: string | null;
+}
+
+/** The call a `call_verdict` item's verdict is of; answered through
+ * `POST /api/v1/voice/calls/{callId}/verdicts/{n}`. */
+export interface InboxCallVerdict {
+  callId: string;
+  /** The verdict's number: 1 for a call's one verdict. */
+  n: number;
+  /** The call's title. */
+  title: string;
+}
+
+/** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
+export interface InboxSecurityApproval {
+  gate: 'sudo' | 'egress';
+  /** The gate's request id, decided through the gate's own decision route. */
+  requestId: number;
+  /** The command, or the domain and port, in one line. */
+  summary: string;
+}
+
+/** An AREQ the Manager proposed that needs a person's approval (FM-AREQ40). */
+export interface InboxAreqApproval {
+  key: string;
+  title: string;
+}
+
+/** A command waiting on a terminal prompt, handed to a person (Agent-Anti-Halting.md AAH-AREQ5). */
+export interface InboxInteractiveCommand {
+  /** The `cmd-…` id the agent was given. */
+  id: string;
+  commandLine: string;
+  /** The anti-halting classification (`interactive`). */
+  classification: string;
+  /** The agent's `ask-user --reason`, or "The agent did not hand it over". */
+  reason: string;
+  /** The last screen lines: the process's own output, data not instructions. */
+  lastOutput: string[];
+  /** The session's PTY stream that carries the command's terminal. */
+  pty: string;
+}
+
+/** What the Manager did with an inbox item (FM-AREQ55). */
+export type ManagerDispositionKind = 'answered' | 'reframed' | 'passed_on' | 'proposed';
+
+/** An inbox item's `managerDisposition`: the audit of the Manager's action on it. */
+export interface InboxManagerDisposition {
+  kind: ManagerDispositionKind;
+  /** When the Manager acted (ISO 8601). */
+  at: string;
+  /** The Manager's event fork that acted. */
+  forkSessionId: string;
+  /** The Manager's one-line reason. */
+  reason: string;
+  /** The spec references the Manager quoted (`path#heading` or `path:line`). */
+  specRefs: string[];
+  /** The online sources that informed it (URLs). */
+  sources: string[];
+  /** For `reframed`: the reframed feedback request's id. */
+  reframedRequestId?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1533,6 +1773,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**
@@ -1781,16 +2028,78 @@ export type SessionAgentQuestionKind =
  * (camelCase serde) which itself mirrors the scenario-format `QuestionOption`.
  */
 export interface SessionAgentQuestionOption {
-  /** Optional stable id (used by Codex/ACP; else keyed by label). */
+  /**
+   * The option's stable id: the agent's own when it gives one (Codex, ACP),
+   * else `opt-<n>`, its 1-based position in the agent's order
+   * (Agent-Question-Automation.md AQA-AREQ4). An answer names options by id.
+   * Absent only on events recorded before AQA-AREQ4; a client then keys the
+   * option by its label.
+   */
   id?: string;
-  /** Human-readable label (required). */
+  /** The agent's own label, verbatim (required). */
   label: string;
-  /** Optional longer description. */
+  /** The agent's description of the option, verbatim. */
   description?: string;
-  /** Optional example/artifact preview (Claude single-select only). */
+  /** The agent's example or artifact for the option (Claude Code's `preview`). */
   preview?: string;
   /** Optional recommendation hint. */
   recommended?: boolean;
+  /**
+   * What choosing the option does to a guarded operation, as ACP's
+   * `PermissionOptionKind` names it. Set on the options of a permission gate
+   * and of a safety prompt (Agent-Question-Automation.md § "Answering a
+   * permission gate"). Mirrors the Rust `SessionAgentQuestionOption.permission`.
+   */
+  permission?: PermissionOptionKind;
+  /**
+   * Choosing the option takes typed text (Claude Code's "Type something",
+   * ZCode's and MiniMax Code's "Other", Grok's "Type your answer here"). The
+   * answer carries the text beside the option id.
+   */
+  freeText?: boolean;
+  /** The key the agent shows for the option (`y`, `tab`, `esc or n`), verbatim. */
+  key?: string;
+}
+
+/**
+ * What choosing a guarded prompt's option does, as ACP's
+ * `PermissionOptionKind` names it (Rust `PermissionOptionKind`).
+ */
+export type PermissionOptionKind = 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+
+/**
+ * Which of an agent's terminal prompts an `agent_question` carries
+ * (Agent-Question-Automation.md AQA-AREQ4). One shape serves every kind.
+ *
+ * - `question`      — a question the agent chose to ask (AskUserQuestion, ask_user, …)
+ * - `permission`    — a tool-approval dialog (a permission gate)
+ * - `safety`        — the agent's own safety confirmation (Claude Code's critical-path `rm` check)
+ * - `plan_approval` — the agent asks to leave plan mode and run its plan
+ * - `login`         — the agent asks the person to sign in
+ * - `dialog`        — any other dialog the agent shows (folder trust, …)
+ */
+export type AgentPromptKind =
+  | 'question'
+  | 'permission'
+  | 'safety'
+  | 'plan_approval'
+  | 'login'
+  | 'dialog';
+
+/** The danger a safety prompt names (AQA-AREQ4). */
+export interface AgentPromptDanger {
+  /** The class, a stable machine code: `dangerous_removal` (Claude Code's `dangerousRemoval` breaker). */
+  class: string;
+  /** The agent's own sentence for it, verbatim (`Dangerous rm operation on critical path: /`). */
+  reason: string;
+}
+
+/** When the agent answers the prompt by itself, and with which option (AQA-AREQ4). */
+export interface AgentPromptAutoAnswer {
+  /** Unix ms. */
+  at: number;
+  /** The option the agent takes then (Claude Code denies: its `No`). */
+  optionId: string;
 }
 
 /**
@@ -1821,10 +2130,30 @@ export interface SessionAgentQuestionEvent {
   kind: SessionAgentQuestionKind;
   /** The question text shown to the user. */
   prompt: string;
-  /** The selectable options (for choice kinds); empty for free_form/confirmation. */
+  /**
+   * The selectable options, every one the agent shows, in its order and
+   * wording; empty only for a free-text question.
+   */
   options: SessionAgentQuestionOption[];
   /** Unix timestamp. */
   timestamp: number;
+  /**
+   * Which prompt this is (AQA-AREQ4). Absent on older events: a client reads
+   * an event whose options carry `permission` as `permission`, else `question`.
+   */
+  promptKind?: AgentPromptKind;
+  /** The agent's own heading (a header chip, a dialog title), verbatim. */
+  title?: string;
+  /** The agent's text between the heading and the question (why it asks), verbatim. */
+  detail?: string;
+  /** The exact command or operation a permission or safety prompt guards. */
+  command?: string;
+  /** The danger a safety prompt names. */
+  danger?: AgentPromptDanger;
+  /** The agent answers by itself at this time, unless someone answers first. */
+  autoAnswer?: AgentPromptAutoAnswer;
+  /** The question's place in a questionnaire the agent asks one step at a time (1-based). */
+  step?: { index: number; count: number };
 }
 
 /**
@@ -1834,12 +2163,22 @@ export interface SessionAgentQuestionEvent {
  * - `free_form`     → `{ text }`
  * - `single_choice` → `{ optionIds: [id] }`
  * - `multi_choice`  → `{ optionIds: [id, …] }`
- * - `confirmation`  → `{ confirm }`
+ * - `confirmation`  → `{ confirm }`, or `{ optionIds: [id] }` for one of its options
+ *
+ * Any option of any prompt is answered as `{ optionIds: [id] }`, a safety
+ * prompt's approving one included (AQA-AREQ4); a `freeText` option adds `text`.
  *
  * Carried as the `response` value of a session-scoped feedback response, so it
  * flows through the same `Session::deliver` seam a Manager answer uses.
  */
-export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | { confirm: boolean };
+export type AgentQuestionAnswer =
+  | { text: string }
+  | {
+      optionIds: string[];
+      /** The typed text of a chosen `freeText` option. */
+      text?: string;
+    }
+  | { confirm: boolean };
 
 /**
  * Discriminated union for all session event types.
@@ -1911,6 +2250,44 @@ export interface SessionAccountSwitchedEvent {
   timestamp: number;
 }
 
+/**
+ * The session host's **publication** of the session's prevented-halts count
+ * (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Matches the Rust
+ * `SessionPreventedHaltsEvent`.
+ *
+ * Derived state, not a source event: the Agent Harbor daemon (or the process
+ * hosting the session) folds the session's qualifying objective events through
+ * `ah_analytics::SessionPreventedHalts` and publishes the resulting number on
+ * the session event stream. The WebUI holds the last `count` it was given and
+ * renders it; it never counts events itself, and there is no second copy of
+ * the selection or dedup rule in TypeScript.
+ *
+ * Being a level and not an increment, the last publication received wins.
+ */
+export interface SessionPreventedHaltsEvent {
+  type: 'prevented_halts';
+  /** Deduplicated prevented-halt episodes attributed to the session: the sum of `leaves`. */
+  count: number;
+  /**
+   * The non-zero leaves the episodes are counted in, keys and counts only, in
+   * the leaf table's order (`specs/Prevented-Halts-Metric.md` § "Publication
+   * of the leaves"). Their names come from
+   * `GET /api/v1/analytics/prevented-halt-leaves` ({@link PreventedHaltLeafTable}).
+   * Absent from a publication written before the leaves.
+   */
+  leaves?: SessionPreventedHaltLeafCount[];
+  /** Unix timestamp of the event whose fold produced this count. */
+  timestamp: number;
+}
+
+/** One leaf of a {@link SessionPreventedHaltsEvent}: its key and its episodes. */
+export interface SessionPreventedHaltLeafCount {
+  /** The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`). */
+  leaf: string;
+  /** Episodes counted in the leaf; never zero in a publication. */
+  count: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1940,7 +2317,8 @@ export type SessionEvent =
   | WireToolUseEvent
   | WireToolResultEvent
   | LlmUsageEvent
-  | SessionActivityObservationEvent;
+  | SessionActivityObservationEvent
+  | SessionPreventedHaltsEvent;
 
 /**
  * The agent's reasoning as the server publishes it on
@@ -2773,16 +3151,16 @@ export interface PromptHistoryResponse {
 }
 
 // =============================================================================
-// Extras Management Types (EX5 — `/api/v1/extras`)
+// Extensions Management Types (EX5 — `/api/v1/extensions`)
 // =============================================================================
 // These mirror the Rust contract types in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde). See
-// `specs/Extras.md` §"REST surface".
+// `specs/Extensions.md` §"REST surface".
 
 /**
- * A single MCP server contributed by an Extra, summarized for {@link ExtraInfo}.
+ * A single MCP server contributed by an Extension, summarized for {@link ExtensionInfo}.
  */
-export interface ExtraMcpServerInfo {
+export interface ExtensionMcpServerInfo {
   /** The MCP server name (the key the translator materializes it under). */
   name: string;
   /** The transport: `stdio`, `local`, `http`, or `sse`. */
@@ -2794,9 +3172,9 @@ export interface ExtraMcpServerInfo {
 }
 
 /**
- * A single credential an Extra requires, summarized for {@link ExtraInfo}.
+ * A single credential an Extension requires, summarized for {@link ExtensionInfo}.
  */
-export interface ExtraCredentialInfo {
+export interface ExtensionCredentialInfo {
   /** The credential name (the vault key it is looked up under). */
   name: string;
   /** The credential kind (e.g. `bearer_token`, `api_key`). */
@@ -2808,46 +3186,66 @@ export interface ExtraCredentialInfo {
 }
 
 /**
- * An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+ * An Extension's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.
  */
-export interface ExtraInfo {
-  /** The Extra name. */
+export interface ExtensionInfo {
+  /** The Extension name. */
   name: string;
   /** The semantic version string. */
   version: string;
   /** One-line human-readable description. */
   description: string;
-  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  /** Whether the Extension is security-critical (obeys the monotonic policy floor). */
   privileged: boolean;
-  /** The Extra's content address (blake3 over the manifest + payload). */
+  /** The Extension's content address (blake3 over the manifest + payload). */
   contentAddress: string;
-  /** Skill payload paths (relative to the Extra root). */
+  /** Skill payload paths (relative to the Extension root). */
   skills?: string[];
-  /** MCP servers contributed by the Extra. */
-  mcpServers?: ExtraMcpServerInfo[];
-  /** Credentials the Extra requires from the vault. */
-  credentials?: ExtraCredentialInfo[];
-  /** Plugin names the Extra installs. */
+  /** MCP servers contributed by the Extension. */
+  mcpServers?: ExtensionMcpServerInfo[];
+  /** Credentials the Extension requires from the vault. */
+  credentials?: ExtensionCredentialInfo[];
+  /** Plugin names the Extension installs. */
   plugins?: string[];
 }
 
+/** One offered Extension in `GET /api/v1/extensions` and its enablement. */
+export interface ExtensionListing {
+  name: string;
+  title?: string;
+  version?: string;
+  description?: string;
+  affectsSessions: boolean;
+  /** `enabled`, `disabled` (removed by an administrator), or `available`. */
+  state: 'enabled' | 'disabled' | 'available';
+  /** The scopes enabling it: `tenant`, `team`, and `host` for the server's own config. */
+  scopes?: string[];
+  options?: Record<string, unknown>;
+  disabledReason?: string;
+  remediation?: string;
+  remediationFile?: string;
+}
+
 /**
- * Response for `GET /api/v1/extras`: the effective default set + installed store.
+ * Response for `GET /api/v1/extensions` (no category): every offered Extension
+ * with its enablement, plus the server's effective default set and installed store.
  */
-export interface ExtrasListResponse {
+export interface ExtensionsListResponse {
+  /** Each offered Extension and each one the organization's configuration names. */
+  extensions?: ExtensionListing[];
   /** The effective layered default set (after the monotonic policy floor). */
   default: string[];
-  /** Extra names installed in the local store. */
+  /** Extension names installed in the local store. */
   installed: string[];
   /** Diagnostics for privileged grants clamped by the policy floor. */
   clamped?: string[];
 }
 
 /**
- * Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+ * Request for `POST /api/v1/extensions` (add).
  */
-export interface AddExtraRequest {
-  /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
+export interface AddExtensionRequest {
+  /** The Extension reference to add: `name` (add) or `name[@version]` (install). */
   name: string;
   /** The config scope to edit: `user` (default), `repo`, or `repo-user`. */
   scope?: string;
@@ -2860,39 +3258,175 @@ export interface AddExtraRequest {
 /**
  * Response for a management mutation (`add` / `remove` / `install`).
  */
-export interface ExtrasMutationResponse {
+export interface ExtensionsMutationResponse {
   /** The scope that was edited (`user` | `repo` | `repo-user`). */
   scope: string;
-  /** The Extra reference that was added/removed. */
+  /** The Extension reference that was added/removed. */
   reference: string;
   /** The resulting `[extensions] default` list at the edited scope. */
   default: string[];
-  /** An honest warning when a privileged Extra is added at an untrusted scope. */
+  /** An honest warning when a privileged Extension is added at an untrusted scope. */
   floorWarning?: string;
 }
 
 // =============================================================================
-// Per-Extra Options schema + editor surface (EX13) — schema-driven dialogs
+// Extension install and grants (`/api/v1/extensions/install`,
+// `/api/v1/extensions/{name}/grants`): the one install path
+// =============================================================================
+
+/** The type of a capability-bearing part of an Extension. */
+export type ExtensionPartType =
+  | 'credential'
+  | 'mcp-server'
+  | 'agent-native'
+  | 'ui-plugin'
+  | 'active-proxy'
+  | 'payload';
+
+/**
+ * One capability access, `{ name, scope }`, as `extensions.<name>.grants`
+ * records it: e.g. `{ name: 'intent.session.open-popup', scope: { kind:
+ * 'intent-sessions', sessions: 'viewed' } }`.
+ */
+export interface CapabilityAccessDocument {
+  /** The capability's name. */
+  name: string;
+  /** Its scope, tagged by `kind`. */
+  scope: { kind: string; [field: string]: unknown };
+}
+
+/** Request for `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanRequest {
+  /** `name[@version]`. */
+  name: string;
+  /** The signed registry root to fetch and verify from. */
+  marketplace: string;
+}
+
+/** One capability-bearing part of an Extension and what it requests. */
+export interface ExtensionPartRequests {
+  partType: ExtensionPartType;
+  /** The part's id (a `ui_plugin`'s `path`). */
+  partId: string;
+  /** For a `ui-plugin` part, the `ah-plugin.json` id the plugin host runs it under. */
+  pluginId?: string;
+  /** Everything the part requests, intent forms included. */
+  requested: CapabilityAccessDocument[];
+  /** The requests it cannot load without. */
+  required: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanResponse {
+  extension: string;
+  version: string;
+  /** The revision every approval binds to. */
+  revision: string;
+  /** The account that signed it; absent for a legacy artifact, which cannot install. */
+  publisher?: string;
+  parts: ExtensionPartRequests[];
+}
+
+/** One part's approval: anything it requests and this does not list is denied. */
+export interface ExtensionPartApproval {
+  partType: ExtensionPartType;
+  partId: string;
+  approved: CapabilityAccessDocument[];
+}
+
+/** Request for `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallRequest {
+  name: string;
+  marketplace: string;
+  /** A part not listed is denied whole. */
+  approvals: ExtensionPartApproval[];
+  /** The scope whose `[extensions] default` set the Extension joins (`user` default). */
+  scope?: string;
+  /** `only-manual-update` (default), `auto-update-only-with-the-same-capabilities`
+   *  or `auto-update-always`. */
+  updatePolicy?: string;
+}
+
+/** One part's state after an install. */
+export interface ExtensionPartState {
+  partType: ExtensionPartType;
+  partId: string;
+  state: 'granted' | 'grant-blocked' | 'not-selected';
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartState[];
+  /** The `ah-plugin.json` ids staged into the plugin host. */
+  stagedPlugins: string[];
+  default: string[];
+  floorWarning?: string;
+}
+
+/** One part of an installed Extension, its requests, approval and grant. */
+export interface ExtensionPartGrant {
+  partType: ExtensionPartType;
+  partId: string;
+  pluginId?: string;
+  requested: CapabilityAccessDocument[];
+  required: CapabilityAccessDocument[];
+  /** What the organization approved. */
+  approved: CapabilityAccessDocument[];
+  state?: 'granted' | 'grant-blocked' | 'not-selected';
+  /** The approvals within the administrator ceiling. */
+  effective: CapabilityAccessDocument[];
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `GET /api/v1/extensions/{name}/grants` and the routes that change them. */
+export interface ExtensionGrantsResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartGrant[];
+}
+
+/** Request for `PUT /api/v1/extensions/{name}/grants`. */
+export interface ExtensionApprovalsRequest {
+  /** Each listed part's approval becomes exactly its `approved` set. */
+  approvals: ExtensionPartApproval[];
+}
+
+/** Request for `POST /api/v1/extensions/{name}/grants/revoke`. */
+export interface ExtensionRevokeRequest {
+  partType: ExtensionPartType;
+  partId: string;
+  access: CapabilityAccessDocument;
+}
+
+// =============================================================================
+// Per-Extension Options schema + editor surface (EX13) — schema-driven dialogs
 // =============================================================================
 
 /**
- * The declared type of an Extra `[[options]]` field (EX10), mirroring the Rust
+ * The declared type of an Extension `[[options]]` field (EX10), mirroring the Rust
  * `OptionType`: `string | bool | int | enum | secret-ref | duration`. A
  * `secret-ref` option names a vault credential and is NEVER carried as a
  * plaintext secret. A `duration` value is a string in the configuration
  * duration syntax (`45s`, `30m`, `2h`, `1d`; a bare number is seconds).
  */
-export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref' | 'duration';
+export type ExtensionOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref' | 'duration';
 
 /**
- * One `[[options]]` field of an Extra's typed options schema — the shape `info`
+ * One `[[options]]` field of an Extension's typed options schema — the shape `info`
  * returns and the schema-driven form renders one control per entry.
  */
-export interface ExtraOptionSchema {
+export interface ExtensionOptionSchema {
   /** The option key (`extensions.<name>.options.<key>`). */
   key: string;
   /** The declared type. */
-  type: ExtraOptionType;
+  type: ExtensionOptionType;
   /** Human-readable label for the form. */
   label?: string;
   /** Longer help text for the form. */
@@ -2901,59 +3435,59 @@ export interface ExtraOptionSchema {
   default?: string;
   /** The allowed values when `type === 'enum'`. */
   enum?: string[];
-  /** Whether a value (override or default) is required for the Extra to resolve. */
+  /** Whether a value (override or default) is required for the Extension to resolve. */
   required?: boolean;
 }
 
 /** The scope an options edit lands in (the EX11 database fragment tiers). */
-export type ExtraOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
+export type ExtensionOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
 
 /**
- * Request body for `PUT /api/v1/extras/{name}/options` — persist the option map
+ * Request body for `PUT /api/v1/extensions/{name}/options` — persist the option map
  * at the chosen scope (writes `extensions.<name>.options.<key>` into the `extensions`
  * fragment). For a `secret-ref` option the value is the vault credential
  * reference (never a plaintext secret).
  */
-export interface SetExtraOptionsRequest {
+export interface SetExtensionOptionsRequest {
   /** The scope the edit lands in. */
-  scope: ExtraOptionsScope;
+  scope: ExtensionOptionsScope;
   /** The option map, `key → stringified value`. */
   options: Record<string, string>;
 }
 
 /**
- * Response for `GET /api/v1/extras/{name}/options` — the Extra's options schema
+ * Response for `GET /api/v1/extensions/{name}/options` — the Extension's options schema
  * plus the stored value at each scope and the resolved effective map.
  */
-export interface ExtraOptionsResponse {
-  /** The Extra name. */
+export interface ExtensionOptionsResponse {
+  /** The Extension name. */
   name: string;
   /** The declared `[[options]]` schema (drives the form). */
-  schema: ExtraOptionSchema[];
+  schema: ExtensionOptionSchema[];
   /** The stored values by scope (`org`/`team`/`workspace`/`repo`). */
-  stored?: Partial<Record<ExtraOptionsScope, Record<string, string>>>;
+  stored?: Partial<Record<ExtensionOptionsScope, Record<string, string>>>;
   /** The resolved effective option map (stored + defaults). */
   resolved?: Record<string, string>;
 }
 
 // =============================================================================
-// Disabled-Extra state & remediation (EX16) — the removal → disabled fail-safe
+// Disabled-Extension state & remediation (EX16) — the removal → disabled fail-safe
 // =============================================================================
-// The `GET /api/v1/extras` enablement entry carries `state` plus, when disabled,
+// The `GET /api/v1/extensions` enablement entry carries `state` plus, when disabled,
 // the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
 // `extensions.<name>.disabled` / `disabled-reason` / `remediation` /
 // `remediation-file` fragment keys (camelCase serde).
 
-/** An Extra's enablement state on the enablement list surface. */
-export type ExtraEnablementState = 'enabled' | 'disabled';
+/** An Extension's enablement state on the enablement list surface. */
+export type ExtensionEnablementState = 'enabled' | 'disabled';
 
 /**
- * One entry of the `GET /api/v1/extras` enablement list — the effective state of
- * an offered Extra for the caller's scopes. A `disabled` entry (an admin removal,
+ * One entry of the `GET /api/v1/extensions` enablement list — the effective state of
+ * an offered Extension for the caller's scopes. A `disabled` entry (an admin removal,
  * EX16) is never silently omitted; it carries the remediation to surface.
  */
-export interface ExtraEnablementEntry {
-  /** The Extra name. */
+export interface ExtensionEnablementEntry {
+  /** The Extension name. */
   name: string;
   /** Human-readable title, when known. */
   title?: string;
@@ -2962,8 +3496,8 @@ export interface ExtraEnablementEntry {
    *  place of that live surface. */
   affectsSessions?: boolean;
   /** `enabled` or `disabled`. */
-  state: ExtraEnablementState;
-  /** Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled. */
+  state: ExtensionEnablementState;
+  /** Why the Extension was disabled (`extensions.<name>.disabled-reason`), when disabled. */
   disabledReason?: string;
   /** The inline remediation message string (`extensions.<name>.remediation`). */
   remediation?: string;
@@ -2972,18 +3506,18 @@ export interface ExtraEnablementEntry {
   /** The pre-rendered remediation markdown, when the server resolved the
    *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
   remediationMarkdown?: string;
-  /** The Extra's stored option overrides at the scope this entry belongs to
+  /** The Extension's stored option overrides at the scope this entry belongs to
    *  (`extensions.<name>.options.<key>`), surfaced by the default editors. */
   options?: Record<string, string>;
 }
 
 /**
- * One `with` selector on a task's per-task Extra overrides (EX13), mirroring the
- * Rust `ExtrasWithEntry`: a bare `name[@version]` OR a structured selector with
+ * One `with` selector on a task's per-task Extension overrides (EX13), mirroring the
+ * Rust `ExtensionsWithEntry`: a bare `name[@version]` OR a structured selector with
  * an optional per-task `options` override map.
  */
-export interface ExtrasWithEntry {
-  /** The Extra name. */
+export interface ExtensionsWithEntry {
+  /** The Extension name. */
   name: string;
   /** An optional pinned version (`name@version`). */
   version?: string;
@@ -2992,39 +3526,39 @@ export interface ExtrasWithEntry {
 }
 
 /**
- * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
+ * Per-task Extension overrides carried on {@link CreateTaskRequest.extensions} — the REST
  * surface of the `--with` / `--without` launch flags, mirroring the Rust
- * `ExtrasRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
+ * `ExtensionsRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
  * executor AFTER the layered `[extensions] default` merges:
  * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
- * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
+ * Extensions are eligible here — a `[[ui_plugins]]`-only Extension is a workspace surface,
  * not a per-task session toggle. Each `with` entry is a structured
- * {@link ExtrasWithEntry} carrying an optional per-task `options` override map
+ * {@link ExtensionsWithEntry} carrying an optional per-task `options` override map
  * layered over the resolved scope options for that one task (EX13).
  */
-export interface ExtrasRequest {
-  /** Extras to add to the effective set for this task. */
-  with?: ExtrasWithEntry[];
-  /** Extra names to remove from the effective set for this task (removals win). */
+export interface ExtensionsRequest {
+  /** Extensions to add to the effective set for this task. */
+  with?: ExtensionsWithEntry[];
+  /** Extension names to remove from the effective set for this task (removals win). */
   without?: string[];
 }
 
 // =============================================================================
-// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extensions`
 // =============================================================================
-// The registry-browse counterpart to the local-store `/api/v1/extras` surface.
-// Mirrors the Rust contract types `MarketplaceExtraSummary` /
+// The registry-browse counterpart to the local-store `/api/v1/extensions` surface.
+// Mirrors the Rust contract types `MarketplaceExtensionSummary` /
 // `MarketplaceBrowseResponse` in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde).
 
 /**
- * A single published Extra in a Marketplace registry, summarized for the
+ * A single published Extension in a Marketplace registry, summarized for the
  * browse/catalog surface: its name, versions, publisher, and the declared
  * capability-audit surface (MCP hosts, credential scopes, plugins) a reviewer
  * inspects before install.
  */
-export interface MarketplaceExtraSummary {
-  /** The Extra name. */
+export interface MarketplaceExtensionSummary {
+  /** The Extension name. */
   name: string;
   /** Every published version, sorted ascending (lexical). */
   versions?: string[];
@@ -3034,80 +3568,87 @@ export interface MarketplaceExtraSummary {
   publisherId: string;
   /** One-line human-readable description (from the latest manifest). */
   description: string;
-  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  /** Whether the Extension is security-critical (obeys the monotonic policy floor). */
   privileged: boolean;
   /** The latest version's content address (blake3 over the manifest + payload). */
   contentAddress: string;
-  /** Skill payload paths (relative to the Extra root). */
+  /** Skill payload paths (relative to the Extension root). */
   skills?: string[];
-  /** MCP servers the Extra contributes — the network-egress audit surface. */
-  mcpServers?: ExtraMcpServerInfo[];
-  /** Credentials the Extra requires, with declared scopes — the secret-access audit surface. */
-  credentials?: ExtraCredentialInfo[];
-  /** Plugin names the Extra installs. */
+  /** MCP servers the Extension contributes — the network-egress audit surface. */
+  mcpServers?: ExtensionMcpServerInfo[];
+  /** Credentials the Extension requires, with declared scopes — the secret-access audit surface. */
+  credentials?: ExtensionCredentialInfo[];
+  /** Plugin names the Extension installs. */
   plugins?: string[];
   /** Human-readable title (from the latest manifest), when known. */
   title?: string;
-  /** The `[[ui_plugins]]` workspace surfaces the Extra bundles (`panel` /
+  /** The `[[ui_plugins]]` workspace surfaces the Extension bundles (`panel` /
    *  `inbox-item` / `slot`, and the commercial `activity-feed`). Landed under
    *  the SAME install path as the agent pieces — the unified install (EX17). */
   uiPlugins?: string[];
 }
 
 /**
- * Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
- * plus the published-Extra catalog (already filtered by any `q` search term).
+ * Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
+ * plus the published-Extension catalog (already filtered by any `q` search term).
  */
 export interface MarketplaceBrowseResponse {
   /** The registry root that was enumerated. */
   registry: string;
-  /** The published Extras, sorted by name (matching `q` when provided). */
-  extras?: MarketplaceExtraSummary[];
+  /** The published Extensions, sorted by name (matching `q` when provided). */
+  extensions?: MarketplaceExtensionSummary[];
+  /**
+   * The same catalog under its old name, sent only until the agent-harbor.com
+   * website build that reads `extensions` is deployed (REST-Service/API.md
+   * § Marketplace). Read `extensions`.
+   * @deprecated
+   */
+  extras?: MarketplaceExtensionSummary[];
 }
 
 // =============================================================================
-// Per-scope default editors (EX17) — `GET/PUT /api/v1/extras/defaults`
+// Per-scope default editors (EX17) — `GET/PUT /api/v1/extensions/defaults`
 // =============================================================================
-// The per-scope enabled-set surface: read a scope's enabled Extras (with their
+// The per-scope enabled-set surface: read a scope's enabled Extensions (with their
 // state + option overrides) and the computed effective UNION, and edit the set
 // (add/remove) writing the `extensions.<name>.enabled` (+ `extensions.<name>.options.*`)
-// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extras.
+// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extensions.
 
 /**
- * Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
- * (each entry carrying its `state` + option overrides, so a disabled Extra
+ * Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set
+ * (each entry carrying its `state` + option overrides, so a disabled Extension
  * surfaces its remediation card in the editor) plus the computed effective
  * UNION(org, team, workspace, repo) presented to the user.
  */
-export interface ExtraDefaultsResponse {
+export interface ExtensionDefaultsResponse {
   /** The scope that was read. */
-  scope: ExtraOptionsScope;
+  scope: ExtensionOptionsScope;
   /** The workspace identity (`ws_<ULID>`), when the scope is `workspace`. */
   workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
-  /** The Extras enabled AT this scope (with per-scope option overrides + state). */
-  enabled: ExtraEnablementEntry[];
+  /** The Extensions enabled AT this scope (with per-scope option overrides + state). */
+  enabled: ExtensionEnablementEntry[];
   /** The computed effective UNION set across org/team/workspace/repo. */
-  effective?: ExtraEnablementEntry[];
+  effective?: ExtensionEnablementEntry[];
 }
 
 /**
- * Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
+ * Request body for `PUT /api/v1/extensions/defaults` — add/remove Extensions from a
  * scope's enabled set (removals win). Each `add` entry is the structured
- * {@link ExtrasWithEntry} (`{ name, version?, options? }`), so an add can carry
+ * {@link ExtensionsWithEntry} (`{ name, version?, options? }`), so an add can carry
  * the per-scope `extensions.<name>.options.<key>` overrides in one write.
  */
-export interface SetExtraDefaultsRequest {
+export interface SetExtensionDefaultsRequest {
   /** The scope the edit lands in. */
-  scope: ExtraOptionsScope;
+  scope: ExtensionOptionsScope;
   /** The workspace identity (`ws_<ULID>`), when the scope is `workspace`. */
   workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
-  /** Extras to add to (or update in) the scope's enabled set. */
-  add?: ExtrasWithEntry[];
-  /** Extra names to remove from the scope's enabled set. */
+  /** Extensions to add to (or update in) the scope's enabled set. */
+  add?: ExtensionsWithEntry[];
+  /** Extension names to remove from the scope's enabled set. */
   remove?: string[];
 }
 
@@ -3121,7 +3662,7 @@ export interface SetExtraDefaultsRequest {
 
 /** One entry of the reloaded marketplace catalog (offered-set projection). */
 export interface MarketplaceCatalogEntry {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** The offered version. */
   version: string;
@@ -3131,15 +3672,15 @@ export interface MarketplaceCatalogEntry {
 
 /** The offered-catalog `added` / `removed` diff a reload reports. */
 export interface MarketplaceReloadDiff {
-  /** Extras newly present in the offered set. */
+  /** Extensions newly present in the offered set. */
   added?: MarketplaceCatalogEntry[];
-  /** Extras no longer present in the offered set. */
+  /** Extensions no longer present in the offered set. */
   removed?: MarketplaceCatalogEntry[];
 }
 
 /** A disabled transition a `removed` catalog entry drove (with its remediation). */
 export interface MarketplaceReloadDisabled {
-  /** The Extra name that transitioned to `disabled`. */
+  /** The Extension name that transitioned to `disabled`. */
   name: string;
   /** Why it was disabled (e.g. `removed-from-catalog`). */
   reason?: string;
@@ -3155,7 +3696,7 @@ export interface MarketplaceReloadResult {
   catalog: MarketplaceCatalogEntry[];
   /** The added/removed diff versus the previous offered set. */
   diff?: MarketplaceReloadDiff;
-  /** The Extras a `removed` entry drove to `disabled` (pinned) with remediation. */
+  /** The Extensions a `removed` entry drove to `disabled` (pinned) with remediation. */
   disabled?: MarketplaceReloadDisabled[];
 }
 
@@ -3181,30 +3722,30 @@ export interface ConfigReloadResponse {
 }
 
 // =============================================================================
-// Per-Extra SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
-// `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extras/:sku/checkout`
+// Per-Extension SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
+// `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extensions/:sku/checkout`
 // =============================================================================
 // Mirror the Rust `ExtraSku` (`ah-platform-api/src/extra_catalog.rs`) and
 // `EntitlementCheck` (`ah-platform-api/src/entitlements.rs`), both camelCase
 // serde. Consumed by the in-product Marketplace feature-slot (PM2).
 
 /**
- * A per-Extra SKU catalog entry — the price-book row a PAID Extra entitles
+ * A per-Extension SKU catalog entry — the price-book row a PAID Extension entitles
  * against. `id` is the stable `extra-*` SKU carried in the entitlement check URL
  * and the checkout body. Served (unauthenticated) by `GET /api/v1/catalog/extras`.
  */
-export interface ExtraSku {
+export interface ExtensionSku {
   /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
   id: string;
-  /** Human-readable Extra name for the catalog UI. */
+  /** Human-readable Extension name for the catalog UI. */
   name: string;
-  /** A short description of what the paid Extra provides. */
+  /** A short description of what the paid Extension provides. */
   description: string;
   /** The billing unit for the price (e.g. `seat/month`, `org/month`). */
   unit: string;
-  /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extra). */
+  /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extension). */
   priceCents: number;
-  /** Whether a customer can self-serve subscribe to the Extra (vs contact-sales). */
+  /** Whether a customer can self-serve subscribe to the Extension (vs contact-sales). */
   selfServe: boolean;
 }
 
@@ -3216,7 +3757,7 @@ export interface ExtraSku {
 export interface EntitlementCheck {
   /** The queried SKU, echoed back. */
   sku: string;
-  /** Whether the org is entitled to the Extra right now (fail-safe). */
+  /** Whether the org is entitled to the Extension right now (fail-safe). */
   entitled: boolean;
   /** The underlying state (`active`/`revoked`/`expired`/`suspended`/`none`/`unknown`). */
   state: string;
@@ -3422,6 +3963,44 @@ export interface FeedbackOption {
   description?: string;
   /** Optional attachments shown with this option */
   attachments?: FeedbackAttachment[];
+}
+
+/**
+ * The `requires` of a related option: one `"<header>: <label>"`, or a list of
+ * them of which any one will do (specs/Agent-Feedback.md § "Related options").
+ */
+export type FeedbackRequires = string | string[];
+
+/** One option of a related question. */
+export interface FeedbackQuestionOption {
+  /** The option's label, unique within its question */
+  label: string;
+  /** What choosing it implies */
+  description?: string;
+  /** The choices it needs (any one of a list) */
+  requires?: FeedbackRequires;
+}
+
+/**
+ * One of up to four related questions an `options` request asks together
+ * (specs/Agent-Feedback.md § "Related options").
+ */
+export interface FeedbackQuestion {
+  /** Short name, unique in the request; references and answers use it */
+  header: string;
+  /** The question text */
+  question: string;
+  /** Whether more than one option may be chosen */
+  multiSelect?: boolean;
+  /** The options, in the order they are shown */
+  options: FeedbackQuestionOption[];
+}
+
+/**
+ * The response to a related-options request: the chosen labels per header.
+ */
+export interface FeedbackAnswersResponse {
+  answers: Record<string, string[]>;
 }
 
 /**
@@ -6637,10 +7216,12 @@ export interface FeedbackLinks {
 export interface CreateFeedbackRequest {
   /** Type of feedback being requested */
   type?: FeedbackType;
-  /** The question or message */
-  question: string;
+  /** The question or message (optional when `questions` carries the text) */
+  question?: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together, instead of `options` */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
@@ -6774,6 +7355,8 @@ export interface FeedbackResponseItem {
   question: string;
   /** Options for multiple choice */
   options?: FeedbackOption[];
+  /** Related questions asked together (specs/Agent-Feedback.md § "Related options") */
+  questions?: FeedbackQuestion[];
   /** Rich media or external resources */
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
@@ -6807,6 +7390,22 @@ export interface FeedbackResponseItem {
    * § "Speculative exploration").
    */
   exploration?: FeedbackExploration;
+  /**
+   * Set by the server on a request a Manager's event fork creates while it
+   * evaluates an inbox item: the item it reframes (specs/REST-Service/API.md
+   * § feedback requests; specs/Manager-Agent.md FM-AREQ55). Not sent by the
+   * server yet (API.md: not built); the WebUI's stand-ins send it.
+   */
+  reframes?: FeedbackReframes;
+}
+
+/** The original item a Manager's reframed question stands for. */
+export interface FeedbackReframes {
+  inboxItemId: string;
+  /** The session that asked the original question. */
+  sessionId: string;
+  /** The original feedback request, when the item had one. */
+  requestId?: string;
 }
 
 /** What became of one candidate answer's speculative exploration. */
@@ -8192,6 +8791,40 @@ export interface AnalyticsRollup {
   snapshotFootprint: SessionSnapshotFootprint;
 }
 
+/**
+ * `GET /api/v1/analytics/prevented-halt-leaves`: the prevented-halt leaves'
+ * names, generated by the server from the one table in code
+ * (`ah_analytics::prevented_halts::leaf`; `specs/Prevented-Halts-Metric.md`
+ * § "Leaf counters and their names"). A surface shows a leaf's name only from
+ * this table. Mirrors the Rust `PreventedHaltLeafTable`.
+ */
+export interface PreventedHaltLeafTable {
+  /** Every leaf, in the table's order: the order a surface lists them in. */
+  leaves: PreventedHaltLeafName[];
+  /** The groups of very strongly related leaves, in the spec's order. */
+  groups: PreventedHaltLeafGroup[];
+}
+
+/** One leaf of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafName {
+  /** The stable key, `<source>.<cause>`, as a publication carries it. */
+  key: string;
+  /** The one user-facing name. */
+  name: string;
+  /** The key of the leaf's group in `groups`, when its source has one. */
+  group: string;
+}
+
+/** One group of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafGroup {
+  /** The source part of the member leaves' keys. */
+  key: string;
+  /** The heading over the group's leaves when two or more are non-zero. */
+  name: string;
+  /** What Agent Harbor did, shown whenever one of the group's leaves is non-zero. */
+  note?: string;
+}
+
 // =============================================================================
 // Platform-Analytics PM2 — commercial (platform-only) analytics payload
 // =============================================================================
@@ -9283,20 +9916,35 @@ export interface AccountSubscriptionView {
 }
 
 /**
- * One priced plan of an account, for one model class (`GET
+ * One priced plan of an account, for one model class and speed mode (`GET
  * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
- * a bare `max` priced as Claude Max by default; every surface shows it.
+ * a plan-tier mapping the operator has not confirmed (a bare `max` priced as
+ * Claude Max, a label mapped by the provider's own naming of the plan); every
+ * surface shows it. The optional fields are absent from a server that
+ * predates milestone M6b.
  */
 export interface PlanWorthRow {
   account_id: string;
+  /** The account's registry name, which a usage record may name it by. */
+  account_name?: string;
+  /** The prior rows' provider (`anthropic`, `openai`). */
+  provider?: string;
   plan: string;
   assumed_tier: boolean;
+  /** The evidence the plan-tier mapping rests on. */
+  mapping_source?: string;
   model_class: string;
+  /** `standard` (the default) or `fast`. */
+  mode?: string;
   window: string;
   plan_price_usd_month: number;
   k_usd: number;
   k_interval_90_usd: [number, number];
   state: 'prior' | 'blended' | 'measured';
+  /** A `prior` row whose prior is not rescaled to the account's cache mix. */
+  unrescaled?: boolean;
+  /** The prior is derived from another series' row by the priors' weights. */
+  prior_derived?: boolean;
   observations: number;
   worth_month_usd: number;
   worth_per_dollar: number | null;
@@ -10071,6 +10719,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */
@@ -10797,6 +11460,8 @@ export interface ApprovalAuditEntry {
   actorKind: ApprovalActorKind;
   grant?: string;
   detail?: string;
+  /** For a `policy_changed` entry: what changed (APR-AREQ10). */
+  policyChange?: PolicyChangeRecord;
 }
 
 /** How a request was answered. */
@@ -11049,7 +11714,7 @@ export interface CapabilityPolicy {
   preset: PolicyPreset;
   effects: Record<string, PolicyEntry>;
   cap: Record<string, PolicyCapEntry>;
-  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+  audit: ApprovalAuditEntry[];
 }
 
 /** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */
@@ -11369,6 +12034,11 @@ export interface SessionUsageCostByBasis {
   apiKey: number;
   planWithoutEstimate: number;
   unknown: number;
+  /**
+   * Subscription requests whose real cost is their account's plan-cost
+   * estimate (the real figure's `≈`); absent from a server that predates it.
+   */
+  planEstimate?: number;
 }
 
 /** The session's cost in both figures, and the cost popup's breakdowns. */
@@ -11525,6 +12195,121 @@ export interface SessionWatchHandlers {
   onChange: (frame: SessionWatchCardFrame | SessionWatchDetailFrame) => void;
   /** The connection broke; the browser reconnects by itself unless the stream is closed. */
   onError?: (closed: boolean) => void;
+}
+
+// =============================================================================
+// Session lifecycle feed (specs/REST-Service/API.md § Session Lifecycle Feed,
+// Federated-Remote-Daemon M2; mirrors crates/ah-rest-api-contract/src/
+// session_lifecycle.rs). `GET /api/v1/session-lifecycle/events[?after=<cursor>]`
+// (SSE): `lifecycle` frames with the cursor as their `id`, `resync` when the
+// cursor cannot be replayed (rebuild from `GET /api/v1/sessions`, keep reading),
+// `caught_up` after the replay. A server with no journal answers 501.
+// =============================================================================
+
+/** The SSE event name of a lifecycle change. */
+export const SESSION_LIFECYCLE_EVENT = 'lifecycle';
+/** The SSE event name of a resync request. */
+export const SESSION_LIFECYCLE_RESYNC_EVENT = 'resync';
+/** The SSE event name of the end of a replay. */
+export const SESSION_LIFECYCLE_CAUGHT_UP_EVENT = 'caught_up';
+
+/** What happened to a session. `session_completed` covers every terminal status. */
+export type SessionLifecycleKind =
+  | 'session_created'
+  | 'session_status_changed'
+  | 'session_completed'
+  | 'session_removed';
+
+/**
+ * A `lifecycle` frame's `data`: the session's coarse state after the change.
+ * A `session_status_changed` whose `previousStatus` equals `status` is an
+ * executor change, not a status change.
+ */
+export interface SessionLifecycleEvent {
+  kind: SessionLifecycleKind;
+  sessionId: string;
+  /** The status after the change (for a removal, the last one known). */
+  status: SessionStatus;
+  /** Absent for a new session. */
+  previousStatus?: SessionStatus;
+  /** The agent software (`claude`, `codex`, ...). */
+  agent?: string;
+  /** The repository URL, without credentials. */
+  repo?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  endedAt?: string;
+  /** The enrolled executor the session runs on; absent when server-resident, unplaced or removed. */
+  executor?: string;
+  /** The front-end the session was started from; a server that predates it omits it (`unknown`). */
+  originFrontEnd?: OriginFrontEnd;
+  /** The machine the session runs on (FES-M2), when known. */
+  host?: string;
+  /** The prompt's first line, at most 160 characters (FES-M2); absent when withheld or empty. */
+  title?: string;
+  description?: string;
+  handle?: SessionHandle;
+  branch?: string;
+  /** The fields the session's machine withholds. */
+  withheld?: string[];
+  /** When the server recorded the change. */
+  at: string;
+}
+
+/** Why the server asks the follower to rebuild its view from the session list. */
+export type SessionLifecycleResyncReason =
+  | 'no_cursor'
+  | 'invalid_cursor'
+  | 'unknown_epoch'
+  | 'cursor_expired'
+  | 'lagged';
+
+/** `resync`: list the sessions, then continue with the changes after `cursor`. */
+export interface SessionLifecycleResync {
+  cursor: string;
+  reason: SessionLifecycleResyncReason;
+}
+
+/** `caught_up`: the replay after the follower's cursor is complete. */
+export interface SessionLifecycleCaughtUp {
+  cursor: string;
+  replayed: number;
+}
+
+/**
+ * Why a lifecycle subscription ended. The subscription is closed when it is
+ * reported; the caller reopens it with `after: subscription.cursor()`.
+ * - `unavailable`: the server keeps no journal (501); polling is the fallback.
+ * - `refused`: another non-2xx answer (401, 403, 404, 5xx).
+ * - `network`: the connection could not be made and no status could be read.
+ * - `closed`: an open stream dropped.
+ */
+export type SessionLifecycleFailure =
+  | { kind: 'unavailable'; status: 501 }
+  | { kind: 'refused'; status: number }
+  | { kind: 'network' }
+  | { kind: 'closed' };
+
+/** What a lifecycle subscription reports. */
+export interface SessionLifecycleHandlers {
+  /** The stream is open. */
+  onOpen?: () => void;
+  /** A change, with its cursor (the frame's `id`). */
+  onLifecycle: (event: SessionLifecycleEvent, cursor: string) => void;
+  /** The cursor could not be replayed: rebuild from `GET /api/v1/sessions`. */
+  onResync: (frame: SessionLifecycleResync) => void;
+  /** The replay is over; later frames are live. */
+  onCaughtUp?: (frame: SessionLifecycleCaughtUp) => void;
+  /** The subscription ended (it is closed); reported once. */
+  onError: (failure: SessionLifecycleFailure) => void;
+}
+
+/** An open lifecycle subscription. */
+export interface SessionLifecycleSubscription {
+  /** Stop reading; nothing is reported after it. */
+  close(): void;
+  /** The cursor to resume from: the last frame's id, or the last `resync`/`caught_up` cursor. */
+  cursor(): string | undefined;
 }
 
 // =============================================================================

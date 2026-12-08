@@ -160,7 +160,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -175,7 +175,9 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -238,6 +240,7 @@ async fn e2e_manager_decision_delivered_live_and_dormant() {
         let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
         fstore
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: dormant_id.clone(),
                 feedback_type: FeedbackType::Question,
                 // The scenario matches this marker in the assembled prompt.

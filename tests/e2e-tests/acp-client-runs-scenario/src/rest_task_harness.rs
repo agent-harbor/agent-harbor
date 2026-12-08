@@ -66,7 +66,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -1351,7 +1351,7 @@ impl RestTaskHarness {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
@@ -1366,7 +1366,9 @@ impl RestTaskHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         // Create task via REST API
@@ -1775,7 +1777,10 @@ impl RestTaskHarness {
             // A usage record (LRC-AREQ1) is not a scenario event.
             SessionEvent::LlmUsage { .. }
             | SessionEvent::AgentSessionReport { .. }
-            | SessionEvent::CostLineage { .. } => None,
+            | SessionEvent::CostLineage { .. }
+            // The published prevented-halts level (PHM-AREQ1) is derived
+            // state a surface displays, not a scenario event.
+            | SessionEvent::PreventedHalts { .. } => None,
         }
     }
 }
@@ -2168,6 +2173,13 @@ impl RestTaskHarness {
 
     /// The REAL server state, retained in multi-participant mode and when a
     /// cache-warmth clock is installed; `None` otherwise.
+    /// The isolated `AH_HOME` every launch of the started server uses, once
+    /// the server is started: where a test stores an account the launches
+    /// select (`ah_credentials::CredentialsConfig::ah_home_override`).
+    pub fn ah_home(&self) -> Option<&Path> {
+        self._isolated_agent_harbor.as_ref().map(|env| env.ah_home.as_path())
+    }
+
     pub fn app_state(&self) -> Option<&AppState> {
         self.app_state.as_ref()
     }

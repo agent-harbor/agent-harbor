@@ -62,7 +62,7 @@
 *** Deliverables
     - [ ] Define `SearchNativeSessionsRequest` and `SearchNativeSessionsResponse` in `ah-core::control_plane_wire` and protobuf schemas.
     - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across all actively enrolled executor connections.
-    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation.
+    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation: `done` counts completed, timed-out and failed nodes, and a closed client stream cancels the query's outstanding executor requests (spec §3.1, §3.3).
 
 *** Verification
     - test_name: test_server_to_executor_search_broadcast_aggregates_responses
@@ -100,6 +100,7 @@
     - [ ] AH Native Search Acceleration: Leverage optional search indices (SQLite FTS5 full-text index and `ah-semantic-index` vector embeddings) when available for sub-millisecond local AH session retrieval, with graceful fallback to SQLite scans.
     - [ ] Extract session header metadata: initial user prompt (title), working directory (`cwd`), timestamps, and total event counts.
     - [ ] Ensure non-destructive, strictly read-only file access respecting node filesystem permissions.
+    - [ ] Read live stores under the native read contract (a last line without a newline stays unread; a store that cannot be scanned to its end yields no hits rather than prefix hits), and stop at the request's deadline reporting =truncated= (spec §4.1).
     - [ ] Support local offline search: local resident daemon uses this scanner directly to discover workstation native sessions even with no remote servers enrolled.
 
 *** Verification
@@ -134,14 +135,23 @@
 
 *** Deliverables
     - [ ] Define `SessionSearchHit` enum in `ah-rest-api-contract` with `session_kind` tag (`agent_harbor` vs `agent_native`).
-    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable: true`, `forkable: true`.
+    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable` (true only for an agent that resumes in place, spec §7.1), `forkable: true`.
     - [ ] Asynchronous Streaming Protocol: Implement SSE (`text/event-stream`) and NDJSON streaming on `GET /api/v1/search/sessions` in `ah-rest-server`.
     - [ ] Emit search hits immediately as they arrive (`event: hit`) from local node scanners, local indices, or remote executors, followed by completion summary (`event: done`).
     - [ ] Ensure UI surfaces can progressively populate search results without blocking on the slowest node.
+    - [ ] Carry `tier` and `phrase` on every hit and order a merged list by tier, then phrase, then most recent update, never comparing `score` across sources (spec §5, "Ordering across sources").
 
 *** Verification
     - test_name: test_session_search_hit_serialization_distinguishes_native_from_harbor
       description: Verifies that serializing and deserializing SessionSearchHit produces expected session_kind tag and snapshot availability flags.
+      status: pending
+
+    - test_name: test_native_hit_of_a_read_only_source_is_not_resumable
+      description: A Zed or VS Code Copilot Chat hit carries resumable false and forkable true; a Claude Code or Codex hit carries resumable true.
+      status: pending
+
+    - test_name: test_merged_hits_order_by_tier_not_by_source_score
+      description: A native hit with a weak scattered match and score 0.95 sorts after a server hit with a created match and score 0.88.
       status: pending
 
     - test_name: test_rest_search_sessions_streams_hits_asynchronously
@@ -164,10 +174,10 @@
    :END:
 
 *** Deliverables
-    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads a target native session file on demand.
+    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads the native session file a `native_ref` names on demand, only inside the executor's approved native-store roots (symbolic links resolved), and answers `409 native-session-changed` when the file's size or modification time differ from the reference (spec §6 "Addressing a remote native session").
     - [ ] Dynamic conversion bridge: reuse existing `create_watcher_for_path` (`crates/ah-agents/src/session_watchers/`) and `events_to_timeline` (`crates/ah-cli/src/session_file_cmd.rs`) to produce standard `ObservedEvent` records without database persistence.
     - [ ] Serialize converted events into standard `SessionEvent` stream over QUIC stream to server.
-    - [ ] Wire `GET /api/v1/sessions/{id}/events` on `ah-server` to route to the executor when `{id}` corresponds to an `agent_native` session hit.
+    - [ ] Issue a `native_ref` for every forwarded remote `agent_native` hit and serve `GET /api/v1/native-sessions/{native_ref}/events` on `ah-server`, re-authorizing the caller against the search's scope on every request and routing to the reference's executor (spec §6 "Addressing a remote native session").
 
 *** Verification
     - test_name: test_on_the_fly_conversion_streams_session_events_for_native_claude_session
@@ -198,7 +208,8 @@
 *** Deliverables
     - [ ] Implement `ah session resume <id>` for native sessions: route to executor, locate native session file, and spawn native CLI or supervised runner.
     - [ ] Implement `ah session fork <id>` for native sessions: convert history up to fork point, initialize new Agent Harbor session with imported events.
-    - [ ] Implement mandatory disclaimer enforcement:
+    - [ ] Fork an `agent_harbor` session whose =has_filesystem_snapshots= is false (an imported session) the same way, from the current workspace files with the disclaimer, instead of refusing it as =branch_session_from_moment= does today ("no filesystem snapshots exist for session"); spec §7.2.
+    - [ ] Implement mandatory disclaimer enforcement, keyed on the session having no filesystem snapshots, not on its kind:
       - Prompt developer with clear warning banner regarding lack of historical filesystem snapshots.
       - Require explicit confirmation in interactive mode.
       - Support non-interactive bypass via `--yes` / `-y` or `--no-snapshot-warning`.
@@ -235,7 +246,9 @@
 
 *** Deliverables
     - [ ] Wire `ah search --sessions <query>` and `ah session search <query>` to route through local resident daemon.
-    - [ ] Support filters: `--agent`, `--server`, `--executor`, `--include-native`, `--limit`, `--format json|text`.
+    - [ ] Support the options of [[file:../specs/CLI/search.md][specs/CLI/search.md]] § `ah search`: `--agent`, `--server <NAME|URL|all|none>` (default `all`; today the command asks one server, without `--server` this machine's daemon), `--executor`, `--include-native`, `--timeout`, `--limit`, `--format text|table|json`.
+    - [ ] Merge the hits of several upstream servers into one ranked result.
+    - [ ] State the search's scope in the output: the servers and executors that answered, and those that did not answer within `--timeout`.
     - [ ] Ensure offline local search parity: when no remote servers are enrolled (or workstation is offline), commands discover local native agent sessions seamlessly.
     - [ ] Format terminal output with clear visual distinctions between first-class Agent Harbor sessions and external native sessions.
     - [ ] Display snapshot availability status in session list and inspection outputs.
@@ -247,6 +260,10 @@
 
     - test_name: test_cli_search_sessions_works_offline_with_local_native_sessions
       description: Verifies that running `ah search --sessions` in offline/local-only mode discovers local Claude and Codex sessions and formats them correctly.
+      status: pending
+
+    - test_name: test_cli_search_sessions_reports_nodes_that_did_not_answer
+      description: Verifies that `ah search --sessions` against two servers, one of which does not answer within `--timeout`, prints the other's hits and names the one that did not answer.
       status: pending
 
     - test_name: test_cli_search_sessions_json_output_includes_native_metadata

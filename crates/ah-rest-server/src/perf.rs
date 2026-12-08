@@ -496,7 +496,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = spawn_metrics_listener(listener);
-        hub().history_loads_total.with(&["test_listener"]).inc();
+        hub().history_loads_total.with(&["test_listener", "test"]).inc();
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
@@ -512,12 +512,19 @@ mod tests {
             response.contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
             "{response}"
         );
-        assert!(response.contains("# TYPE ah_hub_history_loads_total counter"), "{response}");
         assert!(
-            response.contains("ah_hub_history_loads_total{source=\"test_listener\"} 1"),
+            response.contains("# TYPE ah_hub_history_loads_total counter"),
             "{response}"
         );
-        assert!(response.contains("ah_hub_build_info{version="), "{response}");
+        assert!(
+            response
+                .contains("ah_hub_history_loads_total{source=\"test_listener\",caller=\"test\"} 1"),
+            "{response}"
+        );
+        assert!(
+            response.contains("ah_hub_build_info{version="),
+            "{response}"
+        );
     }
 
     #[tokio::test]

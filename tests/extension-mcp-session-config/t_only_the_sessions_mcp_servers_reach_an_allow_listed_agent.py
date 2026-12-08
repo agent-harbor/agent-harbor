@@ -292,7 +292,9 @@ def run_cli_case(server: Server, case: str, allowed: list[str] | None, case_dir:
                                  "--script", str(case_dir / "script.json")])
     env = dict(server.env)
     env["ANTHROPIC_API_KEY"] = "scripted-provider"
-    command = [server.ah, "agent", "start", "--agent", "claude", "--home-isolation", "host",
+    # Unsandboxed, as before `ah agent start` defaulted to the `local` sandbox
+    # profile (Sandbox Profiles SBP-M3): this case is about MCP configuration.
+    command = [server.ah, "agent", "start", "--agent", "claude", "--no-sandbox", "--home-isolation", "host",
                "--working-copy", "in-place", "--with", EXTENSION, "--non-interactive",
                "--llm-api", f"http://127.0.0.1:{port}", "--model", MODEL_NAME, "--prompt",
                "Call the tools you are asked to call."]
@@ -432,7 +434,7 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
             # allow, so a planted server that starts can leave its marker.
             "sandbox": {"allow-network": False, "allow-escape": False, "containers": False, "vm": False,
                         "allow-kvm": False},
-            "extras": {"with": [EXTENSION]},
+            "extensions": {"with": [EXTENSION]},
         }
         if case == "allowlisted":
             task["allowedTools"] = ["Read", "mcp__probe__probe"]

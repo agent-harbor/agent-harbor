@@ -120,10 +120,11 @@ login → import result — is specified in
 
 2. **Controlled interactive login — the reliable fallback.** [normative] When nothing is
    importable, Agent Harbor walks the user through login in a browser it can drive. For
-   providers that block embedded frameworks (Google OAuth) this MUST be a **real,
-   non-Electron browser** (the user's installed Chrome/Chromium, resolved at runtime via
-   the browser-detection module below) pointed at the **same profile directory** the
-   automation reads; other providers' native flows may use the Electron host. Because a
+   every provider this MUST be a **real, non-Electron browser** (the user's installed
+   Chrome/Chromium, resolved at runtime via the browser-detection module below), never the
+   Electron host; the session is then carried into the automation profile and verified
+   there ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md) § Credential
+   carry). Because a
    real browser is a genuine browser it is accepted by identity providers and presents
    **real browser chrome** (address bar, back/forward/reload) so the user can navigate the
    login and verify the origin. How the viewport is surfaced depends on where the AH server
@@ -131,7 +132,7 @@ login → import result — is specified in
    user's machine, or AH's **hidden session + WebUI remote view** when it is remote/headless
    (see the workflow doc and [User Intervention — Remote Display](#user-intervention--remote-display)).
    Cookie-store encryption MUST be pinned consistently (`--password-store=basic` on Linux)
-   so the Electron automation can read the session the login establishes.
+   so the carry can re-encode the session the login establishes.
 
 A **browser-detection / discovery module** underpins both paths — enumerate installed
 browsers, versions, the default browser, profile paths, and per-OS cookie-store locations
@@ -306,17 +307,11 @@ contract but should route the wrapper to the Electron browser host described abo
 **session use**, because the Electron host is the long-term anti-bot and
 cookie-encryption-compatible _automation_ runtime.
 
-**Interactive login for OAuth-gated providers is the exception, not the Electron host.**
-Providers whose login origins include an identity provider that blocks embedded frameworks —
-notably Google (`accounts.google.com`), so Gemini CLI and any Codex/ChatGPT account using
-"Continue with Google" — MUST perform the _interactive login_ in a **real, non-Electron browser**
-per [Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), pointed
-at the same profile directory. The Electron host then _uses_ the acquired session for automation.
-`claude.ai` / `cursor.com` native flows that do not route through an embedded-framework-blocking
-identity provider can still acquire directly in the Electron host. In the current Linux M4
-implementation this real-browser branch is wired for **Gemini**; `claude.ai`, `cursor.com`,
-`chatgpt`, and `grok` continue to acquire directly in the Electron host unless and until the
-provider-class registry expands.
+**Interactive login is never in the Electron host.** Every provider performs the _interactive
+login_ in a **real, non-Electron browser** per
+[Session Acquisition and Browser Strategy](#session-acquisition-and-browser-strategy), and the
+session is carried into the automation profile. The Electron host then _uses_ the acquired
+session for automation.
 
 ### Human-like Interaction Primitives
 
@@ -516,3 +511,39 @@ webviews as the primary onboarding and re-auth surface. The window can be hidden
 profiles and shown when the provider requires user action. For multiple alternative credentials,
 each account/profile pair should map to a distinct Electron session partition or `session.fromPath`
 root, so cookies and provider account state do not bleed across accounts.
+
+### The `submitResearchBrief` result
+
+`ah ask`, `POST /api/v1/ask` and `ah spec`'s review create their chats through
+the Electron automation host's `submitResearchBrief` JSON-RPC method
+(`electron-app/src/main/automation-rpc.ts`, `SubmitResearchBriefResponse`;
+called by `query_chat_service`, `crates/ah-cli/src/cloud_coding.rs`). Its
+result, when streaming is off, is:
+
+| Field               | Meaning                                                                                                                     |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `sessionId`         | The automation session that served the brief                                                                                |
+| `content`           | The complete answer                                                                                                         |
+| `model`             | The model that answered, when the service shows it                                                                          |
+| `durationMs`        | How long the answer took                                                                                                    |
+| `conversationId`    | The service's own conversation id, from the page URL after the submit; absent for a temporary chat or a service without one |
+| `notices`           | Capabilities the request asked for that the account did not offer, and what was used instead                                |
+| `providerAccountId` | The provider's account id of the signed-in session                                                                          |
+| `accountEmail`      | The account's email, when the provider reports one (a label only)                                                           |
+| `accountIdCheck`    | Present only when `providerAccountId` is absent: the check that failed                                                      |
+
+- **How the host obtains `providerAccountId`.** When it opens the session for
+  the brief, before it submits, the host establishes the id by the
+  provider's rule of
+  [Chat-History-Sync-State.md §4.1.2](../Chat-History-Sync-State.md#412-account-ids-per-provider),
+  from the same request or page data and with the same validation as for the
+  backfill's reads (§4.1.1). It is the id the backfill keys the account by,
+  so the chat and a later backfill of it name the same account.
+- **Without it the chat is not recorded.** When the session gives no id, or
+  the id fails its validation, the host still returns the answer: the result
+  has no `providerAccountId`, and `accountIdCheck` names the failed check as
+  the `-32007` error's `data.check` does for the backfill. The caller does
+  not record the chat in the chat-session store and does not send it to the
+  hub; there is no fallback to an email or a profile name
+  ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](../Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
+  _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._

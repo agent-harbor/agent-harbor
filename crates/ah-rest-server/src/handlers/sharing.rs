@@ -805,7 +805,7 @@ pub async fn stream_permalink(
     // the stream (404 on an unknown / mismatched session).
     require_tenant_session_row(&state, &grant_tenant, &session_id).await?;
 
-    let after = params.get("after").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let after = super::sessions::session_event_resume_cursor(&params, &headers)?;
     // External scopes force redaction server-side; internal (org_members)
     // grantees see the unredacted stream. This scope is decided from the grant
     // record (resolved from the `st` capability token), so a client cannot
@@ -1004,7 +1004,7 @@ pub async fn join_shared_drive(
         collaborator_participant(&grantee_id, params.get("displayName").map(String::as_str));
 
     // Is the grantee already actively on the roster?
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "sharing_join").await;
     let roster = SessionRoster::from_events(&events);
     let already = roster
         .get(&grantee_id)
@@ -1099,7 +1099,7 @@ pub async fn drive_shared(
 
     // Owner authority: a downgraded / removed driver may not steer (M7 Manage
     // panel Remove/Downgrade are the durable roster edits this reads).
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "sharing_drive").await;
     let roster = SessionRoster::from_events(&events);
     let first_appearance = match roster.get(&grantee_id) {
         Some(entry) => {

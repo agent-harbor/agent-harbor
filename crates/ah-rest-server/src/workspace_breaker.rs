@@ -32,10 +32,18 @@
 //! - **The record**: each measurement is offered to
 //!   [`ah_local_db::WorkspaceBreakerStore::record`], which writes only a
 //!   transition of a window epoch (`workspace_breaker_states`).
+//! - **The page** (M7): a window found tripped pages the workspace's
+//!   `spend.approve` escalation chain once per recorded trip
+//!   ([`crate::workspace_breaker_escalation`]).
+//! - **The org chart** (M8): `GET /api/v1/workspaces/{id}/org-chart` draws
+//!   the breaker through the same [`measure`], so reading the chart records
+//!   and pages exactly as a dispatch does, and adds each role's month
+//!   ([`role_month_spend`]).
 //!
 //! Everything fails closed: a workspace that cannot be found, a configuration
 //! that does not resolve and a ledger that cannot be read refuse the dispatch
-//! rather than reading as `unlimited`.
+//! rather than reading as `unlimited`. (The org chart, which admits nothing,
+//! draws such a breaker as unread instead.)
 
 use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
@@ -51,6 +59,7 @@ use ah_rest_api_contract::BudgetUnit;
 use crate::budget::BudgetRefusal;
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use crate::workspace_breaker_escalation::TripEscalation;
 
 /// The two windows a workspace breaker has, in [`BreakerWindow`] order.
 const WINDOWS: [(BreakerWindow, SpendWindowKind); 2] = [
@@ -173,10 +182,10 @@ impl WorkspaceBreaker {
     ///
     /// A tripped breaker refuses everything, a zero reservation included. An
     /// armed one asks [`CircuitBreakerPolicy::admit_spend_proposal`] whether
-    /// committed spend plus the reservations stays within every ceiling, and
-    /// refuses an unpriced reservation, whose amount it cannot weigh
-    /// (`unpriced_model_policy = "refuse"`). An unlimited breaker admits
-    /// everything.
+    /// committed spend plus the reservations stays within every ceiling,
+    /// counting an unpriced reservation (`None`, an ask or a model the price
+    /// table does not price) as zero (the operator's decision of 2026-11-24,
+    /// M6-4 (b)). An unlimited breaker admits everything.
     pub(crate) fn admit(
         &self,
         reserved_microdollars: u64,
@@ -197,22 +206,11 @@ impl WorkspaceBreaker {
             }
             CircuitBreakerState::Armed => {}
         }
-        let Some(required) = required_microdollars else {
-            // An armed window refuses the work whose cost it cannot weigh; name
-            // the window with the least room.
-            let configured: Vec<BreakerWindow> = WINDOWS
-                .iter()
-                .map(|(window, _)| *window)
-                .filter(|window| self.reading(*window).ceiling_usd.is_some())
-                .collect();
-            return Err(self.refusal(
-                self.most_used(&configured),
-                reserved_microdollars,
-                0,
-                "is capped in USD and this work runs on a model the price table does not \
-                 price, so its cost cannot be weighed against the breaker's ceiling",
-            ));
-        };
+        // Armed, work the price table cannot price counts as zero: it is
+        // weighed with what is already committed and in flight, and admitted
+        // when that fits. (The hierarchical `[spend]` caps still refuse it
+        // under a USD cap, `unpriced_model_policy = "refuse"`.)
+        let required = required_microdollars.unwrap_or(0);
         let proposed = usd_of_microdollars(reserved_microdollars.saturating_add(required));
         match self.policy.admit_spend_proposal(self.spent, proposed) {
             SpendProposalDecision::Admitted => Ok(()),
@@ -309,19 +307,42 @@ fn window_kind(window: BreakerWindow) -> SpendWindowKind {
 
 /// USD as whole microdollars (a configured ceiling is a whole number of
 /// cents at most, so rounding loses nothing).
-fn microdollars_of(usd: f64) -> u64 {
+pub(crate) fn microdollars_of(usd: f64) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
-/// The workspace's configured breaker policy and applied template, from its
-/// database configuration layers. A workspace this organization does not
-/// have, or a configuration that does not resolve, is an error: the dispatch
-/// fails closed.
+/// What a workspace's configuration says about its breaker: the configured
+/// policy, the applied template and who a trip pages.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceGovernance {
+    /// The configured policy (no top-ups applied).
+    pub(crate) policy: CircuitBreakerPolicy,
+    /// The applied template, when the configuration names one.
+    pub(crate) template: Option<String>,
+    /// The `spend.approve` escalation chain a trip pages (M7).
+    pub(crate) escalation: TripEscalation,
+    /// The workspace's owning team, which selects the team database layer of
+    /// the organization's `[spend]` policy (the trip escalation's timeout,
+    /// `[spend] breaker_escalation_after_secs`, is resolved from it).
+    pub(crate) team_id: Option<String>,
+    /// The workspace's organization context when its configuration has an
+    /// `[org]`, `None` for a workspace with none: whose `spend.approve`
+    /// authority an approval of the breaker's window is checked against
+    /// (`crate::workspace_breaker_approval`), the context whose chain a trip
+    /// pages.
+    pub(crate) org: Option<OrgContext>,
+}
+
+/// The workspace's configured breaker policy, applied template and trip
+/// escalation, from its database configuration layers. A workspace this
+/// organization does not have, or a configuration that does not resolve
+/// (a `zero-human` workspace with no `spend.approve` or `default` chain
+/// included), is an error: the dispatch fails closed.
 pub(crate) async fn workspace_policy(
     state: &AppState,
     org_id: &str,
     workspace_uid: &str,
-) -> ServerResult<(CircuitBreakerPolicy, Option<String>)> {
+) -> ServerResult<WorkspaceGovernance> {
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
     let workspace = WorkspaceCatalog::get(tx.as_mut(), org_id, workspace_uid).await?;
     tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
@@ -351,6 +372,7 @@ pub(crate) async fn workspace_policy(
     // their own (`crate::config::merge_database_layers` is synchronous for
     // this reason).
     let uid = workspace_uid.to_string();
+    let team_id = workspace.team_id.clone();
     tokio::task::spawn_blocking(move || {
         let resolved = crate::config::merge_database_layers(&injected).map_err(|error| {
             ServerError::Internal(format!(
@@ -363,11 +385,14 @@ pub(crate) async fn workspace_policy(
                 "the spend circuit breaker of workspace {uid} is misconfigured: {error}"
             ))
         })?;
-        let template = ctx.governance().and_then(|governance| governance.template.clone());
-        Ok((
-            ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
-            template,
-        ))
+        let has_org = resolved.json.get("org").is_some_and(|org| !org.is_null());
+        Ok(WorkspaceGovernance {
+            policy: ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
+            template: ctx.governance().and_then(|governance| governance.template.clone()),
+            escalation: TripEscalation::of(&ctx),
+            team_id,
+            org: has_org.then_some(ctx),
+        })
     })
     .await
     .map_err(|error| {
@@ -407,6 +432,39 @@ async fn window_ledger(
     })
 }
 
+/// Each of `role_ids`' committed spend in the calendar month (UTC) of
+/// `now_ms`, microdollars: the `role` scope's `monthly` rollup, read through
+/// the ledger's own [`SpendLedgerStore::rollup`]. A role with no row spent
+/// nothing and is reported as zero, because the ledger was read. What the
+/// Org-Chart projection reports as `roles[].periodSpend`
+/// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker"
+/// item 12).
+pub(crate) async fn role_month_spend(
+    state: &AppState,
+    org_id: &str,
+    role_ids: &[String],
+    now_ms: i64,
+) -> ServerResult<std::collections::BTreeMap<String, u64>> {
+    let ledger = SpendLedgerStore::new(state.db.pool());
+    let mut spent = std::collections::BTreeMap::new();
+    for role in role_ids {
+        let key = SpendRollupKey {
+            scope_kind: SpendScopeKind::Role,
+            scope_id: role.clone(),
+            window_kind: SpendWindowKind::Monthly,
+            window_id: String::new(),
+            window_start_ms: SpendWindowKind::Monthly.window_start_ms(now_ms),
+        };
+        let total = ledger
+            .rollup(org_id, &key)
+            .await
+            .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?
+            .map_or(0, |rollup| rollup.spent_microdollars);
+        spent.insert(role.clone(), total);
+    }
+    Ok(spent)
+}
+
 /// [`measure`], built and boxed by this synchronous call, so the measurement's
 /// future lives on the heap rather than on the poll frame of the dispatch that
 /// awaits it (a debug build's dispatch runs close to its 2 MiB thread stack,
@@ -421,15 +479,23 @@ pub(crate) fn measure_boxed<'a>(
     Box::pin(measure(state, org_id, workspace_uid, now_ms))
 }
 
-/// Measure the breaker of `workspace_uid` from the ledger at `now_ms` and
-/// record each window's transition, if this measurement is one.
-async fn measure(
+/// Measure the breaker of `workspace_uid` from the ledger at `now_ms`, record
+/// each window's transition, if this measurement is one, and page the
+/// `spend.approve` chain for a tripped window whose recorded trip has no page
+/// yet (`crate::workspace_breaker_escalation`, M7).
+pub(crate) async fn measure(
     state: &AppState,
     org_id: &str,
     workspace_uid: &str,
     now_ms: i64,
 ) -> ServerResult<WorkspaceBreaker> {
-    let (policy, template) = workspace_policy(state, org_id, workspace_uid).await?;
+    let WorkspaceGovernance {
+        policy,
+        template,
+        escalation,
+        team_id: _,
+        org: _,
+    } = workspace_policy(state, org_id, workspace_uid).await?;
     let ledger = SpendLedgerStore::new(state.db.pool());
     let daily = window_ledger(&ledger, org_id, SpendWindowKind::Daily, now_ms).await?;
     let monthly = window_ledger(&ledger, org_id, SpendWindowKind::Monthly, now_ms).await?;
@@ -452,6 +518,17 @@ async fn measure(
                 "workspace spend circuit breaker transition recorded"
             );
         }
+        // The trip's page is keyed by the recorded transition, so the
+        // measurement that recorded it pages, and any later one pages only if
+        // that page was never stored (a crash between the two).
+        crate::workspace_breaker_escalation::page_if_unpaged(
+            state,
+            &escalation,
+            breaker.template.as_deref(),
+            &reading,
+            transitioned,
+        )
+        .await;
     }
     Ok(breaker)
 }
@@ -517,6 +594,11 @@ mod tests {
         let tripped = breaker(&policy, 0, 100_000_000, 0);
         assert_eq!(tripped.status.state, CircuitBreakerState::Tripped);
         let refusal = tripped.admit(0, Some(0)).expect_err("a zero reservation is refused too");
+        // M6-4 (b): tripped, unpriced work is refused like any other.
+        assert!(
+            tripped.admit(0, None).is_err(),
+            "a tripped breaker refuses unpriced work"
+        );
         assert_eq!(refusal.error, "budget_exhausted");
         assert_eq!(refusal.scope.as_deref(), Some("org"));
         assert_eq!(refusal.window.as_deref(), Some("monthly"));
@@ -543,7 +625,10 @@ mod tests {
 
     /// While armed, a dispatch is weighed with the organization's in-flight
     /// reservations: one that would cross the ceiling is refused naming the
-    /// window, one that fits is admitted, and an unpriced one is refused.
+    /// window, one that fits is admitted. Unpriced work counts as zero
+    /// (M6-4 (b), the operator's answer of 2026-11-24): it is admitted while
+    /// the in-flight reservations fit, and refused when they alone cross a
+    /// ceiling. (Round M6 refused every unpriced dispatch while armed.)
     #[test]
     fn an_armed_breaker_refuses_work_that_would_cross_its_ceiling() {
         let policy = CircuitBreakerPolicy {
@@ -560,12 +645,15 @@ mod tests {
         assert_eq!(refusal.window.as_deref(), Some("daily"));
         assert_eq!(refusal.reserved, 1.0);
         assert_eq!(refusal.required, 1.000001);
-        let unpriced = armed.admit(0, None).expect_err("an unpriced reservation is refused");
-        assert_eq!(
-            unpriced.window.as_deref(),
-            Some("daily"),
-            "the most used window is named"
+        assert!(
+            armed.admit(1_000_000, None).is_ok(),
+            "unpriced work counts as zero"
         );
+        let unpriced = armed
+            .admit(2_000_001, None)
+            .expect_err("8 + 2.000001 + 0 crosses the daily ceiling");
+        assert_eq!(unpriced.window.as_deref(), Some("daily"));
+        assert_eq!(unpriced.required, 0.0);
     }
 
     /// Negative control: a workspace with no ceiling is unlimited and admits

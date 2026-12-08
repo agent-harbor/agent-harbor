@@ -1,0 +1,197 @@
+#+TITLE: An unsandboxed direct AgentHarborFS launch never removes the branch it made, and =ah branch delete= cannot reach an interpose one from a fresh process
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ =450d718cbb= (agents). FUSE half reproduced on Linux (nixos-ci-bare-003) with a debug =ah 0.6.17-dev= built from this checkout and the host's =ah-fs-snapshots-daemon=. Interpose half: the error text comes from a reproduction with a private daemon (that run's work directory is gone) and matches the code below.
+  :area: =crates/ah-cli/src/agent/start.rs= (=exec_agent_with_optional_request_capture=, the unsandboxed standard path of =run=); =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs= catalog recording for session-owned branches, =reap_ledger_branch=, =cleanup_agentharborfs_ledger_branch=); =crates/ah-fs-snapshots/src/agentharborfs.rs= (=cleanup_interpose_branch_from_env=)
+  :END:
+
+* Observed
+
+** The branch outlives the launch
+
+  This run used a stand-in =claude= that printed =DONE= and exited 0 once
+  released:
+
+  #+begin_example
+  ah claude --no-sandbox --home-isolation host --working-copy cow-overlay \
+     --fs-snapshots agentharborfs -- -p probe
+  #+end_example
+
+  The launcher was gone 5 s after the agent was released. The branch was
+  still there:
+
+  #+begin_example
+  $ ah branch list
+  Resource branches:
+    branch-4e63489a-4f55-4a9c-b4a8-315fb9fa7422 — age 0d, idle 0d
+        [agentharborfs-branch] running agentharborfs:fuse:d358ebe3f1aab9a1:/run/user/1013/agentharborfs-d1307237
+  #+end_example
+
+  For a FUSE branch, a manual =ah branch delete= reclaims it ("Reaped 1
+  resource(s) … Destroyed"). For an interpose branch it fails unless the
+  caller happens to have the daemon's socket in its environment:
+
+  #+begin_example
+  AGENTHARBORFS_INTERPOSE_SOCKET is required to clean an AgentHarborFS interpose branch from a fresh process
+  #+end_example
+
+** Why the launch does not remove it
+
+  - The launcher runs =ah branch create= with =AH_BRANCH_EPHEMERAL_OWNER=1=
+    (=cli_launcher_branch_create=, =ephemeral_owner: true=, "cleanup with the
+    launched session"). For AgentHarborFS, =ah branch create= records an
+    =agentharborfs-branch= ledger obligation in every case
+    (=provision_agentharborfs_branch_with_obligation=). For a session-owned
+    branch it deliberately skips the working-copy catalog, because "every
+    internal launcher marks its workspace session-owned and tears it down
+    itself" (=RestBranchCreateArgs=, the =if !session_owned= block before
+    =record_branch_workspace=).
+  - The unsandboxed, non-ACP path of =run= ends in
+    =exec_agent_with_optional_request_capture(…, prepared_workspace.filter(is_launch_owned_git_worktree))=.
+    Only a launch-owned Git worktree is passed on. An AgentHarborFS workspace
+    is dropped there. The function then either =exec=s the agent (and nothing
+    runs afterwards) or spawns, waits and exits through
+    =run_prepared_command_and_exit=, which removes only that Git worktree. The
+    paths that do call =cleanup_prepared_workspace= are the ACP path, the
+    Linux, macOS and Windows sandbox paths and the =--with-desktop= path. The
+    unsandboxed standard path does not.
+  - No owner-liveness worker covers AgentHarborFS either. =ah branch create=
+    spawns the heartbeat only for a ZFS workspace (=owns_zfs_workspace=).
+    =cleanup_agentharborfs_ledger_branch='s own doc comment says the shared
+    closure reaper cannot see a branch on a per-workspace on-demand mount. So
+    the obligation stays =running= until someone deletes it by hand.
+
+** Why =ah branch delete= cannot reach an interpose one
+
+  =reap_ledger_branch= takes the interpose binding (endpoint and daemon
+  branch id) only from the branch's catalog row
+  (=BranchWorkspaceStore::get(…).interpose_binding()=). A session-owned
+  branch has no catalog row (above), so =cleanup_agentharborfs_ledger_branch=
+  falls back to =WorkspaceCleanupArgs::run= with the cleanup token alone. The
+  interpose token (=agentharborfs:interpose:<daemon token>=) does not name
+  the endpoint. =cleanup_interpose_branch_from_env= then requires
+  =AGENTHARBORFS_INTERPOSE_SOCKET= and fails without it.
+
+** Related: the per-workspace FUSE host outlives its last branch
+
+  After the =ah branch delete= above, the on-demand mount for the temporary
+  source was still mounted:
+
+  #+begin_example
+  888 276 0:104 / /run/user/1013/agentharborfs-d1307237 rw,nodev,relatime shared:1477 - fuse agentharborfs rw,user_id=1013,group_id=100
+  #+end_example
+
+  It went away only after an explicit =UnmountAgentHarborFsFuse= request to the
+  daemon. This is by design as written: =ensure_fuse_host_for_workspace= mounts
+  one host per workspace (=on_demand_mount_point=) that "outlives this
+  provider call and is shared by concurrent =ah= invocations". Nothing
+  unmounts it when the workspace's last branch is deleted or the source
+  directory is removed. The FUSE tests that create branches over temporary
+  sources (=crates/ah-cli/tests/branch_tree.rs=, the AgentHarborFS FUSE cells
+  of =crates/ah-cli/tests/wa3b_session_subsets_per_provider_e2e.rs=) contain
+  no unmount either, so on a host whose shared daemon serves them each run
+  can leave one live mount per source. No spec decides when a per-workspace
+  host should end. The startup reaper in
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § "Reaping orphaned
+  AgentHarborFS FUSE mounts" covers only dead (=ENOTCONN=) mounts. This part
+  is recorded as suspected accumulation, not as a confirmed defect.
+
+* Expected
+
+  - =specs/Task-Resource-Management.md= § 1, "Git worktrees": "A worktree a
+    launcher prepared for itself (=ah agent start=, =ah sandbox=) is removed
+    by that launcher alone, on every path that ends it short of =SIGKILL=".
+    The "ZFS objects" paragraph says the same for a session-owned clone. The
+    code's own contract for session-owned branches is that the internal
+    launcher "tears it down itself". No spec exempts an AgentHarborFS
+    workspace a launcher prepared for itself. Not specified for AgentHarborFS
+    explicitly. Proposed: the same rule, so that an unsandboxed launch removes
+    its AgentHarborFS branch when the agent exits, as the sandboxed and ACP
+    paths already do.
+  - =specs/CLI/snapshot.md= § =ah branch= (the =interpose= output field):
+    "The branch's working-copy record keeps the same binding, so =exec=,
+    =enter=, =delete= and =ah snapshot create --branch= reach the branch
+    through that endpoint". The same document's "Branches isolated by process
+    interposition" says the daemon "stops when =ah branch delete= reclaims the
+    branch". =ah branch delete= run from a fresh shell must reach an interpose
+    branch's daemon from what was recorded, without depending on the caller's
+    environment.
+
+* Evidence
+
+  Measured: the FUSE half, on nixos-ci-bare-003 with a debug =ah 0.6.17-dev=
+  built from =450d718cbb= and the host's =ah-fs-snapshots-daemon= (the
+  commands and their output are under Observed). The interpose error text
+  comes from a reproduction with a private daemon whose work directory is
+  gone. The causes under Observed were read from the code at =450d718cbb=,
+  not measured. The 2026-12-03 FUSE fix (Progress) is shown by the e2e test
+  named there.
+
+* Suggested direction
+
+  1. Hand the prepared AgentHarborFS workspace to the spawn-and-wait path, as
+     a launch-owned Git worktree is, and remove it after the agent exits. Do
+     the same on a forwarded =SIGTERM=/=SIGINT=/=SIGHUP=.
+  2. Make the interpose binding reachable for a session-owned branch. Either
+     record it with the ledger obligation, or encode the endpoint in the
+     interpose cleanup token, so that =reap_ledger_branch= and the resource
+     reaper can delete it from a fresh process.
+  3. Test it end to end. Run an unsandboxed launch for each of
+     =agentharborfs= (FUSE) and =agentharborfs-interpose= with a stand-in agent
+     that exits 0, and require that =ah branch list= shows no branch
+     afterwards. Then run =ah branch create --fs-snapshots
+     agentharborfs-interpose= with =AH_BRANCH_EPHEMERAL_OWNER=1= and require
+     that =ah branch delete=, run without =AGENTHARBORFS_INTERPOSE_SOCKET=,
+     reclaims it. Prove each test by reverting its fix and seeing it fail.
+  4. Decide, in the FS-Snapshots spec, when a per-workspace on-demand FUSE host
+     ends. Have the FUSE tests that create one over a temporary source unmount
+     it.
+  5. Keep the end-of-session Git inspection working. A direct AgentHarborFS
+     launch now records its branch directory as the session's workspace path
+     (TUI Workspace Tools M2), and the end-of-session Git inspection reads that
+     path. It still finds the directory only because the branch outlives the
+     launch. A fix that removes the branch when the agent exits must run that
+     inspection first, or it logs a warning instead of inspecting the agent's
+     work.
+
+* Related
+  - =issues/2026-11-29-a-direct-agentharborfs-kernel-transport-launch-preloads-the-interpose-shim-unbound-so-the-agent-cannot-list-a-directory.org=
+  - =issues/2026-11-29-a-direct-agentharborfs-interpose-launch-runs-its-agent-unbound-in-the-daemons-branch-view-instead-of-bound-at-the-source-path.org=
+  - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=
+    (direct AgentHarborFS launches record no workspace on the session row)
+  - =issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org=
+    (the ACP path, which does clean its workspace up, and what it records)
+  - =issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org=
+    (the ZFS analogue of a session-owned branch that nothing records in the
+    catalog)
+
+* Progress
+
+  2026-12-03, TUI Workspace Tools M2 option A (the operator's decision of
+  2026-11-30; commit "feat(cli): bind a direct AgentHarborFS FUSE launch over
+  the source path"): on Linux a direct launch whose AgentHarborFS branch was
+  made through the kernel transport (FUSE) is bound over the source path, as
+  a ZFS or Btrfs clone is. The launch re-runs itself in the path-preserving
+  view and, when the re-run ends, removes the branch through
+  =cleanup_prepared_workspace_after_session=, as it removes a clone. The e2e
+  test =e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view=
+  (=crates/ah-cli/tests/session_run_snapshot.rs=) asserts that the branch
+  directory is gone once the launch has ended, and fails when that removal is
+  reverted. The FUSE half of "The branch outlives the launch" is fixed for
+  Linux.
+
+  Still open, so the issue stays open:
+  - An interpose branch (=--fs-snapshots agentharborfs-interpose=) still runs
+    unbound in the daemon's branch view, on the unsandboxed standard path that
+    drops it, and is not removed. =ah branch delete= still cannot reach it from
+    a fresh process.
+  - Off Linux (FSKit, WinFsp, FUSE-T) every AgentHarborFS branch still runs
+    unbound in its branch directory and is not removed.
+  - The per-workspace on-demand FUSE host still outlives its last branch.
+  - Suggested direction 5 assumed that the end-of-session Git inspection reads
+    the branch directory. It reads the source checkout outside the view, so
+    for a bound launch it never sees the agent's work:
+    =issues/2026-12-03-the-git-inspection-of-a-session-bound-over-its-source-path-reads-the-source-checkout-so-the-agents-work-is-never-recorded.org=.

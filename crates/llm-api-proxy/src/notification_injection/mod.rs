@@ -10,12 +10,13 @@
 //! still sends every request through the proxy. So the proxy appends an Agent
 //! Harbor **system note** carrying the session's queued events to the next
 //! upstream response, and the agent receives it as part of what the model
-//! said. The pieces:
+//! said. The note is one `<harness-<severity>>` element per event and nothing
+//! around them (ANC-AREQ5, [`render_proxy_note`]). The pieces:
 //!
 //! - **Who is noted.** Only a session the launcher handed a
 //!   [`ProxyNoteSpec`] — `proxy-inject`, or `native-stream` as the fallback
 //!   until its monitor attaches; never `native-hook` — and only while the
-//!   session's own `ah agent monitor` is not attached: the claim is refused
+//!   session's own `ah agent notifications` is not attached: the claim is refused
 //!   inside its write transaction while the monitor's presence is fresh
 //!   ([`AgentEventQueue::claim_unless_monitor_attached`]), the batch starts
 //!   after what the monitor wrote out, and the monitor starts after what the
@@ -50,9 +51,10 @@
 //!   ([`wire::fold_injected_notes_where`]), so the model is never shown Agent
 //!   Harbor text as its own output and the provider is never sent a turn it
 //!   did not produce. Only a note the session's audit ledger records is folded
-//!   ([`LedgerNotes`]); note-shaped text it does not record — a forgery the
-//!   model was led to echo — stays the model's own on every path, and a path
-//!   that knows no ledger folds nothing.
+//!   ([`LedgerNotes`]), keyed by its exact text, and at most as often as the
+//!   ledger records it delivered ([`LedgerFold`]); element-shaped text it does
+//!   not record — a forgery the model was led to echo — stays the model's own
+//!   on every path, and a path that knows no ledger folds nothing.
 
 mod json_span;
 pub mod response;
@@ -74,7 +76,7 @@ use ah_notification_routing::drain_endpoint::{
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, BatchClaim, ClaimOutcome,
-    NotificationStore, SqliteAgentSessionRecords,
+    SqliteAgentSessionRecords,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -134,7 +136,7 @@ pub struct NoteInjector {
     claim: tokio::sync::Mutex<()>,
     recorded_folds: Mutex<HashSet<String>>,
     /// The notes the session's ledger records — what the fold takes out of
-    /// the model's turn ([`LedgerNotes::confirms`]) and what a continued
+    /// the model's turn ([`LedgerNotes::fold`]) and what a continued
     /// Responses request carries ([`Self::carry_into`]).
     notes: LedgerNotes,
 }
@@ -214,10 +216,13 @@ type Accept<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 /// the model's turn, and, for OpenAI Responses, the note each provider
 /// response carried.
 ///
+/// A note is looked up by its exact text (`note_text`), which no longer
+/// carries the note's id (ANC-AREQ5); the record names the id.
+///
 /// Read-only: the ledger is read incrementally, from where the last read
 /// stopped to the last complete line, whenever a lookup misses — so a note
 /// another proxy instance of the session recorded (a restart, an earlier
-/// launch of a resumed session) is found, and a forged id costs one `stat`.
+/// launch of a resumed session) is found, and a forged text costs one `stat`.
 /// A ledger that does not exist or cannot be read confirms nothing.
 #[derive(Debug)]
 pub struct LedgerNotes {
@@ -229,8 +234,10 @@ pub struct LedgerNotes {
 struct LedgerState {
     /// How far the ledger has been read: just past its last complete line.
     read_to: u64,
-    /// Note id to the SHA-256 of its text.
-    delivered: HashMap<String, String>,
+    /// The SHA-256 of a note's text to the ids of the notes delivered with
+    /// exactly that text, in the order they were recorded. Two events of the
+    /// same kind and summary (a stall that recurs) render the same text.
+    delivered: HashMap<String, Vec<String>>,
     /// Provider response id to the note delivered with it.
     carried: HashMap<String, CarriedNote>,
 }
@@ -250,17 +257,27 @@ impl LedgerNotes {
         &self.path
     }
 
-    /// Whether the ledger records `note` (its whole text) under `note_id`.
-    pub fn confirms(&self, note_id: &str, note: &str) -> bool {
+    /// The id of the `occurrence`-th (from 0) note the ledger records as
+    /// delivered with exactly the text `note`, or `None` when it records fewer.
+    pub fn delivered_as(&self, note: &str, occurrence: usize) -> Option<String> {
         let digest = note_digest(note);
-        let Ok(mut state) = self.state.lock() else {
-            return false;
+        let mut state = self.state.lock().ok()?;
+        let known = |state: &LedgerState| {
+            state.delivered.get(&digest).and_then(|ids| ids.get(occurrence)).cloned()
         };
-        if state.delivered.get(note_id) == Some(&digest) {
-            return true;
+        if let Some(id) = known(&state) {
+            return Some(id);
         }
         self.refresh(&mut state);
-        state.delivered.get(note_id) == Some(&digest)
+        known(&state)
+    }
+
+    /// The filter one request's fold uses ([`LedgerFold`]).
+    pub fn fold(&self) -> LedgerFold<'_> {
+        LedgerFold {
+            notes: self,
+            seen: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The note delivered with the provider response `response_id`, if the
@@ -293,7 +310,8 @@ impl LedgerNotes {
         };
         if length < state.read_to {
             // Replaced or truncated: read it again from the start. What was
-            // remembered stays — note ids are unique.
+            // remembered stays — note ids are unique, and an id is
+            // remembered once.
             state.read_to = 0;
         }
         if length == state.read_to || file.seek(SeekFrom::Start(state.read_to)).is_err() {
@@ -332,9 +350,37 @@ impl LedgerNotes {
     }
 }
 
+/// One request's fold filter over a session's [`LedgerNotes`]: it admits a
+/// note-shaped text as the note the ledger records with that exact text, and
+/// a text the ledger records delivered `n` times at most `n` times in the
+/// request. A model that echoes a delivered note verbatim in a later turn
+/// therefore keeps its echo: the delivered occurrence, earlier in the
+/// history, is the one folded.
+#[derive(Debug)]
+pub struct LedgerFold<'a> {
+    notes: &'a LedgerNotes,
+    /// How many times each text (by digest) was admitted in this request.
+    seen: Mutex<HashMap<String, usize>>,
+}
+
+impl LedgerFold<'_> {
+    /// The id of the note `note` is, if the ledger records one more delivery
+    /// of its text than this request has already folded.
+    pub fn accept(&self, note: &str) -> Option<String> {
+        let mut seen = self.seen.lock().ok()?;
+        let count = seen.entry(note_digest(note)).or_default();
+        let id = self.notes.delivered_as(note, *count)?;
+        *count += 1;
+        Some(id)
+    }
+}
+
 impl LedgerState {
     fn remember(&mut self, note_id: &str, note: &str, response_id: Option<&str>) {
-        self.delivered.insert(note_id.to_string(), note_digest(note));
+        let ids = self.delivered.entry(note_digest(note)).or_default();
+        if !ids.iter().any(|id| id == note_id) {
+            ids.push(note_id.to_string());
+        }
         if let Some(response_id) = response_id {
             self.carried.insert(
                 response_id.to_string(),
@@ -356,7 +402,7 @@ impl PreparedNote {
         render: Render<'_>,
     ) -> Option<Self> {
         let note_id = format!("{NOTE_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let note = render_proxy_note(&note_id, &notices, remaining)?;
+        let note = render_proxy_note(&notices)?;
         let delivered = render(boundary, &note_id, &note);
         Some(Self {
             note_id,
@@ -472,12 +518,18 @@ impl NoteInjector {
             );
             return Ok(None);
         }
-        // The proxy writes its reader cursor, so the store is opened (and
-        // migrated idempotently) the way the hook's drain opens it.
-        let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
-            .await
-            .with_context(|| format!("open the notification store at {}", database.display()))?;
-        let records = SqliteAgentSessionRecords::new(store.pool().clone());
+        // RA-M7b: the proxy owns no part of the file. It reads through one
+        // read-only connection, shared and closed when idle, which never
+        // migrates; its claims and cursor moves go to the daemon, and a
+        // writable pool is opened only when the daemon was not reached
+        // (`crate::daemon_access`).
+        let read_pool = crate::daemon_access::read_pool(database).await.with_context(|| {
+            format!(
+                "open the notification store at {} read-only",
+                database.display()
+            )
+        })?;
+        let records = SqliteAgentSessionRecords::new(read_pool.clone());
         let Some(target) = records
             .resolve_within_org(&self.org_id, &self.spec.session_id)
             .await
@@ -498,10 +550,14 @@ impl NoteInjector {
             // they go to the daemon that owns it, and are made here only when
             // it is unavailable (`specs/Agent-Notification-Channel.md`
             // § "The daemon is the single writer").
-            queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
-                .with_forwarder(std::sync::Arc::new(
-                    ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
+            queue: AgentEventQueue::new(read_pool, AdmissionAllowlist::new()).with_forwarder(
+                std::sync::Arc::new(crate::daemon_access::ProxyQueueForwarder::new(
+                    std::sync::Arc::new(
+                        ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
+                    ),
+                    database,
                 )),
+            ),
             org_id: target.org_id,
             session_id: target.session_id,
         }))
@@ -797,7 +853,7 @@ impl NoteInjector {
                     component = "llm-api-proxy",
                     operation = OPERATION,
                     session_id = %self.spec.session_id,
-                    "the session's own ah agent monitor is attached and delivers its events; no note"
+                    "the session's own ah agent notifications is attached and delivers its events; no note"
                 );
                 Claim::NotClaimed
             }
@@ -981,7 +1037,7 @@ pub struct RequestNotes {
 /// capture directory, where a note spec puts it: an earlier launch of the
 /// same session may have delivered notes the agent now replays). A path that
 /// knows no ledger folds nothing: note-shaped text it cannot confirm stays in
-/// the model's turn as the model's own, because moving it under the lead line
+/// the model's turn as the model's own, because moving it out of that turn
 /// would give a forgery — text a model was led to echo — the substrate's
 /// authority.
 pub fn prepare_request(
@@ -992,9 +1048,10 @@ pub fn prepare_request(
 ) -> RequestNotes {
     let ledger = injector.map(NoteInjector::recorded_notes).or(recorded);
     let mut folded = match ledger {
-        Some(ledger) => fold_injected_notes_where(endpoint.wire(), payload, &|id, note| {
-            ledger.confirms(id, note)
-        }),
+        Some(ledger) => {
+            let fold = ledger.fold();
+            fold_injected_notes_where(endpoint.wire(), payload, &|note| fold.accept(note))
+        }
         None => Vec::new(),
     };
     if let Some(injector) = injector {
@@ -1179,6 +1236,7 @@ pub async fn note_complete_body_checked(
 #[cfg(test)]
 mod wiring_tests {
     use super::*;
+    use ah_notification_routing::NotificationStore;
 
     /// The proxy claims and moves its reader cursor through the daemon that owns
     /// the database, not by writing the file itself

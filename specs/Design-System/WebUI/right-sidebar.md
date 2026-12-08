@@ -351,9 +351,9 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 ### 2.5 Shell behaviour: width, resize, maximize
 
 - **RSB-44** **Default width** until the operator resizes it: an even split
-  with the central column within 1 px (RS-AREQ19). Expected: ≈ 492 px at
-  1280, ≈ 652 px at 1600, ≈ 812 px at 1920 (left at 288 px); at 900 the
-  shell narrows it toward its 220 px minimum to keep the centre's 360 px.
+  with the central column within 1 px (RS-AREQ19). The widths per size, the
+  900 px behaviour and the minimum (220 px) are the page's, in
+  [task-details.md § 3.1](task-details.md#31-proportions-per-size-defaults-the-users-resized-widths-win).
 - **RSB-45** **Resize handle:** a 4 px line drawn in `--border-subtle`
   (near-invisible at rest) that turns brand on hover and focus; its hit
   area is ≥ 8 px wide (invisible padding), cursor `col-resize`; it is a
@@ -506,8 +506,9 @@ radius`. In light, the tone text uses the 600-weight hues (≥ 4.5:1 on
   toggle, close) ≥ 24 × 24 px. Today the card buttons are ~22 px
   (`py-0.5 text-xs`) and fail.
 - **RSB-71** Every interactive element has distinct rest, hover, active,
-  focus-visible and disabled states; focus-visible is a 2 px ring in
-  `--border-active` offset from the element, visible on cards, rows, tabs,
+  focus-visible and disabled states; focus-visible is the focus ring
+  (3 px `--focus-ring-width`, 6 px in large-screen mode) in
+  `--border-active`, visible on cards, rows, tabs,
   chips and inside popups. Mouse focus shows no ring.
 - **RSB-72** Keyboard paths: Tab reaches the tab list (arrow keys move
   between tabs, roving tabindex), the filter box, the advanced toggle, then
@@ -676,22 +677,23 @@ changes sidebar's, and no spec places the other two.)
 
 ### Missing stories (needed for this brief)
 
-- `changes-sidebar--filter-key-menu-open` — the `?` menu open (play: type
-  `?`), RSB-10.
-- `changes-sidebar--filter-advanced-open` — the advanced panel open in
-  branch scope, RSB-11.
-- `changes-sidebar--loading` — the changes service pending, RSB-50.
+- (Done 2026-11-26: `changes-sidebar--loading` (the stand-in changes API's
+  `pending` option, RSB-50) and `changes-sidebar--empty-scope` (a branch with
+  an empty record, no AREQ and no milestone, RSB-52). The `?` menu is
+  `changes-sidebar--filter-key-menu-open`; the advanced panel open is
+  `pages-taskdetails--changes-filter-options-open`, RSB-11.)
 - `changes-sidebar--error` — the service failing after a first load,
-  RSB-51.
-- `changes-sidebar--empty-scope` — a scope with no changes in any tab,
-  RSB-52.
+  RSB-51: the stand-in has no "fail from the next read" mode yet, and the
+  stories do not poll.
 - `changes-sidebar--manager-conversation-scope` — a non-main conversation
-  with the switch to all branches (RS-AREQ10).
+  with the switch to all branches (RS-AREQ10): the stand-in does not model
+  per-conversation branches.
 - `changes-areq-card--action-failed` and `changes-areq-card--approving` —
-  RSB-17.
-- `changes-areq-card--agent-added` — RSB-19 (FM-AREQ50).
+  RSB-17; `changes-areq-card--agent-added` — RSB-19 (FM-AREQ50).
 - `changes-files-panel--diff-loading-and-error` and
-  `changes-files-panel--binary-and-no-diff` — RSB-40.
+  `changes-files-panel--binary-and-no-diff` — RSB-40: the files panel's
+  stories are hand-written props (on the WTA-AREQ10 rule-6 allowlist); they
+  come with its move onto the stand-in changes API.
 
 ### Target and stop criteria
 

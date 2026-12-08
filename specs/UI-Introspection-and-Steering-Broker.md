@@ -1,7 +1,7 @@
 ---
 title: UI Introspection and Steering Broker
 status: draft
-last_updated: 2026-10-06
+last_updated: 2026-11-27
 ---
 
 # UI Introspection and Steering Broker
@@ -112,6 +112,209 @@ Implementation progress is tracked in [`milestones/2026-10-05-UI-Introspection-a
 ```
 
 ---
+
+### Client Attention Reports
+
+Every Agent Harbor client tells the broker, while it runs, whether the user is
+at it. These reports are the broker's presence input: `UserPresenceState`
+aggregates them, and Notification Routing's `PresenceTracker` reads their
+attention fields to reach the user where they are
+([Notification-Routing.md](Notification-Routing.md) § Whereabouts). The
+richer fields (focused document, cursor, viewport) come later from the same
+clients, under the privacy rules of this spec.
+
+```
+PUT    /api/v1/ui/clients/{client_id}       (authenticated as the user)
+{
+  "device_id":    "<uuid>",          // one per install, random
+  "device_label": "<label>",         // shown in the user's device list, e.g. "Pixel 8 (PWA)"
+  "surface":      "webui | gui | tui | pwa | native | background",
+  "os_session_id": null,             // ah-background's OS login session, when linked
+  "front_end_id": "ah-webui",        // a front-end descriptor id
+  "visible":      true,
+  "focused":      true,
+  "last_input_at": "<RFC 3339>",    // null where the client cannot tell
+  "locked":       false,             // null where the client cannot tell
+  "camera_presence": null,           // { "mode": "face" | "operator", "seen_at": "<RFC 3339>" } when turned on
+  "push_subscription_id": null       // the PWA's push subscription, if any
+}
+-> 200 { "lease_secs": 60, "report_every_secs": 20 }
+
+DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
+```
+
+- **Identity.** `client_id` names one running client: a tab, a window, a TUI
+  process. `device_id` is a random identifier per install (a browser profile,
+  a PWA install, the desktop app's data directory, a TUI's state directory),
+  never derived from hardware identifiers or account names.
+- **`front_end_id`** is a front-end descriptor id as the Front-End Surfaces
+  plan's FES-M0 defines it: `ah-webui` (the WebUI and the PWA), `ah-tui`,
+  `ah-gui`, or an extension's front-end id from its `extension.toml`. It is
+  never a client instance, and it is not FES-AREQ10's `originFrontEnd`
+  vocabulary (origin kinds; FES publishes the mapping between the two).
+- **Timing.** A report holds for `lease_secs`. The client re-reports every
+  `report_every_secs` and at once when `visible`, `focused` or `locked`
+  changes. `last_input_at` advances at most once per 5 s, so input is not a
+  request per keystroke.
+- **What each client reports.** The WebUI and the PWA: page visibility,
+  window focus, last keyboard or pointer input. The desktop app: the same,
+  plus the OS lock state and idle time from Electron's `powerMonitor`
+  ([Electron powerMonitor](https://www.electronjs.org/docs/latest/api/power-monitor)),
+  with these limits:
+  - `locked` comes from the `lock-screen` and `unlock-screen` events, which
+    Electron emits on macOS and Windows only. On Linux the app reports
+    `locked: null` (unknown) and the tracker relies on idle time.
+  - The OS idle time (`getSystemIdleTime()`) caps `last_input_at`. On Linux
+    an idle time stuck at 0 (common under Wayland) means unknown, not active,
+    and is not reported; `getSystemIdleState()` cross-checks it.
+  - The main process passes these to the renderer through one narrow,
+    read-only `contextBridge` API (`attention.current()` and
+    `attention.onChange(cb)`); `powerMonitor` itself is never exposed, and
+    the renderer stays sandboxed and context-isolated
+    ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)). Agreed with the
+    Agent-Harbor-GUI owner on 2026-11-27.
+
+  The TUI: terminal focus events (xterm focus reporting, `CSI ? 1004 h`) and
+  its last keystroke; `visible` is true while it runs.
+
+- **ah-background** (`surface: "background"`) reports the OS login
+  session's lock state and idle time for its device, and its camera
+  presence when that is turned on (below), and is never a screen.
+  It hands its session id to the clients it can reach locally (the desktop
+  app; a TUI not running over SSH; the WebUI when the local daemon serves
+  it), which echo it as `os_session_id`; its lock and idle apply only to
+  those clients ([Notification-Routing.md](Notification-Routing.md)
+  § Whereabouts). Under Wayland, OS idle time counts as unknown, and
+  ah-background then sends `last_input_at: null` rather than a made-up
+  time (approved 2026-12-04 by ZK); where the OS exposes no lock state (Linux without logind's
+  `LockedHint`), `locked` is `null` (unknown), never `false` (approved
+  2026-12-04 by ZK).
+
+  It reports on every change, within 1 s of the OS announcing it or of a
+  poll noticing it, and every 20 s. A change is the lock state changing,
+  the idle time becoming known or unknown, or input arriving after 20 s or
+  more without any; the idle time growing is not one, since the 20 s
+  report carries it. Each platform's sources, read for the
+  login session ah-background runs in; a source that cannot answer leaves
+  its field unknown (`null`):
+  - **Linux, logind** (`org.freedesktop.login1`, the session's
+    `LockedHint`, `IdleHint` and `IdleSinceHint`; its `Id` is the session
+    id). While `IdleHint` is false the idle time is 0. A session whose
+    `Type` is `wayland` reports idle as unknown.
+  - **Linux, `org.freedesktop.ScreenSaver`** on the session bus, for each
+    field logind leaves unknown. An active screensaver (`GetActive`,
+    `ActiveChanged`) reports `locked: true`; an inactive one reports
+    `locked: null`, never `false`, because a desktop can blank its screen
+    without locking it, while an active screensaver means nobody is
+    watching, so away is right either way. The idle time is
+    `GetSessionIdleTime` where the desktop implements it, never on a
+    Wayland session (approved 2026-12-07 by ZK, notif-routing question 11).
+  - **macOS:** the lock is `CGSSessionScreenIsLocked` in
+    `CGSessionCopyCurrentDictionary` (absent while unlocked); the idle time
+    is `CGEventSourceSecondsSinceLastEventType` over the combined session
+    state and any input event; the session id is the dictionary's
+    `kCGSSessionAuditIDKey`, the login session's audit session id (the
+    public dictionary omits `kCGSSessionIDKey`).
+  - **Windows:** the lock is the session's `SessionFlags` from
+    `WTSQuerySessionInformationW` (`WTSSessionInfoEx`), unknown when it
+    says `WTS_SESSIONSTATE_UNKNOWN`; the idle time is `GetLastInputInfo`
+    against `GetTickCount`; the session id is the process's
+    (`ProcessIdToSessionId`).
+
+  _Approved 2026-12-07 by ZK (notif-routing A.12 back-ends). The macOS
+  session id key corrected to `kCGSSessionAuditIDKey`, approved
+  2026-12-07 by ZK (notif-routing question 14)._
+
+- **Camera presence** (off by default). A device may tell whether the
+  person at it is in front of the screen, from its camera. The operator
+  turns it on per device, in that device's own settings, and chooses one of
+  two modes. No server, route or other device can turn it on or change its
+  mode.
+  - **`face`: face presence, on the device.** A detector on the device
+    answers only "is a face in front of this screen?" It does not
+    recognise or compare faces. It keeps no frame beyond the one it is
+    examining, writes nothing to disk, sends no image anywhere, and samples
+    at most 4 frames a second.
+  - **`operator`: operator recognition.** A recogniser answers "is the
+    operator in front of this screen?" It runs only on the operator's own
+    Agent Harbor inference node ([Inference-Node.md](Inference-Node.md)) or
+    on an AgentHarborOS-controlled machine in Agent Harbor's
+    privacy-preserving cloud (platform
+    `specs/AgentHarborOS-Privacy-Preserving-Inference.md`, proposed), never
+    on a third-party service.
+    - The device's camera owner (§ Camera Owner) sends it frames, at most 2
+      a second, only over an authenticated, encrypted connection to that
+      node or machine.
+    - The recogniser examines each frame in memory and keeps, logs or
+      forwards none.
+    - It compares against the operator's enrolment, which the operator makes
+      on that node or machine. The enrolment is stored only there, and
+      deleting it there removes it.
+    - The recogniser answers yes or no, and nothing else returns to the
+      device.
+    - When the recogniser cannot be reached, the device reports no camera
+      presence. It does not fall back to `face`.
+
+  What leaves the device in either mode is one field of its attention
+  report, `camera_presence`:
+  - the mode;
+  - `seen_at`, the last time a face (`face`) or the operator (`operator`)
+    was in front of the screen. While one stays there it advances at most
+    once per 5 s, like `last_input_at`.
+
+  It is `null` whenever camera presence is off. Turning it off stops the
+  device's use of the camera for presence at once (§ Camera Owner).
+
+  On a desktop where ah-background runs, ah-background carries camera
+  presence for the device, so it works with no Agent Harbor window open;
+  the desktop app sends `null`. Elsewhere, the client that owns the camera
+  carries it.
+
+- **Whose report.** The authenticated user's. A single-user daemon
+  authenticates nobody: there a report may name its user (`?user_id=`), and
+  without one it counts for `local-user`, the id the daemon's other
+  unauthenticated paths use. Notifications that should follow the user's
+  whereabouts on such a daemon address that same id.
+- **Privacy.** A report carries no document, path, window title,
+  application name or image. Camera presence is a mode and one timestamp,
+  and the broker keeps no history of it. The broker refuses a report with
+  unknown fields.
+
+_Approved 2026-11-27 by ZK (notif-routing question 1, D1: UI-Broker
+M1 split, its attention half built as M1a by Notification Routing), with the
+`front_end_id` rule agreed by the Front-End Surfaces owner. Camera presence
+approved 2026-11-30 by ZK (notif-routing question 6, revised;
+milestone Notification-Routing A.13)._
+
+### Camera Owner
+
+A device's camera is one resource that several features read: camera
+presence (§ Client Attention Reports) and gaze from a webcam
+([Eye-Tracking.md](Eye-Tracking.md), the `webcam` source). Exactly one
+component per device opens the camera, the **camera owner**. Every feature
+that needs frames consumes them from it, and none opens the camera itself.
+
+- **Who owns it.** On a desktop where ah-background runs, ah-background.
+  Otherwise, the Agent Harbor client with camera access: the desktop app,
+  or a WebUI tab or PWA (one per browser profile; another tab asks it for
+  frames).
+- **When it is open.** While at least one consumer is turned on, at the
+  highest frame rate any of them asks for. When the last one turns off, the
+  camera closes.
+- **One indicator, one stop.** The platform's camera indicator is on
+  whenever the camera is open, and the owner never samples in a way that
+  bypasses it. Where the camera has no indicator wired to the sensor, the
+  owner shows its own while the camera is open. Agent Harbor shows one
+  camera control, naming each active consumer. Stopping the camera there
+  stops every consumer at once; each consumer's own switch stops only it.
+- **Frames stay on the device.** The owner hands frames to consumers in
+  memory, or over local IPC that only the same OS user can read. It never
+  writes a frame to disk. The one exception is camera presence in
+  `operator` mode, under the rules of that mode.
+- **No second opener.** A consumer that finds no owner on its device asks
+  the user to start one and does not open the camera itself.
+
+_Approved 2026-11-30 by ZK (notif-routing question 6, revised)._
 
 ## 3. Operations Allowed vs. Disallowed
 
@@ -401,17 +604,18 @@ Because status and summaries are managed deterministically through these channel
 
 ## 6. REST API Endpoints
 
-| Method | Endpoint                                        | Description                                                           |
-| ------ | ----------------------------------------------- | --------------------------------------------------------------------- |
-| `GET`  | `/api/v1/sessions/{id}/ui/presence`             | Query user presence coordinates, active document, and idle state.     |
-| `POST` | `/api/v1/sessions/{id}/ui/reveal-file`          | Open file at line/col in preview or side-by-side split.               |
-| `POST` | `/api/v1/sessions/{id}/ui/open-diff`            | Open a side-by-side or inline diff comparison in user's active UI.    |
-| `POST` | `/api/v1/sessions/{id}/ui/notify`               | Show non-intrusive notification toast.                                |
-| `GET`  | `/api/v1/sessions/{id}/questions/{question_id}` | Fetch full details, coordinates, and reply history for a question.    |
-| `GET`  | `/api/v1/tasks/{id}/ui/indicator.js`            | Serve compiled SolidJS ESM module for custom indicator and popup.     |
-| `POST` | `/api/v1/tasks/{id}/ui/indicator-state`         | Publish real-time custom indicator state from running workflow.       |
-| `GET`  | `/api/v1/tasks/{id}/ui/indicator-state`         | Query current custom indicator state snapshot.                        |
-| `GET`  | `/api/v1/ui/stream`                             | SSE stream used by UI client adapters for telemetry and viewing RPCs. |
+| Method | Endpoint                                        | Description                                                             |
+| ------ | ----------------------------------------------- | ----------------------------------------------------------------------- |
+| `GET`  | `/api/v1/sessions/{id}/ui/presence`             | Query user presence coordinates, active document, and idle state.       |
+| `POST` | `/api/v1/sessions/{id}/ui/reveal-file`          | Open file at line/col in preview or side-by-side split.                 |
+| `POST` | `/api/v1/sessions/{id}/ui/open-diff`            | Open a side-by-side or inline diff comparison in user's active UI.      |
+| `POST` | `/api/v1/sessions/{id}/ui/notify`               | Show non-intrusive notification toast.                                  |
+| `GET`  | `/api/v1/sessions/{id}/questions/{question_id}` | Fetch full details, coordinates, and reply history for a question.      |
+| `GET`  | `/api/v1/tasks/{id}/ui/indicator.js`            | Serve compiled SolidJS ESM module for custom indicator and popup.       |
+| `POST` | `/api/v1/tasks/{id}/ui/indicator-state`         | Publish real-time custom indicator state from running workflow.         |
+| `GET`  | `/api/v1/tasks/{id}/ui/indicator-state`         | Query current custom indicator state snapshot.                          |
+| `PUT`  | `/api/v1/ui/clients/{client_id}`                | Client attention report (§ Client Attention Reports); `DELETE` ends it. |
+| `GET`  | `/api/v1/ui/stream`                             | SSE stream used by UI client adapters for telemetry and viewing RPCs.   |
 
 ---
 

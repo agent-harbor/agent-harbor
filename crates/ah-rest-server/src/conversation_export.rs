@@ -432,6 +432,9 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "git".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/tmp/workspace".to_string(),
@@ -465,12 +468,14 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),
                 logs: "/api/v1/sessions/session-m5-html/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
         }
     }
 

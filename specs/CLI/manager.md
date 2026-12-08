@@ -127,17 +127,19 @@ Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and i
 
 ### ah manager assign / list / retire
 
-☐ Proposed (2026-10-23). A manager role is given to an ordinary session
-([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
+☐ Proposed (2026-10-23). A manager role is held by the workspace's configured
+Manager and recorded on its configuration, not on a session
+([Manager-Agent.md → A role belongs to the configured Manager](../Manager-Agent.md#a-role-belongs-to-the-configured-manager)).
+These commands edit that configuration; no session is restarted.
 
 ```text
-ah manager assign <SESSION_ID> --role <fleet|campaign> [OPTIONS]
+ah manager assign <MANAGER> --role <fleet|campaign> [OPTIONS]
 
 DESCRIPTION
-  Give a session a manager role. The session's role becomes `manager`; the
-  assignment (role, plans, scope, assigner) is recorded on the session and
-  shown by `ah manager list`. A plan's `:manager:` property is written when a
-  campaign role names it. The session is told by a turn naming its new job.
+  Give a configured Manager a manager role. The assignment (role, plans,
+  scope, assigner) is recorded on its configuration and shown by
+  `ah manager list`. A plan's `:manager:` property is written when a campaign
+  role names it. The role's next event is handled under the new assignment.
 
 OPTIONS
   --role <fleet|campaign>    The job. `fleet` also grants the operator-scope
@@ -146,22 +148,22 @@ OPTIONS
                              assigning a second retires the first's role after
                              asking for confirmation
   --plan <FILE>              A plan the campaign manager owns (repeatable)
-  --name <NAME>              Name to give the session (default `fleet-manager`, or the
+  --name <NAME>              The role's alias (default `fleet-manager`, or the
                              plan's slug)
   --workspace <ID>           Scope of a fleet manager (repeatable; default all)
 
 ah manager list [--tree] [--json]
 
 DESCRIPTION
-  Every live manager: handle, role, plans with progress, state, and the
-  manager that started or assigned it. `--tree` nests managers under the
+  Every manager role: alias, role, plans with progress, its live sessions,
+  and the manager that started or assigned it. `--tree` nests managers under the
   manager that started them, with each manager's live fleet agents beneath.
 
-ah manager retire <SESSION_ID> [--handover <SESSION_ID>]
+ah manager retire <MANAGER> [--handover <MANAGER>]
 
 DESCRIPTION
-  Remove the role. `--handover` assigns the retiring manager's plans to
-  another manager in the same step and tells both sessions.
+  Remove the role from the configuration. `--handover` assigns the retiring
+  role's plans to another manager in the same step.
 ```
 
 ### ah manager join
@@ -199,7 +201,8 @@ DESCRIPTION
 ### ah manager tui
 
 ```text
-ah manager tui --workspace <DIR> [--print-seed]
+ah manager tui --workspace <DIR> [--print-seed] [--no-sandbox]
+               [--account <NAME> | --accounts-strategy <NAME>]
 
 DESCRIPTION
   Launch the Manager as an interactive TUI in the current directory, seeded
@@ -213,12 +216,57 @@ OPTIONS
   --workspace <DIR>  The workspace root repository.
   --print-seed       Print the assembled seed as JSON (the script, the system
                      prompt, the allowed tools, the watches and the names of
-                     the inherited variables, never their values) and launch
-                     nothing.
+                     the inherited variables, never their values, and the
+                     sandbox) and launch nothing.
+  --no-sandbox       Run the Manager and every fork of it without a sandbox.
+                     Default: the workspace's [manager_agent.seed] sandbox,
+                     else the local sandbox with the network allowed.
+  --account <NAME>   The stored account the Manager and every fork of it
+                     run on, as `ah claude --account` takes it. Default: in
+                     local mode one account chosen by the selection policy
+                     before the Manager starts; in remote mode the fleet
+                     proxy's choice.
+  --accounts-strategy <NAME>
+                     The selection strategy for that choice, as
+                     `ah claude --accounts-strategy` takes it.
 ```
 
-◐ `--print-seed` works. The launch itself waits for the proxy's seed support
-(FM20).
+The launch: S, the baseline, runs `ah claude --non-interactive` in the current
+directory with the seed in its feed spec. When S's ledger records
+`manager_seed_handoff`, the operator's fork of S replaces the command, attached
+to the terminal. A failed seed ends the command with the proxy's reason. The
+state of each launch (feed state, the system prompt file, the captures with
+S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+S, the operator's fork and the event forks run on one stored account
+(Manager-Agent.md § The seed script, "One account"): the command passes
+`--account` to S and the operator's fork and registers it in the launch
+configuration, so the event forks run on it too.
+S, the operator's fork and the event forks run in the local sandbox with the
+network allowed unless the workspace (`sandbox = "none"`) or `--no-sandbox`
+turns it off (operator ruling 2026-12-04; Manager-Agent.md § The seed script,
+"The sandbox"). The command passes the posture to each process it starts and
+registers it in the launch configuration, so the event forks match.
+Before attaching the terminal, the command registers S with the running local
+daemon (`POST /api/v1/manager/baseline`), whose
+Manager then forks S at events, in S's launch configuration, with
+`AH_MANAGER_FORK_ROLE=event`. The launch configuration chooses what the
+Manager's forks run, so the route admits only a human UI credential
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication):
+the command calls it with a GUI token bound to its control-socket connection,
+which the daemon mints only for a peer that attests unsandboxed, and an
+agent's session token is refused. The caller must also be an owner or admin.
+On Windows the control pipe cannot attest its peer yet
+(`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`), so
+there the pipe's owner-only access is the boundary. The server
+refuses when it runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` unset), runs one
+for another workspace, or is handed a configuration that pins an executor; the
+command then says that events will not fork this Manager, and the operator's
+conversation opens all the same. A later registration replaces the adopted
+baseline. Once S's state directory is gone, or a fork of it fails to launch,
+the server lets S go and events run on its own baseline again. ☐ Journal
+entries written after the seed are not fed to an adopted S:
+an event's fork sees the standing state and the uncommitted entries, and a
+relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document. ☐ An S whose state directory survives after the operator has left it stays adopted: the registration's control connection closes once it is answered, so the server cannot tell, and events go on forking a baseline nobody is attached to until a later registration or a restart (FM14 review, 2026-11-26). The fix proposed: the command leaves a small child holding the control connection before it attaches the terminal, and the server lets S go when that connection's credential is revoked.
 
 ### ah manager journal
 

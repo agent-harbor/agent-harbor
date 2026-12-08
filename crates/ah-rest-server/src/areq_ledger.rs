@@ -42,6 +42,8 @@ pub const STUCK_AFTER_ENV: &str = "AH_AREQ_LEDGER_STUCK_AFTER";
 /// `areq-ledger.refresh-interval`.
 pub const REFRESH_INTERVAL_ENV: &str = "AH_AREQ_LEDGER_REFRESH_INTERVAL";
 
+/// How often the refresher checks whether a repository's refs moved.
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_STUCK_AFTER: Duration = Duration::from_secs(3 * 24 * 3600);
 
@@ -173,7 +175,33 @@ pub struct AreqLedgerService {
     /// Held across a write's read-decide-write, so two approvals never
     /// assign the same number.
     writes: tokio::sync::Mutex<()>,
+    /// Where the branches of the server's live sessions come from
+    /// (`FM-AREQ43`: a branch a live session works on is active), when the
+    /// server has set one.
+    session_branches: std::sync::RwLock<Option<SessionBranchSource>>,
+    /// Woken when a recomputation changes which AREQs await approval: each
+    /// is an inbox item (`specs/Inbox-Prioritization.md` § Inbox Items,
+    /// `areq_approval`), so the inbox's readers refresh. Unset until the
+    /// server connects it.
+    wake: std::sync::RwLock<Option<Arc<tokio::sync::Notify>>>,
 }
+
+/// The keys of the AREQs awaiting approval in `ledger`, in order.
+fn proposed_keys(ledger: &AreqListResponse) -> Vec<&str> {
+    let mut keys: Vec<&str> = ledger
+        .items
+        .iter()
+        .filter(|entry| entry.stage == ah_rest_api_contract::areq_ledger::AreqStage::Proposed)
+        .map(|entry| entry.key.as_str())
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// The branches the server's live sessions work on, read at each
+/// recomputation.
+pub type SessionBranchSource =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<String>> + Send + Sync>;
 
 impl std::fmt::Debug for AreqLedgerService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -215,7 +243,24 @@ impl AreqLedgerService {
             engine: Arc::new(Mutex::new(engine)),
             latest: RwLock::new(None),
             writes: tokio::sync::Mutex::new(()),
+            session_branches: std::sync::RwLock::new(None),
+            wake: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Read the branches of the server's live sessions from `source` at each
+    /// recomputation, so a branch a live session works on is active
+    /// (`FM-AREQ43`).
+    /// Wakes `signal` whenever a recomputation (a refresh, or the one after
+    /// a write) changes which AREQs await approval: the inbox tracker's
+    /// change signal, which the inbox's stream waits on.
+    pub fn wake_on_change(&self, signal: Arc<tokio::sync::Notify>) {
+        *self.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
+    pub fn set_session_branch_source(&self, source: SessionBranchSource) {
+        *self.session_branches.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(source);
     }
 
     pub fn settings(&self) -> &AreqLedgerSettings {
@@ -237,9 +282,21 @@ impl AreqLedgerService {
     }
 
     async fn refresh_with_input(&self) -> ServerResult<(Arc<AreqListResponse>, LedgerInput)> {
+        let source = self
+            .session_branches
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let session_branches = match source {
+            Some(source) => Some(source().await),
+            None => None,
+        };
         let engine = self.engine.clone();
         let (generation, ledger, input) = tokio::task::spawn_blocking(move || {
             let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let (Some(branches), Some(reader)) = (session_branches, engine.reader.as_mut()) {
+                reader.set_session_branches(branches);
+            }
             engine.generation += 1;
             let (ledger, input) = engine.compute();
             (engine.generation, ledger, input)
@@ -253,11 +310,21 @@ impl AreqLedgerService {
         // Computations run one at a time but may store out of order on a
         // loaded host: keep the newest.
         if latest.as_ref().is_none_or(|l| l.generation < generation) {
+            let changed = latest
+                .as_ref()
+                .is_none_or(|l| proposed_keys(&l.ledger) != proposed_keys(&ledger));
             *latest = Some(Latest {
                 generation,
                 ledger: ledger.clone(),
                 input: Arc::new(input.clone()),
             });
+            if changed {
+                let signal =
+                    self.wake.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if let Some(signal) = signal {
+                    signal.notify_waiters();
+                }
+            }
         }
         Ok((ledger, input))
     }
@@ -313,23 +380,53 @@ impl AreqLedgerService {
         Ok((written, ledger))
     }
 
-    /// Recompute every `refresh-interval`, for as long as the service lives.
+    /// Recompute every `refresh-interval`, and sooner when a repository's
+    /// refs move (a push, a fetch, a commit, a tag), for as long as the
+    /// service lives (`FM-AREQ40`: events "only tell the server to
+    /// recompute sooner"). The refs are checked every [`WATCH_INTERVAL`]
+    /// with one `git for-each-ref` per repository
+    /// ([`ah_areq_ledger::WorkspaceReader::fingerprint`]); writes recompute
+    /// on their own ([`Self::write`]).
     pub fn start_refresher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         let interval = self.settings.refresh_interval;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
+            let mut ticker = tokio::time::interval(WATCH_INTERVAL.min(interval));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_full: Option<std::time::Instant> = None;
+            let mut seen: Option<String> = None;
             loop {
                 ticker.tick().await;
                 let Some(service) = weak.upgrade() else {
                     return;
                 };
-                if let Err(error) = service.refresh().await {
-                    tracing::warn!(%error, "AREQ ledger refresh failed");
+                let now = service.fingerprint().await;
+                let due = last_full.is_none_or(|at| at.elapsed() >= interval);
+                let moved = now.is_some() && now != seen;
+                if !(due || moved) {
+                    continue;
                 }
+                match service.refresh().await {
+                    Ok(_) => last_full = Some(std::time::Instant::now()),
+                    Err(error) => tracing::warn!(%error, "AREQ ledger refresh failed"),
+                }
+                // The refs as the recomputation left them: one push, one
+                // recomputation.
+                seen = service.fingerprint().await;
             }
         })
+    }
+
+    /// The workspace's refs digest, read under the engine's lock.
+    async fn fingerprint(&self) -> Option<String> {
+        let engine = self.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            let engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            engine.reader.as_ref().and_then(|reader| reader.fingerprint())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 

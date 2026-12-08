@@ -719,7 +719,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +816,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -963,12 +965,28 @@ pub struct SessionRecord {
     /// before the column existed read as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10), written with the
+    /// row and never changed: a lifecycle upsert keeps the stored one. Rows
+    /// written before the column existed read `unknown`.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// SDS7: the data sources whose content is in the session's transcript,
     /// each with the LLM governance it imposed; only ever grows, and only
     /// through [`SessionStore::record_data_source_read`] and the affinity
     /// writes (a lifecycle upsert never changes it).
     #[serde(default)]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// The workspace facts of the session's launch (the repositories the
+    /// workspace includes, and whether the session's view is a subset of
+    /// it), recorded beside the exposure set and not in it
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). `None` until a launch records them. Written with the affinity
+    /// ([`SessionStore::record_account_affinity`],
+    /// [`SessionStore::record_workspace_facts`], an upsert that carries them);
+    /// a write that carries none keeps the row's.
+    #[serde(default)]
+    pub workspace_facts: Option<ah_domain_types::WorkspaceFacts>,
 }
 
 impl SessionRecord {
@@ -1019,7 +1037,9 @@ impl SessionRecord {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         }
     }
 
@@ -1033,6 +1053,7 @@ impl SessionRecord {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            workspace_facts: self.workspace_facts.clone(),
         }
     }
 
@@ -1045,6 +1066,7 @@ impl SessionRecord {
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
         self.governing_data_sources = affinity.governing_data_sources;
+        self.workspace_facts = affinity.workspace_facts;
     }
 }
 
@@ -1058,7 +1080,7 @@ pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", 
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-     governing_data_sources";
+     governing_data_sources, workspace_facts";
 
 /// SDS7: refuse an affinity whose bound account (on `provider`, else its
 /// recorded provider) falls outside a data source in its governing set.
@@ -1117,13 +1139,51 @@ fn affinity_from_row(
             row.try_get("governing_data_sources")?,
             "governing_data_sources",
         )?,
+        workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
     })
 }
 
 /// Encode a list column (`account_lineage`, `history_exposed_repositories`) as
 /// its JSON array text.
+/// Whether the RFC 3339 instant `started_at` is later than `instant`. Rows and
+/// callers write either `+00:00` or `Z` offsets, so the two are compared as
+/// times, not as strings. A value that does not parse is taken as not later,
+/// which leaves the caller's write as it was before this check existed.
+fn started_after(started_at: &str, instant: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(started_at),
+        chrono::DateTime::parse_from_rfc3339(instant),
+    ) {
+        (Ok(started), Ok(instant)) => started > instant,
+        _ => false,
+    }
+}
+
 fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
     Ok(serde_json::to_string(items)?)
+}
+
+/// Encode the nullable `workspace_facts` column: `NULL` when no launch
+/// recorded them, else the facts' JSON object.
+fn encode_workspace_facts(
+    facts: Option<&ah_domain_types::WorkspaceFacts>,
+) -> crate::Result<Option<String>> {
+    Ok(facts.map(serde_json::to_string).transpose()?)
+}
+
+/// Decode the nullable `workspace_facts` column (`NULL`: not recorded);
+/// malformed JSON is an error naming the column.
+fn decode_workspace_facts(
+    raw: Option<String>,
+) -> crate::Result<Option<ah_domain_types::WorkspaceFacts>> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => serde_json::from_str(text).map(Some).map_err(|error| {
+            crate::Error::generic(format!(
+                "sessions.workspace_facts holds malformed JSON: {error}"
+            ))
+        }),
+    }
 }
 
 /// Encode a nullable allow-list column: `NULL` means unrestricted.
@@ -1677,6 +1737,18 @@ impl<'a> RuntimeStore<'a> {
     }
 }
 
+/// The ids of the sessions this server deleted and recorded
+/// ([`SessionStore::delete_and_record`]): what a single-user server loads when
+/// it starts, so a deleted session stays deleted across restarts.
+pub async fn recorded_session_deletions(
+    pool: &sqlx::AnyPool,
+) -> crate::Result<std::collections::HashSet<String>> {
+    let rows = sqlx::query("SELECT session_id FROM session_deletions").fetch_all(pool).await?;
+    rows.iter()
+        .map(|row| Ok(sqlx::Row::try_get::<String, _>(row, "session_id")?))
+        .collect()
+}
+
 /// Database operations for sessions.
 ///
 /// All operations are automatically scoped to the tenant specified in TenantContext.
@@ -1771,6 +1843,18 @@ pub struct SessionListFilter {
     pub manager: Option<String>,
     /// Only the sessions naming this id among their `parent_session_ids`.
     pub parent_session_id: Option<String>,
+    /// Only the rows after this one in the listing's order (newest first):
+    /// a keyset page. It narrows the rows read, never the count, and always
+    /// within the organization and team scope.
+    pub after: Option<SessionListKey>,
+}
+
+/// A row's place in the listing's order, `started_at` then `id`, both
+/// descending, as the rows are stored: the `started_at` text and the id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListKey {
+    pub started_at: String,
+    pub id: String,
 }
 
 /// The handle a session list is narrowed to ([`SessionListFilter::handle`]).
@@ -1802,6 +1886,22 @@ fn parent_element_needle(parent: &str) -> String {
     serde_json::to_string(parent).unwrap_or_else(|_| format!("\"{parent}\""))
 }
 
+/// The statuses a session list's status filter names, lower-cased: one, or
+/// several separated by commas. At least one entry, so the `IN` list
+/// [`push_session_list_filters`] writes is never empty.
+fn session_status_filter_entries(status: &str) -> Vec<String> {
+    let entries: Vec<String> = status
+        .split(',')
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        vec![String::new()]
+    } else {
+        entries
+    }
+}
+
 /// The values [`push_session_list_filters`] binds, in the order it appends
 /// their placeholders (`postgres` as given to it).
 fn session_list_filter_binds(
@@ -1811,7 +1911,7 @@ fn session_list_filter_binds(
 ) -> Vec<String> {
     let mut binds = Vec::new();
     if let Some(status) = filter.status.as_ref() {
-        binds.push(status.to_ascii_lowercase());
+        binds.extend(session_status_filter_entries(status));
     }
     if let Some(project_id) = filter.project_id.as_ref() {
         binds.push(project_id.clone());
@@ -1856,8 +1956,12 @@ const SHOWN_HANDLE_SUBQUERY_HEAD: &str = " AND id IN (SELECT h.session_id FROM s
 /// Append `filter`'s conditions; [`session_list_filter_binds`] gives their
 /// values in the same order. `postgres` selects the substring function.
 fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter, postgres: bool) {
-    if filter.status.is_some() {
-        sql.push_str(" AND status = ?");
+    if let Some(status) = filter.status.as_ref() {
+        // One status, or several separated by commas (the REST list's
+        // `status=running,queued`): `IN` over each, bound in that order by
+        // [`session_list_filter_binds`].
+        let placeholders = vec!["?"; session_status_filter_entries(status).len()].join(", ");
+        sql.push_str(&format!(" AND status IN ({placeholders})"));
     }
     if filter.project_id.is_some() {
         sql.push_str(" AND project_id = ?");
@@ -1906,12 +2010,72 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, governing_data_sources";
+    priority, origin_front_end, governing_data_sources, workspace_facts";
 
-fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>) {
-    sql.push_str("CAST(org_id AS TEXT) = ?");
+/// The statement counting the rows of a listing (its `total`).
+pub(crate) fn session_list_count_sql(
+    team: Option<&crate::tenant::TeamId>,
+    filter: &SessionListFilter,
+    postgres: bool,
+) -> String {
+    let mut sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
+    push_session_list_scope(&mut sql, team, postgres);
+    push_session_list_filters(&mut sql, filter, postgres);
+    sql
+}
+
+/// The statement reading a listing's rows, newest first, with a `LIMIT`
+/// when `limited`. Binds: the scope's, the filters', the key's (`started_at`
+/// twice, then `id`), then the limit.
+pub(crate) fn session_list_rows_sql(
+    team: Option<&crate::tenant::TeamId>,
+    filter: &SessionListFilter,
+    postgres: bool,
+    limited: bool,
+) -> String {
+    let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
+    push_session_list_scope(&mut sql, team, postgres);
+    push_session_list_filters(&mut sql, filter, postgres);
+    if filter.after.is_some() {
+        // Strictly after the key in `started_at DESC, id DESC`. The first
+        // conjunct bounds the index range on both databases; written as one
+        // disjunction, PostgreSQL filters the range from the newest row
+        // instead (issues/2026-11-26-on-postgresql-the-session-list-scope-
+        // casts-org-id-to-text-and-scans-every-organization.org).
+        sql.push_str(" AND started_at <= ? AND (started_at < ? OR id < ?)");
+    }
+    sql.push_str(" ORDER BY started_at DESC, id DESC");
+    if limited {
+        sql.push_str(" LIMIT ?");
+    }
+    sql
+}
+
+/// The listing's organization and team scope. On SQLite `org_id` is compared
+/// as stored, so the scope is a search of `idx_sessions_tenant_started`
+/// rather than a scan of every row in every organization, followed by a sort
+/// (Hub Hot-Path Performance L4); PostgreSQL's `org_id` is a `uuid` compared
+/// as text.
+/// The tenant (and team) scope of a session listing, the first condition of
+/// its `WHERE`, binding the organization id, then the team id when there is
+/// one.
+///
+/// Written so the database uses the tenant indexes (`idx_sessions_tenant*`,
+/// `idx_sessions_team`; HHP-M2 L3, `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// a function of the column (`CAST(org_id AS TEXT) = ?`) is served by no
+/// index, so the table was scanned for every listing. On SQLite `org_id` and
+/// `team_id` are `TEXT` and compare as they are. On PostgreSQL `org_id` is a
+/// `uuid`, so the bound id is cast instead of the column (a whole-table scan
+/// there measured 36 ms against 0.06 ms for the index); `team_id` is `text`
+/// on both.
+fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>, postgres: bool) {
+    sql.push_str(if postgres {
+        "org_id = CAST(? AS uuid)"
+    } else {
+        "org_id = ?"
+    });
     if team.is_some() {
-        sql.push_str(" AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)");
+        sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
     }
 }
 
@@ -1971,7 +2135,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             LIMIT 0
             "#,
@@ -2009,9 +2174,7 @@ impl SessionStore {
         let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         let filter_binds =
             session_list_filter_binds(filter, self.tenant.org_id().as_str(), postgres);
-        let mut count_sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
-        push_session_list_scope(&mut count_sql, self.team.as_ref());
-        push_session_list_filters(&mut count_sql, filter, postgres);
+        let count_sql = session_list_count_sql(self.team.as_ref(), filter, postgres);
         let count_sql = portable_conn(tx.as_mut(), &count_sql);
         let mut count_query =
             sqlx::query_scalar::<Any, i64>(&count_sql).bind(self.tenant.org_id().as_str());
@@ -2026,10 +2189,6 @@ impl SessionStore {
             crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
         })?;
 
-        let mut rows_sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
-        push_session_list_scope(&mut rows_sql, self.team.as_ref());
-        push_session_list_filters(&mut rows_sql, filter, postgres);
-        rows_sql.push_str(" ORDER BY started_at DESC, id DESC");
         let sql_limit = limit
             .map(|limit| {
                 i64::try_from(limit).map_err(|_| {
@@ -2037,9 +2196,8 @@ impl SessionStore {
                 })
             })
             .transpose()?;
-        if sql_limit.is_some() {
-            rows_sql.push_str(" LIMIT ?");
-        }
+        let rows_sql =
+            session_list_rows_sql(self.team.as_ref(), filter, postgres, sql_limit.is_some());
 
         let rows_sql = portable_conn(tx.as_mut(), &rows_sql);
         let mut rows_query = sqlx::query(&rows_sql).bind(self.tenant.org_id().as_str());
@@ -2048,6 +2206,12 @@ impl SessionStore {
         }
         for value in &filter_binds {
             rows_query = rows_query.bind(value.as_str());
+        }
+        if let Some(after) = filter.after.as_ref() {
+            rows_query = rows_query
+                .bind(after.started_at.as_str())
+                .bind(after.started_at.as_str())
+                .bind(after.id.as_str());
         }
         if let Some(limit) = sql_limit {
             rows_query = rows_query.bind(limit);
@@ -2069,12 +2233,13 @@ impl SessionStore {
 
         let mut tx = self.begin_operation().await?;
         let mut existing = HashSet::new();
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         for chunk in session_ids.chunks(CHUNK_SIZE) {
             if chunk.is_empty() {
                 continue;
             }
             let mut sql = "SELECT id FROM sessions WHERE ".to_string();
-            push_session_list_scope(&mut sql, self.team.as_ref());
+            push_session_list_scope(&mut sql, self.team.as_ref(), postgres);
             sql.push_str(" AND id IN (");
             for index in 0..chunk.len() {
                 if index > 0 {
@@ -2111,12 +2276,13 @@ impl SessionStore {
 
         let mut tx = self.begin_operation().await?;
         let mut records = Vec::with_capacity(session_ids.len());
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         for chunk in session_ids.chunks(CHUNK_SIZE) {
             if chunk.is_empty() {
                 continue;
             }
             let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
-            push_session_list_scope(&mut sql, self.team.as_ref());
+            push_session_list_scope(&mut sql, self.team.as_ref(), postgres);
             sql.push_str(" AND id IN (");
             sql.push_str(&vec!["?"; chunk.len()].join(", "));
             sql.push(')');
@@ -2154,6 +2320,40 @@ impl SessionStore {
             .await?;
         tx.commit().await?;
         Ok(scope)
+    }
+
+    /// [`Self::team_scope`] of each of `session_ids`, in one statement per
+    /// 500 ids: the owning team of each session with a row in this
+    /// organization (`None`: org-level); an id without a row is left out.
+    /// For a reader of many sessions at once (the roster's seed after a
+    /// restart), which would otherwise read them one at a time.
+    pub async fn team_scopes(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashMap<String, Option<String>>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut scopes = HashMap::with_capacity(session_ids.len());
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            let mut sql =
+                "SELECT id, CAST(team_id AS TEXT) AS team_id FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut sql, None, postgres);
+            sql.push_str(" AND id IN (");
+            sql.push_str(&vec!["?"; chunk.len()].join(", "));
+            sql.push(')');
+            let sql = portable_conn(tx.as_mut(), &sql);
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                scopes.insert(row.try_get("id")?, row.try_get("team_id")?);
+            }
+        }
+        tx.commit().await?;
+        Ok(scopes)
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -2276,6 +2476,17 @@ impl SessionStore {
         conn: &mut sqlx::AnyConnection,
         record: &SessionRecord,
     ) -> crate::Result<()> {
+        // The exposure record never shrinks (`specs/Credentials-Management.md`,
+        // "History exposure, in general"): an upsert that carries a binding
+        // replaces the affinity columns (see the CASEs below), so what it
+        // writes is its affinity merged into the row's, read under the row's
+        // write lock (taken first: a transaction that will write must write
+        // first, `specs/State-Persistence.md`, "Concurrency and Locking").
+        // A row that does not exist yet is written as given.
+        self.lock_session_row(&mut *conn, &record.id).await?;
+        let affinity = self
+            .affinity_merged_with_row_on(&mut *conn, &record.id, &record.account_affinity())
+            .await?;
         // The task handler and its polymorphic SessionStore can persist the same
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
@@ -2297,9 +2508,10 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                workspace_facts
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2338,7 +2550,9 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own. SDS7: and never once the
+                -- carries a binding of its own, and then by its affinity
+                -- merged into the row's (bound above), so the exposure record
+                -- never shrinks and the allow-lists never widen. SDS7: and never once the
                 -- session has a data-source governing set; from then on only
                 -- record_account_affinity and record_account_switch, which
                 -- check the binding against that set under the row lock, may
@@ -2362,7 +2576,18 @@ impl SessionStore {
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
                     OR sessions.governing_data_sources <> '[]'
                     THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END,
-                priority = excluded.priority
+                priority = excluded.priority,
+                -- Set once, when the session is created (FES-AREQ10): a later
+                -- upsert, which may not know it, never changes a recorded
+                -- origin, and fills one in only for a row that had none.
+                origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END,
+                -- The launch's workspace facts (Credentials-Management.md,
+                -- "What the record holds, and how it grows"): not exposure,
+                -- so not under the binding's CASEs above. An upsert that
+                -- carries facts records them; one that carries none keeps
+                -- the row's (the merge bound above already did so).
+                workspace_facts = COALESCE(excluded.workspace_facts, sessions.workspace_facts)
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2402,18 +2627,20 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .bind(&record.associated_account)
-            .bind(&record.associated_provider)
-            .bind(encode_json_list(&record.account_lineage)?)
+            .bind(&affinity.associated_account)
+            .bind(&affinity.associated_provider)
+            .bind(encode_json_list(&affinity.account_lineage)?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_providers.as_deref(),
+                affinity.effective_allowed_providers.as_deref(),
             )?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_accounts.as_deref(),
+                affinity.effective_allowed_accounts.as_deref(),
             )?)
-            .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(record.priority.as_str())
-            .bind(encode_json_list(&record.governing_data_sources)?)
+            .bind(record.origin_front_end.as_str())
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2528,7 +2755,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2559,7 +2787,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2632,7 +2861,14 @@ impl SessionStore {
                 row.try_get("governing_data_sources")?,
                 "governing_data_sources",
             )?,
+            workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
             priority: Self::priority_from_row(row)?,
+            // Unlike `priority` this column has no CHECK (an extension's
+            // front-end id is open-ended), so a value that does not parse
+            // reads `unknown`, which front-ends show no label for.
+            origin_front_end: ah_domain_types::OriginFrontEnd::from_stored(
+                &row.try_get::<String, _>("origin_front_end")?,
+            ),
         })
     }
 
@@ -2698,6 +2934,33 @@ impl SessionStore {
             ));
         }
         let mut tx = self.begin_operation().await?;
+        // No execution ends before it starts: an end earlier than the row's
+        // start (a caller's clock, or an end decided before the row existed)
+        // is written as the start, so `ended_at < started_at` never reaches
+        // a reader (G7, 2026-12-04).
+        let started_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT started_at FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let started_at: Option<String> = sqlx::query(&started_sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .map(|row| row.try_get::<String, _>("started_at"))
+            .transpose()?;
+        let ended_at = match started_at {
+            Some(started_at) if started_after(&started_at, ended_at) => {
+                tracing::warn!(
+                    session_id,
+                    started_at = %started_at,
+                    ended_at,
+                    "an end earlier than the session's start is written as its start"
+                );
+                started_at
+            }
+            _ => ended_at.to_string(),
+        };
         let sql = portable_conn(
             tx.as_mut(),
             "UPDATE sessions SET status = CASE WHEN status = 'stopping' AND CAST(? AS TEXT) = 'interrupted' THEN 'stopped' ELSE ? END, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted') RETURNING status",
@@ -2705,7 +2968,7 @@ impl SessionStore {
         let written = sqlx::query(&sql)
             .bind(status)
             .bind(status)
-            .bind(ended_at)
+            .bind(&ended_at)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .fetch_optional(tx.as_mut())
@@ -2870,18 +3133,21 @@ impl SessionStore {
     /// `spared`: those whose live recorder the daemon may still adopt, and
     /// whose interruption the daemon's grace-aware recording reconciliation
     /// decides (`specs/Auto-Daemonization.md` § Foreground reconnection).
-    /// Answers the ids of the sessions it interrupted, in id order.
+    ///
+    /// `ended_at` is when the reconciliation began. A row that started after
+    /// it is left `running`: it is not one a previous daemon left, but one
+    /// started while this reconciliation ran (a client that launched while
+    /// the daemon was starting; G7, 2026-12-04, where a session started 38 s
+    /// after the reconciliation began read `interrupted` with an end before
+    /// its start). Answers the ids of the sessions it interrupted, in id order.
     pub async fn mark_running_sessions_interrupted_except(
         &self,
         ended_at: &str,
         spared: &std::collections::HashSet<String>,
     ) -> crate::Result<Vec<String>> {
-        if spared.is_empty() {
-            return self.mark_running_sessions_interrupted_returning_ids(ended_at).await;
-        }
         let mut interrupted = Vec::new();
         for row in self.list_by_status("running").await? {
-            if spared.contains(&row.id) {
+            if spared.contains(&row.id) || started_after(&row.started_at, ended_at) {
                 continue;
             }
             if self.publish_terminal_status(&row.id, "interrupted", ended_at).await? {
@@ -2890,6 +3156,56 @@ impl SessionStore {
         }
         interrupted.sort();
         Ok(interrupted)
+    }
+
+    /// Make `running` again, with no end, every `interrupted` row whose end
+    /// precedes its start. No execution ends before it starts, so such an end
+    /// is a reconciliation's mistake (a start-up reconciliation that stopped a
+    /// session started after it began, before
+    /// [`Self::mark_running_sessions_interrupted_except`] left those alone),
+    /// not a lost execution. The caller then judges the row as it judges any
+    /// running row. Answers the ids reopened, in id order.
+    pub async fn reopen_sessions_interrupted_before_they_started(
+        &self,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            &self.pool,
+            "SELECT id, started_at, ended_at FROM sessions \
+             WHERE CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at IS NOT NULL",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut reopened = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let started_at: String = row.try_get("started_at")?;
+            let ended_at: String = row.try_get("ended_at")?;
+            if !started_after(&started_at, &ended_at) {
+                continue;
+            }
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(
+                tx.as_mut(),
+                "UPDATE sessions SET status = 'running', ended_at = NULL \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at = ?",
+            );
+            let changed = sqlx::query(&sql)
+                .bind(&id)
+                .bind(self.tenant.org_id().as_str())
+                .bind(&ended_at)
+                .execute(tx.as_mut())
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            if changed == 1 {
+                reopened.push(id);
+            }
+        }
+        reopened.sort();
+        Ok(reopened)
     }
 
     /// Make an `interrupted` session `running` again and clear its end: the
@@ -3029,6 +3345,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Set the row's `started_at` to `started_at` (RFC 3339) only while it
+    /// holds the epoch (1970-01-01), which is no start: a daemon registered
+    /// that when an event without a time of its own read as 1970. A start
+    /// the row already knows is never replaced. Returns whether it was set.
+    pub async fn replace_epoch_started_at(
+        &self,
+        session_id: &str,
+        started_at: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET started_at = ? \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND started_at LIKE '1970-01-01T%'",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated > 0)
+    }
+
     /// Replace the row's `runtime_config` alone, leaving its lifecycle and
     /// agent columns as they are: a direct session's re-registration
     /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
@@ -3103,10 +3445,13 @@ impl SessionStore {
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
     ///
-    /// SDS7: the data-source governing set only grows. The sources already on
-    /// the row are kept (the caller's affinity may have been read before a
-    /// data-source read added one), and the binding being written must satisfy
-    /// every one of them; otherwise nothing is written and the call fails with
+    /// The exposure record only grows (`specs/Credentials-Management.md`,
+    /// "History exposure, in general"): the affinity is merged into the
+    /// row's ([`Self::affinity_merged_with_row_on`]), so the repositories and
+    /// data sources already on the row are kept and the allow-lists only
+    /// narrow, whatever the caller's affinity was read from. SDS7: the binding
+    /// being written must satisfy every data source in the merged governing
+    /// set; otherwise nothing is written and the call fails with
     /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
@@ -3115,16 +3460,36 @@ impl SessionStore {
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let mut merged = affinity.clone();
-        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
-            for governance in existing.governing_data_sources {
-                if !merged.governing_data_sources.contains(&governance) {
-                    merged.governing_data_sources.push(governance);
-                }
-            }
-        }
+        let merged = self.affinity_merged_with_row_on(tx.as_mut(), session_id, affinity).await?;
         refuse_binding_outside_governing_sources(&merged, None)?;
         let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Record the workspace facts of a launch of the session (the
+    /// repositories the workspace includes, and whether the session's view is
+    /// a subset of it) on its row, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). A launch records its own facts, so they replace any an
+    /// earlier launch of the session recorded (a resume launches again); the
+    /// exposure set, the allow-lists and the binding are left as the row has
+    /// them, so recording the facts never changes which accounts may take the
+    /// session over. Returns `false` when no row of this tenant has
+    /// `session_id`.
+    pub async fn record_workspace_facts(
+        &self,
+        session_id: &str,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let Some(mut affinity) = self.affinity_on(tx.as_mut(), session_id).await? else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        affinity.workspace_facts = Some(facts.clone());
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -3149,6 +3514,29 @@ impl SessionStore {
             .fetch_optional(&mut *conn)
             .await?;
         row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// `incoming` merged into the affinity the session's row holds, read on
+    /// `conn` (inside a transaction that already holds the row's lock): the
+    /// one place every whole-affinity write ([`Self::record_account_affinity`]
+    /// and the upsert in [`Self::insert_on`]) applies
+    /// `specs/Credentials-Management.md`, "History exposure, in general" —
+    /// the exposure record grows and never shrinks
+    /// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`]: exposed
+    /// repositories and governing data sources are unioned, the allow-lists
+    /// only narrow). The binding is `incoming`'s. `incoming` as given when the
+    /// session has no row yet.
+    async fn affinity_merged_with_row_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        incoming: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<ah_domain_types::SessionAccountAffinity> {
+        let mut merged = incoming.clone();
+        if let Some(stored) = self.affinity_on(conn, session_id).await? {
+            merged.keep_exposure_of(&stored);
+        }
+        Ok(merged)
     }
 
     /// SDS7: add a data source to the session's governing set when its content
@@ -3240,7 +3628,8 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?, governing_data_sources = ?
+                history_exposed_repositories = ?, governing_data_sources = ?,
+                workspace_facts = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -3256,6 +3645,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -3355,6 +3745,21 @@ impl SessionStore {
     /// session that was never placed enqueues nothing, and a delete that
     /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, false).await
+    }
+
+    /// [`Self::delete`], and record the deletion in `session_deletions` in
+    /// the same transaction: a single-user server's durable record that the
+    /// session was deleted, which it reads back when it starts
+    /// ([`recorded_session_deletions`]), so leftover material (a late event,
+    /// a snapshot record) never finds the session again and a re-registration
+    /// is refused. Only a server that keeps the table calls it (no hosted
+    /// login holds authority on it).
+    pub async fn delete_and_record(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, true).await
+    }
+
+    async fn delete_session_row(&self, session_id: &str, record: bool) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
         let inspection = self
@@ -3394,7 +3799,38 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?
             .rows_affected();
-        if deleted == 0 {
+        // Its stored events go with it, in the same transaction: a server
+        // finds a session it holds no row for by its events (the REST
+        // server's legacy lookup), so events left behind brought a deleted
+        // session back on a server with no recordings directory to mark the
+        // deletion in
+        // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
+        // A server that records deletions (a single-user one, one
+        // organization) also deletes and records a session it holds only by
+        // its events, which no row names; otherwise only a session whose row
+        // this tenant deleted loses its events, as a delete by id alone could
+        // reach another organization's.
+        if deleted > 0 || record {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "DELETE FROM session_events WHERE session_id = ?",
+            );
+            sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+            if record {
+                let sql = portable_conn(
+                    tx.as_mut(),
+                    "INSERT INTO session_deletions (session_id, org_id, deleted_at) VALUES (?, ?, ?) \
+                     ON CONFLICT (session_id) DO NOTHING",
+                );
+                sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(self.tenant.org_id().as_str())
+                    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    .execute(tx.as_mut())
+                    .await?;
+            }
+        }
+        if deleted == 0 && !record {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;
         } else {
@@ -3442,7 +3878,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3489,7 +3926,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -3688,18 +4126,19 @@ impl<'a> RecordingsIndexStore<'a> {
         Self { pool }
     }
 
-    /// Look up a session's recording index row, if any.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
+    /// The statement [`Self::get`] runs, before its placeholder is translated
+    /// to the pool's dialect: one lookup by the primary key. Public so the
+    /// query-plan tests of the import's held lookup check what it runs.
+    pub const GET_SQL: &'static str = r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
             FROM recordings_index
             WHERE session_id = ?
-            "#,
-        )
-        .await?;
+            "#;
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let sql = portable(self.pool, Self::GET_SQL).await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {
@@ -4888,6 +5327,15 @@ pub struct FeedbackRequestRecord {
     /// speculatively while the request is pending, the session exploring each,
     /// and what the answer did to them. `None` when nothing is explored.
     pub exploration: Option<serde_json::Value>,
+    /// The JSON array of related questions an `options` request asks together
+    /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
+    /// request.
+    pub questions: Option<serde_json::Value>,
+    /// The JSON `FeedbackReframes`: the waiting item a Manager's reframed
+    /// question stands in for, as the request's creator sent it
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). `None`
+    /// on every request that reframes nothing. Written once, at creation.
+    pub reframes: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -4921,6 +5369,9 @@ pub struct CreateFeedbackRequestParams {
     pub question: String,
     /// Options for multiple choice (FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// Related questions of an options request, instead of `options`
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub questions: Option<serde_json::Value>,
     /// Rich media or links attached to the feedback request.
     pub attachments: Option<serde_json::Value>,
     /// Agent-supplied structured context.
@@ -4967,10 +5418,31 @@ pub struct FeedbackRequestFilter {
     pub feedback_type: Option<FeedbackType>,
     /// Filter by session ID
     pub session_id: Option<String>,
+    /// Only the requests whose `reframes` names this inbox item: the
+    /// Manager's reframed questions of it (`specs/Manager-Agent.md`
+    /// FM-AREQ55).
+    pub reframes_item_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
     pub offset: Option<i64>,
+    /// The order the results come in, which `limit` and `offset` count in.
+    pub order: FeedbackRequestOrder,
+}
+
+/// The order [`FeedbackRequestStore::list`] returns feedback requests in.
+///
+/// The order is applied by the query, before `LIMIT`, so a limited read keeps
+/// the first rows of this order rather than an arbitrary subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedbackRequestOrder {
+    /// Newest created first (`created_at DESC, id DESC`).
+    #[default]
+    NewestCreated,
+    /// Most recently answered first. A request from before `answered_at` was
+    /// recorded falls back to its `updated_at`; a request with neither time
+    /// comes last. Ties go to the newer id.
+    NewestAnswered,
 }
 
 /// Which state a feedback request's channel delivery must be in for a
@@ -5148,12 +5620,15 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
-             CAST(answered_at AS TEXT) AS answered_at"
+             CAST(answered_at AS TEXT) AS answered_at, \
+             CAST(questions AS TEXT) AS questions, \
+             CAST(reframes AS TEXT) AS reframes"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions, \
+             reframes"
         }
     }
 
@@ -5222,7 +5697,20 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None).await
+        self.create_with_relay(params, None, None).await
+    }
+
+    /// Create a Manager's reframed question: a request that stands in for the
+    /// waiting item `reframes` names (the JSON `FeedbackReframes` its creator
+    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55).
+    /// Written in the same statement as the request, so no reader ever sees
+    /// the request without it.
+    pub async fn create_reframing(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        reframes: &serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None, Some(reframes)).await
     }
 
     /// Create a request that mirrors one raised on another Agent Harbor server
@@ -5238,7 +5726,7 @@ impl<'a> FeedbackRequestStore<'a> {
         relayed_from: &serde_json::Value,
         relay_key: &str,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, Some((relayed_from, relay_key))).await
+        self.create_with_relay(params, Some((relayed_from, relay_key)), None).await
     }
 
     /// The mirror of a relayed request, by its relay key.
@@ -5275,11 +5763,14 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
         relay: Option<(&serde_json::Value, &str)>,
+        reframes: Option<&serde_json::Value>,
     ) -> crate::Result<FeedbackRequestRecord> {
         let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
+        let reframes_json = reframes.map(serde_json::to_string).transpose()?;
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+        let questions_json = params.questions.as_ref().map(serde_json::to_string).transpose()?;
         let attachments_json =
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
@@ -5309,12 +5800,14 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions,
+                reframes
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending')
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression},
+                    {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5338,6 +5831,8 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&origin_channel)
             .bind(&relayed_from_json)
             .bind(&relay_key)
+            .bind(&questions_json)
+            .bind(&reframes_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -5521,7 +6016,34 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        if filter.reframes_item_id.is_some() {
+            // `reframes` is JSONB on PostgreSQL and JSON text on SQLite.
+            sql.push_str(if is_postgres {
+                " AND reframes ->> 'inboxItemId' = ?"
+            } else {
+                " AND json_extract(reframes, '$.inboxItemId') = ?"
+            });
+        }
+
+        match filter.order {
+            FeedbackRequestOrder::NewestCreated => {
+                sql.push_str(" ORDER BY created_at DESC, id DESC");
+            }
+            // `updated_at` is NOT NULL, so the fallback leaves no NULL key
+            // in practice; NULLS LAST still keeps an unknown time behind every
+            // known one. PostgreSQL compares the `timestamptz` values
+            // themselves. SQLite stores text, so the key is `julianday`, which
+            // reads both the RFC 3339 form (`…T…Z`, what the store writes) and
+            // the `YYYY-MM-DD HH:MM:SS` form, and orders them as times rather
+            // than as strings (https://sqlite.org/lang_datefunc.html). SQLite
+            // already sorts NULL lowest, hence last under DESC.
+            FeedbackRequestOrder::NewestAnswered if is_postgres => {
+                sql.push_str(" ORDER BY COALESCE(answered_at, updated_at) DESC NULLS LAST, id DESC")
+            }
+            FeedbackRequestOrder::NewestAnswered => {
+                sql.push_str(" ORDER BY julianday(COALESCE(answered_at, updated_at)) DESC, id DESC")
+            }
+        }
 
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
@@ -5563,6 +6085,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref origin_channel) = filter.origin_channel {
             query = query.bind(origin_channel);
+        }
+
+        if let Some(ref item_id) = filter.reframes_item_id {
+            query = query.bind(item_id);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;
@@ -6385,7 +6911,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, delivery_operation_state
+    /// exploration, answered_at, questions, reframes, delivery_operation_state
+    /// (the last three read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6397,6 +6924,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
+        let questions_str: Option<String> = row.try_get("questions")?;
+        let reframes_str: Option<String> = row.try_get("reframes")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6423,7 +6952,9 @@ impl<'a> FeedbackRequestStore<'a> {
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
-            delivery_operation_state: row.try_get(23)?,
+            questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            reframes: reframes_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
 }
@@ -6869,6 +7400,31 @@ impl<'a> LoginRequestStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Every organization (`org_id`) holding a request of `kind`, ordered:
+    /// what a one-time maintenance step at server start walks, such as the
+    /// fill of the capability policies' `admitted` lists
+    /// (`ah_rest_server::handlers::capability_policy::upgrade_admitted_at_start`).
+    /// It is not scoped to a tenant, like
+    /// `ConfigFragmentsStore::list_org_ids_with_fragment`; each organization's
+    /// records are then read through a store for that tenant.
+    pub async fn org_ids_with_kind(
+        database: &crate::Database,
+        kind: RequestKind,
+    ) -> crate::Result<Vec<String>> {
+        let mut conn = database.pool().acquire().await?;
+        // Cast for PostgreSQL, whose `org_id` the `Any` driver does not
+        // decode as a string otherwise.
+        let sql = portable_conn(
+            conn.as_mut(),
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM login_requests \
+             WHERE kind = ? ORDER BY org_id",
+        );
+        let rows = sqlx::query(&sql).bind(kind.as_str()).fetch_all(conn.as_mut()).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(Into::into))
+            .collect()
     }
 
     /// Transition a pending login request into a terminal state.
@@ -8587,6 +9143,151 @@ mod tests {
         );
     }
 
+    async fn set_started_at(pool: &AnyPool, id: &str, started_at: &str) {
+        sqlx::query("UPDATE sessions SET started_at = ? WHERE id = ?")
+            .bind(started_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("set started_at");
+    }
+
+    async fn status_and_end(store: &SessionStore, id: &str) -> (String, Option<String>) {
+        let row = store.get(id).await.expect("read").expect("the row");
+        (row.status, row.ended_at)
+    }
+
+    /// G7 (high-mem-server, 2026-12-04, session 32025c03): the start-up
+    /// reconciliation began at 09:19:19Z and interrupted a session started at
+    /// 09:19:57Z, writing an end before its start. A row that started after
+    /// the reconciliation began is not one a previous daemon left: it stays
+    /// `running`, while the rows that started before it are interrupted.
+    /// Offsets differ (`Z` and `+00:00`), as the daemon's writers do.
+    #[tokio::test]
+    async fn the_start_up_marking_leaves_running_a_session_started_after_it_began() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for (id, started_at) in [
+            ("left-by-the-previous-daemon", "2026-12-04T08:00:00Z"),
+            (
+                "started-during-the-reconciliation",
+                "2026-12-04T09:19:57.123+00:00",
+            ),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started_at).await;
+        }
+        let began = "2026-12-04T09:19:19.000000+00:00";
+        // Both spared-empty and spared-non-empty calls take the same path.
+        for spared in [HashSet::new(), HashSet::from(["unrelated".to_string()])] {
+            let interrupted = store
+                .mark_running_sessions_interrupted_except(began, &spared)
+                .await
+                .expect("mark");
+            assert!(
+                !interrupted.contains(&"started-during-the-reconciliation".to_string()),
+                "{interrupted:?}"
+            );
+        }
+        assert_eq!(
+            status_and_end(&store, "left-by-the-previous-daemon").await,
+            ("interrupted".to_string(), Some(began.to_string()))
+        );
+        assert_eq!(
+            status_and_end(&store, "started-during-the-reconciliation").await,
+            ("running".to_string(), None)
+        );
+    }
+
+    /// G7: no terminal publication writes an end before the row's start; the
+    /// start is written instead. An end after the start is written as given.
+    #[tokio::test]
+    async fn a_terminal_publication_never_writes_an_end_before_the_start() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57.000Z";
+        for id in ["early-end", "late-end"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+        }
+        assert!(
+            store
+                .publish_terminal_status("early-end", "interrupted", "2026-12-04T09:19:19+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "early-end").await,
+            ("interrupted".to_string(), Some(started.to_string()))
+        );
+        assert!(
+            store
+                .publish_terminal_status("late-end", "completed", "2026-12-04T10:00:00+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "late-end").await,
+            (
+                "completed".to_string(),
+                Some("2026-12-04T10:00:00+00:00".to_string())
+            )
+        );
+    }
+
+    /// G7's repair: an `interrupted` row whose end precedes its start (written
+    /// by a reconciliation before the fix) is made `running` with no end, so
+    /// the start-up judges it again; an `interrupted` row ended after its
+    /// start, and a `completed` row, are left as they are.
+    #[tokio::test]
+    async fn rows_interrupted_before_they_started_are_reopened() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57Z";
+        for (id, status, ended) in [
+            ("g7-row", "interrupted", "2026-12-04T09:19:19+00:00"),
+            (
+                "truly-interrupted",
+                "interrupted",
+                "2026-12-04T10:00:00+00:00",
+            ),
+            ("completed-oddly", "completed", "2026-12-04T09:00:00+00:00"),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+            store.update_status(id, status, Some(ended)).await.expect("status");
+        }
+        assert_eq!(
+            store.reopen_sessions_interrupted_before_they_started().await.expect("reopen"),
+            vec!["g7-row".to_string()]
+        );
+        assert_eq!(
+            status_and_end(&store, "g7-row").await,
+            ("running".to_string(), None)
+        );
+        assert_eq!(
+            status_and_end(&store, "truly-interrupted").await.0,
+            "interrupted".to_string()
+        );
+        assert_eq!(
+            status_and_end(&store, "completed-oddly").await.0,
+            "completed".to_string()
+        );
+        assert!(
+            store
+                .reopen_sessions_interrupted_before_they_started()
+                .await
+                .expect("a second pass")
+                .is_empty()
+        );
+    }
+
     /// NI-M7 (1): an `interrupted` published over a row reading `stopping`
     /// (an operator's stop in progress, whose `SIGTERM` the recorder or
     /// launch read as a lost execution) is written `stopped`; over a
@@ -8621,6 +9322,10 @@ mod tests {
             ("already-cancelled", "cancelled", "interrupted", None),
         ] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the end published below, as every real session
+            // is: an end before the start is never written (the store writes
+            // the start instead, `specs/Auto-Daemonization.md` § Adoption).
+            set_started_at(db.pool(), id, "2026-11-11T00:00:00Z").await;
             store.update_status(id, row, None).await.unwrap();
             let written =
                 store.publish_terminal_status_returning(id, published, ended).await.unwrap();
@@ -8651,6 +9356,9 @@ mod tests {
         let org_id = tenant_ctx.org_id().as_str();
         for id in ["adoptable", "abandoned", "finished"] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the reconciliation below began, as a row a
+            // previous daemon left is.
+            set_started_at(db.pool(), id, "2026-06-01T00:00:00Z").await;
         }
         store
             .update_status("finished", "completed", Some("2026-06-01T00:00:00Z"))
@@ -8996,6 +9704,237 @@ mod tests {
             ],
             "the bounded prefix must retain deterministic newest-first ordering"
         );
+    }
+
+    /// Two organizations' sessions, interleaved in `started_at` (organization
+    /// A on even minutes, B on odd ones), `per_org` each, with org-level and
+    /// team-owned rows in both.
+    async fn interleaved_organizations(db: &Database, per_org: u32) -> [TenantContext; 2] {
+        let tenants = [
+            TenantContext::default(),
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()),
+        ];
+        for index in 0..per_org * 2 {
+            let tenant = &tenants[(index % 2) as usize];
+            let session_id = format!("org{}-session-{index:05}", index % 2);
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert session");
+            let team = interleaved_team(index);
+            sqlx::query("UPDATE sessions SET started_at = ?, status = 'completed', team_id = ? WHERE id = ?")
+                .bind(format!(
+                    "2026-07-{:02}T{:02}:{:02}:00+00:00",
+                    1 + index / 1440,
+                    (index / 60) % 24,
+                    index % 60
+                ))
+                .bind(team)
+                .bind(&session_id)
+                .execute(db.pool())
+                .await
+                .expect("date session");
+        }
+        tenants
+    }
+
+    const TEAM_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const TEAM_B: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+    /// The team owning the `index`th of [`interleaved_organizations`]' rows.
+    fn interleaved_team(index: u32) -> Option<&'static str> {
+        match index % 3 {
+            0 => Some(TEAM_A),
+            1 => Some(TEAM_B),
+            _ => None,
+        }
+    }
+
+    /// The query plan SQLite chooses for `sql`, one line per step.
+    async fn query_plan(db: &Database, sql: &str, org_id: &str, limited: bool) -> Vec<String> {
+        let binds = sql.matches('?').count();
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(&explain);
+        for index in 0..binds {
+            query = if limited && index + 1 == binds {
+                query.bind(50_i64)
+            } else if index == 0 {
+                query.bind(org_id.to_string())
+            } else {
+                query.bind(TEAM_A.to_string())
+            };
+        }
+        query
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").expect("plan detail"))
+            .collect()
+    }
+
+    /// Hub Hot-Path Performance L4: the listing's page, its count and a
+    /// keyset page search the organization's part of an index, from the key
+    /// on. Comparing `CAST(org_id AS TEXT)` made SQLite scan every row of
+    /// every organization and sort them all, for every page.
+    #[tokio::test]
+    async fn session_list_page_and_count_search_the_organization_index() {
+        let db = setup_test_db().await;
+        let [tenant, _] = interleaved_organizations(&db, 500).await;
+        let team = TeamId::new(TEAM_A).unwrap();
+        for team in [None, Some(&team)] {
+            let after = SessionListFilter {
+                after: Some(SessionListKey {
+                    started_at: "2026-07-01T04:10:00+00:00".to_string(),
+                    id: "org0-session-00250".to_string(),
+                }),
+                ..SessionListFilter::default()
+            };
+            for (sql, limited) in [
+                (
+                    session_list_count_sql(team, &SessionListFilter::default(), false),
+                    false,
+                ),
+                (
+                    session_list_rows_sql(team, &SessionListFilter::default(), false, true),
+                    true,
+                ),
+                (session_list_rows_sql(team, &after, false, true), true),
+            ] {
+                let plan = query_plan(&db, &sql, tenant.org_id().as_str(), limited).await;
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH sessions USING")),
+                    "the listing searches an index of sessions: {sql}\n{plan:#?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step.starts_with("SCAN sessions")),
+                    "the listing scans no sessions: {sql}\n{plan:#?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step == "USE TEMP B-TREE FOR ORDER BY"),
+                    "the listing sorts no more than the rows of one started_at: {sql}\n{plan:#?}"
+                );
+            }
+        }
+    }
+
+    /// The organization scope compares `org_id` as SQLite stores it (text),
+    /// so it matches the organization's rows, all of them and only them, in a
+    /// page and in its count, with or without a team.
+    #[tokio::test]
+    async fn session_list_never_crosses_organizations() {
+        let db = setup_test_db().await;
+        let tenants = interleaved_organizations(&db, 60).await;
+        let types = sqlx::query_scalar::<_, String>("SELECT DISTINCT typeof(org_id) FROM sessions")
+            .fetch_all(db.pool())
+            .await
+            .expect("org_id types");
+        assert_eq!(types, vec!["text".to_string()], "org_id is written as text");
+        for (org, tenant) in tenants.iter().enumerate() {
+            for team in [None, Some(TEAM_A)] {
+                // Newest first: started_at grows with the index.
+                let expected = (0..120u32)
+                    .rev()
+                    .filter(|index| *index % 2 == org as u32)
+                    .filter(|index| team.is_none() || interleaved_team(*index) != Some(TEAM_B))
+                    .map(|index| format!("org{org}-session-{index:05}"))
+                    .collect::<Vec<_>>();
+                let store = SessionStore::new(db.pool(), tenant)
+                    .with_team(team.map(|team| TeamId::new(team).unwrap()));
+                let all = store
+                    .list_filtered_prefix(&SessionListFilter::default(), None)
+                    .await
+                    .expect("whole listing");
+                let page = store
+                    .list_filtered_prefix(&SessionListFilter::default(), Some(7))
+                    .await
+                    .expect("first page");
+                let ids = |page: &SessionListPage| {
+                    page.records.iter().map(|record| record.id.clone()).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(&all), expected, "organization {org}, team {team:?}");
+                assert_eq!(page.total, expected.len(), "the count is the scope's");
+                assert_eq!(all.total, expected.len(), "the count is the scope's");
+                assert_eq!(
+                    ids(&page),
+                    expected[..7].to_vec(),
+                    "the page is the scope's newest"
+                );
+            }
+        }
+    }
+
+    /// Keyset pages, walked from the first by the last row of each, are the
+    /// scope's listing cut in pages: every row once, in order, none of
+    /// another organization or team, and the count is the scope's on each.
+    /// The key comes from a client, so it narrows within the scope only: a
+    /// key naming another organization's row still lists only this one's.
+    #[tokio::test]
+    async fn keyset_pages_walk_the_scope_and_only_the_scope() {
+        let db = setup_test_db().await;
+        let tenants = interleaved_organizations(&db, 60).await;
+        // Same-second ties: the id decides.
+        sqlx::query("UPDATE sessions SET started_at = '2026-07-01T00:30:00+00:00' WHERE started_at > '2026-07-01T00:20:00+00:00' AND started_at < '2026-07-01T00:40:00+00:00'")
+            .execute(db.pool())
+            .await
+            .expect("tie sessions");
+        for (org, tenant) in tenants.iter().enumerate() {
+            for team in [None, Some(TEAM_A)] {
+                let store = SessionStore::new(db.pool(), tenant)
+                    .with_team(team.map(|team| TeamId::new(team).unwrap()));
+                let all = store
+                    .list_filtered_prefix(&SessionListFilter::default(), None)
+                    .await
+                    .expect("whole listing");
+                let mut walked = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = store
+                        .list_filtered_prefix(
+                            &SessionListFilter {
+                                after: after.clone(),
+                                ..SessionListFilter::default()
+                            },
+                            Some(7),
+                        )
+                        .await
+                        .expect("keyset page");
+                    assert_eq!(page.total, all.records.len(), "the count ignores the key");
+                    let Some(last) = page.records.last() else {
+                        break;
+                    };
+                    after = Some(SessionListKey {
+                        started_at: last.started_at.clone(),
+                        id: last.id.clone(),
+                    });
+                    walked.extend(page.records.iter().map(|record| record.id.clone()));
+                }
+                assert_eq!(
+                    walked,
+                    all.records.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
+                    "organization {org}, team {team:?}"
+                );
+
+                let foreign = SessionListKey {
+                    started_at: "2026-07-01T01:00:00+00:00".to_string(),
+                    id: format!("org{}-session-00061", 1 - org),
+                };
+                let page = store
+                    .list_filtered_prefix(
+                        &SessionListFilter {
+                            after: Some(foreign),
+                            ..SessionListFilter::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("page after a foreign key");
+                assert!(!page.records.is_empty());
+                assert!(
+                    page.records.iter().all(|record| record.id.starts_with(&format!("org{org}-"))),
+                    "a key never widens the scope"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -9518,6 +10457,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "What is your favorite color?".to_string(),
@@ -9970,6 +10910,7 @@ mod tests {
         for idx in 0..128 {
             let feedback = feedback_store
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id: "feedback-readback-task".to_string(),
                     feedback_type: FeedbackType::Question,
                     question: format!("Question {idx}?"),
@@ -10037,6 +10978,7 @@ mod tests {
 
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Choose an option".to_string(),
@@ -10068,6 +11010,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Do you approve?".to_string(),
@@ -10114,6 +11057,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: "Ship it?".to_string(),
@@ -10193,6 +11137,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Test question".to_string(),
@@ -10233,6 +11178,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Information,
                 question: "FYI: something happened".to_string(),
@@ -10264,6 +11210,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Keep the guest checkout?".to_string(),
@@ -10317,6 +11264,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let params = |question: &str| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -10486,6 +11434,7 @@ mod tests {
     /// A Telegram-originated question on `task_id`.
     fn telegram_feedback_params(task_id: &str, question: &str) -> CreateFeedbackRequestParams {
         CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -10955,6 +11904,7 @@ mod tests {
         // Create feedback for task 1
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Task 1 Question 1".to_string(),
@@ -10971,6 +11921,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Task 1 Question 2".to_string(),
@@ -10989,6 +11940,7 @@ mod tests {
         // Create feedback for task 2
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Task 2 Question 1".to_string(),
@@ -11026,6 +11978,7 @@ mod tests {
         // Create multiple feedback requests
         let fb1 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 1".to_string(),
@@ -11042,6 +11995,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 2".to_string(),
@@ -11058,6 +12012,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Question 3".to_string(),
@@ -11100,6 +12055,7 @@ mod tests {
         // Create various feedback requests
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Q1".to_string(),
@@ -11116,6 +12072,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Q2".to_string(),
@@ -11174,6 +12131,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "To be deleted".to_string(),
@@ -11202,6 +12160,7 @@ mod tests {
     #[test]
     fn test_feedback_record_is_terminal() {
         let record = FeedbackRequestRecord {
+            questions: None,
             id: FeedbackRequestId(1),
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
@@ -11226,6 +12185,7 @@ mod tests {
             channel_delivery: None,
             relayed_from: None,
             exploration: None,
+            reframes: None,
         };
 
         assert!(!record.is_terminal());
@@ -18415,5 +19375,178 @@ mod session_priority_tests {
             "vacuity: it is the row inserted above"
         );
         assert_eq!(legacy.priority, SessionPriority::Normal);
+    }
+}
+
+/// HHP-M2 L3: the session listing is served by the tenant indexes.
+#[cfg(test)]
+mod session_list_index_tests {
+    use super::*;
+
+    const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
+    const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
+    const TEAM: &str = "33333333-3333-4333-8333-333333333333";
+
+    /// The count and the page of a listing's scope, with and without a team.
+    fn listing_statements(postgres: bool) -> Vec<(String, bool)> {
+        let team = crate::tenant::TeamId::new(TEAM).unwrap();
+        let mut statements = Vec::new();
+        for team in [None, Some(&team)] {
+            let mut count = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut count, team, postgres);
+            let mut rows = "SELECT id FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut rows, team, postgres);
+            rows.push_str(" ORDER BY started_at DESC, id DESC LIMIT 200");
+            statements.push((count, team.is_some()));
+            statements.push((rows, team.is_some()));
+        }
+        statements
+    }
+
+    /// SQLite: the count and the page search an index by the organization
+    /// (`idx_sessions_tenant*`, or `idx_sessions_team` with a team) and scan
+    /// no table; the listing is the tenant's alone.
+    #[tokio::test]
+    async fn the_sqlite_session_list_is_served_by_a_tenant_index() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let pool = db.pool();
+        for (sql, with_team) in listing_statements(false) {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut query = sqlx::query(&explain).bind(ORG_A);
+            if with_team {
+                query = query.bind(TEAM);
+            }
+            let plan = query
+                .fetch_all(pool)
+                .await
+                .expect("a query plan")
+                .iter()
+                .map(|row| row.try_get::<String, _>("detail").expect("detail"))
+                .collect::<Vec<_>>();
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH sessions USING")
+                    && step.contains("INDEX idx_sessions_")
+                    && step.contains("(org_id=?")),
+                "{sql}\nis not served by an index on org_id: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN sessions")),
+                "{sql}\nscans the sessions table: {plan:?}"
+            );
+        }
+
+        for (id, org) in [("s-a1", ORG_A), ("s-a2", ORG_A), ("s-b1", ORG_B)] {
+            crate::models::test_insert_minimal_session_row(pool, id, org)
+                .await
+                .expect("row");
+        }
+        let tenant =
+            crate::tenant::TenantContext::new(crate::tenant::TenantId::new(ORG_A).unwrap());
+        let page = SessionStore::new(pool, &tenant)
+            .list_filtered_prefix(&SessionListFilter::default(), Some(10))
+            .await
+            .expect("a page");
+        let mut ids = page.records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(
+            (ids, page.total),
+            (vec!["s-a1", "s-a2"], 2),
+            "org A's sessions alone"
+        );
+    }
+
+    /// PostgreSQL (the migrated database `just test-rust-package` provides):
+    /// with sequential scans disabled, so that the plan shows whether an
+    /// index CAN serve the statement whatever the table's size, the count
+    /// and the page search an index by `org_id` (an `Index Cond`); the old
+    /// scope, `CAST(org_id AS TEXT) = ?`, could not.
+    #[tokio::test]
+    async fn the_postgres_session_list_is_served_by_a_tenant_index() {
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        let db =
+            crate::Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+                .await
+                .unwrap_or_else(|error| panic!("open migrated PostgreSQL database: {error}"));
+        let plan_of = |sql: String, binds: Vec<String>, limit: Option<i64>| {
+            let pool = db.pool().clone();
+            async move {
+                let mut tx = pool.begin().await.expect("tx");
+                sqlx::query("SET LOCAL enable_seqscan = off")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("disable seqscan");
+                let explain = crate::dialect::to_pg_placeholders(&format!("EXPLAIN {sql}"));
+                let mut query = sqlx::query(&explain);
+                for value in &binds {
+                    query = query.bind(value.as_str());
+                }
+                if let Some(limit) = limit {
+                    query = query.bind(limit);
+                }
+                let plan = query
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("a query plan")
+                    .iter()
+                    .map(|row| row.try_get::<String, _>(0).expect("plan line"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                tx.rollback().await.expect("rollback");
+                plan
+            }
+        };
+        for (sql, with_team) in listing_statements(true) {
+            let mut binds = vec![ORG_A.to_string()];
+            if with_team {
+                binds.push(TEAM.to_string());
+            }
+            let plan = plan_of(sql.clone(), binds, None).await;
+            // An index search: an index condition on the organization, not a
+            // whole-index scan that filters every entry.
+            assert!(
+                plan.contains("Index Cond") && plan.contains("org_id"),
+                "{sql}\nis not an index search on PostgreSQL:\n{plan}"
+            );
+        }
+        // A keyset page (`filter.after`, as `list_filtered_prefix` writes
+        // and binds it): its `started_at` bound is part of the index search
+        // under the uuid scope, not a filter over the organization's rows.
+        let after = SessionListFilter {
+            after: Some(SessionListKey {
+                started_at: "2026-11-01T00:00:00.000Z".to_string(),
+                id: "s-0500".to_string(),
+            }),
+            ..SessionListFilter::default()
+        };
+        let keyset = session_list_rows_sql(None, &after, true, true);
+        let binds = vec![
+            ORG_A.to_string(),
+            "2026-11-01T00:00:00.000Z".to_string(),
+            "2026-11-01T00:00:00.000Z".to_string(),
+            "s-0500".to_string(),
+        ];
+        let plan = plan_of(keyset.clone(), binds, Some(50)).await;
+        let conditions = plan
+            .lines()
+            .filter(|line| line.contains("Index Cond"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            conditions.contains("org_id") && conditions.contains("started_at"),
+            "{keyset}\nkeyset page: org_id and started_at are not both index conditions:\n{plan}"
+        );
+        // The measurement this guards: the old scope is no index search
+        // (a whole-table, or at best whole-index, scan).
+        let old = "SELECT COUNT(*) FROM sessions WHERE CAST(org_id AS TEXT) = ?".to_string();
+        let plan = plan_of(old, vec![ORG_A.to_string()], None).await;
+        assert!(
+            !plan.contains("Index Cond"),
+            "the old scope was expected to search no index:\n{plan}"
+        );
     }
 }

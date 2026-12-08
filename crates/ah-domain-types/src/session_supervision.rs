@@ -18,6 +18,7 @@ mod authorization;
 mod recovery_attempt;
 mod recovery_evidence;
 mod recovery_instruction;
+mod runner_report;
 
 pub use authorization::{
     AgentRequestCapability, ApprovalRule, AuthorityDimension, AuthorizationDecision,
@@ -32,15 +33,20 @@ pub use recovery_attempt::{
 pub use recovery_evidence::{
     AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,
     PanicEvidence, ProcessTermination, RecoveryEvidence, RecoveryEvidenceClass,
-    RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT, TerminalObservation,
-    TerminationObservation, TerminationSignal, ZERO_EXIT_WITHOUT_PROOF_REASON,
-    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST, classify_termination,
+    RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT,
+    StaleContinuationTarget, TerminalObservation, TerminationObservation, TerminationSignal,
+    ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST, classify_termination,
 };
 pub use recovery_instruction::{
-    InstructionAttribution, RECOVERY_INSTRUCTION_TEMPLATE_VERSION,
-    RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction, RecoveryInstructionError,
-    RecoveryInstructionIdentity, RecoveryInstructionTemplate, RecoveryInstructionTemplateRef,
-    RestartCaptureSummary, SystemComponent,
+    DroppedRecoveryInstruction, InstructionAttribution, InstructionDropReason,
+    RECOVERY_INSTRUCTION_TEMPLATE_VERSION, RESTART_CAPTURE_SUMMARY_MAX_BYTES, RecoveryInstruction,
+    RecoveryInstructionError, RecoveryInstructionIdentity, RecoveryInstructionTemplate,
+    RecoveryInstructionTemplateRef, RestartCaptureSummary, SystemComponent,
+};
+pub use runner_report::{
+    RUNNER_HEARTBEAT_INTERVAL, RUNNER_MISSED_HEARTBEATS_BEFORE_STALE, RUNNER_REPORT_MAX_BYTES,
+    RUNNER_REPORT_SCHEMA, RUNNER_STALE_AFTER, RunnerContainmentState, RunnerReport,
+    RunnerReportError, RunnerReportKind, runner_is_stale, runner_is_stale_after,
 };
 
 /// Derive the stable, collision-resistant live-reference identity for one
@@ -342,17 +348,24 @@ impl CompletionProof {
     }
 }
 
-/// Authorized non-completion way to close an obligation.
+/// An authorized actor's decision that closes an obligation (SS-2 items 2
+/// and 3), independently of any completion proof the agent integration can
+/// produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalActionKind {
     Cancel,
     Abandon,
     Delete,
+    /// The session is complete: the task creator's decision, made in advance
+    /// by the completion criteria it declared and exercised when they are met
+    /// (`specs/Task-Completion-Criteria.md` TCC-AREQ6). The only kind whose
+    /// session is published `completed`.
+    Complete,
 }
 
 impl TerminalActionKind {
-    pub const ALL: [Self; 3] = [Self::Cancel, Self::Abandon, Self::Delete];
+    pub const ALL: [Self; 4] = [Self::Cancel, Self::Abandon, Self::Delete, Self::Complete];
 }
 
 /// Auditable terminal decision plus the fencing confirmation it relies on.

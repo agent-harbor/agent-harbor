@@ -81,7 +81,7 @@ use super::conflict::validate_review_loop_mode;
 use super::invocation::{
     home_isolation_arg, launcher_for_agent, resolve_per_reviewer_accounts, resolve_reviewers,
     review_ah_lib_for_repo, review_artifact_coordinate_paths, review_artifact_coordinates,
-    review_launcher_sandbox_type, review_repo_policy, review_run_dir, review_uses_multiplexer,
+    review_launcher_sandbox_kind, review_repo_policy, review_run_dir, review_uses_multiplexer,
     starting_point_arg, uses_remote_review_sandbox, validate_review_configuration,
     validate_reviewers,
 };
@@ -439,21 +439,15 @@ pub(crate) async fn launch_envelope(
     repo_root: &std::path::Path,
 ) -> anyhow::Result<SubSessionLaunchEnvelope> {
     let repo_policy = review_repo_policy(repo_root).await?;
-    let accounts = resolve_per_reviewer_accounts(
-        mode,
-        common,
-        reviewers,
-        chrono::Utc::now(),
-        repo_policy.as_ref(),
-    )
-    .await?;
+    let accounts =
+        resolve_per_reviewer_accounts(mode, common, reviewers, repo_policy.as_ref()).await?;
     launch_envelope_with_accounts(common, reviewers, &accounts, run_id)
 }
 
 /// [`launch_envelope`] once each reviewer's account is known (`accounts[i]` is
 /// `reviewers[i]`'s): everything about the envelope that is not reading the
 /// operator's credential registry.
-fn launch_envelope_with_accounts(
+pub(crate) fn launch_envelope_with_accounts(
     common: &ReviewCommonArgs,
     reviewers: &[String],
     accounts: &[Option<String>],
@@ -474,20 +468,39 @@ fn launch_envelope_with_accounts(
                 collect_output_files.push(format!("{dir}/ah-review-{reviewer}.json"));
                 collect_output_files.push(format!("{dir}/ah-review-{reviewer}.patch"));
             }
+            // The operator's `--account` is named, and every reviewer's
+            // launcher binds it as such. An account the fan-out planned is an
+            // implicit choice made before any reviewer starts, while the loop
+            // starts them in waves (`runBounded`), so it travels as a hint:
+            // each reviewer's launcher takes it only if, at its own bind, the
+            // account is still below its concurrency bound and not refused by
+            // the admission gate (`specs/Credentials-Management.md`
+            // § Five-hour admission, "Every binding path").
+            let planned = accounts.get(index).cloned().flatten();
+            let (account, account_hint) = match &common.account {
+                Some(_) => (planned, None),
+                None => (None, planned),
+            };
             (
                 reviewer.clone(),
                 SubSessionLaunchSlot {
-                    account: accounts.get(index).cloned().flatten(),
+                    account,
+                    account_hint,
                     collect_output_files,
                 },
             )
         })
         .collect();
-    let sandbox_type = review_launcher_sandbox_type(common);
+    // Validated before any reviewer is planned (`validate_review_execution_target`).
+    let sandbox_kind = review_launcher_sandbox_kind(common)?;
     let envelope = SubSessionLaunchEnvelope {
-        sandbox: !common.no_sandbox,
-        sandbox_type: (!common.no_sandbox && sandbox_type != "local")
-            .then(|| sandbox_type.to_string()),
+        sandbox: sandbox_kind != ah_domain_types::sandbox::SandboxKind::Disabled,
+        sandbox_type: matches!(
+            sandbox_kind,
+            ah_domain_types::sandbox::SandboxKind::Vm
+                | ah_domain_types::sandbox::SandboxKind::Devcontainer
+        )
+        .then(|| sandbox_kind.as_str().to_string()),
         allow_network: super::invocation::effective_review_allow_network(common),
         allow_containers: common.allow_containers,
         allow_vms: common.allow_vms,
@@ -558,9 +571,8 @@ fn launch_display(
         launcher.subcommand.to_string(),
         "--non-interactive".to_string(),
     ];
-    if common.no_sandbox {
-        args.push("--no-sandbox".to_string());
-    }
+    // The envelope renders the sandbox selection (`--no-sandbox` when the
+    // review resolved to no sandbox), so it is not repeated here.
     if let Some(model) = &common.model {
         args.extend(["--model".to_string(), model.clone()]);
     }
@@ -958,7 +970,7 @@ async fn launch_detached(
 
 /// Re-parse `args` as `ah review codebase` flags, for the round-trip tests.
 #[cfg(test)]
-fn reparse(args: &[String]) -> anyhow::Result<ReviewCommonArgs> {
+pub(crate) fn reparse(args: &[String]) -> anyhow::Result<ReviewCommonArgs> {
     use anyhow::Context as _;
     use clap::Parser as _;
     #[derive(clap::Parser)]
@@ -1203,7 +1215,7 @@ mod tests {
         let unsandboxed = envelope_for(&["--agent=claude", "--no-sandbox"], &["security"], &[None]);
         assert_eq!(
             rendered(&unsandboxed, "security"),
-            strings(&["--home-isolation", "isolated"])
+            strings(&["--home-isolation", "isolated", "--no-sandbox"])
         );
     }
 
@@ -1282,8 +1294,9 @@ mod tests {
 
     /// No `--account`, and no account assigned to the reviewer: the launch
     /// carries no `--account` at all, leaving the choice to the launcher's own
-    /// resolution. An account assigned to one reviewer reaches that reviewer
-    /// alone.
+    /// resolution. An account the fan-out assigned to one reviewer reaches
+    /// that reviewer alone, as a hint its launcher re-checks at its bind
+    /// (`--account-hint`), never as a named `--account`.
     #[test]
     #[serial_test::parallel(env)]
     fn launch_envelope_with_no_account_anywhere_omits_the_flag() {
@@ -1308,7 +1321,7 @@ mod tests {
             strings(&[
                 "--home-isolation",
                 "isolated",
-                "--account",
+                "--account-hint",
                 "work-2",
                 "__enable_sandbox",
                 "--allow-network",

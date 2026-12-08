@@ -3855,6 +3855,8 @@ pub(crate) fn write_new_profile_layout(profile_name: &str, profile_dir: &Path) -
             metadata_path.display()
         )
     })?;
+    // A profile created after a site pack was enabled gets its rules.
+    crate::browser_site_pack::apply_enabled_pack_rules(profile_dir)?;
 
     Ok(())
 }
@@ -4281,6 +4283,9 @@ fn terminate_process(pid: u32) {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
         let mut system = System::new();
         let target = Pid::from_u32(pid);
+        // Off Linux sysinfo reads only the pid asked for, so this check keeps it
+        // (`ah_proc_contain::identity` falls back to the same call; RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[target]),
             true,

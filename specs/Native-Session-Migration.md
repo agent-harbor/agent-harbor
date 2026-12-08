@@ -201,7 +201,8 @@ Before a JSONL-based parser starts, the input is sniffed. A SQLite header
 the command fail before parsing begins. The error says what the file is and,
 for AntiGravity, names the transcript that R1 resolves it to. Formats whose
 native store really is SQLite (OpenCode, Goose's `sessions.db`, Cursor's
-`store.db` and the Cursor IDE's `state.vscdb`) are exempt, as are the
+`store.db` and the Cursor IDE's `state.vscdb`, and ZCode's
+`.zcode/cli/db/db.sqlite`) are exempt, as are the
 formats read whole rather than line by line (a VS Code Copilot Chat session,
 flat or replayed from its log, a Windsurf Cascade's sealed `.pb`, and Zed's
 `threads.db`, legacy LMDB `data.mdb` and `*.zed.json` text threads).
@@ -313,7 +314,7 @@ records are all the agent's own non-conversational ones has nothing to
 convert, which is not an error: it reads as an empty session, with its
 records counted and no conversation events. Telling such a file from the
 wrong file, or the wrong `--agent`, takes the format's record vocabulary.
-That vocabulary is pinned for three agents:
+That vocabulary is pinned for five agents:
 
 - **Claude Code:** its top-level `type` values, listed in
   [docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
@@ -342,6 +343,26 @@ That vocabulary is pinned for three agents:
   ([docs/research/Muse-Session-File-Format.md](../docs/research/Muse-Session-File-Format.md)).
   So a log whose only event is its `runtime.session.metadata` header (a
   session opened, named and closed without a turn) is an empty session.
+- **Grok:** its reader converts or names a reason for every record type it
+  knows and hands any other on as `Unknown`. So a `chat_history.jsonl` of
+  its `system` record and the skill and memory listing Grok writes before
+  the user's first prompt is an empty session.
+- **Gemini CLI:** its reader converts every record shape Gemini CLI writes,
+  names a reason for each that converts to no event (a metadata update, a
+  rewind, a history rewrite, a notice) and hands any other on as `Unknown`
+  ([specs/3rd-Party-Agents/Gemini-CLI.md](3rd-Party-Agents/Gemini-CLI.md)).
+  The file must also start with its metadata record (`sessionId`,
+  `projectHash`), which is what says it is a Gemini CLI session. So a file
+  of that record alone, which Gemini CLI writes for a session that never got
+  a prompt, is an empty session (FSA8: four on one host). A `user` or
+  `gemini` message is never in that vocabulary, even when it converts to no
+  event (a prompt of an image only): a file with no conversation event that
+  holds one has lost a message, and is refused.
+
+A session file of no bytes at all, which an agent created and never wrote,
+has no record to convert and is an empty session too (FSA8: two Codex
+rollouts and one Goose log on one host). A file whose only line is still
+being written, with no newline yet, is not: its record is not complete.
 
 A file of records the agent does not write is still refused. For every other
 agent, zero conversation events remains a refusal until fixtures pin that
@@ -352,6 +373,12 @@ A session of a store, which the store itself identifies (an AntiGravity
 trajectory store, a Goose or OpenCode session row), and whose store holds no
 record of it, is an empty session too: an AntiGravity conversation whose
 trajectory never got a step holds its `trajectory_meta` row and no `steps`.
+A store that holds no session at all (a ZCode `db.sqlite` before its
+first session, with its schema and nothing else) has nothing to import and
+is not a session either: discovery leaves it out as `empty-store`. Until
+ZCode's store is planned session by session, it is read as one source, its
+most recently updated session, and is an empty session when that session
+holds no message.
 
 An empty session has nothing to import. `ah session import <file>` refuses it
 with a message that says so (not "is this the right file"), and
@@ -618,8 +645,10 @@ held by a running agent. For AntiGravity, that means an `agy` process whose
 arguments name the conversation, or a held `presence/<id>.lock`. If it is, the
 output says the copy is a fork of a live conversation, that history added to
 the source afterwards will not reach the copy, and that the source should be
-stopped before the copy is used for anything but reading. A source agent is
-never stopped automatically.
+stopped before the copy is used for anything but reading. When the copy has
+recurring schedules to re-arm (R7), it also says that they still run under the
+source, so a resume with the re-arm prompt before the source stops runs each of
+them twice. A source agent is never stopped automatically.
 
 ### R7 — Carry live state over, or report what was dropped (T8)
 

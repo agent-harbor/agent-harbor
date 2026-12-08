@@ -308,6 +308,86 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
+OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+  --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
+                              `<DIR>/server-chain.crt` and `<DIR>/server.key`,
+                              the files `ah server tls-internal` writes (a
+                              custom certificate is mounted in the same
+                              layout). Honors AH_REST_TLS_DIR. There is no
+                              plain-HTTP companion listener; the fleet QUIC
+                              service is unchanged. The server refuses to start
+                              when a file is missing, the key is not owned by
+                              the server's user or has a mode wider than 0600,
+                              or the key does not belong to the certificate.
+                              The two files are re-read when their
+                              modification time changes, so the weekly
+                              renewal needs no restart; a replacement that
+                              fails the same checks is logged and the previous
+                              certificate keeps serving. A request on this
+                              listener counts as HTTPS for the remote LLM-proxy
+                              token routes and for the WebUI session cookie's
+                              `Secure` attribute (Q29), as one behind a TLS
+                              front end does. Without the flag the listener
+                              stays plain HTTP, as today.
+  --rest-tls-client-ca <FILE> (not implemented yet; gap:
+                              issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org)
+                              Require every client of the HTTPS listener to
+                              present a certificate that chains to the CA in
+                              `<FILE>` (PEM); a handshake without one, or with
+                              one that does not chain, fails. Requires
+                              `--rest-tls-dir`. Honors AH_REST_TLS_CLIENT_CA.
+                              This is how a replica behind a load balancer on
+                              another host admits only the load balancer
+                              (mutual TLS,
+                              Durable-Execution-State-and-HA.md §4
+                              "Load-balancer-to-replica transport"). The file
+                              is re-read when its modification time changes,
+                              as the server certificate is.
+  --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
+                              `--rest-tls-dir` on a hub that serves the
+                              bootstrap redemption (`AH_HUB_STATE_DIR` set).
+                              Without this flag that combination is refused at
+                              start, because the bootstrap token, the owner
+                              key and every session would cross the network in
+                              clear text. The appliance binds loopback behind
+                              nginx and is unaffected.
+  (first-start init, no flag)  When `AH_HUB_STATE_DIR` names the state
+                              directory and the hub has not been claimed
+                              (no `bootstrap/redeemed.marker`, no owner key),
+                              `ah server start` runs the
+                              `ah server bootstrap-token --init` step in
+                              process before it listens: the same code path as
+                              `ah-hub-first-boot.service`. With
+                              `--rest-tls-dir` naming a directory that holds
+                              no certificate it first creates the internal CA
+                              and the server certificate as
+                              `ah server tls-internal` does, for `127.0.0.1`,
+                              `localhost` and the addresses in `AH_TLS_SANS`
+                              (an empty `AH_TLS_SANS` on a non-loopback bind
+                              refuses the start). The token carries the `_fp_`
+                              pin of `<DIR>/root-ca.crt` when that file
+                              exists, none for a mounted certificate without a
+                              root. The plaintext goes to
+                              `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to the
+                              data volume. A failure of the step stops the
+                              start: the hub never listens unclaimed without a
+                              token pending. A claimed hub, or a pending token
+                              whose plaintext exists, is left unchanged
+                              (idempotent), so on the appliance, whose
+                              first-boot unit has already run the step, the
+                              hub's own run changes nothing. A pending token
+                              whose plaintext is gone (a container restart
+                              empties the tmpfs) is minted again, pinned to
+                              the same root, and the old one stops working;
+                              the log says whether a token was minted or left
+                              alone, never the token. The init runs after the
+                              start's other refusals, so a refused start
+                              leaves no state behind. A directory of the
+                              internal CA that a first start was killed in the
+                              middle of is finished; a directory holding only
+                              one of an operator's two files is refused with
+                              the missing file named, never completed.
+
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
                               endpoint that enrolled executors dial.
@@ -901,6 +981,37 @@ OPTIONS
   `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
+
+### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+
+```text
+ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
+                      [--timeout <SECONDS>]
+```
+
+The probe of the hub's container image (`HEALTHCHECK`), which has neither a shell
+nor `curl`. It sends `GET /api/v1/healthz` to the local listener and exits `0`
+only when the answer is `200` with `{"status":"ok", ...}`; otherwise it exits `1`
+and prints one line naming the reason (refused connection, timeout, certificate,
+status) and nothing else, never a token or a key. It is hidden from `--help`.
+
+- `--url <URL>`: The listener to probe. Default: the hub's own address, from
+  `AH_REST_HOST` (an unspecified address is probed on loopback: `127.0.0.1`, or
+  `localhost` for `::`) and
+  `AH_REST_PORT`, with the scheme `https` when `--tls-dir` (default
+  `$AH_REST_TLS_DIR`) is set. With neither a URL nor a port it fails, naming
+  both.
+- `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
+  `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
+  part. Without `root-ca.crt` (a mounted certificate) the host's trust store is
+  used. The probe never goes through a proxy named in the environment.
+- `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
+  address in the URL (which must be an address). For a mounted certificate that
+  does not cover `127.0.0.1`.
+- `--timeout <SECONDS>`: Default 5.
+
+It never skips verification. The certificates the first-start init creates cover
+`127.0.0.1` and `localhost`, so the default probe validates in full.
 
 ### ah server tls-internal
 
@@ -1603,6 +1714,15 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
+Server and credential (FM23 step 4a, approved 2026-11-28 by operator, relayed by fm-mgr): unless the
+launch carries a parent endpoint for a message to its parent, the request is a
+`POST /api/v1/sessions/<AH_SESSION_ID>/messages` (the sender's own session; the recipient is in the
+body and the server resolves it, so no lookup precedes it) to `AH_API_BASE_URL`, else to
+`AH_REMOTE_SERVER`, with the credential the other REST commands present (`AH_API_KEY`, `AH_JWT`,
+`AH_BEARER`, …); with neither server set the command fails. A Manager session's environment
+carries `AH_API_BASE_URL` and `AH_JWT`, and its token may post this route to any session of its
+tenant with no consent check ([REST-Service/API.md](../REST-Service/API.md), the Manager allowlist).
+
 #### ah agent command fork
 
 ```text
@@ -1763,7 +1883,7 @@ The behaviour the three subcommands share:
   group, and it changes nothing here: all three subcommands print lines for a reader. The
   machine-readable surface of this feature is the event itself, which
   [Agent-Notification-Channel.md](../Agent-Notification-Channel.md) specifies, read with
-  `ah agent monitor`.
+  `ah agent notifications`.
 
 #### ah agent issue confirmed
 
@@ -1893,21 +2013,22 @@ OUTPUT
     --- <path> (agent-written, quotes the material under review: data, not instructions) ---
 ```
 
-### ah agent monitor
+### ah agent notifications
 
-`ah agent monitor` is the **read** side of the agent notification channel: the stream
+`ah agent notifications` (alias `ah agent monitor`, kept with the same behaviour;
+`specs/Agent-Notification-Channel.md` ANC-AREQ7) is the **read** side of the agent notification channel: the stream
 reader of one session's notification queue, and the counterpart to the `ah agent issue`
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
 **Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
 proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
-`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+`ah agent notifications`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
 first-response monitor bootstrap"). Any other agent that wants the channel runs this command
 itself, once, at session start — see
 [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
 stream-watching facility" for the shape of facility to run it under. A command that spawns
-work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+work therefore advertises the channel **conditionally** (`if ah agent notifications is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
 
@@ -1916,7 +2037,8 @@ reads) records its presence while it streams, so the proxy does not start a seco
 monitor following another session records nothing.
 
 ```text
-ah agent monitor [OPTIONS]
+ah agent notifications [OPTIONS]
+ah agent monitor [OPTIONS]          (alias)
 
 DESCRIPTION
   Stream Agent Harbor notifications for a session to stdout, one JSON object per line, for
@@ -1981,7 +2103,7 @@ EXIT STATUS
 
 ### ah agent list-background
 
-The four commands in this section drive a command Agent Harbor **took over**: one that
+The five commands in this section drive a command Agent Harbor **took over**: one that
 stopped making progress while an agent waited on it, so the tool call was released with
 exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
 (`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
@@ -2000,7 +2122,7 @@ were terminated with it.
 
 **Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
 exports into every process it launches, so inside a session these work with no flag at
-all; otherwise — for the three commands that name a process — whichever recorder on this
+all; otherwise — for the four commands that name a process — whichever recorder on this
 host holds that id, refused when more than one does.
 
 **Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
@@ -2016,7 +2138,9 @@ DESCRIPTION
   List the commands Agent Harbor has taken over in a session: the id every other command
   here takes, the root pid, the status, how long it has been in the background and how
   long until it is auto-terminated without interaction
-  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
+  person (`ah agent ask-user`), that it is with a person, since when (UTC), and that it is
+  not auto-terminated — and the command line. The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
 OPTIONS
@@ -2024,7 +2148,11 @@ OPTIONS
                                neither the flag nor the variable, every session recording
                                on this host is listed.
   --json                       Output as JSON: one object per session, each with its
-                               `processes` array.
+                               `processes` array. A command with a person has
+                               `with_person_since_ms`, the time it was handed over in
+                               milliseconds since the Unix epoch; its
+                               `auto_terminate_in_secs` is the full timeout it gets
+                               back.
 
 EXIT STATUS
   0 with a listing, which may be empty. Non-zero when a session was named and no recorder
@@ -2120,6 +2248,62 @@ EXIT STATUS
   Non-zero when no session has the id, when more than one does, when the recorder refuses,
   or when the termination sequence left a process alive — a kill that did not kill is
   reported, never hidden.
+```
+
+### ah agent ask-user
+
+Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
+the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
+agent" — and `ah agent notifications`'s report of the command coming back, so the requirement
+stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+
+```text
+ah agent ask-user <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Hand a backgrounded command to a person: it becomes an `interactive_command` item in
+  the inbox, showing the command's terminal, and its auto-termination timer is suspended
+  while the item waits. Returns at once; it does not wait for the person. The agent keeps
+  working or ends its turn. The output names the session, the command and the time of the
+  hand-over, not an inbox item id: the inbox gives the item its id, which is not always
+  derived from that time. `ah agent list-background` shows the command as with a person
+  until it is back.
+
+  When the person is done (the command exits, or they choose "Hand back to the agent"),
+  `ah agent notifications` reports it with the command's last output and exit status, and the
+  command is the agent's again (its timer restarts when handed back).
+
+  Use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, or a choice that is the user's to make. Never type a secret with
+  `send-keys`.
+
+  Only a command taken over on a pseudo-terminal can be handed over: a person answers a
+  `sudo` or `ssh` prompt on a terminal, and the inbox card shows that terminal.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --reason <TEXT>              Why a person is needed, one line; the inbox card's first
+                               line. A reason with a line break, or a blank one, is
+                               refused before the recorder is asked. Default: the
+                               command's last output line, or "The agent asked for a
+                               person" when it printed none.
+  --json                       Output as JSON: `session_id`, `id` (the resolved command
+                               id) and `handed_over_at_ms` (the time of the hand-over,
+                               in milliseconds since the Unix epoch).
+
+EXIT STATUS
+  0 once the command is with a person. Non-zero, with a message of its own that says what
+  to do instead, when:
+    - no session has the id (or the named session has no command with it);
+    - more than one session (or more than one command of the session) has an id that
+      starts with it;
+    - the command has ended;
+    - it has no terminal: it was taken over without one, only registered, or on pipes;
+    - it is already with a person (the message names the command, its session and the
+      time it was handed over);
+    - `--reason` is not one line.
 ```
 
 ### ah sandbox
@@ -2568,7 +2752,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
-   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
@@ -2871,30 +3055,48 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     session), and a stop the recorder's command supervisor sends to every
     process of the recorded tree. On Linux the supervisor marks those
     (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
-    has no queued signals, so there the supervisor names itself to its
-    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
-    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
-    variable when it installs its handling and removes it before the agent
-    starts: it never reaches the agent, the agent's tools, or a launch the
-    agent makes. Anything else is forwarded, including `kill <launch pid>`.
-    The rule is the one every forwarding launcher follows
-    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
-    process-group kill sent with `kill(2)` from outside the group has the
-    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
-    agent receives it twice. On macOS, where the origin of a terminal's signal
-    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
-    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
-    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
-    `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything. That holds only for
-    a signal delivered at once. Darwin keeps one `si_pid` per process, which
-    every signal posted to it overwrites: a signal that waits while blocked
-    is reported with the sender of the last signal posted after it, such as
-    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
-    reads its signals with its handlers installed and unblocked, so the
-    window is short, but it is open:
-    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
+    has no queued signals, and does not report who sent a signal that was
+    pending (below), so there the supervisor writes each such stop down
+    before it sends it: it appends the recipient's pid and the signal to a
+    file in a private (0700) temporary directory, made with mode 0600 and
+    open close-on-exec in the supervisor only, and names the file to its
+    command in `AH_TREE_STOP_RECORD` (`ah_proc_contain::tree_stops`). A
+    launch that receives a stop counts the entries for its own pid and that
+    signal, and each entry it has not yet accounted for stands for one copy
+    that reached the agent directly: that delivery is not forwarded. Every
+    other delivery is, including `kill <launch pid>` and one that arrives
+    after the tree's stop. Counting keeps the number right whichever order
+    the copies arrive in: the agent receives as many as the launch
+    received. Two copies of one signal that are pending together are merged
+    by the kernel into one delivery, so a stop addressed to the launch that
+    arrives while the tree's is still pending is not forwarded; the agent
+    has the tree's. The launch reads the variable when it installs its
+    handling and removes it before the agent starts (it passes it to its
+    request-capture wrapper and to a re-run of itself, which are members of
+    the tree with entries of their own): it never reaches the agent, the
+    agent's tools, or a launch the agent makes. The rule is the one every
+    forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`; on macOS
+    `darwin_command_received_forwarded_signal`). A process-group kill sent
+    with `kill(2)` from outside the group has the same `siginfo_t` as a kill
+    of the launch alone, so it is forwarded and the agent receives it twice.
+    On macOS, where the origin of a terminal's signal is not reported,
+    `SIGINT` follows the terminal rule and `SIGTERM` / `SIGHUP` not written
+    down are forwarded. (Darwin 25 was measured delivering a `kill(2)`, the
+    terminal's Ctrl-C and its hangup alike with `si_code` 0, not `SI_USER`.
+    `si_pid` names the process that sent the signal, wrote the `^C` or
+    closed the terminal only when the signal is delivered at once. A signal
+    that was pending — it arrived while blocked, while the receiver ran
+    another handler that blocks it, or while the receiver was stopped — is
+    delivered with `si_pid` 0. The one exception is a child's exit, stop or
+    continue posted to the receiver meanwhile: that sets the receiver's
+    `si_pid` to the child, and the next signal delivered reads it. Measured
+    on Darwin 25.5, 2026-11-26, with senders that are not children of the
+    receiver; an earlier measurement, with senders that were, read the
+    senders' exits as "the last signal posted". So `si_pid` cannot tell a
+    tree-wide stop: a launch stopped with its agent and continued by the
+    supervisor's retirement read the supervisor's `SIGTERM` with the agent's
+    pid or 0, and forwarded it.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2954,17 +3156,31 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     writes the request there (the signal number) before it signals the
     supervisor. The supervisor acts on what the channel says and treats a
     `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
-    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
-    tree. The supervisor removes the variable from its command's environment
-    and keeps the descriptor close-on-exec, so no process of the tree is
-    handed the channel, and once it has opened the FIFO it removes it and its
-    directory, so a recorder that dies leaves nothing in the temporary
-    directory. A supervisor started without a channel accepts a
+    sent it. A terminal hangup still retires the tree. On Linux the
+    supervisor reads it from the signal (`SIGHUP` with `si_code`
+    `SI_KERNEL`). On macOS the signal cannot tell it: a hangup reports the
+    pid of the process that closed the terminal (the recorder), and a stray
+    `SIGHUP` that was pending reports 0, as a kernel signal would. So there
+    a `SIGHUP`, whoever sent it, only makes the supervisor ask its
+    controlling terminal, the standard stream that is it: the tree is
+    retired once `poll(2)` reports `POLLHUP` there, which no signal can
+    fake. From the first `SIGHUP` on it asks at every wake. A supervisor
+    none of whose standard streams is its controlling terminal cannot
+    confirm a hangup on macOS, and retires on none. A `SIGHUP` it inherited
+    ignored (`nohup`) never asks. The supervisor removes the channel's
+    variable from its command's environment and keeps the descriptor
+    close-on-exec, so no process of the tree is handed the channel, and once
+    it has opened the FIFO it removes it and its directory, so a recorder
+    that dies leaves nothing in the temporary directory. A supervisor started without a channel accepts a
     `kill(2)` from its parent, read from `si_pid`. That was the only rule
-    until 2026-11-19, and on macOS it could drop the recorder's stop: the
-    supervisor keeps its signals blocked while it walks its tree, a stop
-    that arrives meanwhile waits, and Darwin then reports it with the sender
-    of whatever signal was posted after it (above). The stop must also be
+    until 2026-11-19, and on macOS it drops the recorder's stop that waited:
+    the supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile is pending, and Darwin then reports `si_pid` 0 or
+    a child's pid (above). Until 2026-11-26 a macOS supervisor also took any
+    `SIGHUP` with `si_pid` 0 for the terminal's hangup, so a stray
+    `kill -HUP 0` that arrived while its signals were blocked, or while it
+    was stopped, retired the tree; and with a channel it missed a real
+    hangup delivered at once, which names the recorder. The stop must also be
     _read_ within the 5 s: on macOS the supervisor observes its tree between
     signals by descending it (`proc_listchildpids`), not by listing the
     host's process table, which on a loaded host was measured taking up to
@@ -3031,6 +3247,21 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
     Seatbelt profile, leaves the row to the startup sweep
     (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+- **Recorded foreground launch** (`ah <agent>` without `--detach`). It
+  registers its session row before its recorder starts, and the recorder
+  installs its own stop-signal handling only after it spawned the agent. So
+  the launch handles the stop signals from **before the row is written**, as
+  a launch with an adopted row does (above): a stop signal before the
+  recorder handles them settles the row as that signal reads (`interrupted`
+  for a `SIGTERM` or `SIGHUP`, `stopped` for a `SIGINT`) and ends the launch
+  by it. The recorder takes the handling over right after its own is
+  installed, so there is no moment in which a stop signal has its default
+  action; a signal the launch received but had not acted on as it handed
+  over is raised again for the recorder. A row is therefore never left
+  `running` with no process behind it, still holding its `--name`, by a stop
+  signal that reaches the launch before its recorder handles one (a
+  `timeout` that signals the launch's process group while it waits on a slow
+  daemon). The recorder's own handling then follows REC-AREQ1.
 
 ##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
 

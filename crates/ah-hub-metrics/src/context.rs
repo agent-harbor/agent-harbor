@@ -50,6 +50,10 @@ pub struct TaskContext {
     pub name: Arc<str>,
     pool_wait_nanos: AtomicU64,
     acquisitions: AtomicU64,
+    /// Values the unit read once and its later steps reuse ([`Self::memo`]),
+    /// by key: kept for the unit alone, so nothing outlives it.
+    memos:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl TaskContext {
@@ -59,6 +63,7 @@ impl TaskContext {
             name: name.into(),
             pool_wait_nanos: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
+            memos: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -70,6 +75,21 @@ impl TaskContext {
     /// Pooled connections acquired so far.
     pub fn acquisitions(&self) -> u64 {
         self.acquisitions.load(Ordering::Relaxed)
+    }
+
+    /// The value memoized under `key` for this unit, if any.
+    pub fn memo<T: std::any::Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
+        let memos = self.memos.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(memos.get(key)?).downcast::<T>().ok()
+    }
+
+    /// Memoize `value` under `key` for the rest of this unit (HHP-M6: a
+    /// request's steps read a session's row once).
+    pub fn remember<T: std::any::Any + Send + Sync>(&self, key: &str, value: Arc<T>) {
+        self.memos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.to_string(), value);
     }
 
     fn add_pool_wait(&self, wait: Duration) {
@@ -126,6 +146,79 @@ pub const UNKNOWN_POOL: &str = "unknown";
 /// (HHP-M5's group commit: one call per group).
 pub fn record_db_commit(pool: &str, elapsed: Duration) {
     hub().db_commit_duration_seconds.with(&[pool]).observe_duration(elapsed);
+}
+
+/// The `ah_hub_append_step_duration_seconds{step}` series of a recording
+/// append's `step` (`parse`, `write`, `hwm_commit`, ...: the hub's append
+/// timing), so a release run's step tails are visible, not only a test's
+/// means (HHP-M5). Looking a series up takes the family's lock and builds its
+/// key: the append timing does it once per step and keeps the series, so an
+/// append's observation is only the histogram's atomic adds.
+pub fn append_step_histogram(step: &'static str) -> Arc<crate::registry::Histogram> {
+    hub().append_step_duration_seconds.with(&[step])
+}
+
+/// Record one run of `step` ([`append_step_histogram`], looked up each
+/// call: for tests and rare callers).
+pub fn record_append_step(step: &'static str, elapsed: Duration) {
+    append_step_histogram(step).observe_duration(elapsed);
+}
+
+/// Record one recording-summary fold-writer batch: `rows` rows written in a
+/// transaction that took `transaction` from begin to commit, under the row
+/// lock held for `held` (HHP-M5).
+pub fn record_fold_commit(rows: usize, transaction: Duration, held: Duration) {
+    // The three series, looked up once: a batch's observations are atomic
+    // adds only, with no lock and no allocation.
+    static SERIES: std::sync::OnceLock<[Arc<crate::registry::Histogram>; 3]> =
+        std::sync::OnceLock::new();
+    let [rows_series, duration, hold] = SERIES.get_or_init(|| {
+        let metrics = hub();
+        [
+            metrics.fold_commit_rows.with(&[]),
+            metrics.fold_commit_duration_seconds.with(&[]),
+            metrics.fold_commit_hold_seconds.with(&[]),
+        ]
+    });
+    rows_series.observe(rows as f64);
+    duration.observe_duration(transaction);
+    hold.observe_duration(held);
+}
+
+/// Set the high-water-mark group committer's totals since start: `commits`
+/// carrying `bumps`, and the seconds spent acquiring, in statements (the
+/// write lock) and committing (HHP-M5). Called by a scrape-time collector.
+pub fn set_group_commit_totals(
+    commits: u64,
+    bumps: u64,
+    acquire: Duration,
+    statements: Duration,
+    commit: Duration,
+) {
+    let metrics = hub();
+    // Counters: raised to the committer's totals, which only grow.
+    for (counter, total) in [
+        (metrics.group_commits_total.with(&[]), commits),
+        (metrics.group_commit_bumps_total.with(&[]), bumps),
+    ] {
+        counter.add(total.saturating_sub(counter.get()));
+    }
+    for (phase, seconds) in [
+        ("acquire", acquire),
+        ("statements", statements),
+        ("commit", commit),
+    ] {
+        metrics
+            .group_commit_seconds_total
+            .with(&[phase])
+            .raise_to(seconds.as_secs_f64());
+    }
+}
+
+/// Run `collect` before every render of the hub's metrics, under `key` (a
+/// second registration with the same key replaces the first).
+pub fn register_collector(key: &str, collect: impl Fn() + Send + Sync + 'static) {
+    hub().collectors.register(key, collect);
 }
 
 /// Record one WAL checkpoint on `pool` in `mode` (`passive`, `full`,
@@ -363,7 +456,31 @@ mod tests {
             CheckpointMode::Passive,
             Duration::from_millis(40),
         );
+        record_append_step("test_step", Duration::from_millis(2));
+        record_fold_commit(3, Duration::from_millis(4), Duration::from_millis(5));
+        register_collector("test_group_commit", || {
+            set_group_commit_totals(
+                7,
+                21,
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(3),
+            );
+        });
         let rendered = hub().render();
+        for expected in [
+            "ah_hub_fold_commit_rows_count 1",
+            "ah_hub_group_commits_total 7",
+            "ah_hub_group_commit_bumps_total 21",
+            "ah_hub_group_commit_seconds_total{phase=\"commit\"} 0.003",
+            "# TYPE ah_hub_group_commit_seconds_total counter",
+        ] {
+            assert!(rendered.contains(expected), "{expected} in {rendered}");
+        }
+        assert!(
+            rendered.contains("ah_hub_append_step_duration_seconds_count{step=\"test_step\"} 1"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("ah_hub_db_commit_duration_seconds_count{pool=\"test_commit\"} 1"),
             "{rendered}"

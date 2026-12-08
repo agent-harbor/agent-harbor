@@ -345,7 +345,7 @@ async fn create_task_with_scenario(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None, // Native executor (default) -- launches agent directly
-        extras: None,
+        extensions: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -360,7 +360,9 @@ async fn create_task_with_scenario(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;
@@ -1275,7 +1277,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
             non_interactive: true,
         },
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -1290,7 +1292,9 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

@@ -32,6 +32,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use ah_domain_types::session_handle::SessionName;
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
     DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT,
@@ -404,8 +405,10 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
 /// session a generated name rather than refusing the registration, unless
 /// the launch passed `--replace` and the registration names its host (one
 /// with none is claimed in this server's own scope, where `replace` is not
-/// honoured). Re-registrations rewrite the identity
-/// only: the store claims a handle once, when the row is first written.
+/// honoured). Re-registrations rewrite the identity, and move the session's
+/// name only when it was renamed on its machine (SH-AREQ8,
+/// [`crate::session_handles::follow_registered_name`]): the store claims a
+/// handle once, when the row is first written.
 fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
     let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
@@ -479,6 +482,10 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        // Recorded once, from the first registration (FES-AREQ10): the
+        // re-registrations `update_registered` applies never write it.
+        origin_front_end: registration.origin_front_end.clone().unwrap_or_default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -498,7 +505,10 @@ pub async fn register_direct_session(
     })?;
     if !crate::ahr_events::is_safe_session_id_component(&session_id) {
         log_refused(&session_id, Some(&origin), "invalid_session_id", None, None);
-        return Err(ServerError::BadRequest("invalid session id".to_string()).into_response());
+        return Err(ServerError::BadRequest(
+            ah_rest_api_contract::direct_sessions::INVALID_DIRECT_SESSION_ID.to_string(),
+        )
+        .into_response());
     }
     if let Err(reason) = registration.validate() {
         // The reason names the field and its rule, never the value sent.
@@ -666,6 +676,12 @@ pub async fn register_direct_session(
         Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
     };
     publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
+    // The first registration claims the session's handle, which may take a
+    // bound one over (`--replace`): each responsibility's standing digest
+    // entry follows its holder (Agent-Notification-Channel.md ANC-AREQ3).
+    if created && registration.name.is_some() {
+        crate::responsibility_feed::restate_every_bound(&state, &org_id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -707,12 +723,12 @@ async fn publish_lifecycle(
     {
         // The team scope is left to the feed, which asks the store.
         Ok(Some(internal)) => match &previous {
-            None => journal.session_created(&internal.session, None),
+            None => journal.internal_session_created(&internal, None),
             // Not even handed to the journal: one it records as published
             // would make it drop the creation of a registration racing this
             // one that has not published yet.
             Some(Some(previous)) if *previous == internal.session.status => {}
-            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+            Some(previous) => journal.internal_session_updated(&internal, previous.as_ref(), None),
         },
         Ok(None) => {}
         Err(error) => warn!(
@@ -767,7 +783,30 @@ async fn update_registered(
     )
     .await
     .map_err(internal)?;
+    // A name other than the one the session holds here: the session was
+    // renamed on its machine (`specs/Session-Handles.md` SH-AREQ8), and the
+    // hub follows when the name is free here. Applied before the status, so
+    // a rename that reaches the hub only with the session's last
+    // registration is still applied while the session is live.
+    let renamed = match registration.name.as_deref().map(SessionName::parse) {
+        Some(Ok(name)) if crate::session_handles::serves_handles(&state.db) => {
+            crate::session_handles::follow_registered_name(tx.as_mut(), org_id, session_id, &name)
+                .await
+                .map_err(internal)?
+        }
+        _ => None,
+    };
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    if let Some(binding) = &renamed {
+        crate::session_handles::announce_rename(state, session_id, binding);
+        info!(
+            target: "ah_audit",
+            event = "direct_session_renamed",
+            session_id = %loggable_id(session_id),
+            origin_device_id = %origin,
+            "a registered session took the name its machine renamed it to"
+        );
+    }
     crate::ingest_facts::invalidate(state, session_id);
     // The status and end time only, on the row: never through the session
     // store's lifecycle write, which records a status event of the server's
@@ -793,6 +832,26 @@ async fn update_registered(
         .update_runtime_config(session_id, &runtime_config(registration))
         .await
         .map_err(internal)?;
+    // The start is the first registration's, never rewritten, except an
+    // epoch start, which is none: a daemon registered it when an event
+    // without a time of its own read as 1970-01-01. The first registration
+    // that knows the start replaces it.
+    if let Some(started_at) = registration
+        .started_at
+        .filter(|at| *at != chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+    {
+        let replaced = store
+            .replace_epoch_started_at(session_id, &started_at.to_rfc3339())
+            .await
+            .map_err(internal)?;
+        // Outside the journal, as the row write is: the roster's copy is
+        // told here, or the active list keeps the epoch.
+        if replaced {
+            if let Some(topics) = state.session_store.active_sessions() {
+                crate::roster::started_at_changed(&topics, session_id, started_at);
+            }
+        }
+    }
     store
         .update_status(session_id, &status, ended_at.as_deref())
         .await
@@ -964,6 +1023,10 @@ pub async fn daemon_channel_stream(
     // made meanwhile is sent at least once.
     crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
         .await;
+    // And the standing entry of every responsibility whose holder it
+    // registered here: a digest published or acknowledged while it was away
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    crate::responsibility_feed::tell_the_holders_on(&state, &org_id, &origin);
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",
@@ -1105,6 +1168,20 @@ mod tests {
     /// and the description, reports the model as not reported (empty), and
     /// presents none of the placeholders the read-back used to fill the
     /// withheld workspace and prompt with.
+    /// HHP-M4: a registered direct session's row withholds fields, which is
+    /// how the store knows to number its topic by the uploading daemon
+    /// (`models::topic_numbering`).
+    #[test]
+    fn a_direct_sessions_topic_is_numbered_by_its_producer() {
+        let record = session_record("s-direct", &registration());
+        let session =
+            crate::models::DatabaseSessionStore::record_to_internal_session(record, None).session;
+        assert_eq!(
+            crate::models::topic_numbering(&session),
+            crate::active_session::Numbering::Producer
+        );
+    }
+
     #[test]
     fn a_direct_sessions_view_identifies_it_without_placeholders() {
         let log = write_test_log(

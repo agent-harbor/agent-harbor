@@ -1,7 +1,8 @@
 # Manager — Distill Operator Message (`Fork-to-Distill`)
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Manager-Agent.md` §Capturing Operator Statements (`FM-AREQ28`, `FM-AREQ29`) and
+> `specs/Manager-Agent.md` §Capturing Operator Statements (`FM-AREQ28`, `FM-AREQ29`),
+> `FM-AREQ41` and `FM-AREQ50` (how an AREQ is written and approved), and
 > `specs/Manager-Agent-Invocations.md` §Operator message distillation. Runs in a short-lived
 > fork of the Manager session immediately after an operator message turn, reusing 100% of the
 > Manager's warm prompt cache.
@@ -22,10 +23,41 @@ Check the developer's message against these three destinations **in strict order
    - **When it applies**: The developer stated a product requirement, architectural invariant,
      UX rule, security constraint, or engineering requirement for one or more projects in the
      workspace.
-   - **Where to write**: The governing specification file under `SPEC_ROOT` (as a
-     `### <NS>-AREQ<n>: <Title>` section marked `<!-- provenance: developer -->` / `:origin:
-developer`, or in `Authoritative-Requirements.md`), first reading the target spec file to
-     check whether an existing `AREQ` already covers or should be amended by the statement.
+   - **Where to write**: A card in its governing specification file under `SPEC_ROOT` (or in
+     `Authoritative-Requirements.md`), written with `ah agent areq propose --repo <REPO> --spec
+<PATH> --title <TITLE> --text <TEXT> --origin <the developer's words> --conversation <ID>`
+     (`FM-AREQ41`; add `--branch <BRANCH>` when the work lands on an active branch). First read
+     the target spec file to check whether an existing `AREQ` already covers the statement or
+     should be amended by it.
+   - **Apply the approval policy (`FM-AREQ50`, `AREQ_APPROVAL_POLICY`)**:
+     - `manual`: always propose (the command's default `--status proposed`).
+     - `automatic`: write it `--status approved`.
+     - `judgement`: first name the AREQ's domain (security, UX, infrastructure, a programming
+       language, product scope, …) and read the developer's expertise in it from their profile
+       (`.ah/memory/expertise.md`). Where they are expert, or the profile has no evidence for the
+       domain, write it approved only when its text is close to verbatim to their words and
+       unambiguous; if you had to reword, combine or interpret it, propose it and ask. Where they
+       are `familiar` or `novice`, also approve a reworded AREQ whose reading you are confident
+       in, and ask only when the readings you cannot choose between would lead to materially
+       different products.
+       A policy approval is attributed to the policy, never to the developer: the command writes
+       `[status:approved by policy:<value>] [origin:agent] [approved-by:policy:<value>]`.
+   - **Who approved it, and overrides (`FM-AREQ50`)**: An approved card names its approver
+     (`[approved-by:<person>/<role>]`, or `[approved-by:policy:<value>]`). When a later message
+     comes from a person who outranks the approver for that AREQ (their role holds
+     `requirements.change` for its project and the approver's did not, or both hold it and the
+     expertise profile shows them more expert in its domain; a `policy:<value>` approver holds
+     no role), edit the card, whatever its origin: the new text, their
+     `[approved-by:<person>/<role>]`, and one line `Overridden: <person>/<role> over
+<approver as in its approved-by>, <YYYY-MM-DD>: <message>`, oldest first. An override by someone who does not
+     outrank the approver is not applied: propose it as a `requirements.change` decision instead.
+   - **Never change an operator-stated card (`[origin:developer]`) of your own accord** (an
+     override above is the overriding person's change): propose the change as a
+     `requirements.change` decision. An agent-added card (`[origin:agent]`) may be revised when
+     evidence shows it is wrong or incomplete: write the reason into the card, and the revision
+     passes the approval policy again like a new AREQ. A revision that lands proposed is a new
+     card naming the one it revises; the approved card stays as it is until the revision is
+     approved (`FM-AREQ50`, change rules).
 2. **Manager & Workspace Behavior Files**
    - **When it applies**: The developer stated or corrected _how_ the Manager Agent or
      workspace agents should coordinate, triage, review, communicate, escalate, or calibrate
@@ -53,7 +85,12 @@ developer`, or in `Authoritative-Requirements.md`), first reading the target spe
    Output `NO_DISTILLATION_NEEDED` and exit immediately.
 2. **Read before editing (`FM-AREQ26`)**: Before modifying any spec or behavior file, read the
    relevant section of that file to preserve its structure, numbering, and surrounding context.
-3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)**:
+   Other distillation sessions may edit the same file at the same time: land each edit as its
+   own commit on the current head, and if the file changed after you read it, read it again and
+   redo the edit on the new text; never write back a copy older than the head.
+3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)** for edits to
+   Manager and workspace behavior files and host memory (Destinations 2 and 3); an AREQ follows
+   the approval policy above instead:
    - When `post-hoc-review` (default, `FM-AREQ29`): Apply the edit directly, write a short
      (2–4 line) Org-mode Manager Journal entry in
      `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-distill-<slug>.org` citing the
@@ -67,6 +104,8 @@ developer`, or in `Authoritative-Requirements.md`), first reading the target spe
 ## Injected Context
 
 - Developer message just received: {{OPERATOR_MESSAGE}}
+- Its author (`<person>/<role>`, the role's grants per governed project) and conversation id: {{MESSAGE_AUTHOR}} / {{CONVERSATION_ID}}
+- Developer expertise profile path: {{EXPERTISE_PROFILE_PATH}}
 - Recent conversation turns: {{RECENT_CONVERSATION_TURNS}}
 - Governed repositories and spec roots: {{GOVERNED_REPOS}} / {{SPEC_ROOT}}
 - Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}
@@ -74,4 +113,5 @@ developer`, or in `Authoritative-Requirements.md`), first reading the target spe
 - Workspace autonomy file path: {{AUTONOMY_DOC_PATH}}
 - Current host name and host-memory path: {{HOSTNAME}} / `.ah/host-memory/{{HOSTNAME}}.md`
 - Distillation approval mode (`post-hoc-review` | `require-approval`): {{DISTILLATION_APPROVAL_MODE}}
+- AREQ approval policy (`[areq-ledger] approval`: `manual` | `judgement` | `automatic`): {{AREQ_APPROVAL_POLICY}}
 - Available CLI tools: {{AVAILABLE_CLI_TOOLS}}

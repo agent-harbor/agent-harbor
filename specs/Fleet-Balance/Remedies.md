@@ -1,13 +1,15 @@
 ---
-status: Draft
-last_updated: 2026-11-25
+status: Approved
+last_updated: 2026-12-05
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
 
 # Remedies
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
+> with both fixes" (the fixes are in [Balance-Model.md](Balance-Model.md)).
+> Proposed 2026-11-09. Serves
 > [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
 > [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
 > [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
@@ -32,7 +34,7 @@ resource:
 - [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
   delegating answers, preferring work that needs the operator least,
   dreaming sessions, the operator interview, and codifying its answers
-- [Away-Hours.md](Away-Hours.md) (_proposed 2026-11-25_): `operator.away_work`,
+- [Away-Hours.md](Away-Hours.md) (_approved 2026-11-26_): `operator.away_work`,
   offered on evidence that compute or inference went unused while the
   operator was away; it asks the fleet manager to set up away-hours work
 
@@ -46,7 +48,8 @@ Remedy
                 operator.interview
   pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
   condition     correlation id of the deficit, perishable surplus or evidence it answers,
-                e.g. balance:deficit:any:backlog, balance:away-capacity-unused
+                e.g. balance:deficit:any:backlog, balance:unknown:any,
+                balance:away-capacity-unused
   options       1–2 concrete choices, each with:
                   effect_sessions   expected change in the pool's supply (sustainable sessions)
                   time_to_effect    expected delay until the supply changes
@@ -105,7 +108,7 @@ operator's own actions are in
 
 ## Ranking principles
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "Ultimately, our goal is to bring everything to the state
 where the operator is the bottleneck and we've exhausted the resounable
@@ -146,7 +149,7 @@ seem to be the limiting factor and the operator is already putting in a lot
 of hours, etc, we can say something reassuring that the fleet is already
 operating near what's practically possible".
 
-A pool is **near the practical limit** when, over the operator's activity
+The fleet is **near the practical limit** when, over the operator's activity
 span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
 7 days by default), all four hold (the fourth _amended 2026-11-25_,
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
@@ -164,11 +167,13 @@ span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
    that is about 37 present hours a week).
 4. **The reasonable remedies are exhausted** (the operator: "we've
    exhausted the resounable remedies to improve things further"):
-   - no remedy of another kind applies to the pool: no `inference.*`,
+   - no remedy of another kind applies to any pool: no `inference.*`,
      `compute.*` or `backlog.*` remedy (but `backlog.unblock`) and no
      `operator.away_work` is open, where a remedy kept from the offers only
      by the workspace's cap ([§ Ranking principles](#ranking-principles))
-     does not count; and
+     does not count. A remediable deficit in one pool (macOS work with no
+     macOS executor) keeps the fleet at `remedies-left` however the operator
+     binds `any` (☐ Proposed 2026-11-30); and
    - no steering-reduction remedy is unaddressed: no `operator.*` remedy
      (but `away_work`) is `proposed`, `offered` or snoozed by a dismissal.
      One that ended `done`, `verified`, `unverified` or under a standing
@@ -199,6 +204,17 @@ limit": it has its own line under a **Going to waste** label below them
 (under "Nothing to do: this is a healthy load." near the limit), and it
 does not count against condition 4.
 
+**Away hours' unused capacity is waste** (_amended 2026-11-26_, the
+operator: "what truly was wasted was the CPU capacity for example. The
+things that triggered the suggestion of the remedy in the first place.").
+While `operator.away_work` is offered, its remedy line stays the action
+("… plan for them") and the resources whose unused share raised it are listed
+as going to waste, in their own terms: "Machine capacity unused while
+you're away, about 45 session-hours a night", "Inference quota unused
+while you're away, …" ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)).
+They follow the perishable surplus in the list, so the summary never says
+"Nothing is going to waste" while the away remedy is open.
+
 At `remedies-left` (_amended 2026-11-25_), the operator already gives a
 full load and the manager already resolves most items, but the fleet has
 not reached the limit: the bottleneck sentence stands, `backlog.unblock` is
@@ -225,18 +241,25 @@ remedy, `operator.away_work`, specified in [Away-Hours.md](Away-Hours.md).
 stateDiagram-v2
   [*] --> proposed
   proposed --> offered: ranked into the top offers
+  offered --> proposed: ranked out of the top offers
+  proposed --> expired: its condition clears
   offered --> accepted: a person accepts, or a policy admits it
   offered --> dismissed: a person dismisses it
   offered --> expired: its condition clears
   accepted --> in_progress
   in_progress --> waiting_on_person: a step only a person can take
   waiting_on_person --> in_progress: the request completes
+  in_progress --> dismissed: the person declines it
+  waiting_on_person --> dismissed: the person declines it
+  waiting_on_person --> failed: the request is cancelled or expires
   in_progress --> done: every step finished
   in_progress --> failed
   done --> verified: the pool's supply moved
   done --> unverified: verification window passed without the move
+  done --> inconclusive: the action's own verification could not judge
   verified --> [*]
   unverified --> [*]
+  inconclusive --> [*]
   failed --> [*]
   dismissed --> [*]
   expired --> [*]
@@ -246,7 +269,14 @@ stateDiagram-v2
   raises a durable request in the inbox and parks the remedy, as a
   `LoginRequest` parks its requester
   ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)).
-  The remedy resumes when the request completes and fails when it is cancelled.
+  The remedy resumes when the request completes and fails when it is cancelled
+  or expires. A person who declines the decision, in the request or in the
+  conversation the remedy runs in, dismisses the remedy, with the same snooze
+  as a dismissal of the offer.
+- **Ranking out.** An offered remedy that falls out of the top offers while its
+  condition holds goes back to `proposed`, keeping its id, and its
+  notification is retracted; it is offered again under the same id when it
+  ranks back in (☐ Proposed 2026-11-30).
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
@@ -255,6 +285,9 @@ stateDiagram-v2
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
+  An action's catalogue may define its own verification instead;
+  [Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle) does, and adds the
+  `inconclusive` end for a window whose evidence cannot judge the remedy.
 
 ## Autonomy
 
@@ -264,15 +297,17 @@ stateDiagram-v2
 | `prepare`   | Every step up to the one that needs a person, then raises a request | The decision, login or payment, in that request |
 | `execute`   | The whole action, then reports it                                   | Nothing; may reverse it                         |
 
-Each action in the catalogues declares the highest level it supports. The
-operator can lower any action's level with
-`fleet.balance.remedies.<action>.autonomy`. An action runs at `execute` only
-when all of these hold:
+Each action in the catalogues declares the highest level it supports, and
+its default level when that is lower than the highest. The operator sets an
+action's level, up to its highest, with
+`fleet.balance.remedies.<action>.autonomy`; a level above the highest is
+refused. _Amended 2026-12-01 (☐ proposed): the default level._ An action runs
+at `execute` only when all of these hold:
 
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;
 - the principal that runs it holds the grants it needs, such as `task.create`
-  for a hunting campaign started by the fleet manager
+  for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
 
 ## Spend authority
@@ -290,6 +325,15 @@ when all of these hold:
   budgets of the scope that enabled it, and when a cap is reached the action
   falls back to `prepare`. Renting executors is the action that has one
   ([Compute-Remedies.md → Rental policy](Compute-Remedies.md#rental-policy)).
+- **Admission reserves.** The server admits a policy action in one
+  transaction per enabling scope that checks the caps and reserves, before
+  anything is provisioned, one unit and the option's highest cost to the end
+  of the month, as dispatch admission reserves spend
+  ([Spend-Circuit-Breakers.md](../Spend-Circuit-Breakers.md)). Concurrent
+  admissions therefore cannot pass the caps together. A failed provisioning
+  releases its reservation; a held unit's reservation is replaced by its
+  metered charges as they are reconciled, and released when it is terminated
+  (☐ Proposed 2026-11-30).
 - No remedy policy makes Agent Harbor buy a subscription or a machine. A
   purchase is paid by Agent Harbor only in a session the operator granted the
   payment capability, within its caps and payees, from a vault payment method

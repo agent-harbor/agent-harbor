@@ -265,7 +265,12 @@ export interface BalancePool {
   label: string;
   compute: number;
   inference: number;
-  backlog: number;
+  /**
+   * The backlog supply; `null` when the server has no source of ready work
+   * (Balance-Model.md § Backlog supply `B`, decided 2026-11-27): not known,
+   * never 0.
+   */
+  backlog: number | null;
   /** The operator supply; `null` (or absent, from an older server) when unknown. */
   operator?: number | null;
   throughput: number;
@@ -273,7 +278,7 @@ export interface BalancePool {
   state: string;
   deficit_sessions: number | null;
   waiting_on_operator: WaitingOnOperator;
-  unknown: { executors: number; accounts: number; operator?: number };
+  unknown: { executors: number; accounts: number; operator?: number; backlog?: number };
 }
 
 export type PerishableEntry =
@@ -288,11 +293,26 @@ export type PerishableEntry =
       kind: 'rented_compute_idling';
       executor: string;
       ownership: 'managed' | 'cloud';
+      /** Hours run with no session so far: elapsed idle time only. */
       idle_hours: number;
+      /** `idle_hours` plus the hours left until the auto-stop; `null` without one. */
+      projected_idle_hours: number | null;
       auto_stop_at: string | null;
     };
 
 export type MachineStatus = 'room' | 'ok' | 'full' | 'unknown' | 'offline';
+
+/**
+ * The compute and inference that went unused while the operator was away,
+ * per night (an away window) over the evidence's span, in session-hours,
+ * capped by the observed peak: only the resources whose unused share raised the
+ * evidence, the other `null` (Away-Hours.md § Going to waste).
+ */
+export interface AwayWaste {
+  away_nights: number;
+  compute: number | null;
+  inference: number | null;
+}
 
 /** The balance snapshot (`fleet-balance-snapshot.v1`). */
 export interface BalanceSnapshot {
@@ -303,17 +323,22 @@ export interface BalanceSnapshot {
   total: {
     compute: number;
     inference: number;
-    backlog: number;
+    backlog: number | null;
     operator?: number | null;
     throughput: number;
     waiting_on_operator: WaitingOnOperator;
-    unknown: { executors: number; accounts: number };
+    unknown: { executors: number; accounts: number; operator?: number; backlog?: number };
   };
   perishable: PerishableEntry[];
   /** The operator capacity's block (absent from a server before 2026-11-24). */
   operator?: OperatorBlock;
   /** Whether more inference can be bought (absent from a server before 2026-11-25: read as open). */
   inference?: InferenceAcquisition;
+  /**
+   * What the away hours waste (Away-Hours.md § Going to waste, proposed
+   * 2026-11-26): present while the evidence `away-capacity-unused` holds.
+   */
+  away_waste?: AwayWaste;
   fleet: {
     machines: {
       room: number;
@@ -329,7 +354,8 @@ export interface BalanceSnapshot {
       soonest_reset_at: string | null;
       needs_login: number;
     };
-    work: { running: number; ready: number; waiting_on_operator: number };
+    /** `ready` is `null` when the server has no source of ready work (decided 2026-11-27). */
+    work: { running: number; ready: number | null; waiting_on_operator: number };
   };
 }
 
@@ -364,6 +390,12 @@ export interface BalanceSample {
   running: number;
   ready: number;
   waiting_on_operator: number;
+  /**
+   * Σ `spare_sessions` over the online executors, from their measured CPU
+   * and memory (Balance-Model.md § Compute supply): the compute no session
+   * uses (Fleet-Summary.md G3, amended 2026-11-26).
+   */
+  spare_compute: number;
 }
 
 /** Per-executor CPU samples (`?detail=executors`, Fleet-Summary.md § Compute). */
@@ -450,6 +482,9 @@ export function balanceHeadline(pool: BalancePool): string {
     const parts: string[] = [];
     if (pool.operator === null || (pool.unknown.operator ?? 0) > 0)
       parts.push('operator not measured');
+    // No source of ready work (decided 2026-11-27): said, not dropped.
+    if (pool.backlog === null || (pool.unknown.backlog ?? 0) > 0)
+      parts.push('ready work not known');
     if (pool.unknown.accounts > 0)
       parts.push(
         `${pool.unknown.accounts} account${pool.unknown.accounts === 1 ? '' : 's'} not checked`,
@@ -546,6 +581,15 @@ export function lossSeries(samples: readonly BalanceSample[], factor: Factor): S
       .filter((v): v is number => v !== undefined);
     return { t: s.t, v: Math.max(0, Math.min(...others) - own) };
   });
+}
+
+/**
+ * The Ready work row where its supply is not measured: the ready count, or
+ * "ready work not known" when `fleet.work.ready` is `null` (decided
+ * 2026-11-27), never "null" or 0.
+ */
+export function readyWorkProxy(ready: number | null): string {
+  return ready === null ? 'ready work not known' : `${ready} ready to start`;
 }
 
 /** A pool's operator supply: `null` when unknown or not reported. */

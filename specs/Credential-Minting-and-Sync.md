@@ -46,20 +46,21 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                                     | Status | Notes                                                                                                                                                                                                                                                                                        |
-| --------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)                         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                                                                           |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                                                                                   |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`                        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                          |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth                            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                                                                        |
-| Portable `SessionBundle` vault sealing and cross-executor injection                           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                                                                              |
-| Multi-profile personal browser discovery (`ah credentials scan --browsers`)                   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                                                                                    |
-| 1:1 multi-profile browser import (`import --from-browser`)                                    | ✓      | M20 chunks 2-3: [`import_browser.rs`](../crates/ah-cli/src/credentials/import_browser.rs); vault object is the managed-profile `browser-profile` object carrying the session cookies; a separate `browser-session` SessionBundle object is not produced (see Sync Policy by Credential Tier) |
-| Sync policy by tier: device-bound refusal, enrolled hard-factor sync, per-credential outcomes | ✓      | M21: [`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs); tests `credentials_sync_policy_m21.rs`, `vault_objects_relay.rs`                                                                                                                                                   |
-| CDP-attached consent mint (`mint --browser-profile`, `import --mint-tokens`)                  | ◐      | [`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs): hermetic against the mock provider; live consent page unverified (operator step)                                                                                                                                                  |
-| Daemon background sync materialization, deletion tombstones and encrypted-at-rest launch read | ✓      | Self-Hosted-Fleet M7 (AH-M14): [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs) `run_background_pass`, [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs); tests `fleet_credentials_m7.rs`                                                                           |
-| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                        |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                                                                          |
+| Component                                                                                     | Status | Notes                                                                                                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)                         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                                                                                         |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                                                                                                 |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`                        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                                        |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth                            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                                                                                      |
+| Portable `SessionBundle` vault sealing and cross-executor injection                           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                                                                                            |
+| Multi-profile personal browser discovery (`ah credentials scan --browsers`)                   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                                                                                                  |
+| 1:1 multi-profile browser import (`import --from-browser`)                                    | ✓      | M20 chunks 2-3: [`import_browser.rs`](../crates/ah-cli/src/credentials/import_browser.rs); vault object is the managed-profile `browser-profile` object carrying the session cookies; a separate `browser-session` SessionBundle object is not produced (see Sync Policy by Credential Tier)               |
+| Sync policy by tier: device-bound refusal, enrolled hard-factor sync, per-credential outcomes | ✓      | M21: [`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs); tests `credentials_sync_policy_m21.rs`, `vault_objects_relay.rs`                                                                                                                                                                 |
+| CDP-attached consent mint (`mint --browser-profile`, `import --mint-tokens`)                  | ◐      | [`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs): hermetic against the mock provider; live consent page unverified (operator step)                                                                                                                                                                |
+| Full-login consent mint, custody and launch materialization (`mint --full-login`)             | ◐      | CLD-M1 part 1: [`claude_full_login.rs`](../crates/ah-credentials/src/claude_full_login.rs); hermetic (mock provider, real Chromium); email re-login [`claude_full_relogin.rs`](../crates/ah-credentials/src/claude_full_relogin.rs) hermetic; live claude.ai pages and locators unverified (operator step) |
+| Daemon background sync materialization, deletion tombstones and encrypted-at-rest launch read | ✓      | Self-Hosted-Fleet M7 (AH-M14): [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs) `run_background_pass`, [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs); tests `fleet_credentials_m7.rs`                                                                                         |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                                      |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ⚠     | Sweeper runs for the default tenant (`run_login_request_expiry_sweep`); the hosted sweep across organizations and the resume guard are M24 / CM6                                                                                                                                                           |
 
 ## Soft-Credential Minting and Capture
 
@@ -218,6 +219,167 @@ against real Chromium, not the live provider's page. The real consent page's add
 verified by the operator on their workstation (the steps are in the M20 milestone) before a real
 provider adapter ships a default consent URL.
 
+### Full-Login Consent Mint and Custody (CLD-M1)
+
+Serves: CLD-AREQ6 ([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)), CRED-AREQ2,
+CRED-AREQ4.
+
+A `setup-token` is inference-only: Claude Code's cloud sessions, teleport and the cloud-session HTTP
+API refuse it (`Unable to get organization UUID`). They need Claude Code's **full** claude.ai login,
+the `claudeAiOauth` object with `user:profile` and `user:sessions:claude_code`
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md) Q40 calls this shape
+`HeldLoginShape::ClaudeAiOauth`). This section is how Agent Harbor obtains one without a person at
+the terminal, keeps it with a single holder, hands it to a launch, and gets a new one when it dies.
+
+**Claude Code's own grant (read from Claude Code 2.1.322).** `claude auth login --claudeai` is an
+OAuth 2.0 authorization-code grant with PKCE ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636),
+`S256`):
+
+| Step      | Claude Code 2.1.322                                                                                                                                                                                                                                                                   |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Authorize | `GET https://claude.com/cai/oauth/authorize?code=true&client_id=…&response_type=code&redirect_uri=…&scope=…&code_challenge=…&code_challenge_method=S256&state=…`                                                                                                                      |
+| Client id | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (`ah_credentials::claude::CLAUDE_OAUTH_CLIENT_ID`)                                                                                                                                                                                             |
+| Scope     | `org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins`; the grant answers with the scopes actually given (a Max login on 2026-11-16 recorded all of them except `org:create_api_key`)                              |
+| Redirect  | `http://localhost:<port>/callback` (a loopback listener of the CLI), or the manual `https://platform.claude.com/oauth/code/callback`, which shows `<code>#<state>` for pasting                                                                                                        |
+| Exchange  | `POST https://platform.claude.com/v1/oauth/token`, JSON `{grant_type: "authorization_code", code, redirect_uri, client_id, code_verifier, state}`                                                                                                                                     |
+| Profile   | `GET https://api.anthropic.com/api/oauth/profile` with the new access token: account, organization (`uuid`, `organization_type`, `rate_limit_tier`), from which Claude Code derives `subscriptionType` and `rateLimitTier`                                                            |
+| Refresh   | the same token endpoint, JSON `{grant_type: "refresh_token", refresh_token, client_id, scope}`; the refresh token rotates (already implemented for held logins, [Remote-LLM-Proxy-Held-Logins.md § Refreshing a held login](Remote-LLM-Proxy-Held-Logins.md#refreshing-a-held-login)) |
+
+`claude auth login` also accepts `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` with `CLAUDE_CODE_OAUTH_SCOPES`
+(required with it) and an optional `CLAUDE_CODE_OAUTH_CLIENT_ID`: it then skips the browser,
+refreshes that token once, fetches the profile and stores the resulting full login in its
+configuration directory ("The refresh token in CLAUDE_CODE_OAUTH_REFRESH_TOKEN was used for this
+attempt and cannot be used again"). Only `claude auth login` reads these variables; a plain `claude`
+or `claude --cloud` ignores them. Whether this works live with a vault-held token is CLD-M1's first
+test, recorded in [Claude-Code-Web.md § Credentials](3rd-Party-Agents/Claude-Code-Web.md#credentials).
+
+**Mint (`ah credentials mint --provider claude --full-login --browser-profile <NAME>`).** Agent
+Harbor runs that grant itself instead of running `claude auth login`, so no Claude Code
+configuration directory ever holds the refresh token:
+
+1. Generate the PKCE verifier and challenge and a random `state`; bind a loopback listener on
+   `127.0.0.1` on an ephemeral port; build the authorize URL above with
+   `redirect_uri=http://localhost:<port>/callback`.
+2. Drive the consent page in the account's AH-managed Agent Browser Profile with the CDP driver of
+   [§ CDP-Attached Consent Mint](#cdp-attached-consent-mint-cm3) (same launch, attach, profile lock,
+   trusted click and "never reads cookies, storage or passwords" rules). The page is recognised by a
+   provisional locator set (roles and accessible names, as the email-login driver reads claude.ai);
+   any page outside it fails closed (`UnexpectedPage`, `NotSignedIn`, `ConsentRefused`), never
+   guessed. A signed-out profile is `NotSignedIn`, which the re-login below answers.
+3. Accept exactly one request on the listener: the `/callback` path with the `state` generated in
+   step 1 (RFC 6749 §10.12); anything else is refused and the run fails `UnexpectedRedirect`. The
+   code never appears in a log, an error or a report.
+4. Exchange the code over the back channel (never from the browser), with the endpoint fixed by
+   the flag or environment (`AH_CLAUDE_OAUTH_TOKEN_URL`, default above; an override must be on a
+   loopback address, because the held refresh sends the refresh token to the same host; redirects
+   not followed), then fetch the profile the same way (`AH_CLAUDE_OAUTH_PROFILE_URL`).
+5. **Account check.** When the registry account already exists, or `--expect-account-fingerprint`
+   is given, the profile's account must be that account (compared by SHA-256 fingerprint of the
+   account uuid); a mismatch is `WrongAccount` and nothing is stored. This stops a profile that is
+   signed in to another account from replacing a login.
+6. Assemble the payload exactly as Claude Code stores it: `claudeAiOauth` with `accessToken`,
+   `refreshToken`, `expiresAt` (milliseconds), `scopes` (from the answer's `scope`),
+   `subscriptionType`, `rateLimitTier`, and `refreshTokenExpiresAt` when the answer has
+   `refresh_token_expires_in`.
+
+**Custody.** The minted login is stored as a held login of this host: a `rotating-token` registry
+entry with a holder record naming this vault device ([Remote-LLM-Proxy-Held-Logins.md § Holding a
+login](Remote-LLM-Proxy-Held-Logins.md#holding-a-login)), sealed into the vault. Minting into an
+account that already holds one is a re-authentication: under the account's credential-file lock, the
+stored login is replaced (a new token family), the refresh journal is removed and the holder record's
+`last_refresh_error` cleared, exactly as `ah credentials reauth`. Refresh uses the existing held-login
+refresh with its single-flight, lock and write-ahead journal; no second refresher exists.
+
+**Launch materialization (`ah_credentials::claude_full_login::materialize`).** A launch of
+`claude --cloud`, `--teleport` or an `ah cloud` API call takes the login from custody, never from
+`~/.claude`:
+
+1. Under the held-login lock, refresh when the access token expires within the launch margin
+   (default 30 minutes, at least 10), through the held refresh. Claude Code refreshes on its own
+   when `expiresAt` is at most five minutes away, so the floor gives every launch at least five
+   minutes before it would present the placeholder, and a token still within those five minutes
+   after its refresh is refused. A launch is a short process (`claude --cloud`, `--teleport`, one
+   `ah cloud` call); each launch materializes again, and a long-lived Claude Code process on a
+   materialized login is not supported.
+2. Write `<dir>/.credentials.json` (mode `0600`, directory `0700`) into the account's own
+   `CLAUDE_CONFIG_DIR` with the current `accessToken` and `expiresAt`, the scopes and plan fields,
+   and the placeholder refresh token `ah-vault-managed`; seed `hasCompletedOnboarding` in the
+   directory's `.claude.json`. The child environment drops `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`,
+   `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_CLIENT_ID`, `CLAUDE_CODE_CUSTOM_OAUTH_URL`,
+   `CLAUDE_SECURESTORAGE_CONFIG_DIR` (another login store: an account mix-up) and
+   `ANTHROPIC_BASE_URL` (another host would receive the full-scope access token). A
+   `.credentials.json` already in the directory whose refresh token is not the placeholder is a
+   second holder (someone ran `/login` there): the launch fails `foreign-login` before any
+   refresh, and the file is left for the operator. On macOS Claude Code reads the Keychain before
+   the file; materialization is specified for Linux launch hosts.
+3. The Claude Code process therefore can never rotate the login: if it tries to refresh, the
+   provider refuses the placeholder and only that process fails. What Claude Code does after that
+   refusal (clear the file, prompt for `/login`) is unverified and is a step of the live run; the
+   `foreign-login` check above catches a `/login` answered in the directory. The vault stays the single holder
+   (Q10). Rejected: handing the CLI the real refresh token (the env route above or a copied
+   `.credentials.json`), because the CLI's own refresh would rotate the token outside the lock and
+   journal and leave two holders.
+
+**Re-login on expiry (unattended).** When the held refresh answers
+`remote_proxy_held_credential_needs_login` (the provider refused the refresh token, or an
+interrupted refresh could not be recovered) or reports refresh-token reuse, both permanent until
+the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah credentials relogin
+<ACCOUNT>`, and `ah credentials materialize --relogin` for a launch,
+[CLI/credentials.md](CLI/credentials.md)):
+
+1. signs the account's managed browser profile in to claude.ai again through the email magic-link
+   channel ([Email-Login-Link-Forwarding.md § Claude Email-Login Driver
+   (CM5)](Email-Login-Link-Forwarding.md#claude-email-login-driver-cm5)), when the consent mint
+   reports `NotSignedIn`. The channel is the account's login mailbox fed by the sender-scoped
+   forwarding rule of the one Gmail account the operator dedicates to Agent Harbor; no TOTP seed and
+   no password is used (CLD-AREQ6);
+2. runs the full-login consent mint in that profile, with the account check of step 5 enforced
+   against the account the stored login records (the operator's `--expect-account-fingerprint`
+   only when it records none, and refused when it names another account, before any browser
+   starts). It mints first and signs in only when the mint reports `NotSignedIn`, so a profile
+   whose claude.ai session is still alive costs no mail; when the email driver finds the profile
+   already signed in but the authorize page still shows it signed out, the run stops
+   (`still-signed-out`) rather than loop;
+3. stores the result as a re-authentication (above).
+
+**Re-login limits.** A re-login that keeps failing must not loop against claude.ai or the mail
+channel. One re-login of an account runs at a time: it holds the account's re-login lock
+(`.claude.relogin.lock` beside the credential file) for the whole sequence, and a launcher that
+waited on it re-reads the recorded failure and only materializes when the other one replaced the
+login, so two launchers never mint two token families. Each account's attempt record
+(`.claude.relogin.json`, mode `0600`, counts and times only) keeps the consecutive failed
+re-logins and the email sign-ins of the last 24 hours. After a failed attempt the next one waits
+15 minutes, doubling per further failure up to 24 hours (`relogin-backoff`); at most three login
+mails are requested per account in any 24 hours (`relogin-mail-cap`, counted before the request,
+so a crash still counts). A refusal before the browser opens, and the cap itself, are not failed
+attempts; a success clears the failures. `ah credentials relogin --reset-backoff` is the
+operator's override of the wait, not of the cap; `materialize` has no such option.
+
+The two browser steps run one at a time over the same managed profile, each taking and releasing
+its profile lock: the CDP consent transport of the mint, and the headed email-login window. A
+re-login runs only on the login's holder (`not-held` elsewhere). A launch without `--relogin`
+never opens a browser: it fails with the refresh failure's code and names `ah credentials
+relogin`. `materialize` refuses the default `~/.claude` (and `HOME` itself) as the target
+directory (CLD-AREQ6).
+
+A refusal of the host as an untrusted device (`untrusted_device`, `no_device_proof`) is not an
+expired login and starts no re-login: the exchange, the profile and the held refresh report
+`trusted-device-required` (held code `remote_proxy_held_credential_trusted_device_required`) and
+the stored login is kept. Agent Harbor enrolls no trusted device ([Claude-Code-Web.md § Passkeys
+and trusted devices](3rd-Party-Agents/Claude-Code-Web.md#passkeys-and-trusted-devices)).
+
+A human check on the sign-in page pauses through the step-up pause of the email-login driver and
+surfaces a fleet-attention item; nothing else asks the operator. The run never prints the address,
+the link, the code or a token.
+
+**Verification.** `full_login_from_vault_runs_cloud_api` and
+`expired_session_relogs_through_email_channel`
+([2026-11-19-Cloud-Sessions.milestones.org](../milestones/2026-11-19-Cloud-Sessions.milestones.org)
+CLD-M1) run hermetically against the mock provider (`ah-cred-test-server`: authorize page, token
+endpoint, profile and `GET /v1/code/sessions` requiring a full-scope bearer), and live against
+claude.ai as operator-observed steps.
+
 ### ChatGPT Sign-In: Codex, OpenCode and Amp Compared
 
 Researched 2026-10-23 for the remote LLM proxy's OpenCode and Amp gaps
@@ -329,8 +491,10 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `sk-ant-oat01-…` token carrying only the `user:inference` scope (`/api/oauth/profile` rejects it
      with a scope error), Agent Harbor pairs the browser profile's `Local State`
      (`profile.info_cache`) email with a 1-token Haiku inference probe and records the returned
-     `anthropic-organization-id` response header to confirm that each profile minted a distinct,
-     working subscription token before sealing it into the vault alongside the `SessionBundle`.
+     `anthropic-organization-id` response header to confirm that each profile minted a working token
+     before sealing it into the vault alongside the `SessionBundle`. An organization is not an
+     account: the seats of one Team or Enterprise organization share its id, so the organization and
+     the profile's email together tell one account from another.
    - **As implemented (M20 chunk 3).** `--mint-tokens` runs the
      [CDP-attached consent mint](#cdp-attached-consent-mint-cm3) once per newly imported
      `(profile, provider)` pair, strictly one after another, each in that pair's own managed Agent
@@ -342,10 +506,11 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `BrowserSession` account `<slug>` is never overwritten. Tokens are sealed in one vault unlock
      after the batch.
    - **Probe and duplicates.** Each token is probed before it is stored (see the probe above). If
-     two pairs of the same provider in one run report the same organization, the later one is
-     `duplicate-org`: its token is discarded, not stored, and the outcome names the first account
-     (`duplicateOf`). Two profiles signed into the same subscription therefore yield one token
-     account, not two. A pair whose consent page is in an unexpected state, whose profile is not
+     two pairs of the same provider in one run report the same organization and their profiles
+     carry the same signed-in email, the later one is `duplicate-org`: its token is discarded, not
+     stored, and the outcome names the first account (`duplicateOf`). Two profiles signed into the
+     same account therefore yield one token account, not two, while two seats of one organization
+     yield two. A pair whose profile has no signed-in email is never discarded as a duplicate. A pair whose consent page is in an unexpected state, whose profile is not
      signed in, or whose probe fails is `failed` with the CM3 error and its manual fallback; the
      other pairs still run.
    - **Terminal state.** The CDP path starts no interactive CLI and allocates no PTY, and the
@@ -572,6 +737,7 @@ device (or the same one) would write the account back. So `ah credentials remove
 | `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Handover only** (`--include-rotating`) | Never sealed for every device, whether imported, minted or added (Q59, below). `push --include-rotating` hands one over to the LLM proxy host and refuses it without one (Q50). `mint`, `add` and `import` print `rotating_credential_warning` (single-executor use). |
 | `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)**    | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                                                               |
 | `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**      | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                                                       |
+| `BrowserSession` (`SessionBundle`, `Unknown`)          | Soft      | **Structurally excluded (refused)**      | Nothing shows the session is portable (no session cookie was captured); refused on `push` and `pull` with a recorded `DroppedItem`, like `DeviceBound`.                                                                                                               |
 
 **Enforcement and reporting (M21, ✓).** The table is enforced in code
 ([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs),
@@ -708,7 +874,10 @@ relay endpoints consumed by `ah-vault-sync-client`:
 
 - `PUT /api/v1/vault/objects/{id}` — stores or replaces an owner-scoped opaque ciphertext object,
   enforcing a monotonically increasing `version` (starting at `1`) and optional `baseVersion`
-  compare-and-set.
+  compare-and-set. Concurrent PUTs of one object are serialized: the version check and the
+  replacement are one step, so of several PUTs establishing the same version exactly one succeeds
+  and the others get `409 Conflict`. A concurrent PUT is never answered `500`, and a concurrent
+  GET sees the previous object or the new one, never a partial or missing one.
 - `GET /api/v1/vault/objects/{id}` — returns `{objectId, version, ciphertext}` for the
   authenticated owner.
 - `GET /api/v1/vault/objects` — lists `{objectId, version}` summaries for the authenticated owner.
@@ -878,7 +1047,7 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
   playbooks (Gmail browser+API and Workspace API: framework and playbooks done in part A,
   2026-10-20; Outlook/M365, Yahoo Mail, Fastmail, Proton Mail: parts B and C), and Tier-2
   interactive agent-driven `ah browser` / `ah desktop` setup.
-- ☐ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweeper and WebUI resume guard.
+- ⚠ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweep across the organizations of a hosted deployment, and the WebUI resume guard.
 
 ---
 
@@ -886,7 +1055,32 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
 
 - [`crates/ah-cli/src/credentials/mint.rs`](../crates/ah-cli/src/credentials/mint.rs):
   `ah credentials mint` for `claude` (`claude setup-token`), `codex` (`codex login`), and `gemini`
-  (Google OAuth), plus `--from-stdin` and `--from-file` ingestion.
+  (Google OAuth), plus `--from-stdin` and `--from-file` ingestion, and `--full-login`
+  (`run_full_login_mint`: endpoints, vault-device check, the CDP transport on the locked profile,
+  custody, the vault record through `custody::record_held_in_vault`, shared with `take_custody`).
+- [`crates/ah-credentials/src/claude_full_login.rs`](../crates/ah-credentials/src/claude_full_login.rs):
+  the full-login mint of § Full-Login Consent Mint and Custody (`mint_full_login`, the one-request
+  `CallbackListener`, the `ConsentTransport` trait and its production `CdpConsentTransport` on the
+  `cdp_mint` launch, attach and trusted click, the provisional `ClaudeConsentLocators`, the JSON code
+  exchange and profile fetch, `FullLoginError`), custody (`store_full_login`: `commit_custody` for a
+  new account, an in-place re-authentication under the credential-file lock for one held here) and
+  `materialize` (the held refresh through `held::refresh_held_login_while_locked`, so the lock is held
+  from the expiry check to the written `.credentials.json`). The PKCE pair and `state` are
+  `provider_login::Pkce`. The stored payload is `claudeAiOauth` plus an `ahFullLogin` object holding
+  the SHA-256 of the account and organization uuids, which the account check of a later mint
+  compares (Claude Code's `claudeAiOauth` carries no identity).
+- [`crates/ah-credentials/src/claude_full_relogin.rs`](../crates/ah-credentials/src/claude_full_relogin.rs):
+  the re-login (`relogin`, `materialize_or_relogin`, `needs_relogin`) over the `ReloginDriver`
+  seam (one consent mint, one email sign-in).
+- [`crates/ah-cli/src/credentials/full_login.rs`](../crates/ah-cli/src/credentials/full_login.rs):
+  `ah credentials relogin` and `ah credentials materialize`; `ProfileReloginDriver`, the CLI's
+  driver (the CDP consent transport, and `email_login::sign_in_account`, the window, channel and
+  signed-in record shared with `email-forwarding login`).
+- [`crates/ah-cred-test-server/src/claude_oauth.rs`](../crates/ah-cred-test-server/src/claude_oauth.rs):
+  the hermetic Claude full-login provider under `/claude-oauth` (authorize page signed in and out,
+  approval redirect, authorization-code and rotating refresh grants with reuse detection,
+  `/api/oauth/profile`, `/v1/code/sessions` answering `200` only to a grant with
+  `user:sessions:claude_code` and `user:profile`, `403` to any other live bearer, `401` otherwise).
 - [`crates/browser-credentials-migration/src/scan.rs`](../crates/browser-credentials-migration/src/scan.rs):
   the browser scan (`scan_browsers`, `SERVICE_SIGNATURES`, `detect_sessions`); browser locations in
   [`locations.rs`](../crates/browser-credentials-migration/src/locations.rs); `Local State` /
@@ -908,6 +1102,28 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
   `InboundAddress`, nonce/sender correlation engine, single-use token consumption, and IMAP source.
 
 ## Key Integration Tests
+
+- [`crates/ah-cli/tests/credentials_full_login_cld_m1.rs`](../crates/ah-cli/tests/credentials_full_login_cld_m1.rs)
+  (Linux, real Chromium, the hermetic provider): `full_login_from_vault_runs_cloud_api` mints through
+  `ah credentials mint --full-login --browser-profile` with stdin closed, checks the held entry and
+  the stored `claudeAiOauth`, lets the access token expire, materializes into a per-account
+  `CLAUDE_CONFIG_DIR` (the refresh happens under the held lock, the held copy rotates, no journal is
+  left), lists sessions with HTTP 200 using the materialized token, and checks that the materialized
+  file and the vault never hold the refresh token and that a setup-token-shaped grant gets 403;
+  `full_login_mint_fails_closed_without_storing_anything` covers a signed-out profile, a refused
+  grant and `--expect-account-fingerprint` naming another account. Unit tests in
+  [`claude_full_login_tests.rs`](../crates/ah-credentials/src/claude_full_login_tests.rs) cover a forged
+  `state`, a second callback, a request for another path, `WrongAccount` at mint and at store, an
+  inference-only grant, malformed token and profile answers, endpoint validation and the
+  re-authentication. `expired_session_relogs_through_email_channel` (same file) revokes the held
+  login's token family and signs the profile out: `ah credentials materialize` without
+  `--relogin` fails and opens nothing; the CLI's `ProfileReloginDriver` then mints in the real
+  Chromium (signed out), signs in through the real CM5 email-login driver against the hermetic
+  sign-in site, mints again, stores a re-authentication, and the materialized login lists sessions
+  with HTTP 200. Unit tests in
+  [`claude_full_relogin_tests.rs`](../crates/ah-credentials/src/claude_full_relogin_tests.rs) cover
+  the order of the steps, a sign-in to another account, a failed sign-in, disagreeing pages,
+  custody and account checks before any browser, and which refresh failures trigger a re-login.
 
 - [`crates/browser-credentials-migration/tests/browser_scan.rs`](../crates/browser-credentials-migration/tests/browser_scan.rs):
   hermetic fixture homes (Chrome, Brave, Firefox trees with real `Local State`, `Preferences`,

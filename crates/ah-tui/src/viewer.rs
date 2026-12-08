@@ -236,8 +236,8 @@ pub struct ViewerContextBreakdown {
     /// agent's screen, or set (`specs/Session-Viewer-Status-Bar.md`
     /// SVSB-AREQ5).
     gutter: crate::view::status_bar::GutterSetting,
-    /// `tui.status-bar.template`, the native views' templates and
-    /// `drop-order` (SVSB-AREQ8).
+    /// `tui.status-bar.template` and the native views' templates
+    /// (SVSB-AREQ8, SVSB-AREQ15).
     layout: crate::view::status_bar::StatusBarLayout,
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (SVSB-AREQ9).
@@ -253,6 +253,11 @@ pub struct ViewerContextBreakdown {
     /// viewer, the hubs asked when the popup opens, and the recording's
     /// agent.
     versions: crate::view_model::version_popup::VersionPopupModel,
+    /// The halts popup's `Open analytics` ran (SVSB-AREQ19) and the view
+    /// model it belongs to has not been told yet: the host that owns the
+    /// view model takes it ([`Self::take_analytics_request`]) and emits the
+    /// Session Analytics deep-link there.
+    analytics_requested: bool,
 }
 
 /// The one-row status bar of a standalone viewer whose session uses the
@@ -301,6 +306,7 @@ impl ViewerContextBreakdown {
             last_template: None,
             viewed_session: None,
             versions: Default::default(),
+            analytics_requested: false,
         }
     }
 
@@ -369,6 +375,18 @@ impl ViewerContextBreakdown {
     /// Whether the version popup is open.
     pub fn version_popup_open(&self) -> bool {
         self.popup_is(&crate::view::status_popup::StatusPopupKind::Version)
+    }
+
+    /// Whether the halts popup is open (SVSB-AREQ19).
+    pub fn halts_popup_open(&self) -> bool {
+        self.popup_is(&crate::view::status_popup::StatusPopupKind::Halts)
+    }
+
+    /// Whether the halts popup's `Open analytics` ran since the last call:
+    /// the host emits the Session Analytics deep-link on its view model
+    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    pub fn take_analytics_request(&mut self) -> bool {
+        std::mem::take(&mut self.analytics_requested)
     }
 
     /// Open the context breakdown popup: a click on `N% ctx`, or the leader
@@ -447,6 +465,11 @@ impl ViewerContextBreakdown {
         };
         self.widgets.pump(now, open_panel);
         view_model.set_contributed_widgets(self.widgets.widgets().clone());
+        // A widget's refused intent is said in the relay notice's place
+        // (INT-AREQ7).
+        for notice in self.widgets.take_notices() {
+            view_model.status_template().announce_widget(notice, now);
+        }
         self.last_template = Some(
             view_model
                 .status_template()
@@ -478,7 +501,10 @@ impl ViewerContextBreakdown {
                 anchor,
                 &self.usage,
                 &mut self.widgets,
-                Some(&self.versions),
+                crate::view::status_popup::PopupModels {
+                    versions: Some(&self.versions),
+                    halts_leaves: &view_model.halts_leaves,
+                },
                 theme,
             );
         }
@@ -504,14 +530,25 @@ impl ViewerContextBreakdown {
         match action {
             PopupAction::ToggleRealCost => self.toggle_real_cost(),
             PopupAction::RefreshContextBreakdown => {}
-            // The replay viewer opens no account popup (it has no hub) and
-            // has no inbox to list.
-            PopupAction::SwitchAccount | PopupAction::OpenInboxItem(_) => {}
+            // The replay viewer has no hub, so no account popup to open (nor
+            // one to replace the cost popup with), and has no inbox to list.
+            PopupAction::SwitchAccount
+            | PopupAction::OpenInboxItem(_)
+            | PopupAction::OpenAccountPopup
+            | PopupAction::ConfirmLink
+            | PopupAction::CancelLink => {}
+            // The halts popup's `Open analytics`: it closes, and the host
+            // emits the deep-link on the view model it owns.
+            PopupAction::OpenAnalytics => {
+                self.close_popup();
+                self.analytics_requested = true;
+            }
         }
     }
 
     /// A left click at (`column`, `row`): on `N% ctx` it opens the
     /// breakdown, on the cost or the spending rate the cost popup, on the
+    /// halts indicator the halts popup (SVSB-AREQ19), on the
     /// leader-mode row's version item the version popup (SVSB-AREQ12), on a
     /// contributed widget its action (SVSB-AREQ9); while a popup is open
     /// (SVSB-AREQ11), a click outside it closes it and does nothing else, and
@@ -558,6 +595,11 @@ impl ViewerContextBreakdown {
             }
             SessionViewerMouseAction::OpenVersionPopup => {
                 self.open_version_popup();
+                true
+            }
+            SessionViewerMouseAction::OpenHaltsPopup => {
+                self.close_popup();
+                self.popup = Some(crate::view::halts_popup::halts_popup());
                 true
             }
             _ => false,
@@ -618,6 +660,7 @@ pub(crate) async fn launch_task_from_instruction(
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let params = match ah_core::TaskLaunchParams::builder()
+            .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
             .starting_point(ah_core::task_manager::StartingPoint::FilesystemSnapshot {
                 snapshot_id: snapshot.anchor_byte.to_string(),
             })
@@ -726,6 +769,13 @@ pub struct ReplayViewer {
     leader_form: crate::live_keys::LeaderForm,
     /// Leader mode: the next key press is a follower (LRK-AREQ9).
     leader_pending: bool,
+    /// The port the status row's `tools` chips open the workspace tools
+    /// through, and which says which tools have a chip
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ13): the replay
+    /// viewer's leader opens only its popups (LRK-AREQ9), so the chips are
+    /// its only way to a tool. Every tool is unconfigured, and no chip shown,
+    /// until one is set ([`Self::set_workspace_tools`]).
+    workspace_tools: Box<dyn crate::workspace_tools::WorkspaceTools>,
     theme: Theme,
 }
 
@@ -740,8 +790,17 @@ impl ReplayViewer {
             settings: Settings::default(),
             leader_form: crate::live_keys::LeaderForm::default(),
             leader_pending: false,
+            workspace_tools: Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools),
             theme,
         }
+    }
+
+    /// Open the workspace tools of the recorded session through `tools`:
+    /// the status row shows a keyless chip per tool it says is configured
+    /// (`Shell  Changes  Editor`), and a click on one opens that tool, or
+    /// focuses the one already open (SVSB-AREQ13, TWT-AREQ2).
+    pub fn set_workspace_tools(&mut self, tools: Box<dyn crate::workspace_tools::WorkspaceTools>) {
+        self.workspace_tools = tools;
     }
 
     /// Attach the view's usage source (the recording's usage records) with
@@ -815,8 +874,10 @@ impl ReplayViewer {
     /// leader-mode row while leader mode is active, then the open popup.
     pub fn render(&mut self, frame: &mut Frame) {
         let keymap = self.settings.keymap();
-        self.view_model.status_shortcuts =
-            crate::live_keys::replay_status_shortcuts(&keymap, self.leader_form);
+        self.view_model.status_shortcuts = crate::view::status_bar::StatusShortcuts {
+            tools: crate::live_keys::keyless_tool_chips(&self.workspace_tools.configured()),
+            ..crate::live_keys::replay_status_shortcuts(&keymap, self.leader_form)
+        };
         self.view_model.replay_leader =
             Some(crate::view_model::session_viewer_model::ReplayLeaderRow {
                 leader_followers: self
@@ -837,6 +898,7 @@ impl ReplayViewer {
         }
         // The open popup takes every key (§ Popups).
         if self.context.handle_key(&key) {
+            self.follow_analytics_request();
             return ReplayKeyOutcome::Taken;
         }
         let keymap = self.settings.keymap();
@@ -857,6 +919,15 @@ impl ReplayViewer {
         self.handle_view_key(key)
     }
 
+    /// The halts popup's `Open analytics` (SVSB-AREQ19): emit the Session
+    /// Analytics deep-link on the view model (nothing in the replay viewer
+    /// consumes it yet; see the SVSB Implementation notes).
+    fn follow_analytics_request(&mut self) {
+        if self.context.take_analytics_request() {
+            self.view_model.activate_analytics_deeplink();
+        }
+    }
+
     /// The key after the leader (LRK-AREQ9).
     fn run_follower(&mut self, key: &KeyEvent, keymap: &crate::settings::KeymapConfig) {
         if key.code == KeyCode::Esc {
@@ -866,9 +937,42 @@ impl ReplayViewer {
             Some(KeyboardOperation::ShowContextBreakdown) => self.context.open_context_popup(),
             Some(KeyboardOperation::ShowCostBreakdown) => self.context.open_cost_popup(),
             Some(KeyboardOperation::ShowVersionPopup) => self.context.open_version_popup(),
-            // Meant for Agent Harbor, so never run as the viewer's own key.
+            // Meant for Agent Harbor, so never run as the viewer's own key:
+            // the leader again, the live recorder's other followers (`h`,
+            // `?`, `a`, `Tab` the switch, `t`, `g` and `e` the workspace
+            // tools, which a replay does not open from the keyboard) and
+            // its commands are discarded (LRK-AREQ9).
             _ => {}
         }
+    }
+
+    /// Open `tool` from its chip as its key would in the live recorder
+    /// ([`crate::workspace_tools::open_workspace_tool`], `OpenOrFocus`); a
+    /// tool that is not configured, did not open, or opened with a pane that
+    /// could not be marked is said in the status row's notice place for the
+    /// template notice's time.
+    ///
+    /// The replay viewer composes no views of its own, so a tool the port
+    /// asks it to host (no external multiplexer) is reported as not opened.
+    fn open_workspace_tool(&mut self, tool: crate::workspace_tools::WorkspaceTool) {
+        use crate::workspace_tools::{ToolOpened, WorkspaceToolError};
+        let notice = match crate::workspace_tools::open_workspace_tool(
+            self.workspace_tools.as_mut(),
+            tool,
+            crate::workspace_tools::ToolOpening::OpenOrFocus,
+        ) {
+            Ok(ToolOpened::Placed) => return,
+            Ok(ToolOpened::PlacedUnmarked) => crate::workspace_tools::unmarked_tool_notice(tool),
+            Ok(ToolOpened::InViewer(_)) => WorkspaceToolError::Failed {
+                tool,
+                message: "the replay viewer opens tools only in a terminal multiplexer".to_string(),
+            }
+            .to_string(),
+            Err(error) => error.to_string(),
+        };
+        self.view_model
+            .status_template()
+            .announce_widget(notice, std::time::Instant::now());
     }
 
     fn disarm_exit_confirmation(&mut self) {
@@ -1006,7 +1110,8 @@ impl ReplayViewer {
     }
 
     /// Route one mouse event: the wheel scrolls the view, a left click on the
-    /// leader caption enters leader mode (LRK-AREQ9), one on a segment or the
+    /// leader caption enters leader mode (LRK-AREQ9), one on a `tools` chip
+    /// opens its workspace tool (SVSB-AREQ13), one on a segment or the
     /// version item opens its popup (and ends leader mode). While a status-row
     /// popup is open only a left click does anything (SVSB-AREQ11, "Clicks"):
     /// the wheel scrolls nothing under it.
@@ -1040,7 +1145,19 @@ impl ReplayViewer {
                     self.view_model.show_shortcut_help = true;
                     return;
                 }
+                // A `tools` chip opens its tool, or focuses the one already
+                // open (SVSB-AREQ13); what goes wrong is said in the relay
+                // notice's place, as the live recorder says it.
+                if !self.context.any_popup_open() {
+                    if let Some(SessionViewerMouseAction::OpenWorkspaceTool(tool)) =
+                        self.context.hit_at(mouse.column, mouse.row)
+                    {
+                        self.open_workspace_tool(tool);
+                        return;
+                    }
+                }
                 self.context.handle_click(mouse.column, mouse.row);
+                self.follow_analytics_request();
                 if self.context.any_popup_open() {
                     self.leader_pending = false;
                 }

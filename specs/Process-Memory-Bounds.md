@@ -2,10 +2,15 @@
 
 > **Status:** areqs PMB-AREQ1..3 stated by the operator on 2026-11-23
 > (relayed from the operator-side managers with the AH-MEM-CAP brief);
-> PMB-AREQ4 relayed on 2026-11-25 with the placement brief.
+> PMB-AREQ4 relayed on 2026-11-25 with the placement brief; PMB-AREQ5
+> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief. PMB-AREQ6
+> approved by the operator on 2026-12-08 (relayed by agent-upgrades), with
+> § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
+> not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
-> implemented for the agent wrappers, `ah agent record` and the daemon.
+> implemented for the agent wrappers, `ah agent record` and the daemon;
+> § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
 Namespace `PMB`. Applies to every long-lived `ah` process: the agent wrappers
 (`ah claude`, `ah codex`, … — the recorder and the `--no-record` launcher it
@@ -54,7 +59,9 @@ stops it before the host runs out of memory or thrashes swap. Each process
 watches its own memory against a cap that is configurable and has a sane
 default relative to the host's memory. On a breach it first sheds what it can
 free, logs loudly, and as a last resort exits cleanly so the supervisor or
-relaunch path can start it again.
+relaunch path can start it again. The recorder (`ah agent record` and the
+recording wrapper) is the exception PMB-AREQ6 states: its last resort is to
+restart in place, then to detach, and it never ends its agent.
 _Why:_ the operator's requirement: an unbounded structure nobody has found
 yet must cost one process, never the host. _Observed by:_ the memory guard's
 tests (§ [Key Integration Tests](#key-integration-tests)): a process held
@@ -62,9 +69,11 @@ above its cap sheds, then exits cleanly within its grace period.
 
 ### PMB-AREQ3: A capped exit keeps the session's transcript `[status:implemented]`
 
-When the guard ends a wrapper, the agent's own conversation transcript and
-the AH recording stay complete up to the exit, so the session can be resumed
-(`--resume`) and replayed.
+When the guard ends a wrapper, or restarts or detaches a recorder
+(PMB-AREQ6), the agent's own conversation transcript and the AH recording stay
+complete up to the exit, the restart (the next generation continues the
+recording) or the detach marker, so the session can be resumed (`--resume`)
+and replayed.
 _Why:_ the operator's requirement: recovering a session must not cost its
 history. _Observed by:_ the wrapper exit test: the recorder's own guard stops
 it through its `SIGTERM` path, the stand-in agent is asked to stop (it
@@ -92,6 +101,48 @@ launchd already places the daemon. _Observed by:_ the spawn test
 spawn starts has a `/proc/<pid>/cgroup` different from its spawner's, its
 unit's `MemoryMax` is the one § [Placement](#placement) gives, and with no user
 manager the daemon still starts.
+
+### PMB-AREQ5: A wrapper bounds its allocator's arenas, and only its own `[status:implemented]`
+
+On Linux with glibc, every long-lived `ah` process, the agent wrappers
+included, limits glibc's `malloc` to a small fixed number of arenas
+(`M_ARENA_MAX`) before it starts its async runtime or any other thread.
+Elsewhere the limit is not set. The agent a wrapper launches does not get
+the limit: `ah` sets no `MALLOC_ARENA_MAX` and adds none to the agent's
+environment.
+_Why:_ the agent-upgrades request after the bare-001 finding (2026-11-29,
+issue branch `issue/daemon-rss-2026-11-29`, Finding 3): an `ah claude`
+wrapper (0.6.17) held 5.49 GB resident after 15 h, all of it anonymous heap
+and about 4 GB of it in 62 glibc arena heaps of 64 MiB across 56 threads.
+The other wrappers on that host held 0.45 to 0.69 GB. The agent is a
+separate program with its own allocator needs, so the wrapper's limit is not
+the agent's.
+_Observed by:_ `crates/ah-cli/tests/wrapper_malloc_arenas.rs`
+(§ [Key Integration Tests](#key-integration-tests)).
+
+### PMB-AREQ6: The recorder's own memory never ends its agent `[status:approved]`
+
+When the recorder's memory guard acts on the recorder's own footprint, it
+never signals the recorded agent or anything the agent started. It sheds its
+own recording work, then restarts itself in place, and as a last resort
+detaches: it finishes the recording with a `recorder_detached` marker and
+leaves the agent running, unrecorded. The agent's process tree, its terminal
+and its builds keep running. The cap stays as it is (the smaller of 25 % of
+available memory and 8 GiB). The daemon's guard keeps its own escalation
+(§ [Escalation](#escalation)).
+_Why:_ the operator's decisions of 2026-12-08 on issue
+`2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds`
+(relayed by agent-upgrades): the recorder's guard stopped whole agent
+sessions while their agents built (on nixos-ci-bare-003 and elsewhere,
+voice-mgr's notification-routing session again on 2026-12-08), though the
+recorder's growth was its own. Q1: the last resort is detach, never stop.
+Q2: the agent is told through the class-1 kind `session.memory_pressure`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § Delivery
+policy). Q3: not for the daemon's guard, for now. The cap is unchanged
+because the growth was the unbounded command-trace queue, bounded in
+`2e8567ec45` (0.6.22 on).
+_Observed by:_ the recorder tests of
+§ [Key Integration Tests](#key-integration-tests) (planned).
 
 ## Bounded structures
 
@@ -190,6 +241,65 @@ recording](#the-daemons-upload-of-a-sessions-recording). The daemon's terminal
 models (the agent-screen collector, recording replays) use the same bounded
 parser, and its memory guard bounds it either way.
 
+## The allocator's arenas
+
+Serves: PMB-AREQ5.
+
+<!-- cspell:ignore mallopt preparse -->
+
+glibc's `malloc` gives each thread that allocates an arena of its own, up to
+eight per core (`M_ARENA_MAX`,
+<https://man7.org/linux/man-pages/man3/mallopt.3.html>). An arena keeps the
+memory freed into it, so a process whose many threads each allocate and free
+transient buffers holds the high-water mark of each thread. glibc applies
+`M_ARENA_MAX` only to arenas created after the call. A thread that has
+already taken an arena keeps it, so a limit set after the runtime's workers
+start bounds nothing (FSA13 measured this for the daemon,
+[Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4 "Memory while
+indexing").
+
+**Which processes.** `ah`'s `main` parses the command line before it builds
+the runtime (`ah_cli::preparse_command_line`), and then calls
+`mallopt(M_ARENA_MAX, 2)` (`ah_rest_server::allocator::bound_malloc_arenas`)
+for every command whose runtime is sized `Session` or `Host`
+(`ah_cli::RuntimeSize`). Those are the long-lived commands: the agent
+wrappers (`ah claude`, `ah codex`, …, the recorder and its `--no-record`
+launcher), `ah agent record`, the TUI, and the daemon. A short command keeps
+glibc's default, because it ends before the extra arenas can matter. The
+standalone `ah-rest-server` binary sets the same limit first in its own
+`main`.
+
+**Not inherited.** `mallopt` changes only the calling process. `exec`
+replaces the allocator's state, and `ah` does not set `MALLOC_ARENA_MAX` or
+`GLIBC_TUNABLES`. The agent therefore runs with whatever allocator settings
+the operator gave the wrapper.
+
+**Effect.** The first case below was measured on nixos-ci-bare-002
+(2026-12-03) with a debug `ah` built from `agents` at `19a0bd5460`, once
+without the change and once with it. It ran a busy `ah claude` session for
+120 s, with a stand-in agent writing lines of 80 B to
+40 KB with cursor moves, about one every 2 ms:
+
+| Process (threads)           | Arena heaps, before → after | `RssAnon` at 120 s, before → after |
+| --------------------------- | --------------------------- | ---------------------------------- |
+| recorder (`ah claude`, ~19) | 20 → 1                      | 85 → 75 MiB                        |
+| `--no-record` launcher (~9) | 12 → 1                      | 50 → 49 MiB                        |
+
+A 64 MiB heap is mostly reserved address space. It costs resident memory
+only for the part an arena has used and not given back. So the saving grows
+with the transient buffers each thread has held at its peak. It is the
+pattern of the 62 heaps on bare-001, not a constant per heap.
+
+The limit is not free in every allocation pattern. In a C program on the
+same host, 56 threads each kept one block in 256 alive and freed the rest,
+with blocks of 64 B to 256 KiB. That program ended at 250–290 MiB of
+`RssAnon` with glibc's default, 500–515 MiB with two arenas and about
+550 MiB with four, because the long-lived blocks of all threads share the
+arenas and stop them from shrinking. With only transient blocks it ended at
+7–18 MiB either way. The wrappers and the daemon, as measured above and in
+FSA13, gain from the limit. A wrapper whose memory grows in a way the
+limit does not help is still stopped by its memory guard (PMB-AREQ2).
+
 ## The memory guard
 
 Serves: PMB-AREQ2, PMB-AREQ3.
@@ -281,6 +391,16 @@ transcript, which grows for as long as the session does.
    footprint and the cap. It sheds and warns again only after the footprint
    has gone back below the soft limit. No component registers a shedder yet,
    so shedding is the allocator trim alone.
+   _Amended (2026-12-05, issue
+   `2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds`):_
+   while the footprint stays above the soft limit, the guard also returns
+   freed heap to the system at every check, not only when the limit is
+   crossed. glibc keeps freed heap in its arenas, and one recorder on
+   nixos-ci-bare-003 fell from 8.7 GB to 4.7 GB on its first trim, at its
+   cap. The crossing is also told to the process's warning listeners
+   (`ah_memory_guard::add_warning_listener`). The recorder records it in its
+   session as a warning log event, so the operator sees it before any stop
+   at the cap.
 2. _Cap_: the guard sheds, measures again, and if the footprint is still at
    or above the cap it logs an error and asks the process to stop the way an
    operator would: it sends the process `SIGTERM`, but only once the process
@@ -302,6 +422,44 @@ transcript, which grows for as long as the session does.
    terminal is not restored. The agent's conversation transcript is the
    agent's own file, written as it goes, so it is not affected.
 
+### Escalation of the recorder (PMB-AREQ6)
+
+Serves: PMB-AREQ6. ☐ Not implemented yet; until it is, the recorder follows
+§ [Escalation](#escalation). For the recorder the steps above become:
+
+1. _Soft limit (80 %): warn._ The guard trims at every check above it, and
+   the crossing is a warning log event in the session (implemented). The
+   agent is also told, once per crossing, through the class-1 kind
+   `session.memory_pressure`: its recorder is near its cap, so it should
+   avoid printing very large outputs to the terminal.
+2. _Cap: shed recording work._ The recorder drops the live viewer's
+   scrollback beyond the screen, the terminal model's scrollback (the
+   recording on disk holds it), queued shim snapshot requests and the
+   command-trace consumers' per-command state (snapshots of the commands in
+   flight are skipped and logged). It trims and measures again; back under
+   the cap, it continues fully and logs what it shed.
+3. _Still over the cap: restart in place._ The recorder `execve`s the same
+   `ah` (same pid) as a runner that adopts the live session, through the
+   hand-off of [Live-Upgrades.md](Live-Upgrades.md) § Stop and resume
+   (`ah agent record --adopt`), except that the agent is not quit or retired
+   and there is no resume command. The terminal's master descriptors, the
+   session socket and the supervisor's pidfd cross the `execve` (they are not
+   `O_CLOEXEC`) and the hand-off file names them. The new image appends to
+   the recording as its next generation and continues the event numbering
+   from the final manifest's `last_emitted_frame_seq`. The pid, the
+   controlling terminal and the children are unchanged, so a terminal
+   multiplexer sees nothing and the agent sees a short pause in its output.
+4. _Last resort: detach, never stop._ If the restarted recorder reaches the
+   cap again within its growth window, or the restart fails, the recorder
+   finishes the recording with a `recorder_detached` marker, hands the
+   terminal's master to the supervisor (`__ah-supervise-command-tree`, the
+   agent's subreaper, which outlives it) over `SCM_RIGHTS`, and exits with
+   status 75 (`EX_TEMPFAIL`). The supervisor relays the terminal, or holds it
+   for `ah session attach`, and the agent runs on unrecorded. The forced exit
+   (step 3 of § [Escalation](#escalation)) remains only for a recorder that
+   cannot detach within the grace period, and it still never signals the
+   agent's process tree.
+
 **Transcript.** The agent's conversation transcript is the agent's own file,
 written as it goes, so stopping the agent with `SIGTERM` leaves it complete;
 the AH recording is finished by the normal stop path (PMB-AREQ3).
@@ -319,9 +477,11 @@ daemon on such a host; the runners a session needs are units of their own
 there, so the daemon's limit never covers an agent's processes:
 
 - **One unit per spawn.** The unit is named for the daemon's PID file and the
-  spawn (`ah-daemon-<hash of the PID-file path>-<spawner pid>`). A
-  predecessor and its successor overlap during a hot upgrade, so the name
-  cannot be one per daemon. Which spawner starts the daemon is decided as
+  spawn (`ah-daemon-<hash of the PID-file path>-<spawner pid>-<spawn number>`).
+  A predecessor and its successor overlap during a hot upgrade, so the name
+  cannot be one per daemon, and a daemon respawned after the first died
+  during initialisation does not take over the first one's name, which the
+  manager may still hold (both ran as one unit on bare-003, 2026-11-26). Which spawner starts the daemon is decided as
   before, by the per-PID-file spawn lock and the daemon's instance lock;
   systemd's unit names play no part in it.
 - **The limit.** The spawner resolves the daemon's cap as the guard would for
@@ -340,7 +500,16 @@ there, so the daemon's limit never covers an agent's processes:
   child of today, in the spawner's cgroup, and the spawner logs once why.
 - **Choosing.** `AH_DAEMON_PLACEMENT` in the spawner's environment: `auto`
   (the default) tries the unit and falls back, `unit` fails the spawn when
-  the unit cannot be started, `detached` never starts one.
+  the unit cannot be started, `detached` never starts one. A spawner under
+  the test harness (`NEXTEST` or `AH_TEST_HARNESS` set) that names none
+  starts the daemon detached: in a unit of its own a test's daemon left the
+  test run's cgroup, which the harness ends with the test, and outlived its
+  test by hours (bare-003, 2026-11-26).
+- **A death during initialisation.** No readiness pipe crosses
+  `systemd-run`, so the spawner watches the unit's main process while it
+  waits for the PID file and the control socket; a death is respawned like
+  a detached daemon's, at most five times, and the last error names how the
+  unit ended.
 - **The successor.** The hot upgrade's successor
   (`spawn_activation_successor`) still starts in its coordinator's cgroup:
   ☐ it is to be placed the same way.
@@ -352,6 +521,8 @@ there, so the daemon's limit never covers an agent's processes:
 
 - `crates/ah-memory-guard`: the cap, the probe, the escalation and the guard
   thread.
+- `crates/ah-cli/src/main.rs` (after `preparse_command_line`) and
+  `crates/ah-rest-server/src/allocator.rs`: the arena limit (PMB-AREQ5).
 - `crates/ah-cli/src/memory_guard.rs` (started from `crates/ah-cli/src/main.rs`):
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
@@ -384,3 +555,8 @@ there, so the daemon's limit never covers an agent's processes:
   over its cap stops itself through its `SIGTERM` path, stops its agent with
   `SIGTERM`, keeps the agent's output to its last line in the recording, and
   exits cleanly.
+- `crates/ah-cli/tests/wrapper_malloc_arenas.rs`: an `ah claude` wrapper, with
+  a stand-in agent, has at most `SERVER_MALLOC_ARENAS - 1` glibc arena heaps
+  (64 MiB-aligned anonymous reservations in `/proc/<pid>/maps`) in each of
+  its multi-threaded `ah` processes once it has run for a few seconds, and
+  the agent's environment has no `MALLOC_ARENA_MAX`.

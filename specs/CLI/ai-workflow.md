@@ -40,13 +40,26 @@ DESCRIPTION
   (one bundle per subsystem). The packer backend (repomix or equivalent) is an
   implementation detail; the named bundle is the contract.
 
+  Patterns are relative to the repository of Configuration.md § "Repository
+  discovery": `--repo` when given, otherwise the nearest version-control root
+  at or above the working directory, never the working directory itself. A
+  `--repo` that does not exist is reported as "repository not found". A
+  bundle whose `include` or `primer` pattern matches no file is refused, as
+  Spec-Writing.md requires: the command exits non-zero naming every such
+  pattern, per bundle, and writes nothing. A glob NAME is all-or-nothing:
+  every selected bundle is checked before any is packed, so one bad bundle
+  leaves no output for the others. `ah ask --attach-bundle` and
+  `ah research --attach-bundle` pack exactly as `ah bundle --stdout` does,
+  with the same repository and the same refusal.
+
 ARGUMENTS
   NAME                  Bundle name defined under [bundles.<name>] in config
 
 OPTIONS
   --list                List configured bundles (name, include globs, size) and exit
   --out <FILE>          Write the packed bundle to FILE
-  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir)
+  --out-dir <DIR>       Write to DIR/<name>.<ext> (default: repo bundle cache dir,
+                        <repo>/.ah/bundles/)
   --stdout              Emit the packed bundle to stdout instead of a file
   --format <FMT>        Output style: markdown (default) | xml (overrides config)
   --max-tokens <N>      Single-submission budget (overrides config); warn + split above
@@ -92,7 +105,31 @@ DESCRIPTION
     3. Stdin (piped): auto-detected when stdin is not a TTY
 
   Default selection: picks the first service in the configured preference
-  list that has an authenticated browser profile.
+  list that has an authenticated browser profile. Among several profiles for
+  one service, the choice follows Agent-Browser-Profiles.md § "Profile Naming
+  and Resolution", including its account-capability cooldowns.
+
+  Missing capabilities: when the signed-in account does not offer the
+  requested level or mode right now (ChatGPT's Pro step, Gemini's retired Deep
+  Think, Grok's DeepSearch), the answer is produced at the highest level
+  offered and the result header names the substitution, e.g.
+  `[Chatgpt] (Extra High (Pro unavailable: quota_exhausted), 41.2s)`. With
+  nothing to fall back to (a usage limit; Deep research in a ChatGPT temporary
+  chat, which does not offer it) the provider fails with a message naming the
+  profile, and the other providers of an `--all` fan-out still answer.
+
+  Deep research and `--incognito` (decided 2026-12-03): ChatGPT offers Deep
+  research only in a normal chat (its temporary chat lists no Deep research),
+  so `--deep-research` with `--incognito` fails for ChatGPT with
+  `CapabilityUnavailable` ("run without --incognito") rather than silently
+  saving the research to the account's history. Inside an agent shell, where
+  `--incognito` is the default, a ChatGPT Deep research run therefore needs an
+  explicit `--incognito=no`. Gemini has no temporary chat in the automation, so
+  `--incognito` does not change it; Claude's incognito chat offers Research.
+  The answer of a Deep research run is the finished report: the plan, the
+  progress lines and the "started working on your request" acknowledgement are
+  never returned as the answer, and the run is awaited for up to `--timeout`
+  (both services quote up to an hour; observed runs took 1 to 15 minutes).
 
   Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
   service's reply as GitHub-flavoured Markdown, keeping headings, lists,
@@ -242,11 +279,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine / consolidate)
   --facets <SPEC>       Independent angles (market,technical,competitive,user
@@ -389,11 +426,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine / consolidate)
   --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
@@ -537,11 +574,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine)
   --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
@@ -618,8 +655,9 @@ DESCRIPTION
   iteration, independent reviewer SESSIONS read the working tree through
   distinct lenses and each writes its own findings file for the supervisor.
   AT the milestone boundary, the loop shells out to
-  `ah review milestone <ID> <FILE>`, which runs the integrity + completion gate
-  and closes the milestone only if every gate passes. All four `--loop` modes
+  `ah review milestone <ID> <FILE> --run-tests`, which runs the milestone's
+  verification tests and the integrity + completion gate, and closes the
+  milestone only if every gate passes. All four `--loop` modes
   use that one boundary command; a refusal sends the loop back to the
   implementer and never flips `:status:`.
 
@@ -713,7 +751,9 @@ OPTIONS
                         is still active when it expires. Session-based rigid, smart,
                         and program loops support this option; agentic mode rejects
                         it because its live supervisor is governed by process
-                        liveness and the relaunch watchdog instead. The retained
+                        liveness and the relaunch watchdog instead
+                        ([Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md)
+                        §"Relaunch Watchdog"). The retained
                         native loop-driver path also honors an explicit value. In
                         curated-backlog direct-agent mode, expiry terminates the
                         child as an iteration cap so the outer restart can resume

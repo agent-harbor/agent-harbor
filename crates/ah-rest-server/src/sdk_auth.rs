@@ -482,6 +482,14 @@ impl std::fmt::Debug for SessionCapabilityClaims {
 }
 
 impl SdkTokenIssuer {
+    /// How long a session capability token minted by this issuer lives
+    /// ([`Self::mint_session_capability_token`]). A Manager session's
+    /// credential ([`crate::manager_consent::ManagerCredentials`]) lives
+    /// exactly as long, so the two end together.
+    pub fn session_capability_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::try_from(self.ttl_secs).unwrap_or(0))
+    }
+
     /// Mint the session capability token for `session_id`, listing `sources`.
     ///
     /// Signed with the same key as SDK tokens (one deployment key, verified by
@@ -723,7 +731,7 @@ pub fn sdk_base_url_for_config(config: &crate::config::ServerConfig) -> Option<S
 
 /// Middleware that constrains `Authorization: AhSdkToken ...` requests.
 pub async fn sdk_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -1264,6 +1272,36 @@ mod tests {
             assert!(
                 authorize_session_sdk_tail(&method, "").is_err(),
                 "unexpected mutation method allowed for session resource: {method}"
+            );
+        }
+    }
+
+    /// Task-Completion-Criteria.md TCC-AREQ9: the routes that accept
+    /// completion criteria, `POST /api/v1/tasks` and `POST /api/v1/sessions`,
+    /// are not reachable from inside a sandbox. There the server is reached
+    /// only through the session listener, which admits a session token on
+    /// none of them and an SDK token only on its allow-list, which names
+    /// neither.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_tcc_no_token_from_inside_a_sandbox_reaches_task_or_session_creation() {
+        for rest in ["/tasks", "/sessions", "/tasks/", "/sessions/"] {
+            assert!(
+                authorize_unscoped_sdk_path(&Method::POST, rest).is_none(),
+                "{rest}"
+            );
+            assert!(
+                parse_task_path(rest).is_none_or(|(id, _)| id.is_empty()),
+                "{rest} is not a task's own path"
+            );
+            assert!(
+                parse_session_path(rest).is_none_or(|(id, _)| id.is_empty()),
+                "{rest} is not a session's own path"
+            );
+            let path = format!("/api/v1{rest}");
+            assert!(
+                !crate::data_auth::session_token_route(&Method::POST, &path),
+                "a session token is admitted on POST {path}"
             );
         }
     }

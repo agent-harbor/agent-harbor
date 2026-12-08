@@ -1,0 +1,47 @@
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "PreToolUse": [
+        {
+          "hooks": [
+            {
+              "args": [
+                "agent-hook",
+                "run",
+                "--session",
+                "<ROOT>/sessions/s/hooks/session.json",
+                "--digest",
+                "sha256:<HASH>",
+                "guard"
+              ],
+              "command": "/opt/agent-harbor/bin/ah",
+              "timeoutMs": 60000,
+              "type": "process"
+            }
+          ]
+        }
+      ],
+      "SessionStart": [
+        {
+          "hooks": [
+            {
+              "args": [
+                "agent-hook",
+                "run",
+                "--session",
+                "<ROOT>/sessions/s/hooks/session.json",
+                "--digest",
+                "sha256:<HASH>",
+                "hello"
+              ],
+              "command": "/opt/agent-harbor/bin/ah",
+              "timeoutMs": 10000,
+              "type": "process"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

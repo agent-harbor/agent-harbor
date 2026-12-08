@@ -250,8 +250,13 @@ fn window_observation(spec: &WindowSpec<'_>) -> WindowObservation {
     }
 }
 
+/// Through `db`'s announcing store: on the server's own handle the write is
+/// announced to its readers (the list's in-memory view, the change stream),
+/// as the daemon's own writes are; on the "proxy process" handle the
+/// announcement reaches only that handle, and the server sees the write
+/// through its watcher.
 async fn record(db: &Database, spec: WindowSpec<'_>) {
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(
             DEFAULT_TENANT_ID,
             &window_observation(&spec),
@@ -1064,9 +1069,10 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// The served windows of `account` as the pacing rule's inputs.
 /// The plan-worth listing (AL-AREQ12) over REST: the seeded Claude account on
 /// the bare tier `max` is priced as Claude Max, marked as an assumed tier,
-/// with no served usage and no measurement, so its state is the prior and its
-/// `K` the row's weekly median (775 USD). An account whose tier is unpriced
-/// (`plus`, a Codex account) has no row.
+/// with no served usage and no measurement, so its series with a prior (Opus,
+/// and Sonnet from the Opus row) are in the prior state, `unrescaled`, and
+/// Opus's `K` is the row's weekly median (775 USD). An account with no
+/// recorded plan tier (`codex:work-b`) has no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let server = start_server(None).await;
@@ -1080,12 +1086,30 @@ async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let rows = listing["rows"].as_array().expect("rows");
     assert!(
         rows.iter().all(|row| row["account_id"] != "codex:work-b"),
-        "a plus tier is unpriced and has no row: {listing:#}"
+        "an account with no plan tier has no row: {listing:#}"
+    );
+    let series: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|row| row["account_id"] == "claude:work-a")
+        .map(|row| {
+            (
+                row["model_class"].as_str().unwrap_or_default(),
+                row["mode"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        series,
+        [("opus", "standard"), ("sonnet", "standard")],
+        "{listing:#}"
     );
     let row = rows
         .iter()
-        .find(|row| row["account_id"] == "claude:work-a")
-        .unwrap_or_else(|| panic!("claude:work-a has a row: {listing:#}"));
+        .find(|row| row["account_id"] == "claude:work-a" && row["model_class"] == "opus")
+        .unwrap_or_else(|| panic!("claude:work-a has an opus row: {listing:#}"));
+    assert_eq!(row["provider"], "anthropic");
+    assert_eq!(row["unrescaled"], true, "a prior-state row is unrescaled");
+    assert_eq!(row["prior_derived"], false);
     assert_eq!(row["plan"], "claude-max");
     assert_eq!(row["assumed_tier"], true, "a bare max is an assumed tier");
     assert_eq!(row["model_class"], "opus");
@@ -1560,9 +1584,80 @@ async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     assert!(ids.contains(&"codex:work-b"), "{ids:?}");
 }
 
-/// The first SSE frame is the snapshot. A window recorded through the second,
-/// independent database (the proxy's process) arrives as `window_updated`
-/// within 3 s, and changed credential facts as `credentials_updated`. An
+/// Every stream of an organization shares one read of the store per change
+/// (`SharedStoreReads`): before, each open stream re-read the whole store on
+/// every change notice, so a write cost as many reads as there were streams
+/// (a daemon holds one per foreground wrapper). Here several streams see one
+/// write, and the store is read at most once per notice that write sent,
+/// never once per stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_streams_share_one_store_read_per_change() {
+    use ah_rest_server::handlers::account_limits::SharedStoreReads;
+    const STREAMS: usize = 6;
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "sse_shared_read");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let mut streams = Vec::new();
+    for _ in 0..STREAMS {
+        let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+        let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+        assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+        streams.push(events);
+    }
+    let reads = SharedStoreReads::of(&server.server_db);
+    let changes = server.server_db.account_limit_changes();
+    let (reads_before, notices_before) = (reads.store_reads(), changes.generation());
+
+    let observed = now_ms();
+    record(
+        &server.server_db,
+        WindowSpec {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Warning,
+            used_percent: Some(61.0),
+            reset_at_ms: Some(observed + 4 * HOUR_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+    for (index, events) in streams.iter_mut().enumerate() {
+        let update = events
+            .next_event(Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("stream {index}: window_updated"));
+        assert_eq!(
+            update.event.as_deref(),
+            Some("window_updated"),
+            "{}",
+            update.raw
+        );
+        assert_eq!(frame_json(&update)["window"]["used_percent"], 61.0);
+    }
+
+    let store_reads = reads.store_reads() - reads_before;
+    let notices = changes.generation() - notices_before;
+    log.record(format_args!(
+        "streams={STREAMS} notices={notices} store_reads={store_reads}"
+    ));
+    assert!(store_reads >= 1, "the change was read");
+    assert!(
+        store_reads <= notices,
+        "at most one read per notice: {store_reads} reads for {notices} notices"
+    );
+    assert!(
+        (store_reads as usize) < STREAMS,
+        "the streams share their reads: {store_reads} reads for {STREAMS} streams"
+    );
+}
+
+/// The first SSE frame is the snapshot. A window the daemon records (what the
+/// proxy's ingest does since RA-M1b: the daemon commits and announces it)
+/// arrives as `window_updated` within 3 s, and changed credential facts as
+/// `credentials_updated`. An
 /// idle stream gets the keep-alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_limits_sse_sees_writes_from_another_process() {
@@ -1587,7 +1682,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
     // write, and an earlier account id).
     let observed = now_ms();
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: REMOVED_ACCOUNT,
             agent: "codex",
@@ -1603,7 +1698,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
 
     // The proxy records a new reading of codex:work-b.
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: "codex:work-b",
             agent: "codex",
@@ -1639,7 +1734,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
 
     // A brand-new account's first window.
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: "claude:idle",
             agent: "claude",
@@ -1662,8 +1757,8 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
     assert_eq!(update["window"]["window_kind"], "weekly");
     assert_eq!(update["availability"]["state"], "now");
 
-    // Credential facts from the other process.
-    AccountLimitStore::new(server.proxy_db.pool())
+    // Credential facts the daemon records.
+    AccountLimitStore::for_database(&server.server_db)
         .upsert_credential_facts(
             DEFAULT_TENANT_ID,
             &CredentialFacts {
@@ -1931,8 +2026,8 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
     let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
     let mut frames = vec![events.next_event(Duration::from_secs(5)).await.expect("snapshot")];
     // Then one window update per write, until 50 frames. Most writes are this
-    // process's (announced at once); every fifth is the proxy's (seen by the
-    // watcher within a second), so both paths are scanned.
+    // process's (announced at once); every fifth goes through `record`, the
+    // daemon's own notifying store, as the proxy's ingest does since RA-M1b.
     let accounts = ["claude:work-a", "codex:work-b", "claude:idle"];
     let mut used = 1.0_f64;
     let mut last_observed = server.seeded_at_ms;
@@ -1946,7 +2041,7 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
         let spec = scan_write_spec(account_id, server.seeded_at_ms, observed, used);
         used += 1.0;
         if frames.len() % 5 == 0 {
-            record(&server.proxy_db, spec).await;
+            record(&server.server_db, spec).await;
         } else {
             AccountLimitStore::for_database(&server.server_db)
                 .record_observation(
@@ -2251,7 +2346,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -2266,7 +2361,9 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -4870,7 +4967,7 @@ async fn record_five_hour_marker(
         PROXY_DEVICE,
         observed_at_ms,
     );
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(DEFAULT_TENANT_ID, &marker, None, now_ms())
         .await
         .expect("record the marker from the proxy connection");
@@ -4911,9 +5008,13 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
     assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
 
-    // The usage API says the 5-hour limit is gone.
+    // The usage API says the 5-hour limit is gone. Written through the
+    // server's own handle from here on, as a daemon's own collector writes:
+    // announced, so the next list read sees it (the list is served from an
+    // in-memory view, Hub Hot-Path Performance R4, which sees another
+    // process's write only within its 10 s safety net).
     let observed = now_ms();
-    record_five_hour_marker(&server.proxy_db, "claude:work-a", "absent", observed).await;
+    record_five_hour_marker(&server.server_db, "claude:work-a", "absent", observed).await;
     let update = loop {
         let frame = events
             .next_event(Duration::from_secs(5))
@@ -4985,7 +5086,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         observed_at_ms,
     };
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(10.0, WindowStatus::Ok, observed + 1_000),
     )
     .await;
@@ -5006,7 +5107,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let mut meter = window_observation(&five_hour(12.0, WindowStatus::Ok, observed + 2_000));
     meter.values.source = LimitSource::BrowserPage;
     meter.values.source_detail = Some("claude.ai/settings/usage".into());
-    AccountLimitStore::new(server.proxy_db.pool())
+    AccountLimitStore::for_database(&server.server_db)
         .record_observation(DEFAULT_TENANT_ID, &meter, None, now_ms())
         .await
         .expect("record the page's 5-hour meter");
@@ -5023,7 +5124,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     // Absent again, then a header reading that the 5-hour window is
     // limited: a limit that refuses requests exists, so present.
     record_five_hour_marker(
-        &server.proxy_db,
+        &server.server_db,
         "claude:work-a",
         "absent",
         observed + 3_000,
@@ -5035,7 +5136,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         "absent"
     );
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(100.0, WindowStatus::Limited, observed + 4_000),
     )
     .await;

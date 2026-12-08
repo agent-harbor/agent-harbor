@@ -78,6 +78,38 @@ pub(crate) fn upstream(state: &AppState) -> Option<Arc<dyn FleetUpstream>> {
     state.config.fleet_upstream.get()
 }
 
+/// This machine's name ([`ah_device_id::reported_device_name`]), when this
+/// server is the workstation's daemon (it has a fleet): the host its own
+/// sessions run on, which a session it launched does not record itself.
+/// `None` on a hub, which runs no session of its own, or when the name is
+/// unset or one a server would refuse.
+pub(crate) fn local_host(state: &AppState) -> Option<String> {
+    upstream(state)?;
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        ah_device_id::reported_device_name()
+            .filter(|name| ah_rest_api_contract::valid_host_name(name))
+    })
+    .clone()
+}
+
+/// Name this machine as the host of each of `sessions` that names none,
+/// on the workstation's daemon ([`local_host`]). A session another machine
+/// registered (it withholds its workspace) is left as registered.
+pub(crate) fn stamp_local_host<'a>(
+    state: &AppState,
+    sessions: impl IntoIterator<Item = &'a mut Session>,
+) {
+    let Some(host) = local_host(state) else {
+        return;
+    };
+    for session in sessions {
+        if session.workspace.host.is_none() && session.withheld.is_empty() {
+            session.workspace.host = Some(host.clone());
+        }
+    }
+}
+
 /// The fleet's sessions, one per session id: two catalog names for the same
 /// server list the same session twice, and the one whose name sorts first is
 /// kept (a session id names one session wherever it is listed).
@@ -145,8 +177,10 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         id: id.clone(),
         org_id: None,
         project_id: None,
+        // The prompt's first line, as its server's frames name it: what a
+        // front-end shows the session as until it opens the server's own view.
         task: TaskInfo {
-            prompt: String::new(),
+            prompt: entry.title.clone().unwrap_or_default(),
             attachments: HashMap::new(),
             labels,
         },
@@ -157,16 +191,22 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: String::new(),
             snapshot_preference: Vec::new(),
             mount_path: String::new(),
-            host: Some(entry.server.clone()),
+            // The machine it runs on when its server knows it, else the
+            // server that lists it (the session's origin labels name the
+            // server either way).
+            host: entry.host.clone().or_else(|| Some(entry.server.clone())),
             devcontainer_details: None,
             bound_clone: None,
         },
         vcs: VcsInfo {
             repo_url: entry.repo.clone(),
-            branch: None,
+            branch: entry.branch.clone(),
             commit: None,
         },
         sandbox: None,
@@ -187,12 +227,15 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         head_snapshot: None,
         activity: Default::default(),
         priority: Default::default(),
-        // The lifecycle index carries no launch label. Nothing is withheld in
-        // the `withheld` sense either: the index lacks the prompt and the
-        // working directory, and the server's own view supplies them.
-        description: None,
-        handle: None,
-        withheld: Vec::new(),
+        origin_front_end: entry.origin_front_end.clone(),
+        // As its server's frames and list carry them (FES-AREQ9), with what
+        // its machine withholds, so a reader tells "withheld" from "not
+        // known"; the full prompt and working directory come with the
+        // server's own view.
+        description: entry.description.clone(),
+        handle: entry.handle.clone(),
+        withheld: entry.withheld.clone(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
@@ -271,6 +314,44 @@ pub(crate) fn fleet_session_ids(state: &AppState, filters: &FilterQuery) -> Vec<
     }
 }
 
+/// How long [`unindexed_fleet_session`] waits for each server.
+const UNINDEXED_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `GET /api/v1/sessions/{id}` of a session neither this server nor its
+/// fleet index holds: each online connected server is asked in turn, by
+/// name, and the first that answers it is taken to hold it. The index can
+/// lag its servers (a session created since the last change it applied, a
+/// resync still reading pages); a front-end that was handed a session's id
+/// must still be able to open it (FES-AREQ9). The answer carries its server
+/// as its origin label, and the host its server reports.
+pub(crate) async fn unindexed_fleet_session(
+    upstream: &dyn FleetUpstream,
+    session_id: &str,
+) -> Option<Session> {
+    let mut servers = upstream.servers();
+    servers.retain(|server| server.state == "online");
+    servers.sort_by(|a, b| a.name.cmp(&b.name));
+    for server in servers {
+        let asked = tokio::time::timeout(
+            UNINDEXED_LOOKUP_TIMEOUT,
+            upstream.session(&server.name, session_id),
+        )
+        .await;
+        match asked {
+            Ok(Ok(mut session)) if session.id == session_id => {
+                session.task.labels.insert(TASK_SERVER_LABEL.to_string(), server.name.clone());
+                session.task.labels.remove(TASK_EXECUTOR_LABEL);
+                if session.workspace.host.is_none() {
+                    session.workspace.host = Some(server.name);
+                }
+                return Some(session);
+            }
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    None
+}
+
 /// `GET /api/v1/sessions/{id}` of a fleet session: the server's own view of
 /// it (prompt and all) with its origin labels; the index's view when the
 /// server cannot be asked right now.
@@ -327,7 +408,7 @@ fn follow_change(
             if entry.server != server || entry.session_id != session_id {
                 return Followed::Unchanged;
             }
-            entry
+            *entry
         }
         FleetSessionChange::Removed {
             server: removed_server,
@@ -390,6 +471,26 @@ pub(crate) fn fleet_session_events(
     });
     let stream: SessionSseStream =
         Box::pin(futures::stream::once(async move { first }).chain(follow));
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
+/// A fleet session's event stream relayed from its server: each frame as
+/// the server sent it, its id included, so the daemon's follower holds the
+/// server's numbering and resumes by it.
+pub(crate) fn relayed_session_events(
+    frames: futures::stream::BoxStream<'static, crate::fleet_upstream::FleetEventFrame>,
+) -> Sse<SessionSseStream> {
+    let stream: SessionSseStream = Box::pin(frames.map(|frame| {
+        let mut event = Event::default().data(frame.data);
+        if let Some(name) = frame.event {
+            event = event.event(name);
+        }
+        if let Some(id) = frame.id {
+            event = event.id(id);
+        }
+        Ok(event)
+    }));
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
@@ -712,6 +813,13 @@ mod tests {
             created_at: Some(chrono::Utc::now()),
             updated_at: None,
             ended_at: None,
+            origin_front_end: Default::default(),
+            host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
         }
     }
 
@@ -809,7 +917,7 @@ mod tests {
         let other = entry("hub", "other", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(other),
+                FleetSessionChange::Upserted(Box::new(other)),
                 "hub",
                 "s1",
                 &running,
@@ -820,7 +928,7 @@ mod tests {
         let same = entry("hub", "s1", SessionStatus::Running);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(same),
+                FleetSessionChange::Upserted(Box::new(same)),
                 "hub",
                 "s1",
                 &running,
@@ -829,10 +937,26 @@ mod tests {
             Followed::Unchanged,
             "an unchanged status is not sent again"
         );
+        // Hub Hot-Path Performance L9: the session was placed on an
+        // executor after it was created; its status did not change, so its
+        // card's stream sends nothing.
+        let mut placed = entry("hub", "s1", SessionStatus::Running);
+        placed.executor = Some("exec-a".to_string());
+        assert_eq!(
+            follow_change(
+                FleetSessionChange::Upserted(Box::new(placed)),
+                "hub",
+                "s1",
+                &running,
+                || None
+            ),
+            Followed::Unchanged,
+            "an executor-only change sends no status"
+        );
         let done = entry("hub", "s1", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(done.clone()),
+                FleetSessionChange::Upserted(Box::new(done.clone())),
                 "hub",
                 "s1",
                 &running,
@@ -843,7 +967,7 @@ mod tests {
         let elsewhere = entry("other-name", "s1", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(elsewhere),
+                FleetSessionChange::Upserted(Box::new(elsewhere)),
                 "hub",
                 "s1",
                 &running,

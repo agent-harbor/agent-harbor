@@ -12,20 +12,27 @@ some other way, and `ah cloud aws doctor` checks the account either way.
 
 ## What it creates
 
-| Part                                    | Resources                                                                                                                                        | Contract             |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- |
-| Provisioner (the role `ah` assumes)     | `aws_iam_role.provisioner`, its inline policy `sessions`                                                                                         | AWC-AREQ3, AWC-AREQ4 |
-| Permission boundary                     | `aws_iam_policy.boundary` (or `boundary.arn`)                                                                                                    | AWC-AREQ3, L5        |
-| The key's IAM user (`vault-static-key`) | `aws_iam_user.provisioner`, its policy and boundary. **No access key**                                                                           | AWC-AREQ2, AWC-AREQ9 |
-| Roles Anywhere (`roles-anywhere`)       | `aws_rolesanywhere_trust_anchor`, `aws_rolesanywhere_profile`                                                                                    | AWC-AREQ2            |
-| Guest instance profile (optional)       | `aws_iam_role.guest`, its boundary, `aws_iam_instance_profile.guest`                                                                             | AWC-AREQ3            |
-| Reaper                                  | `aws_lambda_function.reaper` (code: `reaper/ah_reaper`), `aws_iam_role.reaper`, `aws_cloudwatch_event_rule.reaper` (schedule), log group, alarms | AWC-AREQ5 L3         |
-| Budget guard                            | `aws_budgets_budget.sessions` (alert), `aws_budgets_budget_action.deny_create`, `aws_iam_policy.deny_create`, `aws_iam_role.budget_action`       | AWC-AREQ5 L4         |
-| Alarms                                  | `aws_sns_topic.alarms` (and email subscriptions), reaper failures, deletions, not running, vCPU and instance counts                              | AWC-AREQ5 L3, L5     |
-| Network                                 | nothing (`default-vpc`, `given`), or a VPC with public subnets (`managed`)                                                                       | `network.mode`       |
+| Part                                    | Resources                                                                                                                                                         | Contract             |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| Provisioner (the role `ah` assumes)     | `aws_iam_role.provisioner`, its inline policy `sessions`                                                                                                          | AWC-AREQ3, AWC-AREQ4 |
+| Permission boundary                     | `aws_iam_policy.boundary` (or `boundary.arn`)                                                                                                                     | AWC-AREQ3, L5        |
+| The key's IAM user (`vault-static-key`) | `aws_iam_user.provisioner`, its policy and boundary. **No access key**                                                                                            | AWC-AREQ2, AWC-AREQ9 |
+| Roles Anywhere (`roles-anywhere`)       | `aws_rolesanywhere_trust_anchor`, `aws_rolesanywhere_profile`                                                                                                     | AWC-AREQ2            |
+| Guest instance profile (optional)       | `aws_iam_role.guest`, its boundary, `aws_iam_instance_profile.guest`                                                                                              | AWC-AREQ3            |
+| Reaper                                  | `aws_lambda_function.reaper` (code: `reaper/ah_reaper`), `aws_iam_role.reaper` and its boundary, `aws_cloudwatch_event_rule.reaper` (schedule), log group, alarms | AWC-AREQ5 L3         |
+| Budget guard                            | `aws_budgets_budget.sessions` (alert), `aws_budgets_budget_action.deny_create`, `aws_iam_policy.deny_create`, `aws_iam_role.budget_action` and its boundary       | AWC-AREQ5 L4         |
+| Alarms                                  | `aws_sns_topic.alarms` (and email subscriptions), reaper failures, deletions, not running, vCPU and instance counts                                               | AWC-AREQ5 L3, L5     |
+| Network                                 | nothing (`default-vpc`, `given`), or a VPC with public subnets (`managed`)                                                                                        | `network.mode`       |
 
-The default configuration creates 27 resources. `tests/test_module_plans.py`
+The default configuration creates 29 resources. `tests/test_module_plans.py`
 checks the plan against this list.
+
+Every role and user the module creates has a permissions boundary: the
+provisioner's is the contract's cap, and the reaper, the budget-action role
+and the key's user are each capped at their own policy, so a policy attached
+later cannot widen them. A team that delegates IAM to a deployment role can
+therefore require a boundary on every role that role creates
+(`iam:PermissionsBoundary`), and this module meets it.
 
 ## Applying it with Terraform
 
@@ -151,6 +158,14 @@ these two limits where they can be enforced:
   running instance each minute) exceed `limits.instances`. Both alarms count
   the home region only, and the instance count includes instances `ah` does
   not manage. The instance-type allowlist bounds each instance's vCPUs.
+
+  **Known gap in a shared account.** If other workloads in the home region
+  already exceed the limits, both alarms are in alarm from their first
+  evaluation and carry no signal; the count limits then rest on `ah` and the
+  doctor alone. The vCPU metric has no tag dimension, and counting only
+  `ah:managed` instances would need an account-wide CloudWatch setting
+  ("resource tags for telemetry") that the module does not own. See
+  [the issue](../../../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
 
 The [contract's "Reference module decisions"](../../../specs/Cloud-VM-AWS-Account-Contract.md#reference-module-decisions)
 section records these and the module's other choices.

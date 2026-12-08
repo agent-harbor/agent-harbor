@@ -55,7 +55,8 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, WatchStart, byte_offset_reached_end, reopen_session_file_if_size_changed,
+    SessionWatcherResult, TailWake, WatchStart, byte_offset_reached_end,
+    reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -113,6 +114,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "permission-mode",
     "pr-link",
     "queue-operation",
+    "session-owner",
     "tools-used",
 ];
 
@@ -143,6 +145,9 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("atis-latch", IgnoredRecordReason::SessionMetadata),
     ("bridge-session", IgnoredRecordReason::SessionMetadata),
     ("history-suppression", IgnoredRecordReason::SessionMetadata),
+    // The account and organization the session belongs to (ids only), which
+    // Claude Code 2.1.300 and later write (m4's audit, FSA8).
+    ("session-owner", IgnoredRecordReason::SessionMetadata),
     // `fork-context-ref` names the session a fork came from
     // (`parentSessionId`), `continued-in` the session this one was continued
     // in (`continuedInSessionId`; 2.1.280's `/resume` then hides this one).
@@ -495,6 +500,9 @@ pub struct ClaudeCodeSessionWatcher {
     /// one-shot read does not depend on how fast the watcher runs (a starved
     /// watcher on a loaded host). Always zero outside those tests.
     read_pause: Duration,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     /// Shutdown signal sender (used to stop the background task)
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -530,6 +538,7 @@ impl ClaudeCodeSessionWatcher {
             parse_failures: EntryParseFailures::new(),
             complete_read: false,
             read_pause: Duration::ZERO,
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -1073,6 +1082,7 @@ impl ClaudeCodeSessionWatcher {
             parse_failures: Arc::clone(&self.parse_failures),
             complete_read: self.complete_read,
             read_pause: self.read_pause,
+            tail_wake: self.tail_wake.clone(),
             shutdown_tx: None,
         }
     }
@@ -1130,7 +1140,7 @@ impl ClaudeCodeSessionWatcher {
                         "ClaudeCodeSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    watcher.tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -1274,7 +1284,14 @@ impl ClaudeCodeSessionWatcher {
                             error
                         ),
                     }
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    // A record held for a parent is released by the clock
+                    // ([`ParentChainGate::release_expired`]) at the top of
+                    // the loop: while one is held the wait is a poll.
+                    if gate.held_count() > 0 {
+                        watcher.tail_wake.wait_at_most(DEFAULT_POLL_INTERVAL).await;
+                    } else {
+                        watcher.tail_wake.wait().await;
+                    }
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -1346,6 +1363,9 @@ impl ClaudeCodeSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for ClaudeCodeSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -1418,6 +1438,7 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
 
         debug!(
             "ClaudeCodeSessionWatcher: Stopped watching {}",
@@ -1452,6 +1473,10 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
     fn prepare_complete_read(&mut self) {
         self.complete_read = true;
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 
     /// Every byte has been parsed, whatever the causal gate still holds:
@@ -2577,6 +2602,35 @@ mod tests {
         for record_type in ["custom-title", "tools-used"] {
             assert!(is_claude_record_type(record_type), "{record_type}");
         }
+    }
+
+    /// FSA8 (m4's audit, 2026-12-05): Claude Code 2.1.300 and later write a
+    /// `session-owner` record, the account and organization a session
+    /// belongs to (`accountUuid`, `organizationUuid`, `sessionId`; ids only,
+    /// "last wins" state). It is session metadata: still handed on with its
+    /// raw line, never converted, and a transcript of only such records is
+    /// a Claude Code transcript with nothing to convert, not another
+    /// format's file. Before, the type was unknown, so a metadata-only
+    /// transcript that held one was refused as unconvertible.
+    #[test]
+    fn session_owner_records_are_session_metadata() {
+        assert!(is_claude_record_type("session-owner"));
+        let line = r#"{"type":"session-owner","accountUuid":"acct-1","organizationUuid":"org-1","sessionId":"s-1"}"#;
+        let record: serde_json::Value = serde_json::from_str(line).expect("json");
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(&record).map(IgnoredRecordReason::as_str),
+            Some("session-metadata")
+        );
+        let (events, _, _) = ClaudeCodeSessionWatcher::new(PathBuf::from("owner.jsonl"))
+            .parse_record(0, line)
+            .expect("a session-owner record parses");
+        assert!(
+            events.iter().all(
+                |event| matches!(event.entry_type, SessionEntryType::Unknown { .. })
+                    && event.raw_json.is_some()
+            ),
+            "handed on with its raw line, not converted: {events:?}"
+        );
     }
 }
 

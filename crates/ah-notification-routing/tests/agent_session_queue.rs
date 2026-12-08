@@ -157,8 +157,8 @@ async fn test_unregistered_kind_is_refused_by_default() {
     );
 
     // The same kind, registered, is admitted — and the class it is
-    // registered in does not change that, so all three of the spec's
-    // classes are usable and no fourth group exists to register into.
+    // registered in does not change that, so all four of the spec's
+    // classes are usable and no fifth group exists to register into.
     for class in AdmissionClass::ALL {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(kind(FINISHED), class);
@@ -1013,7 +1013,7 @@ async fn test_a_replacement_reaches_live_readers_once_and_late_readers_alone() {
 /// call that wrote it, read back by a stream reader (also from the start and
 /// once a coalescing refresh has updated a replacement in place), drained by a
 /// hook, projected into the notice every rendering reader prints, and on the
-/// JSON wire `ah agent monitor` writes. An ordinary event says nothing.
+/// JSON wire `ah agent notifications` writes. An ordinary event says nothing.
 ///
 /// The discriminator is the reserved retraction source, so a publisher
 /// claiming it — appending, or replacing — is refused and changes nothing.
@@ -1163,5 +1163,504 @@ async fn test_a_replacement_and_a_retraction_say_which_they_are() {
         harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read"),
         before,
         "a refused claim changes nothing"
+    );
+}
+
+/// RA-M7a (`specs/Auto-Daemonization.md` R9): a queue write tells readers
+/// waiting on its session (`ah_notification_routing::queue_signal`), and
+/// only once its transaction committed. A write the queue refuses (a kind
+/// the allowlist does not admit, a supersession of an event that does not
+/// exist) wakes no one; a stored event does. (That another session's
+/// waiter is not woken is `queue_signal`'s own test.)
+#[tokio::test]
+async fn a_queue_write_signals_its_session_only_after_it_committed() {
+    use ah_notification_routing::queue_signal::QueueSignals;
+    use std::time::Duration;
+    let mut log = TestLog::new("agent-queue-signals-after-commit");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let signals = QueueSignals::global();
+    // The version a reader has seen now, without waiting.
+    let now = |session: &'static str| async move {
+        signals.wait(ORG, session, 0, Duration::ZERO).await.version
+    };
+    let seen = now(SESSION).await;
+    let changed_since = |session: &'static str, seen: u64| async move {
+        signals.wait(ORG, session, seen, Duration::ZERO).await.changed
+    };
+
+    let refused = harness.queue.append(ORG, SESSION, event("not.admitted", "x")).await;
+    log.record(format!("refused append: {refused:?}"));
+    assert!(refused.is_err(), "the kind is not admitted");
+    let unknown = harness
+        .queue
+        .supersede(ORG, SESSION, 9_999, event(FINISHED, "replacement"))
+        .await;
+    log.record(format!("supersession of an unknown event: {unknown:?}"));
+    assert!(unknown.is_err());
+    assert!(
+        !changed_since(SESSION, seen).await,
+        "a refused write signalled its session"
+    );
+
+    harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "stored"))
+        .await
+        .expect("append");
+    assert!(
+        changed_since(SESSION, seen).await,
+        "a stored event signals its session"
+    );
+    log.record("result=ok");
+}
+
+/// RA-M7a: a queue write the daemon did not make (one it declined with
+/// "write it yourself", made straight to the file) is found by the daemon's
+/// look at the table and wakes exactly its session's waiters. The signals
+/// here are not the ones the harness's writes stamp, so to them every write
+/// below is another process's. A replacement adds a row too, so it is found
+/// the same way; a look that finds nothing new wakes nobody, and an
+/// unattributable change wakes every waiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_queue_write_wakes_its_sessions_waiters() {
+    use ah_notification_routing::queue_signal::{ForeignQueueWrites, QueueSignals};
+    use std::sync::Arc;
+    use std::time::Duration;
+    const OTHER: &str = "ses_other";
+    const LONG: Duration = Duration::from_secs(30);
+    let mut log = TestLog::new("agent-queue-foreign-writes");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let pool = harness.store.pool().clone();
+    let signals = Arc::new(QueueSignals::default());
+    let mut foreign = ForeignQueueWrites::default();
+    let earlier = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "before the first look").with_correlation_id("stall:cmd-1"),
+        )
+        .await
+        .expect("append")
+        .id;
+    assert_eq!(
+        foreign.check(&pool, &signals).await.expect("look"),
+        0,
+        "the first look records"
+    );
+
+    let waiter = |session: &'static str| {
+        let signals = Arc::clone(&signals);
+        tokio::spawn(async move { signals.wait(ORG, session, 0, LONG).await })
+    };
+    let (mine, other) = (waiter(SESSION), waiter(OTHER));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        foreign.check(&pool, &signals).await.expect("look"),
+        0,
+        "nothing new"
+    );
+
+    harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "written to the file"))
+        .await
+        .expect("append");
+    assert_eq!(foreign.check(&pool, &signals).await.expect("look"), 1);
+    let woken = tokio::time::timeout(Duration::from_secs(1), mine)
+        .await
+        .expect("its session's waiter is woken")
+        .expect("join");
+    assert!(woken.changed, "{woken:?}");
+    assert!(
+        !other.is_finished(),
+        "another session's waiter stays asleep"
+    );
+    assert_eq!(
+        foreign.check(&pool, &signals).await.expect("look"),
+        0,
+        "found once"
+    );
+
+    let mine = waiter(SESSION);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness
+        .queue
+        .supersede(
+            ORG,
+            SESSION,
+            earlier,
+            event(SLOW, "a replacement").with_correlation_id("stall:cmd-1"),
+        )
+        .await
+        .expect("supersede");
+    assert_eq!(
+        foreign.check(&pool, &signals).await.expect("look"),
+        1,
+        "a replacement adds a row"
+    );
+    let woken = tokio::time::timeout(Duration::from_secs(1), mine)
+        .await
+        .expect("woken")
+        .expect("join");
+    assert!(woken.changed);
+
+    signals.signal_all();
+    let woken = tokio::time::timeout(Duration::from_secs(1), other)
+        .await
+        .expect("woken")
+        .expect("join");
+    assert!(woken.changed, "an unattributable change wakes every waiter");
+    assert_eq!(signals.entries(), 0);
+    log.record("result=ok");
+}
+
+/// The daemon looks for queue rows other connections added once a second
+/// (`queue_signal::ForeignQueueWrites`), so the look must read only the rows
+/// past the last one it saw. Written plainly, SQLite answers its `GROUP BY
+/// org_id, session_id` from the covering index on those columns and walks
+/// every row of the queue to test `rowid > ?` on each: on bare-003, 2026-12-03,
+/// that look took up to 1 s, every second, and grew with the table, which no
+/// code prunes. Its plan must be a range on the rowid
+/// (<https://www.sqlite.org/eqp.html>).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_for_foreign_writes_reads_only_the_rows_past_the_last_seen() {
+    use ah_notification_routing::queue_signal::FOREIGN_ROWS_SQL;
+    let mut log = TestLog::new("agent-queue-foreign-writes-plan");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let pool = harness.store.pool().clone();
+    for n in 0..50 {
+        harness
+            .queue
+            .append(ORG, &format!("ses_{n}"), event(FINISHED, "a row"))
+            .await
+            .expect("append");
+    }
+    sqlx::query("ANALYZE").execute(&pool).await.expect("analyze");
+    let plan: Vec<String> = {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {FOREIGN_ROWS_SQL}"))
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .expect("explain the look")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    };
+    log.record(format!("plan={plan:?}"));
+    assert!(
+        plan.iter().any(|step| step.contains("INTEGER PRIMARY KEY (rowid>?)")),
+        "the look must be a range on the rowid; plan: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN agent_session_events")),
+        "the look must not walk the whole queue; plan: {plan:?}"
+    );
+    log.record("result=ok");
+}
+
+/// RA-M7a's foreign-write watch (`queue_signal::ForeignQueueWrites`) finds
+/// queue writes by rowid, which only grows while no row is deleted: SQLite
+/// without `AUTOINCREMENT` reuses the highest rowid once its row is gone
+/// (<https://www.sqlite.org/autoinc.html>), and the row written next would
+/// not be seen as new. This fails when any non-test source (Rust or SQL
+/// under `crates/`) deletes from `agent_session_events`. A retention prune
+/// must first give the watch another way to find new rows (an
+/// `AUTOINCREMENT` table, or a change counter).
+///
+/// Test code is not scanned: the `tests/` directories, and in Rust sources
+/// every item under `#[cfg(test)]` ([`without_cfg_test_items`]). A unit test may
+/// write the statement to prove something refuses it; on 2026-12-02 one did
+/// (`llm-api-proxy`'s `daemon_access.rs`, asserting that the read-only pool
+/// refuses a DELETE), and this guard failed on `agents` over it.
+#[test]
+fn queue_rows_are_never_deleted() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory");
+    let mut deleting = Vec::new();
+    let mut scanned = 0usize;
+    let mut pending = vec![crates.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read a source directory") {
+            let path = entry.expect("a directory entry").path();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if path.is_dir() {
+                // Tests may delete what they made; build output is not source.
+                if !matches!(name, "tests" | "target" | "node_modules" | ".git") {
+                    pending.push(path);
+                }
+                continue;
+            }
+            if !(name.ends_with(".rs") || name.ends_with(".sql")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let text = if name.ends_with(".rs") {
+                without_cfg_test_items(&text)
+            } else {
+                text
+            };
+            scanned += 1;
+            let normalized =
+                text.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+            let statement = "delete from agent_session_events";
+            let deletes = normalized.match_indices(statement).any(|(at, _)| {
+                // The table itself, not one named after it.
+                let after = normalized[at + statement.len()..].chars().next();
+                !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if deletes {
+                deleting.push(path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        scanned > 100,
+        "the scan read the workspace's sources ({scanned} files)"
+    );
+    assert!(
+        deleting.is_empty(),
+        "these sources delete queue rows, which breaks the foreign-write watch's rowid \
+         attribution: {deleting:?}"
+    );
+}
+
+/// `source` with every item under `#[cfg(test)]` removed: from the attribute
+/// to the brace that closes the item's body (or its `;`). Braces inside
+/// comments, string and raw-string literals and `'{'`/`'}'` char literals do
+/// not count, so a brace in a string cannot end the item early and hide what
+/// follows it. A file it cannot follow (an unclosed item) is returned whole,
+/// so the guard errs toward scanning too much.
+fn without_cfg_test_items(source: &str) -> String {
+    const ATTRIBUTE: &str = "#[cfg(test)]";
+    let bytes = source.as_bytes();
+    let mut kept = String::with_capacity(source.len());
+    let mut at = 0;
+    while let Some(found) = source[at..].find(ATTRIBUTE) {
+        let start = at + found;
+        kept.push_str(&source[at..start]);
+        match end_of_item(bytes, start + ATTRIBUTE.len()) {
+            Some(end) => at = end,
+            None => return source.to_string(),
+        }
+    }
+    kept.push_str(&source[at..]);
+    kept
+}
+
+/// The index just past the item that starts at or after `from`: past its body's
+/// closing brace, or past a `;` that ends it first. `None` when the item does
+/// not close.
+fn end_of_item(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#'))
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+            {
+                // A raw string: r"..." or r#"..."#, as many `#` as opened it.
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    j += 1;
+                    loop {
+                        if j >= bytes.len() {
+                            return None;
+                        }
+                        if bytes[j] == b'"'
+                            && bytes[j + 1..].iter().take(hashes).all(|b| *b == b'#')
+                            && bytes.len() >= j + 1 + hashes
+                        {
+                            i = j + 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            // A char literal: `'x'` or an escaped `'\x'`, so `'{'`, `'}'` and
+            // `'"'` count as no brace and no string. A lifetime (`'a`) has no
+            // closing quote there and is left alone.
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\\') => {
+                i += 3;
+                continue;
+            }
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') => {
+                i += 4;
+                continue;
+            }
+            b';' if depth == 0 => return Some(i + 1),
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// [`without_cfg_test_items`] removes a test module that writes the statement,
+/// keeps the statement written after it, and is not ended early by braces in
+/// strings, raw strings, char literals or comments.
+#[test]
+fn the_guard_skips_test_items_and_nothing_after_them() {
+    let source = r##"
+fn production() {}
+
+#[cfg(test)]
+mod tests {
+    // a stray } in a comment
+    const TEXT: &str = "}}} not the end {";
+    const RAW: &str = r#"} also not "the" end"#;
+    const BRACE: char = '}';
+    const QUOTE: char = '"';
+    fn probe() { let _ = "DELETE FROM agent_session_events"; }
+}
+
+fn after() { let _ = "DELETE FROM agent_session_events"; }
+
+#[cfg(test)]
+use std::fmt;
+fn last() {}
+"##;
+    let kept = without_cfg_test_items(source);
+    assert!(kept.contains("fn production()"), "{kept}");
+    assert!(
+        !kept.contains("fn probe()"),
+        "the test module is skipped: {kept}"
+    );
+    assert!(
+        kept.contains("fn after() { let _ = \"DELETE FROM agent_session_events\"; }"),
+        "what follows the test module is still scanned: {kept}"
+    );
+    assert!(
+        !kept.contains("use std::fmt"),
+        "a `;` item is skipped too: {kept}"
+    );
+    assert!(kept.contains("fn last()"), "{kept}");
+    // An item that never closes leaves the whole file to the scan.
+    let unclosed = "#[cfg(test)]\nmod t { fn f() {}\nDELETE FROM agent_session_events";
+    assert_eq!(without_cfg_test_items(unclosed), unclosed);
+}
+
+/// A correlated condition that returns after its entry was withdrawn is a
+/// **new** entry at the tail, and each entry is withdrawn once — also with
+/// two conditions of one kind standing side by side (HMSG4,
+/// specs/Agent-Notification-Channel.md § "The sink").
+///
+/// Before the fix the returning append cleared the withdrawn entry's flag
+/// where it sat: a reader past it was never told the condition was back, and
+/// the next withdrawal was a second retraction of the same id.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_a_condition_that_returns_after_its_withdrawal_is_a_new_entry() {
+    let mut log = TestLog::new("agent-queue-returning-condition-is-new");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let queue = &harness.queue;
+    let slow = |subject: &str, text: &str| {
+        event(SLOW, text).with_correlation_id(format!("slow:{subject}"))
+    };
+
+    // Two conditions of one kind, standing at once.
+    let a = queue.append(ORG, SESSION, slow("a", "a is slow")).await.expect("append a");
+    let b = queue.append(ORG, SESSION, slow("b", "b is slow")).await.expect("append b");
+    assert_ne!(a.id, b.id);
+    let mut cursor = b.id;
+
+    let withdraw_a = queue.retract(ORG, SESSION, a.id).await.expect("withdraw a");
+    let withdraw_b = queue.retract(ORG, SESSION, b.id).await.expect("withdraw b");
+    assert_eq!(withdraw_a.retraction.supersedes, Some(a.id));
+    assert_eq!(withdraw_b.retraction.supersedes, Some(b.id));
+    cursor = cursor.max(withdraw_b.retraction.id);
+
+    // `a` comes back: a fresh entry past the reader's cursor, standing.
+    let returned = queue.append(ORG, SESSION, slow("a", "a is slow again")).await.expect("return");
+    log.record(format!("returned: {returned:?}"));
+    assert!(
+        returned.id > cursor,
+        "the returning condition reaches a reader past the withdrawn entry: {returned:?}"
+    );
+    assert!(!returned.retracted);
+    assert_eq!(
+        returned.supersedes, None,
+        "a new instance, not a replacement"
+    );
+    let past = queue.read_from(ORG, SESSION, cursor).await.expect("read past");
+    assert_eq!(
+        past,
+        vec![returned.clone()],
+        "the reader is handed exactly the new entry"
+    );
+    cursor = returned.id;
+
+    // A cosmetic refresh of the returned condition still updates it in place.
+    let refreshed =
+        queue.append(ORG, SESSION, slow("a", "a is still slow")).await.expect("refresh");
+    assert_eq!(refreshed.id, returned.id);
+    assert!(queue.read_from(ORG, SESSION, cursor).await.expect("read").is_empty());
+
+    // Its withdrawal names the new entry, once; the first entry of `a` stays
+    // withdrawn with its one retraction, even when it is retracted again.
+    let withdraw_returned = queue.retract(ORG, SESSION, returned.id).await.expect("withdraw");
+    assert_eq!(withdraw_returned.retraction.supersedes, Some(returned.id));
+    let again = queue.retract(ORG, SESSION, a.id).await.expect("withdraw the first again");
+    assert_eq!(again.retraction, withdraw_a.retraction);
+
+    let all = queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read all");
+    log.record(format!("queue: {all:?}"));
+    let mut named: Vec<u64> = all.iter().filter_map(|line| line.supersedes).collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        vec![a.id, b.id, returned.id],
+        "each entry withdrawn once: {all:?}"
+    );
+    assert!(
+        all.iter().filter(|line| line.supersedes.is_none()).all(|line| line.retracted),
+        "nothing is left standing: {all:?}"
     );
 }

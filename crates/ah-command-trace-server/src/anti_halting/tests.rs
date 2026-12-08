@@ -655,7 +655,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     for _ in 0..3 {
         monitor.record_api_call();
     }
-    monitor.update_workspace_progress(0, 0, None);
+    monitor.update_workspace_progress(0, 0, 0);
     let deliberating = monitor.time_since_meaningful_change();
     assert!(
         deliberating >= STALL,
@@ -664,7 +664,7 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     assert!(monitor.check_stall_detection().is_some());
 
     // A file written is.
-    monitor.update_workspace_progress(1, 0, None);
+    monitor.update_workspace_progress(1, 0, 0);
     let after_a_write = monitor.time_since_meaningful_change();
     assert!(
         after_a_write < deliberating && after_a_write < STALL,
@@ -672,16 +672,19 @@ fn only_meaningful_progress_moves_the_thinking_stall_baseline() {
     );
     assert!(monitor.check_stall_detection().is_none());
 
-    // And so is a new command, while running the same one again is not.
+    // And so is a new command, while a count that did not grow is not: the
+    // caller counts only the runs that were not a repeat of the one before
+    // (`ah_agents`' live monitor), so the same command again leaves it as
+    // it was.
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_a_command = monitor.time_since_meaningful_change();
     assert!(
         after_a_command < STALL,
         "a command the agent had not run is progress: {after_a_command:?}"
     );
     std::thread::sleep(PAST);
-    monitor.update_workspace_progress(1, 0, Some("cargo build"));
+    monitor.update_workspace_progress(1, 0, 1);
     let after_the_same_command = monitor.time_since_meaningful_change();
     assert!(
         after_the_same_command >= STALL,
@@ -2071,7 +2074,7 @@ async fn publish_pending(
 }
 
 /// A reader of the session's queue that keeps its position across reads —
-/// what `ah agent monitor` does with `read_from` and its cursor.
+/// what `ah agent notifications` does with `read_from` and its cursor.
 #[derive(Default)]
 struct LiveReader {
     cursor: ah_notification_routing::EventId,
@@ -2345,7 +2348,7 @@ async fn test_process_timeouts_resolve_the_delivery_and_monitor_publishes() {
 /// none a second early. Each is a fresh re-diagnosis appended as one
 /// `process.timeout` line that **replaces** the standing entry (`supersedes`
 /// the conclusion, then each previous reminder) with the updated elapsed
-/// time. A live reader (`ah agent monitor`'s cursor) gets each reminder once;
+/// time. A live reader (`ah agent notifications`'s cursor) gets each reminder once;
 /// a late reader — streaming from the start, or draining as a hook does —
 /// gets only the latest standing entry. When the command is killed, that
 /// entry is retracted.
@@ -2490,7 +2493,7 @@ async fn test_process_timeout_monitor_emits_exponential_backoff_notifications() 
     }
 
     // A reader attaching now is handed only the latest standing entry — by
-    // `ah agent monitor` from the start, and by a hook's first drain alike.
+    // `ah agent notifications` from the start, and by a hook's first drain alike.
     let late = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
     log.line(format!("late reader: {late:#?}"));
     assert_eq!(
@@ -2772,6 +2775,8 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         auto_terminate_in: Duration::from_secs(5 * 60),
         alternatives: vec!["Run non-interactively: add --yes".to_string()],
         show_alternatives: true,
+        // The tree above has no terminal (a bare `sh -c 'sleep …'`).
+        on_pseudo_terminal: false,
     };
     let rendered = block.render();
     log.line(&rendered);
@@ -2818,20 +2823,17 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         survivors.is_empty(),
         "session end terminates it: {survivors:?} {log}"
     );
+    // Read from the process table, not through a `ps` subprocess: a `ps` that
+    // cannot be run is no evidence of death, and this assertion would then
+    // hold without checking anything (`ah_test_process_tree::state`).
     let gone = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let alive = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .reliable_output()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let s = s.trim();
-                    !(s.is_empty() || s.starts_with('Z'))
-                })
-                .unwrap_or(false);
-            if !alive || Instant::now() >= deadline {
-                break !alive;
+            if ah_test_process_tree::pid_terminated(pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

@@ -15,10 +15,10 @@
 //!   way (`kept_identity`), and keep the account row and the sync row of a
 //!   keyed session in `daemon.sqlite`'s sync state, the FSA12 tenant-scoped
 //!   tables, which stay there;
-//! - **search** finds its candidates with the tokens the SDS8 blind index
-//!   keys (`chat_session_tokens`, the same tokens in the clear inside the
-//!   encrypted file), and ranks them with the same function, so the hits and
-//!   scores are the same;
+//! - **search** finds its candidates by the SDS8 blind index's rule through
+//!   the FTS5 segment tables (`super::fts_segments`), each checked against
+//!   the tokens its payload yields, and ranks them with the same function,
+//!   so the hits and scores are the same;
 //! - each write also keeps the session's `llm-chat-history` or
 //!   `session-history` conversation (`transcript_of`) in `conversations`, so
 //!   the [`super::HistoryStore`] reads of Agent Harbor's own sources see what
@@ -34,7 +34,6 @@
 //! account rows and labels such records need, and the seeding links them to
 //! sync rows, as the spec describes.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -45,7 +44,7 @@ use super::fts_store::Fts5HistoryStore;
 use super::sessions::{ChatSessionRecord, ChatSessionStore, SESSION_COLUMNS};
 use super::sessions::{ChatSyncState, no_sync_state};
 use crate::chat_history::structured::{
-    RecordTable, facets_in, list_structured_in, search_structured_in,
+    CANDIDATE_CHUNK, RecordTable, facets_in, list_structured_in, search_structured_ranked_in,
 };
 use crate::chat_history::sync::{
     PAGED_SOURCE_COLUMN, RecordConn, SyncWriteMode, WriteIdentity, apply_page_in,
@@ -57,12 +56,12 @@ use crate::chat_history::{
     ChatHistoryFacets, ChatHistoryFilter, ChatHistoryResult, ChatModelFacetCache, ChatOriginFilter,
     ChatSearchHit, ChatSearchQuery, ChatSessionCount, ChatSessionSummary, ChatSourceCapture,
     ChatStorageTotals, ChatStructuredSearchHit, ConflictingConversation, DecryptedChatSession,
-    EncryptedChatHistoryStore, EnvelopePage, HistoryScope, ImmediateTx, ImportTarget,
+    EncryptedChatHistoryStore, EnvelopePage, HistoryScope, ImmediateTx, ImportTarget, IndexRanked,
     ListingFilter, OpenMaintenanceReport, PageComparison, SearchProbes, SessionColumns,
     SessionKind, SessionKindFilter, SyncReadStored, SyncReadWrite, UpsertChatSessionRequest,
-    classify_upsert, compress_framed, decompress_framed, for_each_session_token,
-    format_chat_timestamp, kept_identity, listing_fetch_limit, normalize_chat_timestamp,
-    origin_columns, select_listed, summary_of,
+    classify_upsert, compress_framed, decompress_framed, format_chat_timestamp, index_search_hit,
+    kept_identity, listing_fetch_limit, normalize_chat_timestamp, order_index_ranked,
+    origin_columns, search_admits, select_listed, summary_of,
 };
 
 /// The source-capture column of `history.sqlite`'s `chat_sessions`.
@@ -87,21 +86,6 @@ fn decode_summary(row: &AnyRow) -> ChatHistoryResult<ChatSessionSummary> {
 /// The columns a full decode selects.
 fn full_select() -> String {
     format!("{SESSION_COLUMNS}, summary_frame, payload_frame")
-}
-
-/// The plaintext tokens of a session, as the SDS8 blind index keys them.
-fn session_tokens(
-    payload: &crate::chat_history::ChatConversationPayload,
-) -> BTreeSet<(i32, String)> {
-    let mut tokens = BTreeSet::new();
-    for_each_session_token(
-        &payload.title,
-        payload.turns.iter().map(|turn| turn.content.as_str()),
-        |kind, token| {
-            tokens.insert((kind.as_i32(), token.to_string()));
-        },
-    );
-    tokens
 }
 
 /// The SHA-256 of a payload's JSON, the record's `content_hash`.
@@ -301,30 +285,6 @@ impl Fts5HistoryStore {
         Self::session_exact_in(&mut conn, session_id).await
     }
 
-    /// Replace the search tokens of `session_id`.
-    async fn write_tokens_in(
-        conn: &mut AnyConnection,
-        session_id: &str,
-        tokens: &BTreeSet<(i32, String)>,
-    ) -> ChatHistoryResult<()> {
-        sqlx::query("DELETE FROM chat_session_tokens WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *conn)
-            .await?;
-        for (kind, token) in tokens {
-            sqlx::query(
-                "INSERT OR IGNORE INTO chat_session_tokens (token, token_kind, session_id) \
-                 VALUES (?, ?, ?)",
-            )
-            .bind(token.as_str())
-            .bind(*kind)
-            .bind(session_id)
-            .execute(&mut *conn)
-            .await?;
-        }
-        Ok(())
-    }
-
     /// The upsert of [`ChatSessionStore::upsert_session`] on the open
     /// `history.sqlite` transaction `conn` and, for a session with an
     /// account, the open sync-state transaction `state`.
@@ -457,6 +417,16 @@ impl Fts5HistoryStore {
             (None, _) => payload_email,
         };
 
+        // The record's segments (a coding session's, `super::fts_segments`)
+        // are rendered from the payload stored now, so they go before it is
+        // replaced.
+        let features = self.index_features();
+        Box::pin(super::fts_segments::drop_record_segments(
+            conn,
+            features,
+            &session_id,
+        ))
+        .await?;
         sqlx::query(
             r#"
             INSERT INTO chat_sessions (
@@ -534,7 +504,16 @@ impl Fts5HistoryStore {
             .execute(&mut *conn)
             .await?;
         }
-        Self::write_tokens_in(conn, &session_id, &session_tokens(&req.payload)).await?;
+        // Every record is searched through its segments (operator decision
+        // 2026-11-25: one kind of index for coding sessions and chat
+        // history).
+        Box::pin(super::fts_segments::index_record(
+            conn,
+            features,
+            &session_id,
+            &req.payload,
+        ))
+        .await?;
 
         let syncs = is_chat && crate::chat_history::is_sync_provider(&req.provider);
         if let (true, Some(conversation), Some(key), Some(state)) = (
@@ -650,27 +629,15 @@ impl Fts5HistoryStore {
             if done.rows_affected() == 0 {
                 return Ok(false);
             }
-            // A coding-session index entry's tokens are the session index's
-            // (its own caps); every other record's are the chat history's.
-            let tokens = if record.payload.extra_metadata.contains_key("index_turn_kinds") {
-                crate::chat_history::session_index::session_index_plain_tokens(
-                    &record.payload.title,
-                    record.payload.turns.iter().map(|turn| turn.content.as_str()),
-                )
-                .into_iter()
-                .map(|(kind, token)| (kind.as_i32(), token))
-                .collect()
-            } else {
-                session_tokens(&record.payload)
-            };
-            Self::write_tokens_in(conn, &columns.session_id, &tokens).await?;
-            if record.org_id != crate::DEFAULT_TENANT_ID {
-                sqlx::query("UPDATE chat_session_tokens SET org_id = ? WHERE session_id = ?")
-                    .bind(&record.org_id)
-                    .bind(&columns.session_id)
-                    .execute(&mut *conn)
-                    .await?;
-            }
+            // Every record is indexed by its segments, under its own tenant
+            // and its kind's source.
+            Box::pin(super::fts_segments::index_record(
+                conn,
+                self.index_features(),
+                &columns.session_id,
+                &record.payload,
+            ))
+            .await?;
             Ok(true)
         }
         .await;
@@ -688,55 +655,42 @@ impl Fts5HistoryStore {
         )
     }
 
-    /// The candidate sessions of a search: those holding every word token,
-    /// and those holding every 3-gram token, as the SDS8 blind index finds
-    /// them.
-    async fn token_candidates(&self, probes: &SearchProbes) -> ChatHistoryResult<BTreeSet<String>> {
-        use crate::chat_history::BlindTokenKind;
-        let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
-        if !probes.word_tokens.is_empty() {
-            candidate_ids.extend(
-                self.intersect_tokens(&probes.word_tokens, BlindTokenKind::Word.as_i32())
-                    .await?,
-            );
-        }
-        if !probes.trigram_tokens.is_empty() {
-            candidate_ids.extend(
-                self.intersect_tokens(&probes.trigram_tokens, BlindTokenKind::Trigram.as_i32())
-                    .await?,
-            );
-        }
-        Ok(candidate_ids)
-    }
-
-    /// The sessions holding every token of `tokens` of `kind`.
-    async fn intersect_tokens(
+    /// The records a search finds, scored from the segment index alone
+    /// (`Fts5HistoryStore::index_scores`), with the plaintext columns of
+    /// each: what the filters and the ranking read before any payload is
+    /// decompressed.
+    async fn index_ranked(
         &self,
-        tokens: &[String],
-        kind: i32,
-    ) -> ChatHistoryResult<BTreeSet<String>> {
-        let mut intersection: Option<BTreeSet<String>> = None;
-        for token in tokens {
-            let rows = sqlx::query(
-                "SELECT session_id FROM chat_session_tokens WHERE token = ? AND token_kind = ?",
-            )
-            .bind(token.as_str())
-            .bind(kind)
-            .fetch_all(&self.pool)
-            .await?;
-            let set: BTreeSet<String> = rows
-                .into_iter()
-                .filter_map(|r| r.try_get::<String, _>("session_id").ok())
-                .collect();
-            intersection = Some(match intersection {
-                None => set,
-                Some(prev) => prev.intersection(&set).cloned().collect(),
-            });
-            if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
-                break;
+        probes: &SearchProbes,
+    ) -> ChatHistoryResult<Vec<(IndexRanked, SessionColumns)>> {
+        let scores = Box::pin(self.index_scores(&probes.query_words, &probes.query_lower)).await?;
+        let ids: Vec<&String> = scores.keys().collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CANDIDATE_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {SESSION_COLUMNS} FROM chat_sessions WHERE session_id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for row in &query.fetch_all(&self.pool).await? {
+                let columns = SessionColumns::from_row(row)?;
+                let Some(score) = scores.get(&columns.session_id) else {
+                    continue;
+                };
+                out.push((
+                    IndexRanked {
+                        session_id: columns.session_id.clone(),
+                        score: *score,
+                        updated_at: columns.updated_at.clone(),
+                    },
+                    columns,
+                ));
             }
         }
-        Ok(intersection.unwrap_or_default())
+        Ok(out)
     }
 }
 
@@ -799,17 +753,25 @@ impl ChatSessionStore for Fts5HistoryStore {
         let Some(probes) = SearchProbes::of(&query.query) else {
             return Ok(Vec::new());
         };
-        let candidate_ids = self.token_candidates(&probes).await?;
-        if candidate_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut candidates = Vec::new();
-        for session_id in &candidate_ids {
-            if let Some(session) = ChatSessionStore::get_session(self, session_id).await? {
-                candidates.push(session);
+        // The filters first, on the plaintext columns; then the index's
+        // order; then only the hits returned are decompressed, for their
+        // snippet and turn (`specs/Encrypted-Chat-History-Database.md`
+        // § "One ranking for chat-history and coding-session search").
+        let mut ranked: Vec<IndexRanked> = self
+            .index_ranked(&probes)
+            .await?
+            .into_iter()
+            .filter(|(_, columns)| search_admits(columns, query, kind_filter))
+            .map(|(ranked, _)| ranked)
+            .collect();
+        order_index_ranked(&mut ranked);
+        let mut hits = Vec::new();
+        for ranked in ranked.into_iter().take(query.limit.max(1)) {
+            if let Some(session) = self.session_exact(&ranked.session_id).await? {
+                hits.push(index_search_hit(&session, &probes, ranked.score));
             }
         }
-        Ok(probes.rank(candidates, query, kind_filter))
+        Ok(hits)
     }
 
     async fn has_session_source(&self, session_id: &str) -> ChatHistoryResult<bool> {
@@ -899,7 +861,13 @@ impl ChatSessionStore for Fts5HistoryStore {
         let Some(probes) = SearchProbes::of(text) else {
             return Ok(Vec::new());
         };
-        let candidates = self.token_candidates(&probes).await?;
+        let mut ranked: Vec<IndexRanked> = self
+            .index_ranked(&probes)
+            .await?
+            .into_iter()
+            .map(|(ranked, _)| ranked)
+            .collect();
+        order_index_ranked(&mut ranked);
         let select = full_select();
         let decode = |row: &AnyRow| Self::decode_session(row);
         let table = RecordTable {
@@ -907,7 +875,7 @@ impl ChatSessionStore for Fts5HistoryStore {
             select: &select,
             decode: &decode,
         };
-        search_structured_in(&table, &probes, candidates, filter, limit).await
+        search_structured_ranked_in(&table, &probes, ranked, filter, limit).await
     }
 
     async fn facets(&self, cache: &ChatModelFacetCache) -> ChatHistoryResult<ChatHistoryFacets> {

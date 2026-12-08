@@ -62,8 +62,9 @@ use ah_rest_api_contract::{
     CapabilityPolicyUpdate, CapabilityRegistry, CapabilitySummary, Effect, EffectSource, GrantSpec,
     Operation, OperationEffect, PendingSettlement, PendingSettlements, PolicyChangeRecord,
     PolicyContext, PolicyEntryChange, PolicyRef, PolicyScope, PresetDescription,
-    SessionEffectivePolicy, SessionOperationEffect, effect_changes, effective_effects, merge_patch,
-    resolve_effect, validate_cap, validate_policy,
+    SessionEffectivePolicy, SessionOperationEffect, admitted_named_by, effect_changes,
+    effective_effects, fill_admitted_on_create, fill_admitted_upgrade, merge_patch, not_admitted,
+    resolve_effect, validate_cap, validate_policy_write,
 };
 use axum::{
     Extension, Json,
@@ -212,6 +213,10 @@ async fn create_record(
         policy,
         uses: Default::default(),
         audit: Vec::new(),
+        // A policy created after the upgrade fill is never filled by it: its
+        // entries got `admitted` from the write that created them
+        // ([`fill_admitted_on_create`]).
+        admitted_upgraded: true,
     };
     let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     Ok(store
@@ -227,13 +232,263 @@ async fn create_record(
         .await?)
 }
 
+// =============================================================================
+// The one-time fill of `admitted` (Q18)
+// =============================================================================
+
+/// The credential an upgrade's audited change names: no person presented one.
+pub const UPGRADE_CREDENTIAL: &str = "none";
+
+/// Fill `admitted` of the entries written before it existed, once per stored
+/// workspace policy, at server start and before any write is served
+/// (`specs/Department-SaaS-Connectors.md` § "Capability sets", "Entries
+/// written before `admitted` existed", operator 2026-11-28, open question 18,
+/// option (a)).
+///
+/// # Where the marker lives, and why
+///
+/// Each workspace policy record carries its own marker
+/// (`CapabilityPolicyDocument::admitted_upgraded`), in the same document as
+/// its entries, revision and audit trail. So the fill, its new revision, its
+/// audit entry and the marker are one write of one row
+/// (`LoginRequestStore::update_approval`, a single transaction), as every
+/// policy change is, and no schema migration or separate table is needed: a
+/// record written before capability sets simply lacks the field, which reads
+/// as "not yet filled". A per-store marker would have to be written in a
+/// transaction of its own after every record's, and a server stopped between
+/// them would fill again on its next start entries an administrator may have
+/// written since. A policy created afterwards is created with the marker
+/// (`create_record`).
+///
+/// # What it writes
+///
+/// For each workspace-scope record of every organization without the marker,
+/// inside one transaction of that record:
+///
+/// - when some entry keyed by a capability set of `registry` has no
+///   `admitted` ([`fill_admitted_upgrade`]): the filled entries, the revision
+///   raised by one, a `policy_changed` audit entry with no person
+///   (`actor_kind: system`), naming per entry the capabilities it admitted,
+///   with the entries' old and new values and every effect the fill moved,
+///   and the marker;
+/// - otherwise the marker alone, with no new revision.
+///
+/// The organization cap takes no `admitted`, so its records are not touched.
+///
+/// A write served on a record that does not carry the marker yet fills it
+/// first, in the same write (`plan_change`), so no write is ever applied to
+/// an unmarked record and a later start cannot fill an entry an
+/// administrator wrote after the upgrade.
+///
+/// A record that cannot be upgraded (an organization id that is not a
+/// tenant id, a store error) is logged and left unmarked, and the scan goes
+/// on with the next record and organization; the next start tries it again.
+/// Meanwhile its set entries only make their members stricter (step 3 of
+/// "How a set's entry applies"), which fails closed.
+pub async fn upgrade_admitted_at_start(
+    db: &ah_local_db::Database,
+    registry: &CapabilityRegistry,
+) -> anyhow::Result<AdmittedUpgrade> {
+    let orgs = LoginRequestStore::org_ids_with_kind(db, RequestKind::CapabilityPolicy).await?;
+    let mut report = AdmittedUpgrade::default();
+    for org in orgs {
+        let tenant = match ah_local_db::TenantId::new(org.as_str()) {
+            Ok(id) => TenantContext::new(id),
+            Err(error) => {
+                warn!(org = %org, error = %error, "a capability policy's organization is not a tenant id; its policies were not upgraded");
+                report.failed += 1;
+                continue;
+            }
+        };
+        upgrade_tenant_policies(db, &tenant, registry, &mut report).await;
+    }
+    Ok(report)
+}
+
+/// What [`upgrade_admitted_at_start`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmittedUpgrade {
+    /// Policies whose entries were filled, each in a new revision.
+    pub filled: usize,
+    /// Policies (or organizations) that could not be upgraded and stay
+    /// unmarked.
+    pub failed: usize,
+}
+
+/// The `policy_changed` audit entry of an upgrade fill: no person, the
+/// capabilities admitted per entry, the entries' old and new values, and
+/// every effect the fill moved under `caps`. `during` names the write the
+/// fill was folded into, when it was not the start's.
+// One parameter per piece of the record.
+#[allow(clippy::too_many_arguments)]
+fn upgrade_audit_entry(
+    registry: &CapabilityRegistry,
+    caps: &[CapRef<'_>],
+    preset: ah_rest_api_contract::Preset,
+    before: &ah_rest_api_contract::PolicyEffects,
+    after: &ah_rest_api_contract::PolicyEffects,
+    admitted: &std::collections::BTreeMap<String, Vec<String>>,
+    revision_before: u64,
+    during: Option<&str>,
+) -> ah_rest_api_contract::ApprovalAuditEntry {
+    let effective = effect_changes(
+        &effective_effects(
+            registry,
+            PolicyRef {
+                preset,
+                effects: before,
+            },
+            caps,
+        ),
+        &effective_effects(
+            registry,
+            PolicyRef {
+                preset,
+                effects: after,
+            },
+            caps,
+        ),
+    );
+    let change = PolicyChangeRecord {
+        credential: UPGRADE_CREDENTIAL.to_string(),
+        revision_before,
+        revision_after: revision_before + 1,
+        preset_before: None,
+        preset_after: None,
+        entries: entry_changes(before, after, ""),
+        fields: Vec::new(),
+        effective,
+    };
+    let listed: Vec<String> = admitted
+        .iter()
+        .map(|(key, names)| format!("{key}: {}", names.join(", ")))
+        .collect();
+    let mut entry = audit_entry(
+        ApprovalAuditEvent::PolicyChanged,
+        None,
+        None,
+        Some(format!(
+            "revision {revision_before} -> {}: the upgrade to capability sets admitted{}, to \
+             each entry written before `admitted` existed, the operations' capabilities its set \
+             then had, so each keeps deciding what it decided before ({})",
+            revision_before + 1,
+            during.map(|what| format!(" ahead of {what}")).unwrap_or_default(),
+            listed.join("; ")
+        )),
+    );
+    entry.policy_change = Some(Box::new(change));
+    entry
+}
+
+/// [`upgrade_admitted_at_start`] for the workspace policies of one tenant;
+/// failures are logged and counted in `report`.
+async fn upgrade_tenant_policies(
+    db: &ah_local_db::Database,
+    tenant: &TenantContext,
+    registry: &CapabilityRegistry,
+    report: &mut AdmittedUpgrade,
+) {
+    let org = tenant.org_id().as_str().to_string();
+    let store = LoginRequestStore::new(db, tenant);
+    let rows = match store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::CapabilityPolicy),
+            status: Some(DbStatus::Pending),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(org = %org, error = %error, "the capability policies of an organization could not be listed; they were not upgraded");
+            report.failed += 1;
+            return;
+        }
+    };
+    let pending: Vec<&LoginRequestRecord> = rows
+        .iter()
+        .filter(|row| {
+            policy_document(row).is_ok_and(|document| {
+                document.scope == PolicyScope::Workspace && !document.admitted_upgraded
+            })
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    // The caps bound the effects the audit entry reports, as for any change.
+    let layers = match cap_layers(db, tenant, registry).await {
+        Ok(layers) => layers,
+        Err(error) => {
+            warn!(org = %org, error = %error, "the caps of an organization could not be read; its capability policies were not upgraded");
+            report.failed += pending.len();
+            return;
+        }
+    };
+    let caps = cap_refs(&layers);
+    for row in pending {
+        let mut admitted_now = false;
+        let result = store
+            .update_approval(row.id, |_current, stored| {
+                let mut document: CapabilityPolicyDocument = serde_json::from_value(stored.clone())
+                    .map_err(|error| ah_local_db::Error::generic(error.to_string()))?;
+                if document.admitted_upgraded || document.scope != PolicyScope::Workspace {
+                    return Ok(None);
+                }
+                let before = document.policy.effects.clone();
+                let admitted = fill_admitted_upgrade(registry, &mut document.policy.effects, false)
+                    .unwrap_or_default();
+                set_field(stored, "admittedUpgraded", &true)?;
+                if admitted.is_empty() {
+                    return Ok(None);
+                }
+                let entry = upgrade_audit_entry(
+                    registry,
+                    &caps,
+                    document.policy.preset,
+                    &before,
+                    &document.policy.effects,
+                    &admitted,
+                    document.revision,
+                    None,
+                );
+                set_field(stored, "effects", &document.policy.effects)?;
+                set_field(stored, "revision", &(document.revision + 1))?;
+                push_audit(stored, &entry)?;
+                admitted_now = true;
+                Ok(None)
+            })
+            .await;
+        match result {
+            Ok(_) if admitted_now => {
+                report.filled += 1;
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "capability_policy_admitted_upgrade",
+                    policy = %row.id.0,
+                    "entries written before `admitted` existed were admitted their sets' operations"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(org = %org, policy = %row.id.0, error = %error, "a capability policy could not be upgraded; it stays unmarked until a later start");
+                report.failed += 1;
+            }
+        }
+    }
+}
+
 /// The cap layers that bound a workspace's effects (APR-AREQ9): the
 /// organization record's `cap`, and `[org.capability_policy.cap]` of the
 /// trusted layers of the org configuration (the tenant's and team's database
 /// layers and the user's file; never a workspace's or repository's file).
+/// `registry` is the server's own (`AppState::capability_registry`, with the
+/// connector entries of the Extensions it serves), against which the org
+/// configuration's cap keys are checked.
 pub(crate) async fn cap_layers(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
 ) -> ServerResult<Vec<(String, ah_rest_api_contract::PolicyCap)>> {
     let mut layers = Vec::new();
     if let Some(row) = find_policy(db, tenant, PolicyScope::Org, None).await? {
@@ -242,7 +497,7 @@ pub(crate) async fn cap_layers(
             layers.push(("org".to_string(), cap));
         }
     }
-    if let Some(cap) = org_configuration_cap(db, tenant).await {
+    if let Some(cap) = org_configuration_cap(db, tenant, registry).await {
         layers.push(("org-config".to_string(), cap));
     }
     Ok(layers)
@@ -265,9 +520,19 @@ fn closed_cap() -> ah_rest_api_contract::PolicyCap {
 /// (APR-AREQ9), `None` when it sets none. A cap that cannot be read fails
 /// closed ([`closed_cap`]): it exists to keep a hard rule, which a parse error
 /// must not lift.
+///
+/// Its keys are checked against `registry`, the server's own, exactly as a
+/// cap written through `PUT /api/v1/capability-policy/org` is
+/// ([`validate_cap`]): a connector key the server registers is a key like any
+/// other, and a malformed key, or one naming a capability, family or tier the
+/// registry does not know, makes the cap unreadable, so it fails closed. An
+/// unknown key would otherwise match nothing and silently drop the hard rule
+/// the cap was written to keep (a typo in `"sign"`, a connector the server
+/// does not serve).
 async fn org_configuration_cap(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
 ) -> Option<ah_rest_api_contract::PolicyCap> {
     let selectors = crate::config::DbLayerSelectors {
         org_id: tenant.org_id().as_str(),
@@ -297,13 +562,9 @@ async fn org_configuration_cap(
             }
         }
     }
-    if let Err(why) = validate_cap(&CapabilityRegistry::default(), &cap) {
-        // A key of a connector capability the built-in registry lacks is not
-        // an error here; only a malformed one is.
-        if cap.keys().any(|key| ah_rest_api_contract::PolicyKey::parse(key).is_err()) {
-            warn!(reason = %why, "the [org.capability_policy.cap] is malformed; nothing runs unattended");
-            return Some(closed_cap());
-        }
+    if let Err(why) = validate_cap(registry, &cap) {
+        warn!(reason = %why, "the [org.capability_policy.cap] cannot be read; nothing runs unattended");
+        return Some(closed_cap());
     }
     (!cap.is_empty()).then_some(cap)
 }
@@ -371,7 +632,9 @@ pub(crate) async fn session_cap_layers(
     session_id: Option<&str>,
     policy: PolicyRef<'_>,
 ) -> ServerResult<(Vec<(String, ah_rest_api_contract::PolicyCap)>, Vec<String>)> {
-    let mut layers = cap_layers(state.db.as_ref(), tenant).await?;
+    // The registry as the caller's route last refreshed it.
+    let registry = state.capability_registry.current();
+    let mut layers = cap_layers(state.db.as_ref(), tenant, &registry).await?;
     let mut warnings = Vec::new();
     let root = match session_id {
         Some(session) => session_root(state, session).await,
@@ -380,12 +643,7 @@ pub(crate) async fn session_cap_layers(
     if let Some(root) = root {
         let (cap, mut problems) = workspace_file_cap(&root);
         if !cap.is_empty() {
-            problems.extend(looser_file_entries(
-                state.capability_registry.as_ref(),
-                policy,
-                &layers,
-                &cap,
-            ));
+            problems.extend(looser_file_entries(&registry, policy, &layers, &cap));
             layers.push(("workspace-file".to_string(), cap));
         }
         for problem in &problems {
@@ -411,9 +669,13 @@ fn looser_file_entries(
             continue;
         };
         let mut looser = false;
+        // The operations a call carries: a set's key matches its members,
+        // whose own operations are resolved here, and a set has none of its
+        // own but a webhook dispatch (`RegistryEntry::own_operations`), so
+        // no row nobody resolves is compared.
         for capability in registry.entries().filter(|c| key.matches_capability(c)) {
-            for op in capability.operations() {
-                for context in capability.contexts() {
+            for (op, contexts) in capability.own_operations() {
+                for context in contexts {
                     let (Some(wanted), Ok(resolution)) = (
                         entry.setting.in_context(context),
                         resolve_effect(registry, policy, &caps, op, context),
@@ -606,7 +868,11 @@ pub async fn list_capabilities(
         ),
         None => None,
     };
-    let registry = state.capability_registry.as_ref();
+    // Rebuilt first when the served connectors changed (§ "How the sets are
+    // derived").
+    let refreshed = state.capability_registry.refreshed();
+    let registry = refreshed.as_ref();
+    let mut entries = None;
     let effects = match query.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
         None => None,
         Some(raw) => {
@@ -618,16 +884,18 @@ pub async fn list_capabilities(
             };
             let body =
                 workspace_policy_body(state.db.as_ref(), &tenant, workspace.as_deref()).await?;
-            let layers = cap_layers(state.db.as_ref(), &tenant).await?;
+            let layers = cap_layers(state.db.as_ref(), &tenant, registry).await?;
             let caps = cap_refs(&layers);
-            Some(effective_effects(
+            let rows = effective_effects(
                 registry,
                 PolicyRef {
                     preset: body.preset,
                     effects: &body.effects,
                 },
                 &caps,
-            ))
+            );
+            entries = Some(body.effects);
+            Some(rows)
         }
     };
     let mut out = Vec::new();
@@ -637,11 +905,19 @@ pub async fn list_capabilities(
         {
             continue;
         }
+        // A set's own entry, keyed by its name as written: its exclusions
+        // and the members it has not admitted (§ "Connector records and
+        // surfaces").
+        let own = entries.as_ref().and_then(|entries| entries.get(&entry.name));
         out.push(CapabilitySummary {
             entry: entry.clone(),
             effects: effects
                 .as_ref()
                 .map(|all| all.iter().filter(|row| row.capability == entry.name).cloned().collect())
+                .unwrap_or_default(),
+            exclude: own.and_then(|own| own.exclude.clone()).unwrap_or_default(),
+            not_admitted: own
+                .map(|own| not_admitted(registry, &entry.name, own))
                 .unwrap_or_default(),
         });
     }
@@ -677,7 +953,10 @@ pub(crate) async fn session_effective_policy(
     .await?;
     let caps = cap_refs(&layers);
     let denied = session_denials(state.db.as_ref(), tenant, session_id, &body.defaults).await?;
-    let registry = state.capability_registry.as_ref();
+    // Rebuilt first when the served connectors changed (§ "How the sets are
+    // derived").
+    let refreshed = state.capability_registry.refreshed();
+    let registry = refreshed.as_ref();
     let rows = effective_effects(
         registry,
         PolicyRef {
@@ -716,6 +995,107 @@ pub(crate) async fn session_effective_policy(
         preset: body.preset,
         operations,
         warnings,
+    })
+}
+
+/// What the policy of session `session_id`'s workspace does with one
+/// connector operation, as the server's own resolution decides it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectorOperationEffect {
+    /// The effect in the `session` context.
+    pub effect: Effect,
+    /// Where it came from.
+    pub source: EffectSource,
+    /// The policy revision it was resolved under.
+    pub revision: u64,
+    /// The record of the workspace policy it was resolved under (the
+    /// workspace's own or the tenant default); `None` when none was ever
+    /// written, so the effect is `standard`'s and the caps'.
+    pub policy_id: Option<ah_local_db::LoginRequestId>,
+}
+
+impl ConnectorOperationEffect {
+    /// The policy key that decided the effect, as the policy names it: the
+    /// entry's, the preset's or the cap's key, through any `refines`; or the
+    /// source itself when no key did (`default`).
+    pub fn key(&self) -> String {
+        fn key_of(source: &EffectSource) -> String {
+            match source {
+                EffectSource::Entry { key }
+                | EffectSource::Preset { key, .. }
+                | EffectSource::Cap { key, .. } => key.clone(),
+                EffectSource::Refines { from, .. } => key_of(from),
+                other => other.to_string(),
+            }
+        }
+        key_of(&self.source)
+    }
+}
+
+/// Resolve the operation `(capability, tier)` of a connector call made by
+/// session `session_id`, in the `session` context
+/// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+/// connector call"), exactly as the session's effective policy resolves it
+/// ([`session_effective_policy`]): the policy of the session's workspace (or
+/// the tenant default), the organization's and the org configuration's caps
+/// from the server's registry, and the tightenings of the session's
+/// workspace files. A `deny` spec of the session only turns `unattended`
+/// into `approval`, which holds the call either way, so it is not read here.
+///
+/// `session_id` is `None` only for a proposal recorded before a proposal
+/// named its session: its call is resolved under the tenant default policy
+/// and the caps, with no workspace file.
+pub(crate) async fn connector_operation_effect(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: Option<&str>,
+    capability: &str,
+    tier: &str,
+) -> ServerResult<ConnectorOperationEffect> {
+    let workspace = match session_id {
+        Some(session) => session_workspace(state.db.as_ref(), tenant, session).await?,
+        None => None,
+    };
+    let (body, revision, policy_id) =
+        match workspace_policy(state.db.as_ref(), tenant, workspace.as_deref()).await? {
+            Some((row, _)) => {
+                let document = policy_document(&row)?;
+                (document.policy, document.revision, Some(row.id))
+            }
+            None => (CapabilityPolicyBody::default(), 0, None),
+        };
+    let policy = PolicyRef {
+        preset: body.preset,
+        effects: &body.effects,
+    };
+    // The registry is rebuilt first when the served connectors changed, so a
+    // connector installed or upgraded since the server started is known
+    // (§ "Capability sets", "How the sets are derived"). An operation whose
+    // capability it still does not hold (its connector changed between the
+    // rebuild and the read of its rule) is refused, not resolved.
+    let registry = state.capability_registry.refreshed();
+    if registry.get(capability).is_none() {
+        return Err(ServerError::UnprocessableEntity(format!(
+            "'{capability}' is not a capability of this server's registry (its connector \
+             changed while the call was judged), so the call cannot be judged and is refused; \
+             it can be retried"
+        )));
+    }
+    let (layers, _warnings) = session_cap_layers(state, tenant, session_id, policy).await?;
+    let caps = cap_refs(&layers);
+    let resolution = resolve_effect(
+        &registry,
+        policy,
+        &caps,
+        Operation::in_tier(capability, tier),
+        PolicyContext::Session,
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ConnectorOperationEffect {
+        effect: resolution.effect,
+        source: resolution.source,
+        revision,
+        policy_id,
     })
 }
 
@@ -954,15 +1334,23 @@ enum Change {
     Patch(serde_json::Value),
 }
 
+/// A change applied: the new body, the fields the request named, and the
+/// keys of `effects` whose entry it names `admitted` for, `null` included
+/// ([`admitted_named_by`], read from the request before serde reads a
+/// `null` as absent).
+type Applied = (
+    CapabilityPolicyBody,
+    Vec<String>,
+    std::collections::BTreeSet<String>,
+);
+
 impl Change {
-    fn apply(
-        self,
-        current: &CapabilityPolicyBody,
-    ) -> ServerResult<(CapabilityPolicyBody, Vec<String>)> {
+    fn apply(self, current: &CapabilityPolicyBody) -> ServerResult<Applied> {
         match self {
             Change::Put(update) => {
                 let named = named_fields(&serde_json::to_value(&update).unwrap_or_default());
-                Ok((update.apply_to(current), named))
+                let admitted = update.admitted_named.clone();
+                Ok((update.apply_to(current), named, admitted))
             }
             Change::Patch(patch) => {
                 if !patch.is_object() {
@@ -977,7 +1365,8 @@ impl Change {
                     serde_json::from_value(value).map_err(|error| {
                         ServerError::BadRequest(format!("the patched policy is malformed: {error}"))
                     })?;
-                Ok((body, named_fields(&patch)))
+                let admitted = patch.get("effects").map(admitted_named_by).unwrap_or_default();
+                Ok((body, named_fields(&patch), admitted))
             }
         }
     }
@@ -1029,6 +1418,9 @@ struct Planned {
     based_on: Option<u64>,
     body: CapabilityPolicyBody,
     change: PolicyChangeRecord,
+    /// The audit entry of the upgrade fill folded into this write, when the
+    /// policy had not been upgraded and the fill admitted something.
+    upgrade_entry: Option<ah_rest_api_contract::ApprovalAuditEntry>,
 }
 
 /// A change checked and resolved, not yet confirmed or written: what `PUT`,
@@ -1047,6 +1439,9 @@ struct PlannedChange {
     loosened_money: Vec<String>,
     /// The unattended entries with no limits.
     uncapped: Vec<String>,
+    /// The audit entry of the upgrade fill the write makes first, when the
+    /// policy it starts from was not upgraded yet.
+    upgrade_entry: Option<ah_rest_api_contract::ApprovalAuditEntry>,
 }
 
 impl PlannedChange {
@@ -1167,33 +1562,73 @@ async fn plan_change(
     // The current record: the workspace's own, or the tenant default its
     // first write starts from.
     let record = find_policy(state.db.as_ref(), tenant, scope, workspace.as_deref()).await?;
-    let (current, seed_revision) = match (&record, scope, &workspace) {
+    // Whether the policy it starts from carries the upgrade marker (a
+    // policy never written has nothing to fill).
+    let (mut current, seed_revision, upgraded) = match (&record, scope, &workspace) {
         (Some(row), _, _) => {
             let document = policy_document(row)?;
-            (document.policy, document.revision)
+            (
+                document.policy,
+                document.revision,
+                document.admitted_upgraded,
+            )
         }
         (None, PolicyScope::Workspace, Some(_)) => {
             match find_policy(state.db.as_ref(), tenant, PolicyScope::Workspace, None).await? {
                 Some(row) => {
                     let document = policy_document(&row)?;
-                    (document.policy, document.revision)
+                    (
+                        document.policy,
+                        document.revision,
+                        document.admitted_upgraded,
+                    )
                 }
-                None => (CapabilityPolicyBody::default(), 0),
+                None => (CapabilityPolicyBody::default(), 0, true),
             }
         }
-        (None, _, _) => (CapabilityPolicyBody::default(), 0),
+        (None, _, _) => (CapabilityPolicyBody::default(), 0, true),
     };
     if let Some(expected) = based_on {
         if expected != seed_revision {
             return Err(stale(expected, seed_revision));
         }
     }
-    let (body, named) = change.apply(&current)?;
-    let registry = state.capability_registry.as_ref();
+    // Rebuilt first when the served connectors changed (§ "How the sets are
+    // derived").
+    let refreshed = state.capability_registry.refreshed();
+    let registry = refreshed.as_ref();
+    // A policy the start's upgrade fill has not reached (it failed there) is
+    // filled first, and the write stores it with the marker
+    // ([`upgrade_admitted_at_start`]): no write is applied to an unmarked
+    // policy, so no later fill can admit into an entry this write leaves.
+    let mut upgrade = None;
+    if scope == PolicyScope::Workspace && !upgraded {
+        let before = current.effects.clone();
+        if let Some(admitted) = fill_admitted_upgrade(registry, &mut current.effects, false) {
+            if !admitted.is_empty() {
+                upgrade = Some((before, admitted));
+            }
+        }
+    }
+    let (mut body, named, admitted_named) = change.apply(&current)?;
     check_body_shape(scope, &body, registry)?;
+    if scope == PolicyScope::Workspace {
+        // `admitted` of each entry keyed by a capability set: kept as the
+        // request names it (`null` admits nothing), kept from before when
+        // the request does not name it, and filled with the set's
+        // operations' capabilities when the request creates the entry
+        // without it (§ "Capability sets", "Admitted members"). The preview
+        // shows what the fill admitted, as the entry's new value.
+        fill_admitted_on_create(
+            registry,
+            &current.effects,
+            &mut body.effects,
+            &admitted_named,
+        );
+    }
 
     // The effects before and after, for the checks and the audit.
-    let layers_before = cap_layers(state.db.as_ref(), tenant).await?;
+    let layers_before = cap_layers(state.db.as_ref(), tenant, registry).await?;
     let (workspace_body_before, workspace_body_after, layers_after) = match scope {
         PolicyScope::Workspace => (current.clone(), body.clone(), layers_before.clone()),
         PolicyScope::Org => {
@@ -1210,6 +1645,18 @@ async fn plan_change(
     };
     let caps_before = cap_refs(&layers_before);
     let caps_after = cap_refs(&layers_after);
+    let upgrade_entry = upgrade.map(|(before, admitted)| {
+        upgrade_audit_entry(
+            registry,
+            &caps_before,
+            current.preset,
+            &before,
+            &current.effects,
+            &admitted,
+            seed_revision,
+            Some("this write"),
+        )
+    });
     let before = effective_effects(
         registry,
         PolicyRef {
@@ -1223,7 +1670,12 @@ async fn plan_change(
         effects: &workspace_body_after.effects,
     };
     if scope == PolicyScope::Workspace {
-        validate_policy(registry, after_policy, &caps_after).map_err(ServerError::BadRequest)?;
+        // Checked against what the policy held before: an entry kept for a
+        // connector that is no longer installed matches nothing and blocks no
+        // write; only creating one is refused (§ "Capability sets", "When the
+        // store changes").
+        validate_policy_write(registry, &current.effects, after_policy, &caps_after)
+            .map_err(ServerError::BadRequest)?;
         for (raw, entry) in &body.effects {
             let (Some(limits), Ok(key)) =
                 (&entry.limits, ah_rest_api_contract::PolicyKey::parse(raw))
@@ -1278,6 +1730,7 @@ async fn plan_change(
         effective,
         loosened_money,
         uncapped,
+        upgrade_entry,
     })
 }
 
@@ -1366,6 +1819,7 @@ async fn write_policy(
         based_on: plan.based_on,
         body: plan.body,
         change,
+        upgrade_entry: plan.upgrade_entry,
     };
     let updated = commit(
         state,
@@ -1471,6 +1925,7 @@ async fn commit(
         based_on,
         body,
         change,
+        upgrade_entry,
     } = planned;
     let record = match record {
         Some(record) => record,
@@ -1520,6 +1975,15 @@ async fn commit(
                 }
             }
             set_field(document, "revision", &(revision + 1))?;
+            // A workspace policy written now is upgraded: the fill this write
+            // made first is audited before the person's change, and the
+            // marker stored with it.
+            if scope == PolicyScope::Workspace {
+                if let Some(upgrade) = &upgrade_entry {
+                    push_audit(document, upgrade)?;
+                }
+                set_field(document, "admittedUpgraded", &true)?;
+            }
             push_audit(document, &entry)?;
             Ok(None)
         })
@@ -1922,7 +2386,10 @@ pub(crate) async fn judge_step(
     also_requires: &[RequestCategory],
     step: &ApprovalStep,
 ) -> ServerResult<StepVerdict> {
-    let registry = state.capability_registry.as_ref();
+    // A step capability's resolution: no connector changes it, so the
+    // registry is read as last built.
+    let current = state.capability_registry.current();
+    let registry = current.as_ref();
     let (record, body, revision, owner) =
         match workspace_policy(state.db.as_ref(), tenant, workspace).await? {
             Some((row, _)) => {
@@ -2207,11 +2674,13 @@ pub(crate) async fn is_policy_admin(
 /// any grant: `Some(cover)` when the policy decides (denied, or unattended
 /// within the entry's sites and recorded as a use of it), `None` when a grant
 /// or the person decides. The browser host calls this over the daemon's own
-/// database, so it resolves under the built-in registry, whose step
-/// capabilities are the same everywhere.
+/// database, with the registry the daemon's server builds
+/// ([`super::connector_catalog::load_capability_registry`]): the policy and
+/// the caps may name connector keys, which only that registry knows.
 pub(crate) async fn policy_captcha_cover(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
     session_id: &str,
     step: &ApprovalStep,
     attempt_id: &str,
@@ -2223,12 +2692,11 @@ pub(crate) async fn policy_captcha_cover(
     };
     let document = policy_document(&record)?;
     let body = document.policy;
-    let layers = cap_layers(db, tenant).await?;
+    let layers = cap_layers(db, tenant, registry).await?;
     let caps = cap_refs(&layers);
-    let registry = CapabilityRegistry::default();
     let op = Operation::of(Capability::SolveCaptcha.name());
     let resolution = resolve_effect(
-        &registry,
+        registry,
         PolicyRef {
             preset: body.preset,
             effects: &body.effects,

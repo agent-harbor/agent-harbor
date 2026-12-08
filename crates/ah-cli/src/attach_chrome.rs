@@ -23,8 +23,11 @@ pub struct Row {
 }
 
 /// The palette's rows: the in-process palette's own entries, so the two never
-/// drift apart (`ah_tui::live_keys::palette_entries`), with the default keymap
-/// the recorder uses. Commands without a binding are left out, as they are in
+/// drift apart (`ah_tui::live_keys::attach_palette_entries`, the shared
+/// `palette_entries` with the switch named by this viewer's own follower,
+/// `Ctrl+6 t`, which the key scanner reads, rather than the live recorder's
+/// `Tab`), with the default keymap the recorder uses. Commands without a
+/// binding are left out, as they are in
 /// the in-process palette. The recorded-changes command is offered only when
 /// the session takes snapshots (`snapshots`,
 /// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1); the attached viewer has
@@ -37,15 +40,24 @@ pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
         // The attached viewer draws no status-row popup (it has no ratatui
         // frame), so it does not offer the account popup.
         account_popup: false,
+        // Nor New conversation: the attached viewer runs no such command
+        // (its leader reads only the keys of `LEADER_COMMANDS`), and it is
+        // offered only where it can act
+        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18).
+        new_conversation: false,
     };
-    ah_tui::live_keys::palette_entries(&keymap, available, ah_tui::live_keys::LeaderForm::Plain)
-        .into_iter()
-        .filter(|entry| !entry.keys.is_empty())
-        .map(|entry| Row {
-            name: entry.name,
-            keys: entry.keys,
-        })
-        .collect()
+    ah_tui::live_keys::attach_palette_entries(
+        &keymap,
+        available,
+        ah_tui::live_keys::LeaderForm::Plain,
+    )
+    .into_iter()
+    .filter(|entry| !entry.keys.is_empty())
+    .map(|entry| Row {
+        name: entry.name,
+        keys: entry.keys,
+    })
+    .collect()
 }
 
 /// The rows the palette shows for what the user has typed: every row whose
@@ -402,7 +414,11 @@ mod tests {
     fn palette_lists_the_rows_it_is_given() {
         let rows = palette_rows(ah_tui::view_model::FsSnapshotMode::Enabled);
         let bytes = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
-        assert!(bytes.contains("Switch between native and Agent Activity UI"));
+        // The switch's name is its operation's description, the same one the
+        // in-process palette shows.
+        let switch =
+            ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi.english_description();
+        assert!(bytes.contains(switch), "{bytes:?}");
         assert!(bytes.contains("Close session, return to dashboard"));
     }
 
@@ -423,6 +439,33 @@ mod tests {
         assert_eq!(without, others);
         let shown = String::from_utf8_lossy(&palette(40, 120, "", &without)).to_string();
         assert!(!shown.contains(&name), "{shown:?}");
+    }
+
+    /// The switch row names the keys this viewer switches on, leader `t`
+    /// (`specs/TUI-Keyboard-Shortcuts.md`: attach reads `t` or `F4`), not the
+    /// live recorder's `Ctrl+6 Tab`, and lists no workspace tool.
+    #[test]
+    fn palette_rows_name_the_attach_switch_follower() {
+        use ah_tui::view_model::FsSnapshotMode;
+        let name = ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi
+            .english_description()
+            .to_string();
+        let rows = palette_rows(FsSnapshotMode::Enabled);
+        let switch = rows.iter().find(|row| row.name == name).expect("the switch is listed");
+        assert_eq!(switch.keys, "Ctrl+6 t", "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.keys.ends_with(" Tab")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.name.starts_with("Open another")),
+            "attach opens no workspace tool: {rows:?}"
+        );
+        let shown = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
+        assert!(shown.contains("Ctrl+6 t"), "{shown:?}");
+        // SVSB-AREQ18: no New conversation, which the attached viewer cannot run.
+        let new = ah_tui::settings::KeyboardOperation::NewConversation.english_description();
+        assert!(!rows.iter().any(|row| row.name == new), "{rows:?}");
     }
 
     /// A repaint clears, paints the snapshot, then draws the status row.
@@ -540,7 +583,10 @@ mod tests {
                         None,
                         &ah_tui::view_model::context_breakdown::SessionUsage::default(),
                         &mut ah_tui::status_widgets::StatusWidgetHost::default(),
-                        Some(&versions),
+                        ah_tui::view::status_popup::PopupModels {
+                            versions: Some(&versions),
+                            ..Default::default()
+                        },
                         &ah_tui::theme::Theme::default(),
                     );
                 })

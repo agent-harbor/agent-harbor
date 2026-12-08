@@ -59,7 +59,6 @@ fn sandbox_command_child() {
     };
     if std::env::var_os("AH_TEST_ZFS").is_some() {
         use ah_cli::{sandbox::SandboxRunArgs, tui::FsSnapshotsType};
-        use ah_config_types::sandbox::{SandboxConfig, SandboxLimits, SandboxMode};
         use ah_fs_snapshots::FsSnapshotProvider;
         use clap::{Args, FromArgMatches};
         #[allow(clippy::disallowed_methods)]
@@ -75,20 +74,21 @@ fn sandbox_command_child() {
             .try_get_matches_from(["sandbox", "--", "sh", "-ec", &script])
             .unwrap();
         let args = SandboxRunArgs::from_arg_matches(&matches).unwrap();
-        let config = SandboxConfig {
-            mode: Some(SandboxMode::Static),
-            limits: Some(SandboxLimits {
-                pids_max: None,
-                memory_max: None,
-                memory_high: None,
-                cpu_max: None,
-                io_max: None,
-            }),
-            ..Default::default()
-        };
+        // The user layer's `[sandbox] mode = "static"`, which the command
+        // reduces with its flags to its spec.
+        let config = ah_config_types::sandbox_profiles::EffectiveConfig::new(vec![
+            ah_config_types::sandbox_profiles::ConfigLayerView {
+                scope: ah_config_types::policy_floor::ScopeRef::new(
+                    "user",
+                    ah_config_types::policy_floor::ConfigScopeTier::InvokingUser,
+                ),
+                origin: None,
+                document: serde_json::json!({"sandbox": {"mode": "static"}}),
+            },
+        ]);
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(args.run(Some(FsSnapshotsType::Zfs), Some(&config)))
+            .block_on(args.run(Some(FsSnapshotsType::Zfs), &config))
             .unwrap();
         return;
     }
@@ -178,6 +178,7 @@ fn sandbox_command_child() {
         // The daemon directory a launcher names because its environment no
         // longer does (`ah agent start` after its scrub, a sandbox job).
         agent_harbor_daemon_dir: daemon_dir.as_deref(),
+        allow_nested_sandbox: false,
     })
     .unwrap()
     .with_process_config(ProcessConfig {
@@ -262,22 +263,11 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
             "--nocapture",
         ])
         .current_dir(cwd);
-    // A launch creates the Agent Harbor configuration directory and its
-    // daemon's step-up factor file when they are missing
-    // (`AgentHarborProtectedConfig::ensure_exist`), so every run gets its own
-    // configuration and data directories, and the overrides that would name
-    // others are dropped: no test may create them in the real home. A test
-    // that sets these variables itself (`ConfigFixture`) overrides them.
     let ah_dirs = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    scratch_user_env(&mut command, ah_dirs.path());
     // Whatever provider a run ends up on, it may reach only this checkout's
     // snapshot daemon: the machine-wide one would snapshot the host's datasets.
-    command
-        .env("XDG_CONFIG_HOME", ah_dirs.path().join("config"))
-        .env("XDG_DATA_HOME", ah_dirs.path().join("data"))
-        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
-        .env_remove("AH_HOME")
-        .env_remove("AH_DAEMON_DB_PATH")
-        .env_remove("AH_USER_CONFIG_LOCATION");
+    command.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket());
     for (key, value) in env {
         command.env(key, value);
     }
@@ -308,6 +298,81 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     let output = command.reliable_output().unwrap();
     remove_scope(&scope);
     output
+}
+
+/// Give a sandboxed run a scratch user environment in `dir`. A launch creates
+/// the Agent Harbor directories it protects or hides when they are missing
+/// (`AgentHarborProtectedConfig::ensure_exist`,
+/// `ah_domain_types::agent_harbor_state::ensure_state_roots_exist`), resolved
+/// from `HOME` and the XDG base directories, so every run gets its own, and
+/// the overrides that would name others are dropped: no test may create them
+/// in the real home. A test that sets these variables itself
+/// (`ConfigFixture`, a `HOME` of its own) overrides them.
+fn scratch_user_env(command: &mut Command, dir: &Path) {
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    command
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("HOME", home)
+        .env_remove("AH_HOME")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_USER_CONFIG_LOCATION");
+}
+
+/// Every sandboxed run of this file ([`run_sandboxed`]) resolves the Agent
+/// Harbor directories its launch creates inside the fixture, whatever the
+/// test runner exports: the launch's environment is modelled as the
+/// command's own variables over a runner environment that names the real
+/// home and every override, and the directories are resolved from it the way
+/// the launcher resolves them (`linux_state_roots_to_hide`,
+/// `agent_harbor_protected_config`). Checking what the launch resolves,
+/// rather than scanning the real home before and after, is what makes this
+/// sound: the user's live daemon writes to that home on its own.
+#[test]
+fn every_sandboxed_run_creates_its_agent_harbor_directories_in_the_fixture() {
+    use ah_domain_types::agent_harbor_state::{
+        StatePlatform, agent_harbor_protected_config, linux_state_roots_to_hide,
+    };
+    let real = Path::new("/real-home-of-the-test-runner");
+    let runner: std::collections::HashMap<&str, PathBuf> = [
+        ("HOME", real.to_path_buf()),
+        ("XDG_CONFIG_HOME", real.join(".config")),
+        ("XDG_STATE_HOME", real.join(".local/state")),
+        ("XDG_DATA_HOME", real.join(".local/share")),
+        ("AH_HOME", real.join("ah")),
+        ("AH_DAEMON_DB_PATH", real.join("db/daemon.sqlite")),
+        ("AH_USER_CONFIG_LOCATION", real.join("ah.toml")),
+    ]
+    .into_iter()
+    .collect();
+    let dir = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    let mut command = Command::new("true");
+    scratch_user_env(&mut command, dir.path());
+    let explicit: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect();
+    let lookup = |key: &str| match explicit.get(std::ffi::OsStr::new(key)) {
+        Some(value) => value.clone(),
+        None => runner.get(key).map(|path| path.clone().into_os_string()),
+    };
+    let protected = agent_harbor_protected_config(StatePlatform::Linux, &lookup, None, None);
+    let created: Vec<PathBuf> = linux_state_roots_to_hide(&lookup, None)
+        .into_iter()
+        .chain(protected.all().cloned())
+        .collect();
+    assert!(
+        !created.is_empty(),
+        "a launch resolves Agent Harbor directories"
+    );
+    let outside: Vec<_> = created.iter().filter(|path| !path.starts_with(dir.path())).collect();
+    assert!(
+        outside.is_empty(),
+        "a sandboxed run would create these outside its fixture {}: {outside:?}",
+        dir.path().display()
+    );
 }
 
 /// Where fixtures live: not under the host `/tmp`, which the sandbox
@@ -960,6 +1025,17 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
             .prefix("w6f-ah-home-")
             .tempdir_in(fixture_dir())
             .unwrap();
+        // The ZFS sandbox records its workspace in the ledger in `ah_home`
+        // and removes it itself; the guard deletes whatever that removal
+        // left. Declared after `ah_home`, it is dropped before that ledger.
+        let branches = allocates_zfs.then(|| {
+            zfs_branches(
+                "whole_workspace_is_writable",
+                &log_path,
+                ah_home.path(),
+                private_ledger_command,
+            )
+        });
         let identity = ah_cli::branch_context::directory_identity(&ws).unwrap();
         let daemon_socket = daemon_socket();
         let mut env = vec![
@@ -991,6 +1067,9 @@ fn whole_workspace_is_writable(mode: WorkspaceMode) {
         }
         let output = run_sandboxed(&cwd, &env);
         writeln!(log, "sandbox: {output:?}").unwrap();
+        if let Some(branches) = &branches {
+            register_ledger_branches(branches, ah_home.path(), private_ledger_command);
+        }
         if let Some(host_snapshots) = &host_snapshots {
             host_snapshots.assert_none_new(&log_path.display().to_string());
         }
@@ -1074,6 +1153,12 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
     fs::create_dir_all(&cwd).unwrap();
     let home = fixture.path().join("ah-home");
     fs::create_dir_all(&home).unwrap();
+    let branches = zfs_branches(
+        "member_created_branch_static_workspace_commits",
+        &log_path,
+        &home,
+        branch_command,
+    );
     let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
     let command = || branch_command(&home);
     let mut script = format!(
@@ -1117,6 +1202,13 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
             .unwrap();
         writeln!(log, "create: {created:?}").unwrap();
         assert!(created.status.success(), "create: {}", log_path.display());
+        let created: serde_json::Value = serde_json::from_slice(&created.stdout)
+            .unwrap_or_else(|error| panic!("create --json ({error}): {}", log_path.display()));
+        branches.register_branch(
+            created["branch_id"].as_str().unwrap_or_else(|| {
+                panic!("create --json has no branch_id: {}", log_path.display())
+            }),
+        );
         launch.args(["branch", "exec", &name, "--"]);
     }
     let output = launch
@@ -1125,6 +1217,13 @@ fn member_created_branch_static_workspace_commits(create_exec: bool) {
         .reliable_output()
         .unwrap();
     writeln!(log, "exec: {output:?}").unwrap();
+    // `--exec` prints the command's output, not the branch: its id is looked
+    // up by the name, once the launch has returned.
+    if create_exec {
+        if let Some(id) = branch_id_named(&home, &name) {
+            branches.register_branch(&id);
+        }
+    }
     let deleted = command().args(["branch", "delete", &name]).reliable_output().unwrap();
     writeln!(log, "delete: {deleted:?}").unwrap();
     host_snapshots.assert_none_new(&log_path.display().to_string());
@@ -1198,6 +1297,12 @@ fn w6h_saved_branch_survives_source_changes() {
     fs::create_dir_all(&cwd).unwrap();
     let home = fixture.path().join("home");
     fs::create_dir_all(&home).unwrap();
+    let branches = zfs_branches(
+        "w6h_saved_branch_survives_source_changes",
+        &path,
+        &home,
+        branch_command,
+    );
     let name = format!("w6h-{}", uuid::Uuid::new_v4());
     let created = branch_command(&home)
         .current_dir(&cwd)
@@ -1215,6 +1320,13 @@ fn w6h_saved_branch_survives_source_changes() {
         .unwrap();
     writeln!(log, "create: {created:?}").unwrap();
     assert!(created.status.success(), "{}", path.display());
+    let id = branch_id_named(&home, &name).unwrap_or_else(|| {
+        panic!(
+            "the created branch {name} is not listed: {}",
+            path.display()
+        )
+    });
+    branches.register_branch(&id);
     fs::write(ws.join("x/.repro-workspace.toml"), "").unwrap();
     let script = format!(
         "test \"$AH_BRANCH_PATH\" = '{}'; test \"$PWD\" = '{}'; printf recovered",
@@ -1257,6 +1369,115 @@ fn w6h_saved_branch_survives_source_changes() {
 /// This checkout's snapshot daemon socket; the machine-wide one is refused.
 fn daemon_socket() -> String {
     host_zfs_isolation::isolated_snapshots_socket()
+}
+
+/// [`branch_command`] on the ledger a [`run_sandboxed`] run keeps in its
+/// `AH_HOME`: the run drops `AH_DAEMON_DB_PATH` ([`scratch_user_env`]), so
+/// the guard must too, or it would read (and delete from) another ledger.
+fn private_ledger_command(ah_home: &Path) -> Command {
+    let mut cmd = branch_command(ah_home);
+    cmd.env_remove("AH_DAEMON_DB_PATH");
+    cmd
+}
+
+/// The ZFS teardown guard of a test whose branches live in the ledger
+/// `ah(ah_home)` reaches: each registered branch is deleted with `ah branch
+/// delete`, so a test that fails half-way still leaves nothing on the shared
+/// test dataset
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+/// Declare it after whatever holds `ah_home`, so it is dropped first.
+///
+/// The tests delete their branches themselves, because the delete is part of
+/// what they check; the guard then finds them gone. `ah branch delete`
+/// refuses a branch it already deleted ("was already deleted at") or has no
+/// row for ("no branch '<id>' in the local resource-intent ledger"): both
+/// mean there is nothing left to delete. Whether the datasets really went is
+/// the guard's own re-listing, not this exit status.
+fn zfs_branches(
+    label: &str,
+    log_path: &Path,
+    ah_home: &Path,
+    ah: fn(&Path) -> Command,
+) -> host_zfs_isolation::ZfsTestBranches {
+    let guard = host_zfs_isolation::ZfsTestBranches::capture(label);
+    guard.set_hint(format!("see {}", log_path.display()));
+    let ah_home = ah_home.to_path_buf();
+    guard.set_deleter(move |branch| {
+        let out = ah(&ah_home)
+            .args(["branch", "delete", branch])
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {branch}`: {error}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success()
+            || stderr.contains("was already deleted at")
+            || stderr.contains(&format!(
+                "no branch '{branch}' in the local resource-intent ledger"
+            ))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "`ah branch delete {branch}` failed ({}):\nstdout:\n{}\nstderr:\n{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        ))
+    });
+    guard
+}
+
+/// Register with `branches` every branch the ledger `ah(ah_home)` reaches
+/// still holds resources for (`ah branch resources`, which leaves reaped
+/// branches out). A sandbox run prints no branch id: it records its ZFS
+/// workspace in that ledger under a fresh `branch-<uuid>`
+/// (`prepare_durable_zfs_workspace`) and removes it when it ends, so a
+/// branch still listed there is one that removal left behind.
+fn register_ledger_branches(
+    branches: &host_zfs_isolation::ZfsTestBranches,
+    ah_home: &Path,
+    ah: fn(&Path) -> Command,
+) {
+    let out = ah(ah_home).args(["branch", "resources", "--json"]).reliable_output().unwrap();
+    assert!(
+        out.status.success(),
+        "`ah branch resources --json` failed, so the run's leftovers cannot be found: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah branch resources --json` is not JSON ({error}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    for row in listing["branches"].as_array().into_iter().flatten() {
+        if let Some(id) = row["branch_id"].as_str() {
+            branches.register_branch(id);
+        }
+    }
+}
+
+/// The id of the branch created with `--name name` in the ledger in `home`.
+fn branch_id_named(home: &Path, name: &str) -> Option<String> {
+    let out = branch_command(home)
+        .args(["branch", "list", "--json"])
+        .reliable_output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`ah branch list --json` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah branch list --json` is not JSON ({error}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    listing["branches"]
+        .as_array()?
+        .iter()
+        .find(|row| row["name"] == name)
+        .and_then(|row| row["branch_id"].as_str())
+        .map(str::to_string)
 }
 
 /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the
@@ -1889,9 +2110,15 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
 /// development build's per-worktree one and for a daemon the launcher names;
 /// and the agent's environment carries the agent-sandbox marker
 /// (`AH_AGENT_SANDBOX=1`), so the Agent Harbor processes it runs never try to
-/// load the key. The control is a sibling file in the same directory that the
-/// sandbox does not hide: it is readable, so the key file's hiding is the
-/// sensitive set's doing, not a hidden directory.
+/// load the key. In the release and development layouts the daemon
+/// directory is a state root or lies in one, which the Linux sandbox hides
+/// whole (`sandbox_core`'s `hide_state_roots_whole`, SDS1 note of
+/// 2026-11-25), so a sibling file in it is unreadable too. A named daemon
+/// directory outside every state root is not Agent Harbor's to hide whole
+/// (`linux_state_roots_to_hide`): only its sensitive entries are hidden, and
+/// the sibling stays readable. The control is a file in the fixture home,
+/// outside every Agent Harbor directory, which the same run reads, so the
+/// hiding is the sandbox's doing and not a broken script.
 #[test]
 fn sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked() {
     let (mut log, log_path) = test_log("sds3-daemon-key-file");
@@ -1910,21 +2137,36 @@ fn sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked() {
             fs::create_dir_all(&dir).unwrap();
             let key_file = dir.join(ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME);
             fs::write(&key_file, KEY_CONTENT).unwrap();
-            let sibling = dir.join("sds3-control.txt");
+            let sibling = dir.join("sds3-sibling.txt");
             fs::write(&sibling, CONTROL_CONTENT).unwrap();
+            let control = fixture.home.join("sds3-control.txt");
+            fs::write(&control, CONTROL_CONTENT).unwrap();
             let script = format!(
                 "if grep -q '{KEY_CONTENT}' '{0}' 2>/dev/null; then echo daemon-key-readable; \
                  else echo daemon-key-hidden; fi; \
                  if grep -q '{CONTROL_CONTENT}' '{1}' 2>/dev/null; then echo sibling-readable; \
                  else echo sibling-hidden; fi; \
-                 echo \"sandbox-marker=${{{2}:-unset}}\"",
+                 if grep -q '{CONTROL_CONTENT}' '{2}' 2>/dev/null; then echo control-readable; \
+                 else echo control-hidden; fi; \
+                 echo \"sandbox-marker=${{{3}:-unset}}\"",
                 key_file.display(),
                 sibling.display(),
+                control.display(),
                 ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV,
             );
             let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
             writeln!(log, "{layout} static={static_mode}: {lines:?}").unwrap();
-            for expected in ["daemon-key-hidden", "sibling-readable", "sandbox-marker=1"] {
+            let sibling_expected = if layout == "named" {
+                "sibling-readable"
+            } else {
+                "sibling-hidden"
+            };
+            for expected in [
+                "daemon-key-hidden",
+                sibling_expected,
+                "control-readable",
+                "sandbox-marker=1",
+            ] {
                 if !lines.iter().any(|line| line == expected) {
                     failures.push(format!(
                         "{layout} static={static_mode}: expected {expected} in {lines:?}"
@@ -2486,7 +2728,7 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -2501,7 +2743,9 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -2655,6 +2899,7 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             .unwrap();
         let ungranted_token =
             state.sdk_tokens.mint_session_capability_token(&sessions[1], &[]).unwrap();
+        let index_state = state.clone();
         let server = ah_rest_server::Server::with_state(config, state).await.unwrap();
         let bound = server.bind().await.unwrap();
         let gui_addr = bound.local_addr();
@@ -2667,6 +2912,17 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             let _ = bound.serve().await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The server opens the session index in the background, and a history
+        // read while it opens is answered 503 ("the session index is still
+        // opening") by design (specs/Encrypted-Chat-History-Database.md, "The
+        // migration never blocks the server", step 1). The probes below are
+        // about the sandbox boundary, so they start once the store is ready.
+        ah_rest_server::session_index::index_store_when_ready(
+            &index_state,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("the session index opens");
         (session_url, gui_addr, granted_token, ungranted_token)
     });
     let db_header = fs::read(&db_path).unwrap();

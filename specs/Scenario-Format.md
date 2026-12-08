@@ -725,11 +725,10 @@ actual work the agent does in response to LLM instructions.
   - `requiresMode`: a capability predicate; only agents whose `(agent, version)`
     resolves — against the capability model — to genuinely offering this mode
     execute the event. Defaults to `plan` for `enterPlanMode`.
-  - **Skip-vs-fail semantics** during playback: an agent that does not match the
-    restriction, or that genuinely LACKS the mode, SKIPS the event as a benign
-    recorded no-op (NOT an error). An agent that should offer the mode (the
-    capability model gates a facet on it) but has no known native entry mechanism
-    is an explicit HARD FAILURE carrying the capability reason. In the native-TUI
+  - **Skip-vs-fail semantics** during playback are those of
+    [Agent Capability Model § Playback semantics](Agent-Capability-Model.md#playback-semantics):
+    a benign recorded skip for an agent the restriction excludes, a hard failure
+    for one that should offer the mode but cannot be driven into it. In the native-TUI
     recorder path the resolved native entry (e.g. Codex's Plan-mode entry) is
     injected into the recorder PTY before the scripted turn.
 
@@ -1702,7 +1701,8 @@ Transcript entries, rendered by `ClaudeTranscript` as the lines Claude Code
 2.1.312 writes: `userPrompt { origin }` (a meta line for origins other than
 `human` and `task-notification`), `metaPrompt { text }`, `localCommand
 { name }`, `interrupt {}`, `sendMessageResumed { agentId }`, `wakeupFires
-{}`, `compactSummary {}`, `apiError {}`, `toolResultInterrupted
+{}`, `compactSummary {}`, `apiError {}`, `turnDuration {}` (the `system`
+`turn_duration` line that ends a turn), `toolResultInterrupted
 { toolUseId }`, `asyncAgentLaunched { agentId,
 description }`, `toolCall { toolUseId, name }`, `toolResult { toolUseId }`,
 `backgroundCommand { taskId, command, auto }`, `monitor { taskId,
@@ -1716,6 +1716,81 @@ timeoutMs, persistent }`, `scheduleWakeup { inSeconds }`,
 `toolExecutions`, `background`, `watchers`, `schedules` and `queuedInput`
 are checked when given. A `needsInput` that contradicts the state is a load
 error, as is a step with no `expect`.
+
+### Fleet scenarios (FES-M0)
+
+> **Status:** ✓ Approved by the operator, 2026-11-26. Not implemented yet:
+> FES-M1 of `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds
+> it. Design: it serves FES-AREQ9 and FES-AREQ10
+> ([Session-Lifecycle.md](Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0))
+> by letting front-ends test those behaviors against the mock server.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): fleet scenarios approved.
+
+A **fleet scenario** describes several sessions, each with its own timeline,
+and the fleet-level events around them, so a front-end's tests can watch a
+fleet appear, change and need input without a real server or real agents. The
+mock server plays it (`mock_server --scenario <file>`); the front-end talks to
+the mock exactly as it would to a server.
+
+Fleet scenarios are a separate file kind, like session-state scenarios, under
+`tests/scenarios/fleet/`, loaded by `ah_scenario_format` as `FleetScenario`. A
+file is:
+
+```yaml
+name: three_front_ends_one_waits # equals the file name
+description: optional prose
+sessions:
+  - id: s-webui
+    originFrontEnd: webui
+    startAtMs: 0
+    agent: mock
+    timeline: [] # the single-session timeline format above, unchanged
+  - id: s-lite
+    originFrontEnd: ah-lite
+    direct: true # registered as a direct session, not created by the server
+    startAtMs: 1500
+    timeline: []
+  - id: s-tui
+    originFrontEnd: tui
+    startAtMs: 3000
+    timeline: []
+fleet:
+  - [4000, { statusChanged: { session: s-webui, status: completed } }]
+  - [5000, { inboxItem: { session: s-tui, kind: agent_question, text: 'Use the v2 API?' } }]
+  - [9000, { sessionRemoved: { session: s-lite } }]
+```
+
+- **One clock.** The fleet has one clock in milliseconds from the start of
+  playback. A session's `startAtMs` is when it appears (on
+  `GET /api/v1/sessions` and as `session_created` on the lifecycle feed), and
+  its timeline's times count from then. `GET /__mock__/state` reports the fleet
+  clock, so a test can wait for a point in the fleet rather than for wall time.
+- **Fleet events** are `[atMs, event]` pairs: `sessionStarted` (a session
+  started elsewhere, for a session listed with `startAtMs` omitted),
+  `statusChanged`, `sessionRemoved`, `inboxItem` (added, with `kind` and
+  `text`) and `inboxItemAnswered`. Later milestones add their own
+  (initiative progress, FES-M3; test-run events, FES-M6) without changing these.
+
+  <!-- cspell:ignore inboxitemanswered (the issue file's name) -->
+
+  _Proposed amendment 2026-11-30 (issue
+  `2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox`):
+  `inboxItemAnswered` answers the question the session's `inboxItem`
+  asked, as a person's answer does. The session receives the answer as its
+  input and runs on. Its item leaves `GET /api/v1/inbox`, and
+  `GET /api/v1/inbox/events` names it in `left`. Until this amendment the
+  mock only set the session `running`. A question outlives its agent's run,
+  so the item stayed listed. The mock's inbox follows the events a scenario
+  plays, as a server's does, so its feed moves as items arrive and leave._
+
+- **Compatibility.** Every existing scenario stays valid and is not a fleet
+  scenario. The loader accepts a fleet scenario only from a file with a
+  `sessions:` list; a fleet of one session with no `fleet:` events plays as that
+  session's scenario does today.
+- A load error names the file and the entry: an unknown session id in a fleet
+  event, two sessions with one id, an event before its session starts, or a
+  `direct` session without an `originFrontEnd`.
 
 ### References
 

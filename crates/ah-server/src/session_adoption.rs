@@ -14,8 +14,10 @@
 //! reconnects later finds that mark as its session's latest word and the
 //! daemon adopts the session again: it records `running` and clears the row's
 //! end. A session that ended any other way — its own terminal status, its
-//! agent's exit (`ExitStatus` / `PtyExit`), the disconnect marker after a live
-//! recorder left — carries no such mark and is never revived.
+//! agent's exit (`ExitStatus` / `PtyExit`) — carries no such mark and is never
+//! revived. One the disconnect marker interrupted while the daemon ran is
+//! revived by its returning recorder too, unless its agent's exit is recorded
+//! or an operator stopped it (`RecordingAggregator::adopt_reconnected_session`).
 //!
 //! Recordings written before the mark existed read as ended by their
 //! `stopped`, as before. Recordings a daemon before NI-OD5 marked carry a
@@ -64,6 +66,11 @@ pub struct RecordedLifecycle {
     pub stopped_by_startup_reconciliation_at: Option<u64>,
     /// The agent's exit is recorded after the latest status event.
     pub exited: bool,
+    /// The agent's exit is recorded after the latest `running` status: the
+    /// execution ended, whatever status was written after it (the startup
+    /// reconciliation interrupts such a session without its mark). A
+    /// returning recorder does not revive it.
+    pub exited_since_running: bool,
 }
 
 impl RecordedLifecycle {
@@ -84,11 +91,15 @@ impl RecordedLifecycle {
                         SessionStatus::Interrupted | SessionStatus::Stopped
                     )
                 });
+                if status.status == SessionStatus::Running {
+                    self.exited_since_running = false;
+                }
                 self.latest_status = Some(status.status.clone());
                 self.exited = false;
             }
             SessionEvent::Log(SessionLogEvent { message, .. }) if is_exit_log(message) => {
                 self.exited = true;
+                self.exited_since_running = true;
             }
             _ => {}
         }
@@ -192,10 +203,12 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// session that ended long ago.
 ///
 /// A direct session (another machine registered it here and uploads its
-/// recording; [`ah_local_db::DirectSessions`]) is never spared: it has no
-/// recorder on this machine, the aggregator never decides it, and a spared
-/// row would stay `running` however long its origin is gone. It is
-/// interrupted as it was stopped before adoption existed; a live origin registers it again.
+/// recording; [`ah_local_db::DirectSessions`]) is never interrupted, with or
+/// without `recordings_dir`: its recorder runs on its origin, which decides
+/// how it stands and registers it again on its new connection, with the
+/// status it has there. A restart of this server stops none of them
+/// (operator decision of 2026-11-26, `specs/Auto-Daemonization.md`
+/// § Foreground reconnection, "Adoption", step 1).
 pub async fn interrupt_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
@@ -205,102 +218,77 @@ pub async fn interrupt_persisted_running_sessions(
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
     let mut spared = live_runner_sessions.clone();
-    if let Some(recordings_dir) = recordings_dir {
-        let direct: HashSet<String> =
-            ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
-        for row in sessions.list_by_status("running").await? {
-            if !direct.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
-                spared.insert(row.id);
-            }
+    spared.extend(ah_local_db::DirectSessions::all_session_ids(pool).await?);
+    for row in sessions.list_by_status("running").await? {
+        if spared.contains(&row.id) {
+            continue;
+        }
+        // A session whose agent process lives is running, whatever else the
+        // start finds or misses about it (G7: a session the start judged
+        // before its runner reference or recording existed).
+        if agent_process_lives(row.pid_agent, &row.started_at)
+            || recordings_dir.is_some_and(|dir| recording_awaits_its_recorder(dir, &row.id))
+        {
+            spared.insert(row.id);
         }
     }
     sessions.mark_running_sessions_interrupted_except(ended_at, &spared).await
 }
 
-/// The file in a session's recording directory naming the process of its
-/// attested recorder ([`record_recorder_process`]).
-pub const RECORDER_PROCESS_FILE: &str = "recorder-process.json";
-
-/// The recorder process a daemon saw register a session's control link: its
-/// pid, and on Linux its start time, so a reused pid is not mistaken for it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RecorderProcess {
-    pub pid: u32,
-    /// `/proc/<pid>/stat` field 22 (start time in clock ticks since boot).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_ticks: Option<u64>,
+/// Whether `pid_agent` names the session's agent process, alive now: the pid
+/// is alive and, where the process's start time can be read (Linux), the
+/// process started no earlier than [`AGENT_START_SLACK`] before the session
+/// row did, so a pid the system reused for an older process is not taken for
+/// the agent. Elsewhere a live pid is taken as the agent.
+pub fn agent_process_lives(pid_agent: Option<i64>, session_started_at: &str) -> bool {
+    let Some(pid) = pid_agent.and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0) else {
+        return false;
+    };
+    if !crate::pidfile::is_pid_alive(pid) {
+        return false;
+    }
+    let (Some(process_started), Ok(session_started)) = (
+        process_start_unix_secs(pid),
+        chrono::DateTime::parse_from_rfc3339(session_started_at),
+    ) else {
+        return true;
+    };
+    process_started + AGENT_START_SLACK.as_secs() as i64 >= session_started.timestamp()
 }
 
-impl RecorderProcess {
-    /// The process `pid` as it is now.
-    pub fn of(pid: u32) -> Self {
-        Self {
-            pid,
-            start_ticks: process_start_ticks(pid),
-        }
-    }
+/// How long before its session row an agent process may have started (the
+/// launch spawns the agent and writes the row in either order).
+pub const AGENT_START_SLACK: std::time::Duration = std::time::Duration::from_secs(120);
 
-    /// Whether this process still runs: the pid is alive and, where the
-    /// start time was recorded, started at that time.
-    pub fn alive(&self) -> bool {
-        crate::pidfile::is_pid_alive(self.pid)
-            && match self.start_ticks {
-                Some(recorded) => process_start_ticks(self.pid) == Some(recorded),
-                None => true,
-            }
-    }
-}
-
+/// When the process `pid` started, in seconds since the Unix epoch: the boot
+/// time (`/proc/stat` `btime`) plus its start ticks over the clock rate.
 #[cfg(target_os = "linux")]
-fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name (field 2) is parenthesized and may contain spaces and
-    // parentheses, so fields are counted from the last `)`: field 3 is the
-    // first after it, and the start time is field 22.
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    after_name.split_whitespace().nth(22 - 3)?.parse().ok()
+fn process_start_unix_secs(pid: u32) -> Option<i64> {
+    let ticks = process_start_ticks(pid)?;
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot: i64 =
+        stat.lines().find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()?;
+    // SAFETY: sysconf reads a constant of the running system.
+    let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hertz <= 0 {
+        return None;
+    }
+    Some(boot + (ticks / hertz as u64) as i64)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_start_ticks(_pid: u32) -> Option<u64> {
+fn process_start_unix_secs(_pid: u32) -> Option<i64> {
     None
 }
 
-/// Record that the recorder of `session_id` is the process `pid`
-/// (`specs/Live-Upgrades.md` § Daemon replacement: a restart stops only a
-/// session whose runner is gone). Written when an attested recorder
-/// registers its control link, read by the next daemon's startup
-/// reconciliation ([`recorded_recorder_alive`]).
-pub fn record_recorder_process(recordings_dir: &Path, session_id: &str, pid: u32) -> Result<()> {
-    if !is_safe_session_id_component(session_id) {
-        anyhow::bail!("session id {session_id:?} is not a safe path component");
-    }
-    let dir = recordings_dir.join(session_id);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| !metadata.is_dir()) {
-        anyhow::bail!("{} is not a directory", dir.display());
-    }
-    let path = dir.join(RECORDER_PROCESS_FILE);
-    // A fresh name opened with `create_new` (`O_EXCL`), so neither a planted
-    // symlink nor a concurrent registration of the same session redirects or
-    // interleaves the write; the rename replaces the record atomically.
-    let tmp = dir.join(format!(
-        "{RECORDER_PROCESS_FILE}.{}.{}.tmp",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let write = || -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(&serde_json::to_vec(&RecorderProcess::of(pid))?)?;
-        std::fs::rename(&tmp, &path)
-    };
-    if let Err(error) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error).with_context(|| format!("writing {}", path.display()));
-    }
-    Ok(())
-}
+// The attested recorder's record lives in `ah_core::recorder_process`, where
+// the REST server's session view reads it too; re-exported for this crate's
+// callers.
+#[cfg(target_os = "linux")]
+use ah_core::recorder_process::process_start_ticks;
+pub use ah_core::recorder_process::{
+    RECORDER_PROCESS_FILE, RecorderProcess, record_recorder_process, recorded_recorder_alive,
+};
 
 /// The key of a runner's activation-store live reference that holds its
 /// [`RecorderProcess::start_ticks`], so a reader can tell the runner from a
@@ -308,25 +296,10 @@ pub fn record_recorder_process(recordings_dir: &Path, session_id: &str, pid: u32
 /// § Defects, "Stale runner references").
 pub const RUNNER_PROCESS_START_TICKS: &str = "process_start_ticks";
 
-/// Whether the recorder last recorded for `session_id` still runs. No record,
-/// an unreadable one, or an unsafe id: no.
-pub fn recorded_recorder_alive(recordings_dir: &Path, session_id: &str) -> bool {
-    if !is_safe_session_id_component(session_id) {
-        return false;
-    }
-    let path = recordings_dir.join(session_id).join(RECORDER_PROCESS_FILE);
-    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<RecorderProcess>(&bytes).ok())
-        .is_some_and(|process| process.alive())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_rest_api_contract::SessionLogLevel;
 
     fn status(status: SessionStatus, at: u64) -> SessionEvent {
         SessionEvent::status(status, at)
@@ -339,6 +312,32 @@ mod tests {
             None,
             5,
         )
+    }
+
+    /// An exit recorded after the session last ran stays recorded through
+    /// the statuses written after it, until the session runs again.
+    #[test]
+    fn an_exit_since_the_session_last_ran_survives_later_statuses() {
+        let exit = SessionEvent::log(SessionLogLevel::Info, "[exit] status=0".into(), None, 2);
+        let ran_exited_interrupted = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit.clone(),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(ran_exited_interrupted.exited_since_running);
+        assert!(!ran_exited_interrupted.exited);
+        let ran_again = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit,
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+            SessionEvent::status(SessionStatus::Running, 4),
+        ]);
+        assert!(!ran_again.exited_since_running);
+        let interrupted_without_exit = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(!interrupted_without_exit.exited_since_running);
     }
 
     #[test]
@@ -416,5 +415,31 @@ mod tests {
         let lifecycle = RecordedLifecycle::from_events(&exited);
         assert!(lifecycle.exited);
         assert!(!lifecycle.awaits_its_recorder());
+    }
+
+    /// G7: the start spares a session whose agent process lives. A live pid
+    /// whose process started with (or after) the session counts; no pid, a
+    /// dead pid, and (where start times can be read) a process that started
+    /// long before the session, which is a reused pid, do not. Against real
+    /// processes: this test's own and a child that has exited.
+    #[test]
+    fn an_agent_process_lives_only_when_its_pid_is_the_sessions_live_process() {
+        let me = i64::from(std::process::id());
+        let now = chrono::Utc::now();
+        assert!(agent_process_lives(Some(me), &now.to_rfc3339()));
+        assert!(!agent_process_lives(None, &now.to_rfc3339()));
+        assert!(!agent_process_lives(Some(0), &now.to_rfc3339()));
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let dead = i64::from(child.id());
+        child.wait().expect("reap true");
+        assert!(!agent_process_lives(Some(dead), &now.to_rfc3339()));
+        // A session started a day after this process did: on Linux, where
+        // the process's start time is read, this pid is not its agent.
+        let later = (now + chrono::Duration::days(1)).to_rfc3339();
+        assert_eq!(
+            agent_process_lives(Some(me), &later),
+            !cfg!(target_os = "linux"),
+            "a process that started before the session (beyond the slack) is a reused pid"
+        );
     }
 }

@@ -42,6 +42,7 @@ fn test_a_claim_refuses_another_manager_and_renews_for_its_own() {
         claims.claim("item", "manager-a", NOW),
         Ok(InboxClaim {
             claimant: "manager-a".into(),
+            taken_at_ms: NOW,
             expires_at_ms: NOW + LAPSE,
         })
     );
@@ -49,13 +50,16 @@ fn test_a_claim_refuses_another_manager_and_renews_for_its_own() {
         claims.claim("item", "manager-b", NOW + 1_000),
         Err(InboxClaim {
             claimant: "manager-a".into(),
+            taken_at_ms: NOW,
             expires_at_ms: NOW + LAPSE,
         })
     );
-    // Renewal moves the lapse.
+    // Renewal moves the lapse, and keeps when the claim was taken.
     assert_eq!(
-        claims.claim("item", "manager-a", NOW + 60_000).map(|c| c.expires_at_ms),
-        Ok(NOW + 60_000 + LAPSE)
+        claims
+            .claim("item", "manager-a", NOW + 60_000)
+            .map(|c| (c.taken_at_ms, c.expires_at_ms)),
+        Ok((NOW, NOW + 60_000 + LAPSE))
     );
     // Another item is independent.
     assert!(claims.claim("other", "manager-b", NOW).is_ok());
@@ -168,4 +172,181 @@ fn test_a_session_hold_lapses_and_is_released_by_its_holder() {
         None,
         "a lapsed hold is pruned"
     );
+}
+
+fn delivered_answer(
+    item: &str,
+    operation: &str,
+) -> ah_rest_api_contract::ManagerDecisionDeliveryResponse {
+    ah_rest_api_contract::ManagerDecisionDeliveryResponse {
+        session_id: "s".into(),
+        item_id: item.into(),
+        operation_id: operation.into(),
+        outcome: ah_rest_api_contract::ManagerDecisionOutcome::Delivered,
+        reason: None,
+    }
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "At
+/// most once" and "An item already answered"). A retry of a delivered
+/// decision by its claimant is answered as it was; once an item is answered,
+/// every further decision for it is refused, under any operation id and for
+/// any claimant (the same operation id from another claimant included),
+/// until the item leaves the inbox. A delivery that ended without
+/// delivering frees the item; one in progress holds it.
+#[test]
+fn test_an_answered_item_refuses_every_further_decision_until_it_leaves() {
+    let claims = InboxClaims::default();
+    let ledger = claims.decisions();
+    let item = format!("s@{NOW}");
+    let first = DecisionFor {
+        session_id: "s",
+        operation_id: "op-1",
+        item_id: &item,
+        request_id: Some("toolu_1"),
+        claimant: "evaluation-scheduler:a",
+    };
+    assert_eq!(ledger.begin(&first), DecisionBegun::Fresh);
+    let second = DecisionFor {
+        operation_id: "op-2",
+        claimant: "evaluation-scheduler:b",
+        ..first
+    };
+    assert_eq!(
+        ledger.begin(&second),
+        DecisionBegun::ItemInFlight,
+        "a delivery in progress holds the item"
+    );
+    ledger.delivered(&first, delivered_answer(&item, "op-1"));
+    assert!(ledger.answered(&item, Some("toolu_1")));
+
+    assert_eq!(
+        ledger.begin(&first),
+        DecisionBegun::Delivered(delivered_answer(&item, "op-1")),
+        "the claimant's retry is answered as it was"
+    );
+    assert_eq!(ledger.begin(&second), DecisionBegun::Answered);
+    let same_operation_other_claimant = DecisionFor {
+        claimant: "evaluation-scheduler:b",
+        ..first
+    };
+    assert_eq!(
+        ledger.begin(&same_operation_other_claimant),
+        DecisionBegun::Answered
+    );
+    let another_request = DecisionFor {
+        operation_id: "op-3",
+        request_id: Some("toolu_2"),
+        ..second
+    };
+    assert_eq!(
+        ledger.begin(&another_request),
+        DecisionBegun::Fresh,
+        "another wait of the session is another item"
+    );
+    ledger.abandon(&another_request);
+    assert!(
+        !ledger.answered(&item, Some("toolu_2")),
+        "abandoned, it frees the item"
+    );
+
+    claims.end(&item);
+    assert!(
+        !ledger.answered(&item, Some("toolu_1")),
+        "the item left the inbox"
+    );
+    assert_eq!(ledger.begin(&second), DecisionBegun::Fresh);
+}
+
+/// B35 (decided 2026-11-26 by operator, relayed by fm-mgr): the user's send
+/// wins. It ends every Manager's claim on the session's items, signals the
+/// session's evaluations to end, and refuses a Manager's claim for one claim
+/// lifetime, naming the operator; a Manager session's hold of its own
+/// session stands. A send that failed gives the items back.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn the_users_send_ends_the_managers_claims_and_holds_the_items_for_a_lifetime() {
+    let claims = InboxClaims::default();
+    let mut cancelled = claims.cancellations();
+    claims.claim("s@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    claims.claim("other@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    claims.hold_session("s", "s", NOW).expect("held");
+
+    let ended = claims.operator_answers("s", NOW + 1_000);
+    assert_eq!(
+        ended.iter().map(|claim| claim.claimant.as_str()).collect::<Vec<_>>(),
+        ["evaluation-scheduler:a"],
+        "the Manager's claim on the item ends, the session's own hold stands"
+    );
+    assert_eq!(
+        cancelled.try_recv().as_deref(),
+        Ok("s"),
+        "the session's evaluations end"
+    );
+    let refused = claims.claim("s@1", "evaluation-scheduler:a", NOW + 2_000);
+    assert_eq!(
+        refused.as_ref().map_err(|held| held.claimant.as_str()),
+        Err(OPERATOR_CLAIMANT),
+        "a Manager is refused, naming the operator"
+    );
+    assert_eq!(
+        claims.holder("s@2", NOW + 2_000).map(|claim| claim.claimant),
+        Some(OPERATOR_CLAIMANT.to_string()),
+        "every item of the session"
+    );
+    assert!(
+        claims.claim("other@1", "evaluation-scheduler:a", NOW + 2_000).is_ok(),
+        "another session's item is untouched"
+    );
+    assert!(
+        claims.claim("s@1", "evaluation-scheduler:a", NOW + 1_000 + LAPSE).is_ok(),
+        "after one claim lifetime a Manager may claim it again"
+    );
+
+    let withdrawn = InboxClaims::default();
+    withdrawn.operator_answers("s", NOW);
+    withdrawn.operator_withdraws("s");
+    assert!(
+        withdrawn.claim("s@1", "m", NOW + 1).is_ok(),
+        "a failed send gives it back"
+    );
+}
+
+/// B35: the stop action ends the Manager's claim on one item and keeps the
+/// item for the operator until its wait ends, past any claim lifetime; the
+/// item's end frees the id.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/REST-Service/API.md#stop-the-managers-activity-on-an-item
+#[test]
+fn a_stop_keeps_the_item_for_the_operator_until_its_wait_ends() {
+    let claims = InboxClaims::default();
+    let mut cancelled = claims.cancellations();
+    claims.claim("s@1", "evaluation-scheduler:a", NOW).expect("claimed");
+    let ended = claims.stop_manager("s@1", NOW + 1_000).expect("a Manager held it");
+    assert_eq!(ended.claimant, "evaluation-scheduler:a");
+    assert_eq!(cancelled.try_recv().as_deref(), Ok("s"));
+    assert_eq!(
+        claims.stop_manager("s@1", NOW + 2_000),
+        None,
+        "nothing left to end"
+    );
+    let held = claims.holder("s@1", NOW + 100 * LAPSE).expect("held");
+    assert_eq!(held.claimant, OPERATOR_CLAIMANT);
+    assert_eq!(held.taken_at_ms, NOW + 1_000);
+    claims.prune_lapsed(NOW + 100 * LAPSE);
+    assert!(
+        claims.claim("s@1", "evaluation-scheduler:a", NOW + 100 * LAPSE).is_err(),
+        "still the operator's"
+    );
+    assert!(
+        claims.claim("s@2", "evaluation-scheduler:a", NOW).is_ok(),
+        "only that item"
+    );
+    claims.end("s@1");
+    assert!(claims.claim("s@1", "evaluation-scheduler:a", NOW + 100 * LAPSE).is_ok());
 }

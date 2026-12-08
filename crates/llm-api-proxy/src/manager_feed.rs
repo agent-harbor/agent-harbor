@@ -163,6 +163,22 @@ pub struct FeedStage {
     warm_skip_noted: std::sync::atomic::AtomicBool,
     /// For a host, the registered forks seen so far, by conversation id.
     host_forks: Mutex<HashMap<String, HostFork>>,
+    /// A seeded baseline's state as this stage last set it, kept beside its
+    /// state file ([`crate::manager_seed::read_state`]) so a file that
+    /// cannot be written still holds for this process.
+    seed_state: Mutex<crate::manager_seed::SeedState>,
+}
+
+/// What a seeded baseline's feed turn gets ([`FeedStage::seed_answer`]).
+#[derive(Debug)]
+pub enum SeedAnswer {
+    /// A scripted turn: a step, the hand-off or the failure turn.
+    Respond(SyntheticResponse),
+    /// The fixed feed reply, as for an unseeded baseline: a side request
+    /// while seeding, or any turn after the hand-off.
+    FixedReply,
+    /// Refuse the request with this status and reason.
+    Refuse(u16, &'static str),
 }
 
 /// A fork's own state ([`FeedStage::with_fork_state_file`]).
@@ -203,6 +219,7 @@ impl FeedStage {
             fork_state_path: None,
             warm_skip_noted: std::sync::atomic::AtomicBool::new(false),
             host_forks: Mutex::new(HashMap::new()),
+            seed_state: Mutex::new(crate::manager_seed::SeedState::default()),
         };
         if stage.spec.role == ManagerFeedRole::Fork {
             stage.launch_fed_blocks = stage.read_record().fed_blocks;
@@ -409,6 +426,132 @@ impl FeedStage {
         }
         forks.insert(session.clone(), snapshot.clone());
         Some((session, snapshot))
+    }
+
+    /// Why a fork's Messages request is refused (`400`), or `None`: a fork
+    /// of a baseline whose seed failed (its kept state says so) never reaches
+    /// the model, so a session that believes something false is not forked
+    /// (FM20 follow-up 3A, approved 2026-12-06).
+    pub fn fork_refusal(&self) -> Option<&'static str> {
+        (self.spec.role == ManagerFeedRole::Fork
+            && crate::manager_seed::read_state(
+                &self.spec.state_dir,
+                &self.spec.baseline_conversation,
+            )
+            .failed)
+            .then_some("the Manager seed failed; its baseline is never forked")
+    }
+
+    /// A seeded baseline's answer to its feed turn `payload` of
+    /// `conversation` ([`crate::manager_seed`]), or `None` when the spec
+    /// carries no seed script (the fixed reply, as before). A scripted turn
+    /// is answered only once its ledger record is written; a failure is
+    /// answered only once the failed state is kept, so that no later turn
+    /// of the session can reach the model.
+    pub fn seed_answer(&self, conversation: &str, payload: &Value) -> Option<SeedAnswer> {
+        use crate::manager_seed::{SeedDecision, SeedState};
+        let kept = crate::manager_seed::read_state(&self.spec.state_dir, conversation);
+        let state = {
+            let memory = self.seed_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            SeedState {
+                handed_off: kept.handed_off || memory.handed_off,
+                failed: kept.failed || memory.failed,
+            }
+        };
+        let Some(script) = self.spec.seed.as_ref() else {
+            // A launch of S whose spec carries no script (a feed turn or a
+            // resume the launcher started without it) still never feeds a
+            // baseline whose seed failed: the kept state says so.
+            return state.failed.then_some(SeedAnswer::Refuse(
+                400,
+                "the Manager seed failed; this session was not handed off",
+            ));
+        };
+        let decision = crate::manager_seed::decide(script, state, payload);
+        let content_and_stop = match &decision {
+            SeedDecision::FixedReply => return Some(SeedAnswer::FixedReply),
+            SeedDecision::Refuse => {
+                // `400`: Claude Code does not retry it (the Anthropic SDK
+                // retries `409`, `429` and `5xx`), and the same turn would be
+                // refused again.
+                return Some(SeedAnswer::Refuse(
+                    400,
+                    "the Manager seed failed; this session was not handed off",
+                ));
+            }
+            SeedDecision::Step(step) => {
+                (crate::manager_seed::step_content(script, *step), "tool_use")
+            }
+            SeedDecision::Handoff => (
+                vec![json!({"type": "text", "text": script.handoff.text})],
+                "end_turn",
+            ),
+            SeedDecision::Fail(failure) => (
+                vec![json!({"type": "text", "text": crate::manager_seed::failure_text(failure)})],
+                "end_turn",
+            ),
+        };
+        let record = crate::manager_seed::ledger_record(script, conversation, &decision);
+        let Some(ledger) = self.ledger.as_ref() else {
+            return Some(SeedAnswer::Refuse(
+                500,
+                "Manager seed turn cannot be recorded",
+            ));
+        };
+        if let Err(error) = ledger.append(&record) {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "manager_seed",
+                "refusing a seed turn the ledger cannot record: {error:#}"
+            );
+            return Some(SeedAnswer::Refuse(
+                500,
+                "Manager seed turn cannot be recorded",
+            ));
+        }
+        let next = match &decision {
+            SeedDecision::Handoff => Some(SeedState {
+                handed_off: true,
+                failed: false,
+            }),
+            SeedDecision::Fail(_) => Some(SeedState {
+                handed_off: false,
+                failed: true,
+            }),
+            _ => None,
+        };
+        if matches!(decision, SeedDecision::Handoff) {
+            // The seeded baseline is what a fork launched now inherits: its
+            // first turn may record that much as cached, and the next feed's
+            // warm decision counts from it.
+            let fed = conversation_blocks(payload).saturating_add(1);
+            self.update_record_of(conversation, |current| {
+                current.fed_blocks = current.fed_blocks.max(fed);
+            });
+        }
+        if let Some(next) = next {
+            *self.seed_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            if let Err(error) =
+                crate::manager_seed::write_state(&self.spec.state_dir, conversation, next)
+            {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "manager_seed",
+                    "cannot keep the seed state: {error:#}"
+                );
+                if next.failed {
+                    // A restarted proxy could not tell the failure; refuse
+                    // rather than answer a turn that ends the tool loop.
+                    return Some(SeedAnswer::Refuse(500, "Manager seed state cannot be kept"));
+                }
+            }
+        }
+        let (content, stop_reason) = content_and_stop;
+        Some(SeedAnswer::Respond(crate::manager_seed::synthesize_turn(
+            payload,
+            content,
+            stop_reason,
+        )))
     }
 
     /// The fixed reply to `payload`, in its wire form (a stream when it
@@ -625,7 +768,7 @@ fn record_path(state_dir: &Path, conversation: &str) -> PathBuf {
 
 /// Write `record` as JSON to `path` (`0600`) through a temporary file renamed
 /// over it, so a reader sees the old or the new record, never part of one.
-fn write_json_atomically(path: &Path, record: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json_atomically(path: &Path, record: &impl Serialize) -> Result<()> {
     let dir = path.parent().context("the record has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let temporary = dir.join(format!(
@@ -689,7 +832,7 @@ fn top_level_session(headers: &[(String, String)]) -> Option<String> {
 /// The messages of `payload` without its trailing `system`-role messages
 /// (Claude Code ends a session's first request with one, its `# Environment`
 /// block).
-fn conversation_messages(payload: &Value) -> &[Value] {
+pub(crate) fn conversation_messages(payload: &Value) -> &[Value] {
     let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
         return &[];
     };
@@ -841,6 +984,7 @@ mod tests {
             state_dir: dir.to_path_buf(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         }
     }
 
@@ -848,6 +992,70 @@ mod tests {
         let ledger = SynthesizedTurnLedger::open(&dir.join("synthesized-turns.jsonl"))
             .expect("open the ledger");
         FeedStage::new(spec(role, &dir.join("feed")), Some(Arc::new(ledger))).expect("stage")
+    }
+
+    /// A baseline whose seed failed is refused on every later turn, even by
+    /// a launch whose spec carries no script (`specs/Active-Proxy.md`
+    /// § Journal-feed turns, "The seed script"); an unseeded baseline with no
+    /// kept state is untouched.
+    #[test]
+    fn a_failed_seed_is_refused_without_its_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        let payload = json!({"messages": [{"role": "user", "content": "entry"}]});
+        assert!(
+            baseline.seed_answer(BASELINE, &payload).is_none(),
+            "no script and no kept state: the ordinary feed reply"
+        );
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(matches!(
+            baseline.seed_answer(BASELINE, &payload),
+            Some(SeedAnswer::Refuse(400, _))
+        ));
+    }
+
+    /// A fork of a baseline whose seed failed is refused, from the kept
+    /// state the baseline's stage wrote, whatever launched it (FM20 follow-up
+    /// 3A); a fork of a baseline with no kept failure, and the baseline's own
+    /// stage, are not refused this way.
+    #[test]
+    fn a_fork_of_a_failed_seed_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fork = stage(ManagerFeedRole::Fork, dir.path());
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        assert_eq!(fork.fork_refusal(), None, "no kept state: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: true,
+                failed: false,
+            },
+        )
+        .expect("keep the hand-off");
+        assert_eq!(fork.fork_refusal(), None, "handed off: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(
+            fork.fork_refusal().is_some(),
+            "a failed seed's fork is refused"
+        );
+        assert_eq!(baseline.fork_refusal(), None, "the baseline answers itself");
     }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1104,6 +1312,7 @@ mod tests {
             state_dir: dir.join("feed"),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         };
         FeedStage::new(spec, Some(Arc::new(ledger))).expect("host stage")
     }
@@ -1335,6 +1544,7 @@ mod tests {
             state_dir: dir.path().to_path_buf(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         };
         assert!(FeedStage::new(spec, None).is_err());
     }

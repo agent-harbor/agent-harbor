@@ -107,8 +107,8 @@
           hash = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
         };
         "vt100-0.16.2" = {
-          rev = "9a86ff9e45be3cf68e7b20f18f6c59362525d688";
-          hash = "sha256-rwoD/KE5Ez4uw+w7AlWzU9PxMgpsvnUFQJZJnJzGR90=";
+          rev = "7f8e9d61d4eb64f7e676505f66f99fd95751977d";
+          hash = "sha256-o4DcrnAk8XYQgdqB+Z5r8YvQax+EnFtwV36tzqwQ5sY=";
         };
         "agent-client-protocol-0.4.7" = {
           rev = "ec9818e93ec9421709c178bbb8cd0526c96d7d3c";
@@ -525,6 +525,10 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-fs-snapshots-daemon's installer embeds the LaunchDaemon plist the
+        # bundles ship and installs only a bundle copy equal to it
+        # (crates/ah-fs-snapshots-daemon/src/install.rs, DAEMON_PLIST).
+        ../electron-app/build-resources/daemons/com.agentharbor.daemon.plist
         # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
         # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
         ../packaging/cloud-launchers/common
@@ -544,6 +548,11 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        # ah-search-query embeds the session-search catalogue it shares with
+        # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
+        # Select only that file: the rest of webui/ is not a Rust build input,
+        # and without it rustc fails with "couldn't read ...".
+        ../webui/shared/src/lib/session-search-catalogue.json
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -1040,6 +1049,64 @@
         };
       };
 
+      # The mock REST server (`crates/ah-rest-server/src/bin/mock_server.rs`)
+      # as a package of its own (FES-M1 of
+      # milestones/2026-11-03-Front-End-Surfaces.milestones.org), so a
+      # front-end repository's tests run it, fleet scenarios included
+      # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
+      # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      # The inference node and its cpu image (specs/Inference-Node.md, IN3).
+      inferenceNode = import ./inference-node.nix {
+        inherit (inputs) pyproject-nix uv2nix pyproject-build-systems;
+        inherit
+          pkgs
+          lib
+          workspaceRustPlatform
+          rustWorkspaceSource
+          workspaceCargoLock
+          agentHarborVersion
+          ;
+      };
+
+      ah-mock-server = workspaceRustPlatform.buildRustPackage {
+        pname = "agent-harbor-mock-server";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        # As `ah-binary-unwrapped`: the server's dependency graph is the CLI's.
+        nativeBuildInputs = [
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        }
+        // devChannelEnv
+        // onnxruntimeDarwinRpathEnv;
+        cargoBuildFlags = [
+          "--package"
+          "ah-rest-server"
+          "--bin"
+          "mock_server"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor mock REST server, which plays scenario and fleet-scenario files";
+          license = licenses.agpl3Only;
+          mainProgram = "mock_server";
+        };
+      };
+
       linuxBackground = import ./linux-background.nix {
         inherit pkgs lib;
         binaryBase = ah-binary-unwrapped;
@@ -1237,17 +1304,24 @@
           "ah-fs-snapshots-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
-        # Ship the FUSE host helper *beside* the daemon. The daemon resolves
-        # `agentharborfs-fuse-host` relative to its own `current_exe()`
-        # (`fuse_manager::locate_host_bin`), which on Linux is the real binary
-        # behind `/proc/self/exe` even when the daemon is reached through a
-        # `symlinkJoin` bundle — so the host has to live in this derivation's
-        # own `bin/`, not merely be symlinked next to the daemon in a bundle.
-        # Without it a packaged / fleet daemon can never launch the host
-        # (issue 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-...).
+        # Ship both helpers the daemon spawns *beside* it: the FUSE host
+        # (`agentharborfs-fuse` mounts) and the interpose daemon
+        # (`agentharborfs-interpose` sessions). The daemon resolves each one
+        # relative to its own `current_exe()` (`helper_bin::HelperBinary`),
+        # which on Linux is the real binary behind `/proc/self/exe` even when
+        # the daemon is reached through a `symlinkJoin` bundle — so the
+        # helpers have to live in this derivation's own `bin/`, not merely be
+        # symlinked next to the daemon in a bundle. Without them a packaged /
+        # fleet daemon can never launch either helper
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "How the daemon
+        # resolves its helper binaries"; issues
+        # 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-... and
+        # 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
         postInstall = pkgs.lib.optionalString isLinux ''
           install -m 0755 ${agentharborfs-fuse-host-binary}/bin/agentharborfs-fuse-host \
             "$out/bin/agentharborfs-fuse-host"
+          install -m 0755 ${agentharborfs-daemon-binary}/bin/agentharborfs-daemon \
+            "$out/bin/agentharborfs-daemon"
         '';
         meta = with pkgs.lib; {
           description = "Agent Harbor Filesystem Snapshot Daemon";
@@ -3140,6 +3214,68 @@
           doCheck = true;
         };
 
+        # The sandbox crates for the static musl target the release builds
+        # (`ah-musl-static`, `ah-portable-release`): sandbox-fs,
+        # sandbox-cgroups, sandbox-core with every default feature, and
+        # sbx-helper, the binary over sandbox-core. They call the kernel
+        # through `libc` (mount_setattr, openat2, statx, cgroup files),
+        # where glibc and musl differ in what the libc crate defines: a call
+        # that compiles against glibc can fail to compile for musl, which
+        # only the release build used to find. The unit tests of sandbox-fs
+        # and sandbox-cgroups then run against musl too. Gated before a push
+        # by the `sandbox-crates-musl` hook (scripts/hooks/check-sandbox-musl.sh).
+        sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-sandbox-crates-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--package"
+            "sandbox-core"
+            "--package"
+            "sbx-helper"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--lib"
+          ];
+          # Built and linked exactly as `ah-musl` is: for the release's musl
+          # target, fully static.
+          CARGO_BUILD_TARGET = muslRustTarget;
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          # Link libseccomp as a static library, after the objects that
+          # use it; as a plain `-lseccomp` it lands after `-lc` and its libc
+          # references (fdopen, fclose) stay unresolved.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${pkgs.pkgsStatic.libseccomp.lib}/lib";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+          doCheck = true;
+          # A check: nothing to install beyond proof that it built and passed.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            touch "$out/passed"
+            runHook postInstall
+          '';
+        };
+
         agent-harbor-ah-lib-runtime =
           pkgs.runCommand "agent-harbor-ah-lib-runtime-check"
             {
@@ -3466,6 +3602,10 @@
         # (aarch64-darwin) below.
         ah = ah-binary;
         inherit ah-release;
+        # FES-M1: the mock REST server, for front-end repositories' tests.
+        inherit ah-mock-server;
+        # The inference node (specs/Inference-Node.md); its images are Linux-only, below.
+        inherit (inferenceNode) ah-inference-node;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -3506,6 +3646,30 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # The inference node's cpu image (IN3; specs/Inference-Node.md).
+        inherit (inferenceNode)
+          inference-node-image-cpu
+          inference-node-image-llm
+          inference-node-image-llm-closure-check
+          ;
+        inherit (inferenceNode)
+          speaches-env
+          ah-speaches
+          kokoro-env
+          ah-kokoro-fastapi
+          talker-env
+          ah-voice-talker
+          inference-node-image-voice
+          voice-engines-check
+          voice-closure-check
+          vllm-env
+          ah-vllm
+          sglang-env
+          ah-sglang
+          driver-nvml-check
+          llm-engines-check
+          sglang-jit-check
+          ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;

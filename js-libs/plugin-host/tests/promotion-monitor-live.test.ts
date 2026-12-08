@@ -48,7 +48,18 @@
  *    repository no running session owns raises its `stale-stabilising` item
  *    (all of promotion-status's stale-stabilising repositories but the owned
  *    one); a refused read keeps the rows and those items, and a later read in
- *    which the session no longer awaits input retracts its item.
+ *    which the session no longer awaits input retracts its item;
+ * 6. (PMON-M6, "promotion monitor live refresh on branch change") the
+ *    monitor reads the Git-visible facts through `repositories.read`: the
+ *    test answers its `repositories/query` and `repositories/compare` lines
+ *    from the recorded `repositories.read` and its `service/invoke` lines from
+ *    the recorded `core:github`; the forge is asked only for pull requests,
+ *    and a `repositories/changed` notice for one repository's `agents` branch
+ *    re-reads that repository alone.
+ *
+ * Every other test's core answers the `repositories.read` lines `unavailable`,
+ * as a server that runs no repository state fetcher does, so the monitor
+ * reads everything from the forge there, as before PMON-M6.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -67,7 +78,12 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PHASES, UNCLASSIFIED } from '../plugins/promotion-monitor/phases.mjs';
-import { referencePluginsDir } from './helpers.js';
+import { loadCapture, recordedCoreGithub } from '../src/core-services.js';
+import {
+  type RepositoriesRecording,
+  recordedRepositories,
+  referencePluginsDir,
+} from './helpers.js';
 
 // A child process with real worker threads on a loaded host.
 vi.setConfig({ testTimeout: 120_000 });
@@ -139,16 +155,53 @@ const NO_SESSION_SOURCE: CoreAnswer = () => ({
   error: { code: 'unavailable', message: 'this server has no session source for plugins' },
 });
 
-/** The real `serve.ts` over the reference plugins, the monitor enabled for {@link TENANT}. */
+/** A `service/invoke` line the host wrote (protocol 1.6), as the core reads it. */
+type ServiceInvokeLine = { tenant?: string; scope?: string; params: Record<string, unknown> };
+
+/** A `repositories/*` line the host wrote (protocol 1.7 and 1.8), as the core reads it. */
+type RepositoriesLine = {
+  method: string;
+  tenant?: string;
+  scope?: string;
+  params: Record<string, unknown>;
+};
+
+/** The answer method of each `repositories.read` request. */
+const REPOSITORIES_RESULT: Record<string, string> = {
+  'repositories/query': 'repositories/result',
+  'repositories/compare': 'repositories/compare-result',
+  'repositories/register': 'repositories/register-result',
+};
+
+/** A core with no repository state fetcher, as a server that runs none answers. */
+const NO_FETCHER = async (): Promise<Record<string, unknown>> => ({
+  error: { code: 'unavailable', message: 'no repository state fetcher runs on this server' },
+});
+
+/**
+ * The real `serve.ts` over the reference plugins, the monitor enabled for
+ * {@link TENANT}. By default the host's environment selects the recorded
+ * `core:github` and the capture clock (`live/`); `core.env` replaces those
+ * variables, and `core.service` answers each `service/invoke` line in the
+ * core's place (its `service/result` params' answer part).
+ */
 function serveMonitor(
   options: Record<string, unknown>,
   core: CoreAnswer = NO_SESSION_SOURCE,
+  coreServices: {
+    env?: Record<string, string>;
+    service?: (line: ServiceInvokeLine) => Promise<Record<string, unknown>>;
+    /** Answers each `repositories.read` line (its result's answer part); default {@link NO_FETCHER}. */
+    repositories?: (line: RepositoriesLine) => Promise<Record<string, unknown>>;
+  } = {},
 ): {
   child: ChildProcessWithoutNullStreams;
   web: WebFrame[];
   tui: string[];
   inbox: InboxLine[];
   queries: SessionsQueryLine[];
+  services: ServiceInvokeLine[];
+  repositories: RepositoriesLine[];
   ready: Promise<void>;
   send: (msg: unknown) => void;
 } {
@@ -170,7 +223,7 @@ function serveMonitor(
       ...process.env,
       AH_PLUGIN_HOST_PLUGINS_DIR: referencePluginsDir(),
       AH_PLUGIN_HOST_ENABLEMENT_FILE: enablement,
-      AH_PLUGIN_HTTP_FIXTURES: RECORDING_DIR,
+      ...(coreServices.env ?? { AH_PLUGIN_HTTP_FIXTURES: RECORDING_DIR }),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -180,6 +233,9 @@ function serveMonitor(
   const tui: string[] = [];
   const inbox: InboxLine[] = [];
   const queries: SessionsQueryLine[] = [];
+  const services: ServiceInvokeLine[] = [];
+  const repositories: RepositoriesLine[] = [];
+  const answerRepositories = coreServices.repositories ?? NO_FETCHER;
   const send = (msg: unknown) => {
     log(`stdin: ${JSON.stringify(msg)}`);
     child.stdin.write(`${JSON.stringify(msg)}\n`);
@@ -207,6 +263,29 @@ function serveMonitor(
             ...core(msg),
           },
         });
+      } else if (msg.method === 'service/invoke' && coreServices.service) {
+        // The core's side of a core provider call (protocol 1.6): one answer
+        // per call, echoing its request id and plugin, tagged with its tenant.
+        services.push(msg);
+        void coreServices.service(msg).then(answer =>
+          send({
+            method: 'service/result',
+            tenant: msg.tenant,
+            params: { requestId: msg.params['requestId'], plugin: msg.params['plugin'], ...answer },
+          }),
+        );
+      } else if (REPOSITORIES_RESULT[msg.method] !== undefined) {
+        // The core's side of `repositories.read` (protocol 1.7 and 1.8): one
+        // answer per request, echoing its request id and plugin, tagged with
+        // its tenant.
+        repositories.push(msg);
+        void answerRepositories(msg).then(answer =>
+          send({
+            method: REPOSITORIES_RESULT[msg.method],
+            tenant: msg.tenant,
+            params: { requestId: msg.params['requestId'], plugin: msg.params['plugin'], ...answer },
+          }),
+        );
       } else if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/web/frame') {
         web.push({ html: String(msg.params['html']), span: msg.params['span'] });
       } else if (msg.params?.['contributionId'] === PANEL && msg.method === 'panel/tui/frame') {
@@ -224,7 +303,7 @@ function serveMonitor(
       }
     });
   });
-  return { child, web, tui, inbox, queries, ready, send };
+  return { child, web, tui, inbox, queries, services, repositories, ready, send };
 }
 
 async function until(pred: () => boolean, what: string, ms = 90_000): Promise<void> {
@@ -588,5 +667,358 @@ describe('promotion-monitor owning sessions from the live host', () => {
       after.filter(l => l.op === 'retract').map(l => (l as { itemId: string }).itemId),
     ).toEqual([`awaiting-input:${id}`]);
     expect(host.queries).toHaveLength(3);
+  });
+});
+
+describe('promotion-monitor reads GitHub through the core provider (protocol 1.6)', () => {
+  it('asks the core for every forge call, tagged with its tenant, and shows promotion-status phases', async () => {
+    // The core's side: the server's `core:github` stands here as the recorded
+    // provider over the capture (the server's own is held to the same golden,
+    // crates/ah-rest-server/tests/plugin_core_forge.rs). The host selects no
+    // recorded provider: only the capture clock is in its recordings directory.
+    const clockDir = mkdtempSync(join(tmpdir(), 'ah-pmon-clock-'));
+    cleanups.push(() => rmSync(clockDir, { recursive: true, force: true }));
+    writeFileSync(
+      join(clockDir, 'promotion-monitor.json'),
+      readFileSync(join(RECORDING_DIR, 'promotion-monitor.json')),
+    );
+    const provider = recordedCoreGithub(
+      loadCapture(join(FIXTURES, 'captured-2026-11-04/index.json')),
+    );
+    const repos = REPOS.slice(0, 16);
+    const host = serveMonitor({ repos, 'refresh-interval': '1h' }, NO_SESSION_SOURCE, {
+      env: {
+        AH_PLUGIN_HTTP_FIXTURES: clockDir,
+        AH_PLUGIN_HOST_CORE_PROVIDERS: JSON.stringify([
+          { id: 'core:github', interface: 'forge.provider@1.1', forge: 'github' },
+        ]),
+      },
+      service: async line => {
+        const p = line.params;
+        const answer = await provider({
+          pluginId: String(p['plugin']),
+          tenant: String(line.tenant),
+          provider: String(p['provider']),
+          interface: String(p['interface']),
+          method: String(p['method']),
+          args: p['args'],
+        });
+        return answer.ok ? { value: answer.value } : { error: answer.error, code: answer.code };
+      },
+    });
+    await host.ready;
+    await until(() => host.web.some(loaded), 'the loaded web frame');
+    const rows = rowsOf(host.web.find(loaded)!.html);
+    log(`rows: ${JSON.stringify(rows.map(r => [r.repo, r.phase]))}`);
+    expect(rows.map(r => r.repo).sort()).toEqual([...repos].sort());
+    for (const r of rows) expect(r.phase, r.repo).toBe(INDEX.expected[r.repo]!.phase);
+    // Vacuity guard: the slice holds an unknown repository and several phases.
+    expect(rows.map(r => r.phase)).toContain('unknown');
+    expect(new Set(rows.map(r => r.phase)).size).toBeGreaterThanOrEqual(4);
+
+    // Every forge call went to the core: the capabilities, then four per
+    // repository, each tagged with the tenant and naming plugin and provider.
+    expect(host.services).toHaveLength(1 + repos.length * 4);
+    expect(host.services[0]!.params['method']).toBe('capabilities');
+    for (const line of host.services) {
+      expect(line).toMatchObject({ scope: 'tenant', tenant: TENANT });
+      expect(line.params).toMatchObject({
+        interface: 'forge.provider@1.1',
+        plugin: 'promotion-monitor',
+        provider: 'core:github',
+      });
+      expect(String(line.params['requestId'])).toMatch(/^promotion-monitor:tenant-live:\d+$/);
+    }
+  });
+
+  it('a core that does not answer (one of protocol 1.5 or older) leaves the panel saying why', async () => {
+    const clockDir = mkdtempSync(join(tmpdir(), 'ah-pmon-clock-'));
+    cleanups.push(() => rmSync(clockDir, { recursive: true, force: true }));
+    const host = serveMonitor(
+      { repos: REPOS.slice(0, 2), 'refresh-interval': '1h' },
+      NO_SESSION_SOURCE,
+      {
+        env: {
+          AH_PLUGIN_HTTP_FIXTURES: clockDir,
+          AH_PLUGIN_HOST_CORE_PROVIDERS: JSON.stringify([
+            { id: 'core:github', interface: 'forge.provider@1.1', forge: 'github' },
+          ]),
+          AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS: '300',
+        },
+        // A core of protocol 1.5 or older drops the method: no answer at all.
+      },
+    );
+    await host.ready;
+    await until(() => host.web.some(f => f.html.includes('data-ah-status')), 'a frame');
+    await until(
+      () => host.web.some(f => /Reading GitHub failed|data-ah-status="ready"/.test(f.html)),
+      'the read outcome',
+    );
+    const last = host.web.at(-1)!.html;
+    log(last);
+    // The capabilities call timed out: no provider with the 1.1 reads.
+    expect(last).toContain('Reading GitHub failed');
+    expect(last).toContain('forge.provider@1.1');
+  });
+
+  it('drops a service/result tagged with another tenant or plugin, so no answer crosses consumers', async () => {
+    // Before each true answer the core side sends two forged ones for the same
+    // request id: one tagged with another tenant, one naming another plugin,
+    // both refusing the call `unauthorized`. The host must apply neither: the
+    // panel reads every repository as the capture has it.
+    const clockDir = mkdtempSync(join(tmpdir(), 'ah-pmon-clock-'));
+    cleanups.push(() => rmSync(clockDir, { recursive: true, force: true }));
+    writeFileSync(
+      join(clockDir, 'promotion-monitor.json'),
+      readFileSync(join(RECORDING_DIR, 'promotion-monitor.json')),
+    );
+    const provider = recordedCoreGithub(
+      loadCapture(join(FIXTURES, 'captured-2026-11-04/index.json')),
+    );
+    const repos = REPOS.slice(0, 4);
+    let forged = 0;
+    const host = serveMonitor({ repos, 'refresh-interval': '1h' }, NO_SESSION_SOURCE, {
+      env: {
+        AH_PLUGIN_HTTP_FIXTURES: clockDir,
+        AH_PLUGIN_HOST_CORE_PROVIDERS: JSON.stringify([
+          { id: 'core:github', interface: 'forge.provider@1.1', forge: 'github' },
+        ]),
+      },
+      service: async line => {
+        const p = line.params;
+        const refusal = { error: 'GitHub refused the server token', code: 'unauthorized' };
+        host.send({
+          method: 'service/result',
+          tenant: 'another-tenant',
+          params: { requestId: p['requestId'], plugin: p['plugin'], ...refusal },
+        });
+        host.send({
+          method: 'service/result',
+          tenant: line.tenant,
+          params: { requestId: p['requestId'], plugin: 'another-plugin', ...refusal },
+        });
+        forged += 2;
+        const answer = await provider({
+          pluginId: String(p['plugin']),
+          tenant: String(line.tenant),
+          provider: String(p['provider']),
+          interface: String(p['interface']),
+          method: String(p['method']),
+          args: p['args'],
+        });
+        return answer.ok ? { value: answer.value } : { error: answer.error, code: answer.code };
+      },
+    });
+    await host.ready;
+    await until(
+      () => host.web.some(f => loaded(f) || f.html.includes('Reading GitHub failed')),
+      'the read outcome',
+    );
+    const frame = host.web.find(f => loaded(f) || f.html.includes('Reading GitHub failed'))!;
+    log(frame.html);
+    expect(frame.html).not.toContain('Reading GitHub failed');
+    const rows = rowsOf(frame.html);
+    expect(rows.map(r => r.repo).sort()).toEqual([...repos].sort());
+    for (const r of rows) expect(r.phase, r.repo).toBe(INDEX.expected[r.repo]!.phase);
+    // Not vacuous: every call was preceded by the two forged answers.
+    expect(forged).toBe(2 * (1 + repos.length * 4));
+  });
+});
+
+describe('promotion monitor live refresh on branch change', () => {
+  it('reads Git facts through repositories.read, the forge only for pull requests, and re-reads only the repository a notice names', async () => {
+    const clockDir = mkdtempSync(join(tmpdir(), 'ah-pmon-clock-'));
+    cleanups.push(() => rmSync(clockDir, { recursive: true, force: true }));
+    writeFileSync(
+      join(clockDir, 'promotion-monitor.json'),
+      readFileSync(join(RECORDING_DIR, 'promotion-monitor.json')),
+    );
+    const provider = recordedCoreGithub(
+      loadCapture(join(FIXTURES, 'captured-2026-11-04/index.json')),
+    );
+    const recording = JSON.parse(
+      readFileSync(join(FIXTURES, 'repositories-read-2026-11-04.json'), 'utf8'),
+    ) as RepositoriesRecording;
+    // The core's repository state fetcher stands here as the recording; the
+    // test edits one repository's model to make a change visible.
+    const model = structuredClone(recording.repos);
+    const fetcher = recordedRepositories(model);
+    // Every repository the fetcher has fetched (agent-harbor, not in
+    // metacraft-labs, is not in the model), named by URL so the monitor
+    // registers the fetcher's interest in each.
+    const names = REPOS.slice(0, 16).filter(r => r !== 'agent-harbor');
+    const urls = names.map(r => `https://github.com/metacraft-labs/${r}`);
+    const rowName = (r: string) => `metacraft-labs/${r}`;
+    const host = serveMonitor({ repos: urls, 'refresh-interval': '1h' }, NO_SESSION_SOURCE, {
+      env: {
+        AH_PLUGIN_HTTP_FIXTURES: clockDir,
+        AH_PLUGIN_HOST_CORE_PROVIDERS: JSON.stringify([
+          { id: 'core:github', interface: 'forge.provider@1.1', forge: 'github' },
+        ]),
+      },
+      service: async line => {
+        const p = line.params;
+        const answer = await provider({
+          pluginId: String(p['plugin']),
+          tenant: String(line.tenant),
+          provider: String(p['provider']),
+          interface: String(p['interface']),
+          method: String(p['method']),
+          args: p['args'],
+        });
+        return answer.ok ? { value: answer.value } : { error: answer.error, code: answer.code };
+      },
+      repositories: async line => {
+        const p = line.params;
+        try {
+          if (line.method === 'repositories/register') {
+            return await fetcher.registerInterest(String(p['url']));
+          }
+          if (line.method === 'repositories/query') {
+            return {
+              ...(await fetcher.query(String(p['url']), {
+                branchPrefix: p['branchPrefix'] as string,
+              })),
+            };
+          }
+          return {
+            ...(await fetcher.compare(String(p['url']), String(p['base']), {
+              branchPrefix: p['branchPrefix'] as string,
+            })),
+          };
+        } catch (err) {
+          return {
+            error: { code: (err as { code?: string }).code ?? 'failed', message: String(err) },
+          };
+        }
+      },
+    });
+    await host.ready;
+    await until(() => host.web.some(loaded), 'the loaded web frame');
+    const first = host.web.find(loaded)!;
+    const rows = rowsOf(first.html);
+    log(`rows: ${JSON.stringify(rows.map(r => [r.repo, r.phase]))}`);
+    expect(rows.map(r => r.repo).sort()).toEqual(names.map(rowName).sort());
+    for (const r of rows) {
+      expect(r.phase, r.repo).toBe(INDEX.expected[r.repo.replace('metacraft-labs/', '')]!.phase);
+    }
+    // Vacuity guard: several phases, pull request ones among them.
+    expect(new Set(rows.map(r => r.phase)).size).toBeGreaterThanOrEqual(4);
+    expect(rows.some(r => r.phase.startsWith('pr-'))).toBe(true);
+
+    // Each repository's Git facts came from the fetcher (a query and a
+    // comparison per repository, tagged with the tenant), interest was
+    // registered for each URL, and the forge was asked only for pull requests.
+    const lines = (method: string, from = 0) =>
+      host.repositories.slice(from).filter(l => l.method === method);
+    await until(() => lines('repositories/register').length === urls.length, 'the registrations');
+    expect(
+      lines('repositories/register')
+        .map(l => l.params['url'])
+        .sort(),
+    ).toEqual([...urls].sort());
+    expect(
+      lines('repositories/query')
+        .map(l => l.params['url'])
+        .sort(),
+    ).toEqual([...urls].sort());
+    expect(
+      lines('repositories/compare')
+        .map(l => l.params['url'])
+        .sort(),
+    ).toEqual([...urls].sort());
+    for (const l of host.repositories) {
+      expect(l).toMatchObject({ scope: 'tenant', tenant: TENANT });
+      expect(l.params['plugin']).toBe('promotion-monitor');
+    }
+    expect(lines('repositories/compare')[0]!.params).toMatchObject({
+      base: 'dev',
+      branchPrefix: 'agents',
+    });
+    const forgeMethods = (from = 0) =>
+      host.services.slice(from).map(l => String(l.params['method']));
+    expect(new Set(forgeMethods())).toEqual(new Set(['capabilities', 'listPullRequestHeads']));
+    expect(forgeMethods().filter(m => m === 'listPullRequestHeads')).toHaveLength(names.length);
+
+    // The change: one to-promote repository's agents branch moves, and dev
+    // now has it all (as after a promotion landed and Step 5 merged back).
+    const target = names.find(r => INDEX.expected[r]!.phase === 'to-promote')!;
+    expect(target, 'a to-promote repository in the slice').toBeDefined();
+    const canonical = `github.com/metacraft-labs/${target}`.toLowerCase();
+    const agents = model[canonical]!.compare.remotes[0]!.heads.find(h => h.head === 'agents')!;
+    expect(agents.ahead).toBeGreaterThan(0);
+    agents.ahead = 0;
+    agents.behind = 0;
+
+    // A notice of another branch, and one of a repository not watched, read
+    // nothing.
+    const [linesBefore, servicesBefore, framesBefore] = [
+      host.repositories.length,
+      host.services.length,
+      host.web.length,
+    ];
+    const other = names.find(r => r !== target)!;
+    host.send({
+      method: 'repositories/changed',
+      tenant: TENANT,
+      params: {
+        plugin: 'promotion-monitor',
+        canonical: `github.com/metacraft-labs/${other}`.toLowerCase(),
+        generation: 7,
+        branches: [{ name: 'feature/unrelated', old: 'a'.repeat(40), new: 'b'.repeat(40) }],
+      },
+    });
+    host.send({
+      method: 'repositories/changed',
+      tenant: TENANT,
+      params: {
+        plugin: 'promotion-monitor',
+        canonical: 'github.com/metacraft-labs/not-watched',
+        generation: 1,
+        branches: [{ name: 'agents', old: 'a'.repeat(40), new: 'b'.repeat(40) }],
+      },
+    });
+    await new Promise(r => setTimeout(r, 1000));
+    expect(host.repositories.length).toBe(linesBefore);
+    expect(host.services.length).toBe(servicesBefore);
+    expect(host.web.length).toBe(framesBefore);
+
+    // The notice for the target's agents branch re-reads that repository only.
+    host.send({
+      method: 'repositories/changed',
+      tenant: TENANT,
+      params: {
+        plugin: 'promotion-monitor',
+        canonical,
+        generation: 8,
+        branches: [{ name: 'agents', old: 'a'.repeat(40), new: 'c'.repeat(40) }],
+      },
+    });
+    const reread = (f: WebFrame) =>
+      rowsOf(f.html).find(r => r.repo === rowName(target))?.phase === 'in-sync';
+    await until(() => host.web.slice(framesBefore).some(reread), 'the re-read frame');
+    await new Promise(r => setTimeout(r, 1000));
+    const targetUrl = `https://github.com/metacraft-labs/${target}`;
+    log(`after the notice: ${JSON.stringify(host.repositories.slice(linesBefore))}`);
+    expect(lines('repositories/query', linesBefore).map(l => l.params['url'])).toEqual([targetUrl]);
+    expect(lines('repositories/compare', linesBefore).map(l => l.params['url'])).toEqual([
+      targetUrl,
+    ]);
+    expect(host.repositories.length - linesBefore).toBe(2);
+    // The forge: that repository's pull requests only (after the provider's
+    // capabilities), no branch read.
+    const after = host.services.slice(servicesBefore);
+    expect(forgeMethods(servicesBefore).sort()).toEqual(['capabilities', 'listPullRequestHeads']);
+    expect(
+      (after.find(l => l.params['method'] === 'listPullRequestHeads')!.params['args'] as any).repo,
+    ).toMatchObject({ owner: 'metacraft-labs', name: target });
+    // Every other row is as it was, and the refresh time is the full read's.
+    const last = host.web.at(-1)!.html;
+    for (const r of rowsOf(last)) {
+      if (r.repo === rowName(target)) continue;
+      expect(r.phase, r.repo).toBe(INDEX.expected[r.repo.replace('metacraft-labs/', '')]!.phase);
+    }
+    expect(rowsOf(last)).toHaveLength(names.length);
+    expect(refreshedAt(last)).toBe(refreshedAt(first.html));
   });
 });

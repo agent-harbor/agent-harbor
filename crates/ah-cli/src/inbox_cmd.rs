@@ -5,7 +5,9 @@
 //! terminals and managers. Every command reads the order the server's
 //! next-item selector computes (`GET /api/v1/inbox`); none computes its own.
 //!
-//! Implemented: `ah inbox list`. `watch`, `next` and `prev` need the inbox
+//! Implemented: `ah inbox list`, `answer` and `approve` (FM-AREQ54; the latter
+//! two are thin clients of the session question-answer and permission routes,
+//! see [`plan_answer`] and [`plan_approve`]). `watch`, `next` and `prev` need the inbox
 //! stream and the server cursors (Fleet-and-Campaign-Manager FM9,
 //! Front-End-Surfaces FES-M13).
 //!
@@ -29,6 +31,13 @@ pub enum InboxCommands {
     /// The inbox in selector order: one row per item with its position,
     /// kind, session, priority, boost and its one-line explanation
     List(InboxListArgs),
+    /// Answer the question behind an inbox item (a blocked question or an
+    /// async feedback request): `POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    Answer(InboxAnswerArgs),
+    /// Allow the permission gate behind an inbox item
+    /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, `confirm`). An approval
+    /// request (AREQ) is the operator's and is refused
+    Approve(InboxApproveArgs),
     /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
     /// follow-ups; record a reply, set a follow-up or close a thread
     Threads {
@@ -40,6 +49,172 @@ pub enum InboxCommands {
 }
 
 #[derive(Args, Clone)]
+pub struct InboxAnswerArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The inbox item's id (the `id` of `ah inbox list --json`)
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+    /// The answer
+    #[arg(value_name = "TEXT")]
+    pub text: String,
+}
+
+#[derive(Args, Clone)]
+pub struct InboxApproveArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The inbox item's id (the `id` of `ah inbox list --json`)
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+}
+
+/// What `answer` or `approve` sends: the route and its JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxAct {
+    pub path: String,
+    pub body: serde_json::Value,
+    /// The item's session, for the confirmation line.
+    pub session_id: String,
+}
+
+fn find_item<'a>(items: &'a [InboxItem], item_id: &str) -> Result<&'a InboxItem> {
+    items
+        .iter()
+        .find(|item| item.id == item_id)
+        .ok_or_else(|| anyhow::anyhow!("no inbox item {item_id} is waiting (see `ah inbox list`)"))
+}
+
+fn kind_name(kind: InboxItemKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{kind:?}"))
+}
+
+/// The session an item acts on, or the reason the command cannot act: an
+/// item no session raised (an `unreviewed_note`) is answered nowhere here.
+fn item_session<'a>(item: &'a InboxItem, what: &str) -> Result<&'a str> {
+    item.session.as_ref().map(|session| session.id.as_str()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "inbox item {} belongs to no session, so there is nothing for `ah inbox {what}` to resolve",
+            item.id
+        )
+    })
+}
+
+fn act_path(session: &str, request: &str, tail: &str) -> String {
+    format!(
+        "/api/v1/sessions/{}/{tail}/{}",
+        urlencoding::encode(session),
+        urlencoding::encode(request)
+    )
+}
+
+/// The request an item parked under, or the reason the command cannot act.
+fn item_request<'a>(item: &'a InboxItem, what: &str) -> Result<&'a str> {
+    item.request_id.as_deref().filter(|request| !request.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "inbox item {} names no request, so there is nothing for `ah inbox {what}` to resolve; answer it from the session or the WebUI",
+            item.id
+        )
+    })
+}
+
+/// `ah inbox answer`: the route and body that answer `item_id`'s question.
+/// Only a blocked question or an async feedback request has one.
+pub fn plan_answer(items: &[InboxItem], item_id: &str, text: &str) -> Result<InboxAct> {
+    let item = find_item(items, item_id)?;
+    if !matches!(
+        item.kind,
+        InboxItemKind::BlockedQuestion | InboxItemKind::AsyncFeedback
+    ) {
+        anyhow::bail!(
+            "inbox item {item_id} is a {}, not a question: `ah inbox answer` answers a blocked_question or async_feedback item",
+            kind_name(item.kind)
+        );
+    }
+    let request = item_request(item, "answer")?;
+    let session = item_session(item, "answer")?;
+    Ok(InboxAct {
+        path: act_path(session, request, "feedback") + "/respond",
+        body: serde_json::json!({ "response": { "text": text } }),
+        session_id: session.to_string(),
+    })
+}
+
+/// `ah inbox approve`: the route and body that allow `item_id`'s permission
+/// gate (a held agent question whose options are permission kinds). An
+/// approval request, a budget approval, a security approval (a sudo or egress
+/// gate, decided through its own route), an AREQ approval and an interactive
+/// command are a person's decisions and are refused here, before anything is
+/// sent.
+pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
+    let item = find_item(items, item_id)?;
+    match item.kind {
+        InboxItemKind::PermissionGate => {}
+        InboxItemKind::SecurityApproval => anyhow::bail!(
+            "inbox item {item_id} is a security_approval (a sudo or egress gate): decide it through \
+             the gate's route, POST /api/v1/sessions/{{id}}/sudo-approvals/{{requestId}}/decision \
+             or …/domain-approvals/{{requestId}}/decision, or on the session's page"
+        ),
+        InboxItemKind::CallVerdict => anyhow::bail!(
+            "inbox item {item_id} is a call_verdict: the user confirms, edits or discards it, \
+             POST /api/v1/voice/calls/{{callId}}/verdicts/{{n}}, or in the call's panel"
+        ),
+        InboxItemKind::UnreviewedNote => anyhow::bail!(
+            "inbox item {item_id} is an unreviewed_note: the user reviews it on the WebUI's Notes \
+             page, /notes?note={}",
+            item.note.as_ref().map_or("<id>", |note| note.id.as_str())
+        ),
+        InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AreqApproval => anyhow::bail!(
+            "inbox item {item_id} is a {} (an approval request): the operator decides those, `ah inbox approve` only allows a session's permission gate",
+            kind_name(item.kind)
+        ),
+        other => anyhow::bail!(
+            "inbox item {item_id} is a {}, not a permission_gate: `ah inbox approve` only allows a session's permission gate",
+            kind_name(other)
+        ),
+    }
+    let request = item_request(item, "approve")?;
+    let session = item_session(item, "approve")?;
+    Ok(InboxAct {
+        // The question-answer route, not `/permissions/{req}`: that route only
+        // logs the decision and releases nothing. A gate is released by the
+        // answer, and `confirm` selects its `allow_once` option.
+        path: act_path(session, request, "feedback") + "/respond",
+        body: serde_json::json!({ "response": { "confirm": true } }),
+        session_id: session.to_string(),
+    })
+}
+
+/// Post `act` and report it. A `200 { accepted: false, message }` (the
+/// question-answer route's refusal that is not the caller's fault) fails the
+/// command with the server's message.
+async fn perform(
+    target: &crate::rest_cli::RestTarget,
+    act: InboxAct,
+    done: &str,
+    json: bool,
+) -> Result<()> {
+    let answer: serde_json::Value = target.post_json(&act.path, &act.body).await?;
+    if answer.get("accepted").and_then(serde_json::Value::as_bool) == Some(false) {
+        let message = answer
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the server did not accept it");
+        anyhow::bail!("{message}");
+    }
+    if json {
+        print_json(&answer)
+    } else {
+        write_stdout_line(format!("{done} (session {})", act.session_id))
+    }
+}
+
+#[derive(Args, Clone)]
 pub struct InboxListArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
@@ -48,7 +223,8 @@ pub struct InboxListArgs {
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
     /// permission_gate, login_request, approval_request, async_feedback,
-    /// budget_approval_required, browser_handoff
+    /// budget_approval_required, security_approval, areq_approval,
+    /// interactive_command, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
 }
@@ -75,7 +251,8 @@ fn parse_kind(value: &str) -> Result<ListKind, String> {
             format!(
                 "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
                  permission_gate, login_request, approval_request, async_feedback, \
-                 budget_approval_required or browser_handoff"
+                 budget_approval_required, security_approval, areq_approval, \
+                 interactive_command or browser_handoff"
             )
         })
 }
@@ -105,6 +282,18 @@ pub async fn handle_inbox_command(
                 json,
             )
             .await
+        }
+        InboxCommands::Answer(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let inbox = target.rest_client().get_inbox().await?;
+            let act = plan_answer(&inbox.items, &args.item_id, &args.text)?;
+            perform(&target, act, &format!("Answered {}", args.item_id), json).await
+        }
+        InboxCommands::Approve(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let inbox = target.rest_client().get_inbox().await?;
+            let act = plan_approve(&inbox.items, &args.item_id)?;
+            perform(&target, act, &format!("Approved {}", args.item_id), json).await
         }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -196,7 +385,10 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
         let wanted: ah_rest_api_contract::SessionStatus =
             serde_json::from_value(serde_json::Value::String(status.clone()))
                 .map_err(|_| anyhow::anyhow!("unknown session status {status:?}"))?;
-        inbox.items.retain(|item| item.session.status == wanted);
+        // A status is a session's: an item no session raised has none.
+        inbox
+            .items
+            .retain(|item| item.session.as_ref().is_some_and(|session| session.status == wanted));
     }
     if !args.kind.is_empty() {
         inbox.items.retain(|item| args.kind.contains(&ListKind::Item(item.kind)));
@@ -375,22 +567,36 @@ fn span(delta: chrono::TimeDelta) -> String {
 pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
     let mut lines = Vec::new();
     for item in items {
-        // An item a daemon relays from a connected server names it.
+        // A session's item is labelled by its session; an item no session
+        // raised by its id, its explanation naming it ("Note · …"). An item a
+        // daemon relays from a connected server names the server.
+        let (label, id) = match &item.session {
+            Some(session) => (session.label(), session.id.as_str()),
+            None => (item.id.clone(), "-"),
+        };
         let label = match &item.server {
-            Some(server) => format!("{} [{server}]", item.session.label()),
-            None => item.session.label(),
+            Some(server) => format!("{label} [{server}]"),
+            None => label,
         };
         lines.push(format!(
             "{:>2}. {:<16} {}  {}  {}",
             item.position,
             kind_label(item.kind),
             label,
-            item.session.id,
+            id,
             item.explanation
         ));
         if let Some(question) = &item.question {
             let first = question.lines().next().unwrap_or_default();
             lines.push(format!("    ? {first}"));
+        }
+        // The session's consent to the Manager, when the item carries it
+        // (G4: the operator could not tell a consenting session's item apart).
+        if let Some(manager) = &item.manager {
+            lines.push(format!(
+                "    manager: {}",
+                crate::session_cmd::format_manager_consent(manager)
+            ));
         }
     }
     lines
@@ -405,6 +611,11 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
         InboxItemKind::BudgetApprovalRequired => "budget approval",
+        InboxItemKind::SecurityApproval => "security approval",
+        InboxItemKind::AreqApproval => "AREQ approval",
+        InboxItemKind::InteractiveCommand => "interactive command",
+        InboxItemKind::CallVerdict => "call verdict",
+        InboxItemKind::UnreviewedNote => "note",
     }
 }
 
@@ -522,6 +733,69 @@ mod tests {
         assert_eq!(json["kind"], BROWSER_HANDOFF_KIND);
         assert_eq!(json["session"]["id"], "session-1");
         assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
+    }
+
+    /// G4 of the Bridge Manager step-0 smoke (2026-12-04): two waiting
+    /// questions, one from a session that consented to the Manager and one
+    /// from a session that did not, listed identically. An item that
+    /// carries its session's `manager` block (`InboxItem.manager`) gets an
+    /// indented `manager:` line after its question, in the words of `ah
+    /// session show`; an item without one (no consent, or a fleet item a
+    /// hub's inbox does not annotate) gets none.
+    ///
+    /// Fails if the consenting item has no line or a wrong one, or the other
+    /// item gets one.
+    #[test]
+    fn a_consenting_sessions_item_says_what_the_manager_may_answer() {
+        use ah_rest_api_contract::{InboxSessionSummary, ManagerRequest};
+        let item = |id: &str, position: u32, manager: Option<ManagerRequest>| InboxItem {
+            id: id.to_string(),
+            kind: InboxItemKind::BlockedQuestion,
+            session: Some(InboxSessionSummary {
+                id: format!("session-{id}"),
+                title: Some("a worker".to_string()),
+                host: None,
+                agent: ah_domain_types::AgentSoftware::Claude,
+                status: ah_rest_api_contract::SessionStatus::Running,
+                handle: None,
+                label: String::new(),
+            }),
+            priority: ah_domain_types::SessionPriority::Normal,
+            effective_priority: ah_domain_types::SessionPriority::Normal,
+            boost: None,
+            position,
+            explanation: "Normal priority".to_string(),
+            entered_at: chrono::Utc::now(),
+            question: Some("Which color?".to_string()),
+            cache_warmth: None,
+            budget: None,
+            server: None,
+            request_id: None,
+            manager,
+            manager_role: None,
+            manager_composing: None,
+            security: None,
+            areq: None,
+            command: None,
+            call: None,
+            note: None,
+            last_message: None,
+            manager_disposition: None,
+        };
+        let consenting = item(
+            "a",
+            1,
+            Some(ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                ..ManagerRequest::default()
+            }),
+        );
+        let lines = list_lines(&[consenting, item("b", 2, None)]);
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(lines[1], "    ? Which color?", "{lines:#?}");
+        assert_eq!(lines[2], "    manager: may answer questions", "{lines:#?}");
+        assert!(lines[3].contains("session-b"), "{lines:#?}");
+        assert_eq!(lines[4], "    ? Which color?", "{lines:#?}");
     }
 
     #[test]

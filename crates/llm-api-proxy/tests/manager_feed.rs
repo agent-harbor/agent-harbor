@@ -534,6 +534,7 @@ fn feed_spec(role: ManagerFeedRole, state_dir: &Path) -> ManagerFeedSpec {
         state_dir: state_dir.to_path_buf(),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: false,
+        seed: None,
     }
 }
 
@@ -652,6 +653,14 @@ async fn baseline_feed_turns_are_answered(transport: Transport) {
         let answer = session.turn(BASELINE, &feed_request(fed, stream)).await;
         log.record(format!("feed {fed}: {answer:?}"));
         assert_feed_answer(&answer, &format!("feed turn {fed}"));
+        // Read as the Manager's host reads it, once the turn has ended: the
+        // stage writes the record before it answers (specs/Manager-Agent.md,
+        // "An entry counts as fed").
+        assert_eq!(
+            ledger_records(dir.path()).len(),
+            fed + 1,
+            "feed turn {fed}'s record is in the ledger when its answer arrives"
+        );
     }
     // The canonical spelling: an uppercase id names the same conversation.
     let answer = session.turn(&BASELINE.to_ascii_uppercase(), &feed_request(3, true)).await;

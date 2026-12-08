@@ -26,14 +26,13 @@ export interface IncomingCallProps {
   textMe: () => void;
 }
 
-const button =
-  'rounded-md px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-1';
+const button = 'rounded-md px-3 py-2 text-sm font-semibold focus:outline-none focus-ring';
 
 export function IncomingCall(props: IncomingCallProps) {
   const urgent = () => props.kind === 'urgent';
   return (
     <section
-      class="w-full max-w-xl space-y-3 rounded-lg border border-default bg-surface-raised p-4 shadow-lg"
+      class="w-full max-w-xl space-y-3 rounded-lg border border-default bg-surface-overlay p-4 shadow-lg"
       data-testid="incoming-call"
       role="alertdialog"
       aria-label={urgent() ? 'Urgent call' : 'Call request'}

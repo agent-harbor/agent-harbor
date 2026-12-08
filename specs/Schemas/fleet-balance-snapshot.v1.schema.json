@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.agent-harbor.com/fleet-balance-snapshot.v1.schema.json",
   "title": "Fleet Balance Snapshot, version 1",
-  "description": "The body of GET /api/v1/fleet/balance and the data of the balance SSE event (specs/Fleet-Balance/Balance-Model.md, Interfaces, Snapshot shape). Every supply is in sustainable sessions over the horizon. Proposed 2026-11-19 and awaiting the operator's approval with the rest of Balance-Model.md: sample_interval_seconds, total, the fleet block, pool labels, the initiatives and issues kinds of waiting_on_operator, the + spelling of two-resource states, the perishable fields, and the detail arrays (Balance-Model.md, Snapshot additions). The tray header's numbers and its degraded suffix are not part of this document: they stay on the tray feed (GET /api/v1/metrics/tokens). GET /api/v1/fleet/balance?detail=accounts,executors adds the optional accounts and executors arrays; without detail they are absent. Proposed 2026-11-24 with operator capacity (Balance-Model.md, Operator supply; Fleet-Balance/Operator-Capacity.md): the operator supply in each pool and the total, the operator block, unknown.operator, and the states naming operator. They are optional until approved.",
+  "description": "The body of GET /api/v1/fleet/balance and the data of the balance SSE event (specs/Fleet-Balance/Balance-Model.md, Interfaces, Snapshot shape). Every supply is in sustainable sessions over the horizon. Approved by the operator 2026-11-26 with the rest of Balance-Model.md (proposed 2026-11-19): sample_interval_seconds, total, the fleet block, pool labels, the initiatives and issues kinds of waiting_on_operator, the + spelling of two-resource states, the perishable fields, and the detail arrays (Balance-Model.md, Snapshot additions). The tray header's numbers and its degraded suffix are not part of this document: they stay on the tray feed (GET /api/v1/metrics/tokens). GET /api/v1/fleet/balance?detail=accounts,executors adds the optional accounts and executors arrays; without detail they are absent. Operator capacity (Balance-Model.md, Operator supply; Fleet-Balance/Operator-Capacity.md; proposed 2026-11-24, approved 2026-11-26): the operator supply in each pool and the total, the operator block, unknown.operator, and the states naming operator. They stay optional so that snapshots without them, such as those of a server that does not measure the operator, remain valid.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -79,7 +79,7 @@
       "$ref": "#/$defs/operator_block"
     },
     "inference": {
-      "description": "Proposed 2026-11-25 (Fleet-Balance/Inference-Remedies.md, Acquisition open or capped; FBAL-AREQ16): whether the workspace can buy more inference. While capped, the bottleneck names inference as the workspace's limit and only the free inference remedies are offered. Optional until approved; absent reads as open.",
+      "description": "Approved 2026-11-26 (Fleet-Balance/Inference-Remedies.md, Acquisition open or capped; FBAL-AREQ16): whether the workspace can buy more inference. While capped, the bottleneck names inference as the workspace's limit and only the free inference remedies are offered. Optional until approved; absent reads as open.",
       "type": "object",
       "additionalProperties": false,
       "required": ["acquisition", "reason"],
@@ -92,6 +92,29 @@
           "description": "Why acquisition is capped: policy (fleet.balance.inference.acquisition or monthly-limit), authority (no spend.approve holder has room), supply (no option for the ready work's agent families), rule (the operator's standing \"Don't suggest this again\"); null while open.",
           "type": ["string", "null"],
           "enum": ["policy", "authority", "supply", "rule", null]
+        }
+      }
+    },
+    "away_waste": {
+      "description": "Approved 2026-11-26 (Fleet-Balance/Away-Hours.md, Going to waste): present only while the away-capacity-unused evidence holds. The compute and inference that went unused while the operator was away, per night (away window) over the evidence's span, in session-hours, capped by the observed peak: only the resources whose unused share raised the evidence carry a number, the other is null. The presentations list them under Going to waste after the perishable surplus.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["away_nights", "compute", "inference"],
+      "properties": {
+        "away_nights": {
+          "description": "Away windows in the evidence's span.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "compute": {
+          "description": "Machine capacity unused per night: unused_compute / away_nights (measured spare CPU, Balance-Model.md, Compute supply); null when compute did not raise the evidence.",
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "inference": {
+          "description": "Inference quota unused per night: unused_inference / away_nights; null when inference did not raise the evidence.",
+          "type": ["number", "null"],
+          "minimum": 0
         }
       }
     }
@@ -161,14 +184,22 @@
           "$ref": "#/$defs/sessions"
         },
         "backlog": {
-          "$ref": "#/$defs/sessions"
+          "description": "Backlog supply B (Balance-Model.md, Backlog supply B), or null when the server has no source of ready work (decided 2026-11-27): then unknown.backlog is 1 and the state is unknown. Never 0 for an unknown backlog.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "operator": {
           "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
           "$ref": "#/$defs/sessions"
         },
         "throughput": {
-          "description": "min(compute, inference, backlog, operator); min(compute, inference, backlog) while operator is absent.",
+          "description": "min(compute, inference, backlog, operator) over the supplies present: operator while absent and backlog while null take no part in the minimum.",
           "$ref": "#/$defs/sessions"
         },
         "waiting_on_operator": {
@@ -193,6 +224,26 @@
           ]
         }
       },
+      "allOf": [
+        {
+          "description": "An unknown backlog (null) makes the pool's state unknown (Balance-Model.md, Binding resource and state, decided 2026-11-27).",
+          "if": {
+            "required": ["backlog"],
+            "properties": {
+              "backlog": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ],
       "if": {
         "properties": {
           "state": {
@@ -275,7 +326,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "executor", "ownership", "idle_hours", "auto_stop_at"],
+          "required": ["kind", "executor", "ownership", "idle_hours", "projected_idle_hours", "auto_stop_at"],
           "properties": {
             "kind": {
               "const": "rented_compute_idling"
@@ -288,9 +339,21 @@
               "enum": ["managed", "cloud"]
             },
             "idle_hours": {
-              "description": "Hours run with no session in the last fleet.balance.window, projected to the auto-stop.",
+              "description": "Hours run with no session so far: elapsed idle time only (operator, 2026-11-27).",
               "type": "number",
               "minimum": 0
+            },
+            "projected_idle_hours": {
+              "description": "idle_hours plus the hours left until the auto-stop, or null when the executor has none (operator, 2026-11-27).",
+              "oneOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "auto_stop_at": {
               "description": "The executor's auto-stop, or null when it has none.",
@@ -415,8 +478,15 @@
           "$ref": "#/$defs/count"
         },
         "ready": {
-          "description": "ready_work: ready milestones and ready issues.",
-          "$ref": "#/$defs/count"
+          "description": "ready_work: ready milestones and ready issues; null when the server has no source of ready work (decided 2026-11-27), never 0 for an unknown count.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/count"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "waiting_on_operator": {
           "description": "The sum of total.waiting_on_operator's kinds; the popup's on you. A session blocked in the inbox counts here and not in running.",
@@ -448,7 +518,15 @@
           "$ref": "#/$defs/sessions"
         },
         "backlog": {
-          "$ref": "#/$defs/sessions"
+          "description": "The pools' backlog sum, or null when the backlog is unknown (decided 2026-11-27).",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "operator": {
           "description": "Proposed 2026-11-24: the operator supply O in sustainable sessions (Balance-Model.md, Operator supply), this pool's share of the fleet-wide O; in the total, O itself.",
@@ -480,6 +558,12 @@
         "operator": {
           "description": "Proposed 2026-11-24: 1 when the operator verdict is unknown, else 0.",
           "$ref": "#/$defs/count"
+        },
+        "backlog": {
+          "description": "Decided 2026-11-27 (Balance-Model.md, Backlog supply B): 1 when the server has no source of ready work, else 0. Fleet-wide: the same in every pool and the total. Optional like operator, so older snapshots stay valid; absent reads as 0.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
         }
       }
     },
@@ -539,7 +623,7 @@
       ],
       "properties": {
         "near_limit": {
-          "description": "Proposed 2026-11-25 (Fleet-Balance/Remedies.md, Near the practical limit; FBAL-AREQ16): how far the fleet is from its end state. near-practical-limit: the operator binds, resolved without them is at least fleet.balance.operator.near-limit-autonomy over at least 20 answers, their active time is at least fleet.balance.operator.healthy-active-hours, and the reasonable remedies are exhausted; remedies-left: the first three hold and remedies remain; otherwise normal. Optional until approved; a presentation computes it while absent.",
+          "description": "Approved 2026-11-26 (Fleet-Balance/Remedies.md, Near the practical limit; FBAL-AREQ16): how far the fleet is from its end state. near-practical-limit: the operator binds, resolved without them is at least fleet.balance.operator.near-limit-autonomy over at least 20 answers, their active time is at least fleet.balance.operator.healthy-active-hours, and the reasonable remedies are exhausted; remedies-left: the first three hold and remedies remain; otherwise normal. Optional: a presentation computes it while absent.",
           "type": "string",
           "enum": ["normal", "remedies-left", "near-practical-limit"]
         },
@@ -595,6 +679,10 @@
         "capped": {
           "description": "True when O was capped at fleet.balance.operator.max-sessions.",
           "type": "boolean"
+        },
+        "away_until": {
+          "description": "Approved 2026-11-26 (Balance-Model.md, Snapshot additions): when the operator is expected back, the end of the current away span in the presence forecast (Operator-Capacity.md, Presence), so the headline can say \"Limited by you, away until 09:00\". Null when the verdict is not away or the forecast does not say. Optional, so snapshots that predate it stay valid.",
+          "oneOf": [{ "$ref": "#/$defs/date_time_utc" }, { "type": "null" }]
         }
       }
     }

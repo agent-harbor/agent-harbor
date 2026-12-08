@@ -33,30 +33,41 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_injection;
 pub mod agent_session_anti_halting;
+pub mod agent_session_completion;
+pub mod agent_session_duties;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod agent_session_safety_prompt;
 pub mod agent_session_workflow;
+pub mod attention_handlers;
 pub mod builtin;
 pub mod drain_endpoint;
+pub mod escalation;
 pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod person_answer;
 pub(crate) mod postgres_inbox;
 pub mod postgres_routes;
+pub mod preference_handlers;
+pub mod presence;
 pub mod publish_await;
+pub mod push_handlers;
 pub mod queue_forward;
+pub mod queue_signal;
+pub mod reach;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod screen_handlers;
 pub mod session_handoff;
 pub mod session_reader;
 pub mod sink;
 pub mod sinks;
+pub mod source_publish;
 pub mod state_machine;
 pub mod store;
 
@@ -87,6 +98,17 @@ pub use agent_session_anti_halting::{
     register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
     stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
+pub use agent_session_completion::{
+    COMPLETION_CRITERIA_SOURCE, COMPLETION_UNMET, completion_unmet_event, completion_unmet_kind,
+    register_completion_unmet_producer,
+};
+pub use agent_session_duties::{
+    ALERTS_DIGEST, DigestCondition, DutyError, HolderFeed, RESPONSIBILITY_DUTY_SOURCE,
+    StandingDigest, StandingOutcome, alerts_digest_kind, apply_standing_digest,
+    digest_correlation_id, digest_reference, register_responsibility_duty_producers,
+    responsibility_duty_queue, standing_digest_follow_up, standing_digest_for,
+    standing_digest_summary,
+};
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
     InboundPublishError, MANAGER_CORRECTED, ManagerCorrection, NOTIFICATION_RESPONDED,
@@ -98,7 +120,7 @@ pub use agent_session_inbound::{
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
-    MonitorPresence,
+    MonitorObservation, MonitorPresence, PresenceRecord, open_read_only_pool,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
@@ -128,7 +150,11 @@ pub use agent_session_workflow::{
     LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,
     register_workflow_milestone_producer, workflow_milestone_landed_kind,
 };
+pub use attention_handlers::{
+    ATTENTION_LEASE_SECS, ATTENTION_REPORT_EVERY_SECS, AttentionApiState, attention_router,
+};
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
+pub use escalation::{DEFAULT_ESCALATION_INTERVAL, Escalator};
 pub use fan_out_parent::{
     Child, ChildReaping, ChildRelease, ChildSessionStatus, ChildState, FanOutParent,
 };
@@ -151,10 +177,20 @@ pub use person_answer::{
     person_answer_proof, record_person_answer, redact_person_only_extras, requires_person_answer,
     scrub_person_answer_secret, verify_person_answer,
 };
+pub use preference_handlers::{PreferenceApiState, preferences_router};
+pub use presence::{
+    ChannelPresence, ClientAttention, HubPresenceTracker, InMemoryScreens, PresenceTracker,
+    ScreenTarget,
+};
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use push_handlers::{PushApiState, push_router};
 pub use queue_forward::{
     DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+};
+pub use reach::{
+    CHANNEL_SINK_PREFIX, ReachEntry, ReachOrderError, ReachTarget, SCREEN_SINK_ID,
+    parse_reach_order,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
@@ -171,7 +207,13 @@ pub use router::{
     await_response_in_store, publish_with, record_level_triggered_response, record_response,
     retract_open_notification, retract_siblings,
 };
+pub use screen_handlers::{ScreenApiState, screen_router};
 pub use sink::{Sink, SinkError, SinkRegistry};
+pub use sinks::push::{
+    PUSH_SINK_ID, PushError, PushMessage, PushProvider, PushSendOutcome, PushSink, WebPushProvider,
+    webpush_crypto,
+};
+pub use sinks::screen::{DEFAULT_RING_SECS, Ring, ScreenEvent, ScreenHub, ScreenSink};
 pub use sinks::{
     AGENT_SESSION_SINK_ID, ActiveSession, AgentSessionDispatch, AgentSessionSink, AttachedMonitor,
     CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError, EMAIL_SINK_ID,
@@ -183,11 +225,16 @@ pub use sinks::{
     WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
     WebhookSinkConfig, compose_sms_body, compute_signature, event_kind_for,
 };
+pub use source_publish::{
+    OperatorCredential, SOURCE_TOKEN_HEADER, SessionRecipientResolver, SessionRefusal,
+};
 pub use state_machine::{
     delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,
     notification_transition_allowed,
 };
 pub use store::{
-    DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, MIGRATION_0002_SQL,
-    NotificationStore, StoreError,
+    DEFAULT_LIST_LIMIT, EscalationRow, ListNotificationsFilters, ListRoutesFilter,
+    MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration, PushSubscription,
+    StoreError,
 };
+pub use store::{NewSourceToken, SourceToken, SourceTokenCreation};

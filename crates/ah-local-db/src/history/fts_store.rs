@@ -16,13 +16,15 @@
 //! Search is split into the two layers the SDS8 store had, but the first now
 //! lives on disk inside the encryption:
 //!
-//! - **Narrowing** uses two on-disk FTS5 indexes over the conversations:
-//!   `unicode61` for words, phrases and prefixes, and `trigram` for
-//!   substrings. These replace the HMAC-SHA-256 blind index of the SDS8
-//!   store. Because every page is encrypted, the inverted token lists leak
-//!   nothing beyond page counts and file size (the frequency leak the blind
-//!   index accepted is gone, `specs/Encrypted-Chat-History-Database.md`
-//!   § "Why not encrypt the trigrams themselves").
+//! - **Narrowing** uses the on-disk FTS5 segment tables
+//!   (`super::fts_segments`), which index the conversations and the
+//!   chat-session records alike: a stemmed word table (`porter unicode61`)
+//!   for words, phrases and prefixes, and a `trigram` table for substrings.
+//!   These replace the HMAC-SHA-256 blind index of the SDS8 store. Because
+//!   every page is encrypted, the inverted token lists leak nothing beyond
+//!   page counts and file size (the frequency leak the blind index accepted
+//!   is gone, `specs/Encrypted-Chat-History-Database.md` § "Why not encrypt
+//!   the trigrams themselves").
 //! - **Ranking and masking** reuse the SDS8 helpers ([`super::rank_with_fts5`],
 //!   [`super::snippet_of`]) over the decrypted, **masked** candidate
 //!   transcripts. This step cannot move onto the shared on-disk index: masking
@@ -45,7 +47,7 @@
 //! every read returns.
 //!
 //! The query language ([`super::query`]) and the conversation model are
-//! unchanged. The external-content FTS5 tables are kept in step with the
+//! unchanged. The contentless FTS5 tables are kept in step with the
 //! conversations table by explicit inserts and `'delete'` commands, because
 //! SQLCipher 4.5.3 is SQLite 3.39.4 and `contentless_delete` (3.43) is not
 //! available (`specs/Encrypted-Chat-History-Database.md` § "SDS2 spike
@@ -180,19 +182,10 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS idx_conversations_source_activity
         ON conversations (source, activity DESC, id)",
-    // External-content FTS5 indexes over conversations(title, body). `words`
-    // tokenizes with `unicode61` (word, phrase and prefix matching); `subs`
-    // with `trigram` (substring matching, >= 3 characters).
-    "CREATE VIRTUAL TABLE IF NOT EXISTS conversations_words USING fts5(
-        title, body,
-        content = 'conversations', content_rowid = 'seq',
-        tokenize = 'unicode61 remove_diacritics 2'
-    )",
-    "CREATE VIRTUAL TABLE IF NOT EXISTS conversations_subs USING fts5(
-        title, body,
-        content = 'conversations', content_rowid = 'seq',
-        tokenize = 'trigram'
-    )",
+    // The conversations are indexed by the segment tables
+    // (`super::fts_segments`), as the chat-session records are; the
+    // external-content FTS5 tables of earlier builds (`conversations_words`,
+    // `conversations_subs`) are dropped by the segment index's rebuild.
     // The per-source sync cursors, moved out of daemon.sqlite into the
     // page-encrypted file (SDS8's `history_sync_cursors`). Positions and
     // partitions are stored in the clear *within* the encrypted database, so
@@ -249,25 +242,26 @@ const SCHEMA: &[&str] = &[
         ON chat_sessions (updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_chat_sessions_account_conv
         ON chat_sessions (provider, account_key, provider_conversation_id)",
-    // The tokens the SDS8 blind index keys, in the clear inside the
-    // encrypted file, so a chat-history search finds exactly the candidates
-    // the blind index finds (`chat_history::for_each_session_token`).
-    // `org_id` is the tenant of a coding-session index entry (FSA5): the
-    // index of a server holds its tenants' recorded sessions. A chat
-    // session's rows are tenant zero's.
-    "CREATE TABLE IF NOT EXISTS chat_session_tokens (
-        token       TEXT NOT NULL,
-        token_kind  INTEGER NOT NULL,
-        session_id  TEXT NOT NULL,
-        org_id      TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
-        PRIMARY KEY (token, token_kind, session_id)
-    ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_org_token
-        ON chat_session_tokens (org_id, token_kind, token, session_id)",
+    // Search tokens are no longer kept (`chat_session_tokens` of earlier
+    // builds, which the segment index's rebuild drops): every record is
+    // indexed by the segment tables (`super::fts_segments`, operator
+    // decision 2026-11-25).
     "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_kind_updated
         ON chat_sessions (org_id, session_kind, updated_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_chat_session_tokens_session
-        ON chat_session_tokens (session_id)",
+    // The session index's candidate lookup reads a tenant's indexed coding
+    // entries in recency order, a page at a time, and stops at the cap
+    // (`super::fts_lookup`; specs/Encrypted-Chat-History-Database.md, "The
+    // latency target"). This index holds every column that read needs, so
+    // a page reads index pages only, not one table page per entry (the
+    // rows carry their payloads inline); `session_kind` and
+    // `index_source_seq` are in it, though its condition fixes them,
+    // because SQLite does not treat a partial index as covering a column
+    // only its condition names. Created on open, so a store from before
+    // gains it; no segment table changes.
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_coding_recency
+        ON chat_sessions (org_id, updated_at DESC, session_id, provider, session_kind,
+                          index_source_seq)
+        WHERE session_kind = 'coding' AND index_source_seq IS NOT NULL",
 ];
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`
@@ -374,6 +368,11 @@ pub struct Fts5HistoryStore {
     pub(super) open_report: Arc<crate::chat_history::OpenMaintenanceReport>,
     /// What the open-time repair of the two-file commit window did.
     pub(super) repair_report: Arc<super::fts_sessions::OpenRepairReport>,
+    /// The index features the segment tables are built with
+    /// (`super::fts_segments`), as `history_meta` records them; shared by
+    /// every clone, so a rebuild ([`Self::apply_index_features`]) is seen by
+    /// all of them.
+    pub(super) index_features: Arc<std::sync::RwLock<super::segments::HistoryIndexFeatures>>,
 }
 
 impl std::fmt::Debug for Fts5HistoryStore {
@@ -479,6 +478,7 @@ impl Fts5HistoryStore {
             scope: crate::chat_history::HistoryScope::single_user(),
             open_report: Arc::default(),
             repair_report: Arc::default(),
+            index_features: Arc::default(),
         };
         ensure_wal(&store.pool).await;
         store.ensure_schema().await?;
@@ -499,11 +499,17 @@ impl Fts5HistoryStore {
         &self.pool
     }
 
-    /// Create the schema if it is not already present.
+    /// Create the schema if it is not already present, and bring the
+    /// segment index (`super::fts_segments`) to the features it records: a
+    /// store from before the segment index has its coding entries indexed
+    /// from their payloads, and their token rows removed, here.
     pub async fn ensure_schema(&self) -> HistoryResult<()> {
         for statement in SCHEMA {
             self.pool.execute(*statement).await?;
         }
+        // Boxed: the rebuild it may run is a large future, and an open runs
+        // inside other large futures (the server's first history open).
+        Box::pin(self.prepare_segment_index(None)).await.map_err(HistoryError::Store)?;
         Ok(())
     }
 
@@ -717,28 +723,29 @@ impl Fts5HistoryStore {
             .map_err(|error| HistoryError::Index(error.to_string()))?;
         let activity = adapter_store::activity_key(transcript);
 
+        let features =
+            super::fts_segments::stored_features(conn).await.map_err(HistoryError::Store)?;
         let existing = sqlx::query("SELECT seq, title, body FROM conversations WHERE id = ?")
             .bind(&conversation.id)
             .fetch_optional(&mut *conn)
             .await?;
 
-        let seq = if let Some(row) = existing {
+        if let Some(row) = existing {
             let seq: i64 = row.try_get("seq")?;
             let old_title: String = row.try_get("title")?;
             let old_body: String = row.try_get("body")?;
-            // Remove the old terms from both external-content indexes before
-            // the content columns change, as FTS5 external-content tables
-            // require (https://sqlite.org/fts5.html#external_content_tables).
-            for table in ["conversations_words", "conversations_subs"] {
-                sqlx::query(&format!(
-                    "INSERT INTO {table} ({table}, rowid, title, body) VALUES ('delete', ?, ?, ?)"
-                ))
-                .bind(seq)
-                .bind(&old_title)
-                .bind(&old_body)
-                .execute(&mut *conn)
-                .await?;
-            }
+            // Remove the old segment, rendered from the stored title and
+            // body, before they change: the segment tables are contentless
+            // (`super::fts_segments`).
+            Box::pin(super::fts_segments::drop_conversation(
+                conn,
+                features,
+                &conversation.id,
+                &old_title,
+                &old_body,
+            ))
+            .await
+            .map_err(HistoryError::Store)?;
             sqlx::query(
                 "UPDATE conversations SET source = ?, partition = ?, platform = ?, \
                  platform_conversation_id = ?, unit = ?, title = ?, participants = ?, \
@@ -762,7 +769,6 @@ impl Fts5HistoryStore {
             .bind(seq)
             .execute(&mut *conn)
             .await?;
-            seq
         } else {
             sqlx::query(
                 "INSERT INTO conversations (id, source, partition, platform, \
@@ -787,24 +793,17 @@ impl Fts5HistoryStore {
             .bind(&payload)
             .execute(&mut *conn)
             .await?;
-            // The rowid of the row just inserted, read by its unique id on the
-            // transaction's own connection.
-            sqlx::query("SELECT seq FROM conversations WHERE id = ?")
-                .bind(&conversation.id)
-                .fetch_one(&mut *conn)
-                .await?
-                .try_get("seq")?
-        };
-        for table in ["conversations_words", "conversations_subs"] {
-            sqlx::query(&format!(
-                "INSERT INTO {table} (rowid, title, body) VALUES (?, ?, ?)"
-            ))
-            .bind(seq)
-            .bind(&conversation.title)
-            .bind(&body)
-            .execute(&mut *conn)
-            .await?;
         }
+        Box::pin(super::fts_segments::index_conversation(
+            conn,
+            features,
+            &conversation.id,
+            &conversation.source,
+            &conversation.title,
+            &body,
+        ))
+        .await
+        .map_err(HistoryError::Store)?;
         Ok(())
     }
 
@@ -908,43 +907,25 @@ impl Fts5HistoryStore {
         Ok(out)
     }
 
-    /// The records whose tokens hold every character 3-gram of every word
-    /// of `words`: the SDS8 store's blind-index narrowing
-    /// (`EncryptedChatHistoryStore::trigram_candidates`), over the same
-    /// tokens kept in the clear; `None` when no word has a 3-gram.
+    /// The records the segment tables find for every character 3-gram of
+    /// every word of `words` (`Fts5HistoryStore::record_candidates`); `None`
+    /// when no word has a 3-gram, so the index cannot narrow the search.
     async fn own_trigram_candidates(
         &self,
         words: &[String],
     ) -> HistoryResult<Option<std::collections::BTreeSet<String>>> {
-        let trigrams: std::collections::BTreeSet<String> = words
+        let trigrams: Vec<String> = words
             .iter()
             .flat_map(|word| crate::chat_history::extract_word_trigrams(word))
+            .collect::<std::collections::BTreeSet<String>>()
+            .into_iter()
             .collect();
         if trigrams.is_empty() {
             return Ok(None);
         }
-        let mut intersection: Option<std::collections::BTreeSet<String>> = None;
-        for trigram in &trigrams {
-            let rows = sqlx::query(
-                "SELECT session_id FROM chat_session_tokens WHERE token = ? AND token_kind = ?",
-            )
-            .bind(trigram.as_str())
-            .bind(crate::chat_history::BlindTokenKind::Trigram.as_i32())
-            .fetch_all(&self.pool)
-            .await?;
-            let set: std::collections::BTreeSet<String> = rows
-                .iter()
-                .filter_map(|row| row.try_get::<String, _>("session_id").ok())
-                .collect();
-            intersection = Some(match intersection {
-                None => set,
-                Some(prev) => prev.intersection(&set).cloned().collect(),
-            });
-            if intersection.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
-                break;
-            }
-        }
-        Ok(intersection)
+        Ok(Some(
+            Box::pin(self.record_candidates(words, &trigrams)).await?,
+        ))
     }
 
     /// The stored conversations `filter` admits, the most recently active
@@ -991,42 +972,55 @@ impl Fts5HistoryStore {
             }
         }
         if let Some((scope, binds)) = adapter_scope_clause(filter) {
-            let mut sql = format!("SELECT id, activity FROM conversations WHERE {scope}");
-            let mut matches: Vec<String> = Vec::new();
-            if let (true, Some(query)) = (narrowed, query) {
-                sql.push_str(
-                    " AND seq IN (SELECT rowid FROM conversations_words \
-                     WHERE conversations_words MATCH ?",
-                );
-                matches.push(query.fts_word_expression());
-                if let Some(expression) = query.fts_substring_expression() {
-                    sql.push_str(
-                        " UNION SELECT rowid FROM conversations_subs \
-                         WHERE conversations_subs MATCH ?",
-                    );
-                    matches.push(expression);
+            // Narrowed by the segment tables (`super::fts_segments`): the
+            // word table under its stemmed words, and the full-trigram table
+            // for substrings when the store has it; the in-memory ranker then
+            // keeps exactly what FTS5's word and trigram match keep.
+            let narrowed_ids = match (narrowed, query) {
+                (true, Some(query)) => {
+                    let sources: Vec<String> = filter
+                        .sources
+                        .iter()
+                        .filter(|source| ADAPTER_SOURCES.contains(&source.as_str()))
+                        .cloned()
+                        .collect();
+                    let mut conn = self.pool.acquire().await?;
+                    let found = Box::pin(super::fts_segments::conversation_candidates(
+                        &mut conn,
+                        self.index_features(),
+                        &sources,
+                        &query.fts_word_expression(),
+                        query.fts_substring_expression().as_deref(),
+                    ))
+                    .await
+                    .map_err(|error| match error {
+                        // FTS5 refuses a MATCH string it cannot parse; the
+                        // query compiler quotes every term, so this is a
+                        // defect, reported as an invalid query rather than a
+                        // store failure.
+                        ChatHistoryError::Database(error) => HistoryError::InvalidQuery(format!(
+                            "the search index refused the query: {error}"
+                        )),
+                        other => HistoryError::Store(other),
+                    })?;
+                    Some(found)
                 }
-                sql.push(')');
-            }
-            sql.push_str(" ORDER BY activity DESC, id");
+                _ => None,
+            };
+            let sql = format!(
+                "SELECT id, activity FROM conversations WHERE {scope} ORDER BY activity DESC, id"
+            );
             let mut statement = sqlx::query(&sql);
-            for value in binds.iter().chain(matches.iter()) {
+            for value in &binds {
                 statement = statement.bind(value.as_str());
             }
-            let rows = statement.fetch_all(&self.pool).await.map_err(|error| match query {
-                // FTS5 refuses a MATCH string it cannot parse; the query
-                // compiler quotes every term, so this is a defect, reported
-                // as an invalid query rather than a store failure.
-                Some(_) => HistoryError::InvalidQuery(format!(
-                    "the search index refused the query: {error}"
-                )),
-                None => HistoryError::from(error),
-            })?;
+            let rows = statement.fetch_all(&self.pool).await?;
             for row in rows {
-                ordered.push((
-                    row.try_get("activity")?,
-                    StoredId::Adapter(row.try_get("id")?),
-                ));
+                let id: String = row.try_get("id")?;
+                if narrowed_ids.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    continue;
+                }
+                ordered.push((row.try_get("activity")?, StoredId::Adapter(id)));
             }
         }
         // Stable, so each table's own tie order stays.

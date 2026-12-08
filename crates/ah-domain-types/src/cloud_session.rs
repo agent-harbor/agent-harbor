@@ -29,6 +29,9 @@
 //!   broken by a fixed order of the remaining observed fields, so the
 //!   choice is the maximum of a total order.
 //! - `branches` is the union of both sides, sorted and without duplicates.
+//! - `lands` (what `ah cloud land` did, spec § "What `land` records") is
+//!   joined per landing target and source: the entry with the newer
+//!   `updated_at_ms` wins ([`merge_lands`]).
 //!
 //! Each part is a semilattice join, so with conflicts refused the merge is
 //! commutative, associative and idempotent.
@@ -248,6 +251,177 @@ pub struct CloudSessionRecord {
     /// read.
     #[serde(default)]
     pub last_event_seq: Option<i64>,
+
+    // Landing (spec § "What `land` records"; neither a launch fact nor an
+    // observed fact: a join per landing target and source).
+    /// What `ah cloud land` did for this session: one entry per
+    /// [`CloudSessionLand::key`], sorted by it.
+    #[serde(default)]
+    pub lands: Vec<CloudSessionLand>,
+}
+
+/// The most landing entries one record lists.
+pub const MAX_LANDS: usize = 20;
+
+/// A step of `ah cloud land` (spec § "`ah cloud land` (CLD-AREQ9)", the step
+/// table), in the order the command runs them. Serialized lower-case; the
+/// declaration order is the merge's tie-break order.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudLandStep {
+    /// The checkout, its remote and the landing branch are checked.
+    #[default]
+    Checkout,
+    /// The landing branch, the session's branch or its bundle are fetched.
+    Fetch,
+    /// The branch is merged, or the bundle applied, onto the landing tip.
+    Integrate,
+    /// The repository's pre-push gates run (inside the push).
+    Gates,
+    /// The remote answers the push.
+    Push,
+    /// The landing is over and the checkout is restored.
+    Done,
+}
+
+impl CloudLandStep {
+    /// The serialized spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkout => "checkout",
+            Self::Fetch => "fetch",
+            Self::Integrate => "integrate",
+            Self::Gates => "gates",
+            Self::Push => "push",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// How a [`CloudLandStep`] went. Serialized lower-case.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudLandStatus {
+    /// The step has started.
+    #[default]
+    Running,
+    /// The step succeeded (for `done`: the session landed).
+    Ok,
+    /// The step refused to go on; nothing was pushed.
+    Refused,
+    /// The step failed in a way no refusal names.
+    Failed,
+}
+
+impl CloudLandStatus {
+    /// The serialized spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Ok => "ok",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One landing of a session into one target: the newest step `ah cloud
+/// land` recorded for it (spec § "What `land` records").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CloudSessionLand {
+    /// The landing remote's URL, without user information (part of the key).
+    pub target_repo: String,
+    /// The landing branch (part of the key).
+    pub target_branch: String,
+    /// `branch:<name>` or `bundle:<file name>` (part of the key).
+    pub source: String,
+    /// The newest step.
+    #[serde(default)]
+    pub step: CloudLandStep,
+    /// How it went.
+    #[serde(default)]
+    pub status: CloudLandStatus,
+    /// One line: the refusal code and what git said; empty for none.
+    #[serde(default)]
+    pub detail: String,
+    /// The commit pushed, once the landing is `done`.
+    #[serde(default)]
+    pub landed_commit: String,
+    /// The host that ran the step.
+    #[serde(default)]
+    pub host: String,
+    /// When the step was recorded (Unix milliseconds).
+    pub updated_at_ms: i64,
+}
+
+impl CloudSessionLand {
+    /// The entry's key: one entry per target repository, branch and source.
+    pub fn key(&self) -> (&str, &str, &str) {
+        (&self.target_repo, &self.target_branch, &self.source)
+    }
+
+    /// The order two entries of one key are chosen by: the newer
+    /// `updated_at_ms`, then every other field in a fixed order, so two
+    /// different entries never tie.
+    fn precedence(&self, other: &Self) -> Ordering {
+        self.updated_at_ms
+            .cmp(&other.updated_at_ms)
+            .then_with(|| self.step.cmp(&other.step))
+            .then_with(|| self.status.cmp(&other.status))
+            .then_with(|| self.detail.cmp(&other.detail))
+            .then_with(|| self.landed_commit.cmp(&other.landed_commit))
+            .then_with(|| self.host.cmp(&other.host))
+    }
+}
+
+/// The join of two `lands` lists: per key, the entry with the higher
+/// [`CloudSessionLand::precedence`]; sorted by key.
+pub fn merge_lands(a: &[CloudSessionLand], b: &[CloudSessionLand]) -> Vec<CloudSessionLand> {
+    let mut by_key: std::collections::BTreeMap<(String, String, String), CloudSessionLand> =
+        std::collections::BTreeMap::new();
+    for land in a.iter().chain(b) {
+        let key = (
+            land.target_repo.clone(),
+            land.target_branch.clone(),
+            land.source.clone(),
+        );
+        match by_key.get(&key) {
+            Some(kept) if kept.precedence(land) != Ordering::Less => {}
+            _ => {
+                by_key.insert(key, land.clone());
+            }
+        }
+    }
+    by_key.into_values().collect()
 }
 
 /// Two copies of a session that the merge refuses: two different values of
@@ -387,6 +561,77 @@ impl CloudSessionRecord {
                 return Err(refuse(field, "is negative".to_string()));
             }
         }
+        self.validate_lands(&refuse)
+    }
+
+    /// The `lands` part of [`Self::validate`]: at most [`MAX_LANDS`] entries,
+    /// sorted by key without duplicates, a non-empty key, every text one line
+    /// within its bound and free of secret-looking text, and a non-negative
+    /// time.
+    fn validate_lands(
+        &self,
+        refuse: &dyn Fn(&'static str, String) -> InvalidRecord,
+    ) -> Result<(), InvalidRecord> {
+        if self.lands.len() > MAX_LANDS {
+            return Err(refuse("lands", format!("lists more than {MAX_LANDS}")));
+        }
+        if self.lands.windows(2).any(|pair| pair[0].key() >= pair[1].key()) {
+            return Err(refuse(
+                "lands",
+                "is not sorted by target and source without duplicates".to_string(),
+            ));
+        }
+        for land in &self.lands {
+            for (field, value, max) in [
+                (
+                    "lands.target_repo",
+                    land.target_repo.as_str(),
+                    MAX_URL_CHARS,
+                ),
+                (
+                    "lands.target_branch",
+                    land.target_branch.as_str(),
+                    MAX_FACT_CHARS,
+                ),
+                ("lands.source", land.source.as_str(), MAX_TEXT_CHARS),
+                ("lands.detail", land.detail.as_str(), MAX_STATE_DETAIL_CHARS),
+                (
+                    "lands.landed_commit",
+                    land.landed_commit.as_str(),
+                    MAX_FACT_CHARS,
+                ),
+                ("lands.host", land.host.as_str(), MAX_FACT_CHARS),
+            ] {
+                one_line(value, max).map_err(|reason| refuse(field, reason))?;
+            }
+            for (field, value) in [
+                ("lands.target_repo", land.target_repo.as_str()),
+                ("lands.target_branch", land.target_branch.as_str()),
+                ("lands.source", land.source.as_str()),
+            ] {
+                if value.is_empty() {
+                    return Err(refuse(field, "is empty".to_string()));
+                }
+            }
+            for (field, value) in [
+                ("lands.target_repo", land.target_repo.as_str()),
+                ("lands.source", land.source.as_str()),
+                ("lands.detail", land.detail.as_str()),
+            ] {
+                if let Some(found) = crate::secret_patterns::find_secrets(value).first() {
+                    return Err(refuse(
+                        field,
+                        format!(
+                            "looks like it holds a secret ({}); the registry never stores one",
+                            found.kind.label()
+                        ),
+                    ));
+                }
+            }
+            if land.updated_at_ms < 0 {
+                return Err(refuse("lands.updated_at_ms", "is negative".to_string()));
+            }
+        }
         Ok(())
     }
 
@@ -476,17 +721,27 @@ pub fn merge_cloud_session(
         last_event_at_ms: observed.last_event_at_ms,
         observed_at_ms: observed.observed_at_ms,
         last_event_seq: observed.last_event_seq,
+        lands: merge_lands(&a.lands, &b.lands),
     })
 }
 
 /// The body of `POST /api/v1/cloud-sessions` and its answer: the records to
 /// merge, answered with the merged record of each session of the batch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CloudSessionsExchange {
     /// At most [`CLOUD_SESSIONS_MAX_RECORDS`].
     #[serde(default)]
     pub records: Vec<CloudSessionRecord>,
+    /// Preflight results (CLD-M3, spec § "Records in the registry"), at most
+    /// [`crate::cloud_account::CLOUD_ACCOUNT_MAX_RECORDS`]. A hub built
+    /// before them answers without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflights: Vec<crate::cloud_account::CloudPreflightRecord>,
+    /// Usage readings (CLD-M3), at most
+    /// [`crate::cloud_account::CLOUD_ACCOUNT_MAX_RECORDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<crate::cloud_account::CloudAccountUsageRecord>,
 }
 
 /// The filters of `GET /api/v1/cloud-sessions` and of the local store's
@@ -752,6 +1007,151 @@ mod tests {
         }
         log.record(format_args!("{conflicts} refused triples"));
         assert!(conflicts > 0, "the universe exercises refusals");
+    }
+
+    fn land(target: &str, source: &str, at: i64, step: CloudLandStep) -> CloudSessionLand {
+        CloudSessionLand {
+            target_repo: target.to_string(),
+            target_branch: "agents".to_string(),
+            source: source.to_string(),
+            step,
+            status: CloudLandStatus::Running,
+            updated_at_ms: at,
+            ..CloudSessionLand::default()
+        }
+    }
+
+    /// `lands` is joined per (target, branch, source): the newer entry of a
+    /// key wins, entries of different keys are kept side by side, sorted by
+    /// key, and the record's observed facts do not decide it.
+    #[test]
+    fn cloud_session_lands_are_joined_per_target_and_source() {
+        let mut log = TestLog::new("lands-join");
+        let own_branch = land(
+            "github.com/org/a",
+            "branch:claude/x",
+            10,
+            CloudLandStep::Push,
+        );
+        let bundle = land(
+            "github.com/org/b",
+            "bundle:i.b.patch",
+            5,
+            CloudLandStep::Fetch,
+        );
+        let newer_push = CloudSessionLand {
+            status: CloudLandStatus::Ok,
+            step: CloudLandStep::Done,
+            landed_commit: "abc".to_string(),
+            ..land(
+                "github.com/org/a",
+                "branch:claude/x",
+                20,
+                CloudLandStep::Done,
+            )
+        };
+        let a = CloudSessionRecord {
+            lands: vec![own_branch.clone(), bundle.clone()],
+            last_event_seq: Some(9),
+            ..base()
+        };
+        let b = CloudSessionRecord {
+            lands: vec![newer_push.clone()],
+            last_event_seq: Some(1),
+            ..base()
+        };
+        let merged = merge_cloud_session(&a, &b).unwrap();
+        log.record(format_args!("{:?}", merged.lands));
+        assert_eq!(merged.lands, vec![newer_push.clone(), bundle.clone()]);
+        assert_eq!(merged, merge_cloud_session(&b, &a).unwrap());
+        assert_eq!(merged.validate(), Ok(()));
+
+        // The join is a semilattice over lists of every shape: empty, one
+        // key, two keys, the same key at the same time with other fields.
+        let tie = CloudSessionLand {
+            detail: "non_fast_forward".to_string(),
+            ..own_branch.clone()
+        };
+        let lists: Vec<Vec<CloudSessionLand>> = vec![
+            vec![],
+            vec![own_branch.clone()],
+            vec![tie.clone()],
+            vec![newer_push.clone()],
+            vec![bundle.clone()],
+            vec![own_branch, bundle.clone()],
+            vec![tie, bundle],
+        ];
+        for x in &lists {
+            assert_eq!(&merge_lands(x, x), x, "idempotent");
+            for y in &lists {
+                assert_eq!(merge_lands(x, y), merge_lands(y, x), "commutative");
+                for z in &lists {
+                    assert_eq!(
+                        merge_lands(&merge_lands(x, y), z),
+                        merge_lands(x, &merge_lands(y, z)),
+                        "associative"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_session_lands_validation() {
+        let mut log = TestLog::new("lands-validation");
+        let mut refused = |record: CloudSessionRecord| {
+            let error = record.validate().expect_err("refused");
+            log.record(format_args!("{error}"));
+            error
+        };
+        let mut unsorted = base();
+        unsorted.lands = vec![
+            land(
+                "github.com/org/b",
+                "branch:claude/x",
+                1,
+                CloudLandStep::Fetch,
+            ),
+            land(
+                "github.com/org/a",
+                "branch:claude/x",
+                1,
+                CloudLandStep::Fetch,
+            ),
+        ];
+        assert_eq!(refused(unsorted).field, "lands");
+        let mut too_many = base();
+        too_many.lands = (0..=MAX_LANDS)
+            .map(|i| {
+                land(
+                    &format!("github.com/org/r{i:02}"),
+                    "branch:b",
+                    1,
+                    CloudLandStep::Done,
+                )
+            })
+            .collect();
+        assert_eq!(refused(too_many).field, "lands");
+        let mut secret = base();
+        secret.lands = vec![CloudSessionLand {
+            detail: "hook printed x-api-key: sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            ..land("github.com/org/a", "branch:b", 1, CloudLandStep::Push)
+        }];
+        let error = refused(secret);
+        assert_eq!(error.field, "lands.detail");
+        assert!(!error.to_string().contains("sk-ant"), "never the value");
+        let mut empty_key = base();
+        empty_key.lands = vec![land("", "branch:b", 1, CloudLandStep::Push)];
+        assert_eq!(refused(empty_key).field, "lands.target_repo");
+        let mut two_lines = base();
+        two_lines.lands = vec![CloudSessionLand {
+            detail: "a\nb".to_string(),
+            ..land("github.com/org/a", "branch:b", 1, CloudLandStep::Push)
+        }];
+        assert_eq!(refused(two_lines).field, "lands.detail");
+        let parsed: CloudSessionRecord =
+            serde_json::from_str(r#"{"session_id":"session_x","observed_at_ms":5}"#).unwrap();
+        assert!(parsed.lands.is_empty(), "a record without lands parses");
     }
 
     #[test]

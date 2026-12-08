@@ -187,7 +187,7 @@ ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
 ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
                              [--limit N] [--output FILE]
 
-ah browser real-sites        [--site ID]... [--output-dir DIR] [--json]
+ah browser real-sites        [--site ID]... [--pack EXTENSION/PACK]... [--output-dir DIR] [--json]
 ```
 
 `handoffs` reads the measurements of past handoffs back (see
@@ -349,7 +349,10 @@ declare const browser: {
     init?: RequestInit,
   ): Promise<{ status: number; headers: Record<string, string>; body: string }>;
 
-  /** Snapshot of network activity since the last `clearNetwork()` (or page load). */
+  /**
+   * Snapshot of network activity since the last `clearNetwork()` (or page
+   * load). Credential headers are withheld (see "What the methods still give").
+   */
   network(): Promise<NetworkEntry[]>;
   clearNetwork(): void;
 
@@ -376,7 +379,10 @@ declare const browser: {
     opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
   ): Promise<void>;
 
-  /** Read-only cookie listing for the current profile. */
+  /**
+   * Read-only cookie listing for the current profile. An `httpOnly` cookie is
+   * listed without its value.
+   */
   cookies(domain?: string): Promise<Cookie[]>;
 
   /** Stamp a structured artifact onto the run's manifest. Bodies are written to `--output-dir`. */
@@ -424,7 +430,8 @@ interface NetworkEntry {
 }
 interface Cookie {
   name: string;
-  value: string;
+  /** Absent for an `httpOnly` cookie. */
+  value?: string;
   domain: string;
   path: string;
   expires?: number;
@@ -483,8 +490,9 @@ declare const ah: {
 `requestHumanAttention` rejects with an `Error` whose `code` is
 `HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
 (`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
-request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
-the calling `ah` does not answer handoff requests), `HANDOFF_RATE_LIMITED`
+request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, the
+calling `ah` does not answer handoff requests, or the deployment defines no
+person credential that could answer it; nothing was raised), `HANDOFF_RATE_LIMITED`
 (inside an agent session, the session's bound of handoffs is reached, see
 [Bounds](#handing-the-page-to-a-person); nothing was raised) or
 `INVALID_ARGUMENT`.
@@ -648,7 +656,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
   allows none). The launch can run the sandbox with less network than the
-  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  stored request: a third-party Extension set clamps it off, or, on Linux, an
   egress allowlist restricts it to named hosts, which the browser's
   `public`-or-`none` network cannot express, so it is none for the browser.
   A direct launch passes that narrowed value when it asks for its session.
@@ -684,13 +692,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
   link-local, multicast, broadcast and reserved addresses, their
   IPv4-mapped, compatible and NAT64 forms, and every address of this host's
-  own interfaces, unless the profile's own site modes name the site (an
-  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
-  the host; `default` does not count): an operator who means a profile for
-  an intranet or fixture site names it there, in the profile's
-  `metadata.json`, which no session can write. An entry names a whole
-  site: the site may be reached on any of its ports but the refused ones
-  below. Whatever the site modes say,
+  own interfaces, unless the profile's own site modes name the host itself
+  (an explicit `siteModes.sites` entry of mode `agent` or `read-only` whose
+  `site` is that host and which carries no `source`; `default` does not
+  count): an operator who means a profile for an intranet or fixture site
+  names each such host there, in the profile's `metadata.json`, which no
+  session can write. A mode is a permission to act on a site, not to reach
+  this host's networks: a domain entry gives its subdomains its mode, never
+  the exception, and an entry a site pack wrote (`source`) never carries it.
+  A host the exception admits may be reached on any of its ports but the
+  refused ones below. Whatever the site modes say,
   the daemon's own ports (its REST port, which takes the unauthenticated
   single-user path on loopback, and its session listener;
   `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
@@ -785,8 +796,10 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   process. No credential, an agent's session or SDK token, an invalid UI
   token, or the cookie on a cross-site request is refused (`403`) and
   audited (`ah_audit` event `person_answer_refused`), and the request stays
-  open. A multi-tenant deployment defines no person credential for handoffs
-  and refuses every such answer.
+  open. A multi-tenant deployment defines no person credential for handoffs,
+  so a handoff there is not raised: `requestHumanAttention` rejects at once
+  with `HANDOFF_UNAVAILABLE` instead of parking the script until
+  `HANDOFF_TIMEOUT`.
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
@@ -913,7 +926,7 @@ in this order, and the first check that fails sends the page to the person
    outward step taken to act on the site.
 2. **An agent session** (`no_session`). A person's `ah browser` at the
    terminal has no session and so no grant: the person solves it.
-3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+3. **A provider** (`no_provider`, `provider_unavailable`, `provider_suspended`). `[captcha-solver]`
    of the user's or organization's configuration
    ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
    none is configured by default. Its secret is a vault service credential
@@ -934,14 +947,24 @@ in this order, and the first check that fails sends the page to the person
    grant with amount caps does not cover a solve either: a captcha states no
    amount before the provider answers; the provider's monthly cap bounds the
    spend.
-5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
-   month (UTC) plus `max-cost-per-solve-minor` must not pass
-   `monthly-cap-minor`. The check and the reservation of that amount are one
-   step under an exclusive lock on the spend ledger beside the daemon's
-   database (`browser-captcha-spend.json`, owner-only, per provider and
-   currency, per month), so concurrent runs cannot overshoot; a ledger that
-   cannot be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`.
+5. **The monthly caps** (`cap_reached`, `cap_unavailable`). An
+   organization may set a monthly cap for itself and one for each of its
+   members, and a user may set one for themselves
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section)),
+   and a provider has at least one. The requesting user's cap is the lower of
+   their own cap and the organization's per-member cap, whichever of them are
+   set. For each cap, the provider's spend this calendar month (UTC) under
+   that cap, plus `max-cost-per-solve-minor`, must not pass it. The check and the reservation are one transaction on the
+   captcha ledger on the server that holds the session's grant (per provider,
+   currency and month, for the organization and for each of its users), which
+   every daemon of the organization spends through. A solve is reserved only
+   when it fits both the organization's cap and the requesting user's cap,
+   whichever of them are set, so concurrent runs on any number of machines
+   cannot overshoot either. A daemon that cannot reach the server refuses
+   (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
+   be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`, naming the cap it would pass. ☐ Planned:
+   [AQ12](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org).
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -969,7 +992,13 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. The secret and the solution are never logged; the script
+of spending less. Proposed: a settlement names the reservation it settles,
+and the ledger settles each reservation once, so a settlement sent again (a
+retry after a lost answer) changes nothing. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of a solve or of a failure, is counted as charged, audited as
+`captcha_overcharged`, and suspends the provider for the organization: every
+later captcha of the month goes to the person (`provider_suspended`) until an
+administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
@@ -989,9 +1018,12 @@ Content-Type: application/json
 A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 (`cost_minor` in the configured currency); any other is a failure,
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
-1 MiB, or without both fields, is a failure. The code is
+1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
+integer; a value that is not one counts as no report, so the whole
+reservation stays counted, and a value above `max-cost-per-solve-minor` is
+an overcharge (above). The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
-`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+`CaptchaSolverProvider`, `HttpCaptchaProvider` and the decision; the ledger is the server's).
 
 ### The real-site suite
 
@@ -999,10 +1031,11 @@ A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 flow against each site of a list the operator writes, and reports per site
 whether the flow passed, met a challenge or was blocked. The list is the
 operator's, never the repository's; the suite is opt-in and **never runs in
-CI**.
+CI**. Every run also checks each installed site pack's health check
+([Site packs' health checks](#site-packs-health-checks)).
 
 ```text
-ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites [--site ID]... [--pack EXTENSION/PACK]... [--output-dir DIR] [--capture-dir DIR] [--json]
 ah browser real-sites schedule install --every <DUR> | remove | status
 ah browser real-sites sign-in --site ID [--timeout SECS]   # a console: the person signs in once
 just browser-real-sites [ARGS...]      # builds ah, then runs the command above
@@ -1022,9 +1055,12 @@ that exists is used:
 3. `$XDG_CONFIG_HOME/agent-harbor/` (or `~/.config/agent-harbor/`).
 
 The configuration file itself may be read-only (a Nix-managed symlink); only
-its directory needs to hold the suite file. With no file the command fails
-and lists the paths it looked at; there is no default list and no repository
-fallback. A suite file, or a report directory, inside a git work tree is
+its directory needs to hold the suite file. With no file and no installed
+site pack the command fails and lists the paths it looked at; there is no
+default list and no repository fallback. With no file but an installed pack,
+it runs the packs' health checks with the default retries, timeout and
+pacing. A file may list no `[[sites]]` at all and only set those defaults
+for the packs. A suite file, or a report directory, inside a git work tree is
 refused; a relative `--output-dir` is resolved against the current directory
 and through symbolic links first.
 
@@ -1067,7 +1103,8 @@ mode = "read-only"                 # read-only | agent: the site's profile mode
 ```
 
 Unknown keys are refused, as is `mode = "operator-only"` (the suite would
-load a site agents may not use).
+load a site agents may not use), and a site `id` starting with `pack-`, which
+names the site packs' health checks.
 
 **The flow.** One `ah browser run-script` per attempt, on a fresh durable
 instance of the site's own persistent profile `real-sites-<id>` (created on
@@ -1303,6 +1340,64 @@ report is still written). The code is
 `browser_real_sites_flow.js`; the hermetic tests are
 `crates/ah-cli/tests/browser_real_sites.rs` (loopback fixture sites).
 
+#### Site packs' health checks
+
+The second half of BRW-AREQ1's site list: every run checks the health check
+of each site pack of the installed Extensions and of the bundled Extensions a
+person enabled ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4);
+a test points a bundled pack's check at its loopback fixtures with the
+test-only `AH_TEST_SITE_PACK_REDIRECT`, which a run outside the test harness
+refuses) (SITE-AREQ5; the rules, the
+owners and what a broken version raises are in
+[Extensions.md § Health checks (SP3)](../Extensions.md#health-checks-sp3);
+the code is `crates/ah-cli/src/browser_site_pack_health.rs`). `--pack
+<extension>/<pack>` (repeatable) runs only those checks; `--site` alone runs
+no pack check, `--pack` alone none of the file's sites.
+
+- **Where.** Each pack has its own suite profile,
+  `real-sites-pack-<extension>-<pack>` (cut and hashed to fit a profile
+  name), whose `siteModes` are `read-only` by default and for every declared
+  domain: a health check only reads, whatever mode the pack's terms posture
+  would give an agent. A pack whose default mode is `operator-only` is not
+  run and is listed in `skipped_packs`.
+- **The gate first.** The suite asks the SP1 gate before it loads anything
+  (requester `ah browser real-sites (site-pack health check)`). An unsigned
+  version no person approved is not run: it is reported `error` /
+  `unapproved` with the approval request the gate raised or found, and the
+  site gets no request.
+- **One attempt** is three `ah browser run-script` children on one fresh
+  durable instance: the suite's flow loads `health_check.url` and judges it
+  as a start page (`browser_real_sites_flow.js`, `CFG.health = "start"`); the
+  pack's script runs on it (`run-script --pack <pack> <script> --instance
+<id>`, gate and confinement as in [Site packs](#site-packs)); when the
+  script failed or returned `healthy: false`, the flow judges the page it
+  left without loading anything (`CFG.health = "after"`). The instance is
+  stopped after the attempt, as a site's is.
+- **Outcomes.** `pass`, `challenge`, `block` and `error` as in the table
+  above, plus **`broken`**: the site answered with ordinary pages and the
+  pack's script failed on them, or the check's page answered `404` or `410`.
+  `broken` is never retried; `block` is retried at most `retries` times
+  (`[defaults]`, 0-3, default 1) after `retry_delay_ms`, a challenge never.
+- **The report** holds one `packs/<id>.json` per check, beside
+  `sites/<id>.json`: the pack, its hash, version identity and source
+  (`bundled`, `marketplace`, `unsigned`), its owner (`publisher`,
+  `workspace` or `unknown`), the profile, outcome and reason, the approval
+  request of an unapproved version, what a broken version raised
+  (`raised: { kind: "publisher_issue" | "repair_task", id, new, location }`),
+  and the attempts with their steps (`start`, `pack`, `after`), as for a
+  site: statuses, timings and tokens, never page content; a script's return
+  value is not copied into it. The summary has a line per pack. The command
+  exits `3` when a site's or a pack's outcome is `error`.
+
+The hermetic tests are `crates/ah-cli/tests/browser_site_pack_health.rs`
+(a loopback fixture site whose pages switch between a working catalog, a
+changed one, a captcha interstitial and a `403`):
+`installed_pack_health_check_scheduled_and_reported`,
+`broken_workspace_pack_raises_repair_task`,
+`broken_publisher_pack_raises_one_issue`,
+`pack_health_check_classifies_challenge_and_block` and
+`blocked_pack_site_is_not_retried_past_the_bound`.
+
 #### On a schedule
 
 `ah browser real-sites schedule install --every <DUR>` (a number and `m`,
@@ -1321,11 +1416,20 @@ schedule is the platform's per-user supervisor:
   interval, up to ten minutes of jitter), enabled with
   `systemctl --user enable --now`.
 
+The job runs `ah browser real-sites` with no filter, so each run covers the
+suite file's sites and every site pack installed at that moment: installing a
+pack schedules its health check, removing one takes it out of the schedule, and the units
+are never rewritten for it. `schedule status` lists what the next run covers
+(`sites`, `pack_checks`) and `pack_checks_scheduled`, which is false while
+no schedule is installed: the installed packs' checks are then listed as not
+scheduled (they run only when the suite is run by hand).
+
 The job runs the `ah` binary that installed it (or `--ah-bin`) in the
 directory `install` ran in (or `--working-dir`), where a development
 checkout's Electron host is found, with `AH_HOME`,
 `AH_USER_CONFIG_LOCATION`, `XDG_CONFIG_HOME`, `AGENT_BROWSER_PROFILES_DIR`,
-`AH_ELECTRON_PATH` and `PATH` carried over when set; its output goes to
+`AH_ELECTRON_PATH`, `AH_DAEMON_DB_PATH` (where a pack check's approval
+requests and repair tasks go) and `PATH` carried over when set; its output goes to
 `browser-real-sites/schedule.log` in the suite's data directory. Installing
 replaces an earlier schedule, never runs the suite at once, and never touches
 the suite file. A replaced systemd timer is restarted, so it re-arms with the
@@ -1446,6 +1550,21 @@ error, a promise or its value, `this` in a callback).
   Inside an agent session the host is the daemon's, outside the session's
   sandbox, so it refuses `browser.setInputFiles` (`FILE_INPUT_REFUSED`)
   ([From inside a sandbox](#handing-the-page-to-a-person)).
+- **Using the profile's login is not exporting it.** A script gets no more
+  of the profile's credentials than the page's own JavaScript can read, so a
+  grant to use a profile is not a grant to carry its login elsewhere.
+  `browser.cookies` lists an `httpOnly` cookie without its value.
+  `browser.network` withholds the values of the request headers `Cookie`,
+  `Authorization` and `Proxy-Authorization` and of the response header
+  `Set-Cookie` (each is listed with the value `"[withheld]"`). `browser.fetch`
+  answers with the headers a page's `fetch` sees, which never include
+  `Set-Cookie`. What the page itself can read (a cookie without `httpOnly`, a
+  token in its storage or in a response body) the script can read through
+  `browser.evaluate` and return, so a profile for a site that keeps its
+  login in page storage grants that login. A site pack's confinement to its
+  domains applies on top of this rule. An agent that may use a login but must
+  not script the page gets a restricted session instead
+  ([Restricted-Sessions-and-Credential-Isolation.md](../Restricted-Sessions-and-Credential-Isolation.md)).
 - **Why a separate process.** Node.js documents that `node:vm` "is not a
   security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
   `node:vm` beside host objects reached the host's `process` through any
@@ -1622,7 +1741,8 @@ section is the browser's half.
 - **The gate comes first.** `ah browser run-script --pack PACK SCRIPT` finds
   the pack, checks that it is signed or that a person approved its exact
   version, and refuses the run otherwise (`SITE_PACK_UNAPPROVED`, naming the
-  approval request it raised or found; `SITE_PACK_INVALID` for an unknown
+  approval request it raised or found; `SITE_PACK_DISABLED` for a bundled pack
+  whose Extension no person has enabled; `SITE_PACK_INVALID` for an unknown
   pack or script), before any instance is created or Electron started. The
   script that runs is the pack's own bytes, those its version hash covers.
   Inside an agent session the daemon's browser host runs the gate on its own
@@ -1651,9 +1771,13 @@ script }` and an empty `script`).
   to a host outside the pack's domains, so a peer connection's TCP reaches
   no host outside them. The run has the profile's session to itself: it is
   refused (`PROFILE_BUSY`) while another instance is open on the session,
-  and no instance opens on the session (`PROFILE_BUSY`) until it ends. The
-  policy is cleared when the run ends, however it ends, and the run's timeout
-  covers its setup, so a hung page cannot keep the profile held.
+  and no instance opens on the session (`PROFILE_BUSY`) until it ends. When
+  the run ends, however it ends, the host first ends what the run left
+  running: every page and popup of the session is sent to `about:blank`
+  (popups are closed), which stops the page's timers, workers and pending
+  requests, and every service worker registered during the run is
+  unregistered. Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and
@@ -1672,8 +1796,8 @@ script }` and an empty `script`).
   (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
 - **Durable instances.** A pack's run on a durable instance carries the same
   option through the instance's host. The confinement belongs to the run, not
-  to the instance: the next command that is not a pack's run follows the
-  profile's modes again.
+  to the instance: the next command that is not a pack's run starts on
+  `about:blank` and follows the profile's modes again.
 
 ### Integration with the rest of the platform
 

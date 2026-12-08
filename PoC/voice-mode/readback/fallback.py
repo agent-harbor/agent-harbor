@@ -31,10 +31,23 @@ thinking off, not streamed, with the reply constrained to a JSON schema
 (llama.cpp's `response_format`, documented in
 https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
-`prompt_sha256()` hashes everything that decides the model's input apart
-from the read-back and the answer: the system prompt, the user-message
-template, the schema, the token limit, the fixed settings and the extra
-request fields. VUC-R4 pre-registers it.
+`prompt_sha256(revision)` hashes everything that decides the model's input
+apart from the read-back and the answer: the system prompt, the user-message
+template, the schema, the output grammar (revision 4), the token limit, the
+fixed settings and the extra request fields. VUC-R4 pre-registers it.
+
+Two prompt revisions are kept, so each measured run stays re-checkable:
+- "rev3" (VUC-R4's first run, 2026-11-25): the reply constrained by the JSON
+  schema (`response_format`). llama.cpp's schema grammar lets the model
+  pretty-print, so a reply took about twice the tokens it needs.
+- "rev4" (the 4th revision, approved 2026-11-26 by Zahary Karadjov, R4-1
+  (a)): the same reply shape, constrained instead by a GBNF grammar
+  (llama.cpp's `grammar` request field; grammar syntax in
+  https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md) that
+  admits only compact JSON, no whitespace outside strings, and the system
+  prompt says so. The shared text (the system prompt) still comes first and
+  the per-answer text (the user message) last, for llama.cpp's prompt cache.
+Both replies decode the same way (decode), so the decoder is not revised.
 
 Standard library only.
 """
@@ -61,10 +74,29 @@ MAX_TOKENS = 256
 REQUEST_EXTRA = {"cache_prompt": True}  # reuse the cached system-prompt prefix (llama.cpp server README)
 TIMEOUT_S = 15.0
 
-SYSTEM_PROMPT = """\
+SYSTEM_PROMPT_REV3 = """\
 The system read back what it understood from the user's dictation (READ-BACK
 TEXT) and waits for the user's answer, which matched no fixed pattern. Decide
 what the answer means. Reply with JSON {"kind": ..., "edits": [...]}:
+- "confirm": the user approves the read-back as it stands, with no change.
+- "cancel": the user discards the whole read-back; nothing is sent.
+- "correction": the user wants the text changed. "edits" lists the changes,
+  each {"old": ..., "new": ...}: "old" is copied exactly from the READ-BACK
+  TEXT and occurs in it once; "new" replaces it ("" deletes it). Change only
+  what the user asked for. Write a name the user spells out in words the way
+  the read-back writes names (snake_case, CamelCase, file.md).
+- "ask": you cannot tell which, or what to change.
+Approval with any change ("yes, but ...", "looks good except ...", "go ahead
+with 256") is a correction, never a confirm. Resolve references ("the other
+branch") only from the read-back and its context, else "ask". Unsure whether
+it is a confirm: "ask". "edits" is [] unless kind is "correction".
+"""
+
+SYSTEM_PROMPT_REV4 = """\
+The system read back what it understood from the user's dictation (READ-BACK
+TEXT) and waits for the user's answer, which matched no fixed pattern. Decide
+what the answer means. Reply with compact JSON on one line, with no spaces
+outside strings: {"kind":...,"edits":[...]}:
 - "confirm": the user approves the read-back as it stands, with no change.
 - "cancel": the user discards the whole read-back; nothing is sent.
 - "correction": the user wants the text changed. "edits" lists the changes,
@@ -101,15 +133,66 @@ SCHEMA = {
 }
 
 
-def prompt_spec() -> dict:
-    """Everything the prompt hash covers."""
-    fixed = dict(llm.FIXED)
-    return {"system": SYSTEM_PROMPT, "user_template": USER_TEMPLATE, "schema": SCHEMA, "max_tokens": MAX_TOKENS,
-            "settings": fixed, "request_extra": REQUEST_EXTRA, "model": llm.MODEL}
+# Revision 4's output constraint: SCHEMA's reply with no whitespace outside
+# strings, the fewest tokens that reply shape allows. llama.cpp's
+# json_schema_to_grammar (what rev3's response_format becomes) puts an
+# optional `space` rule (spaces, or newlines and indentation) between every
+# pair of tokens, and the model used it. The properties keep SCHEMA's order
+# (kind, then edits), and `char` is that converter's JSON string character.
+GRAMMAR_REV4 = r"""root ::= "{\"kind\":" kind ",\"edits\":" edits "}"
+kind ::= "\"correction\"" | "\"confirm\"" | "\"cancel\"" | "\"ask\""
+edits ::= "[]" | "[" edit ("," edit)? ("," edit)? "]"
+edit ::= "{\"old\":" string ",\"new\":" string "}"
+string ::= "\"" char* "\""
+char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+"""
 
 
-def prompt_sha256() -> str:
-    return hashlib.sha256(json.dumps(prompt_spec(), sort_keys=True).encode()).hexdigest()
+@dataclass(frozen=True)
+class Revision:
+    """One pre-registered prompt revision: what is sent besides the read-back
+    and the answer. `grammar` None sends SCHEMA as llama.cpp's
+    response_format; a grammar is sent instead of it (llama.cpp refuses both
+    at once)."""
+    name: str
+    system: str
+    grammar: str | None
+
+    def request_extra(self) -> dict:
+        """The fields ServerTransport adds to llm.Client's request body."""
+        return {**REQUEST_EXTRA, **({"grammar": self.grammar} if self.grammar else {})}
+
+    def json_schema(self) -> dict | None:
+        return None if self.grammar else SCHEMA
+
+
+REVISIONS = {
+    "rev3": Revision("rev3", SYSTEM_PROMPT_REV3, None),
+    "rev4": Revision("rev4", SYSTEM_PROMPT_REV4, GRAMMAR_REV4),
+}
+CURRENT = "rev4"  # the revision r4_bench.py develops and runs
+SYSTEM_PROMPT = SYSTEM_PROMPT_REV4
+
+
+def revision(name: str = CURRENT) -> Revision:
+    return REVISIONS[name]
+
+
+def prompt_spec(name: str = CURRENT) -> dict:
+    """Everything the prompt hash covers. rev3's is the dict its run
+    registered, key for key, so its hash is unchanged; rev4 adds the
+    grammar. "schema" is the reply shape decode() enforces in both, and
+    what rev3 sends."""
+    rev = revision(name)
+    spec = {"system": rev.system, "user_template": USER_TEMPLATE, "schema": SCHEMA, "max_tokens": MAX_TOKENS,
+            "settings": dict(llm.FIXED), "request_extra": REQUEST_EXTRA, "model": llm.MODEL}
+    if rev.grammar is not None:
+        spec["grammar"] = rev.grammar
+    return spec
+
+
+def prompt_sha256(name: str = CURRENT) -> str:
+    return hashlib.sha256(json.dumps(prompt_spec(name), sort_keys=True).encode()).hexdigest()
 
 
 # --------------------------------------------------------------------------
@@ -159,8 +242,12 @@ def user_message(transcript: str, rb: A.ReadBack) -> str:
                                 answer=A.clean(transcript))
 
 
-def messages(transcript: str, rb: A.ReadBack) -> list[dict]:
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_message(transcript, rb)}]
+def messages(transcript: str, rb: A.ReadBack, name: str = CURRENT) -> list[dict]:
+    """The shared text first (the system prompt, the same in every call) and
+    the per-answer text last, so llama.cpp's prompt cache can reuse the
+    prefix."""
+    return [{"role": "system", "content": revision(name).system},
+            {"role": "user", "content": user_message(transcript, rb)}]
 
 
 # --------------------------------------------------------------------------
@@ -219,17 +306,20 @@ def decode(raw: str | None, finish_reason: str | None, rb: A.ReadBack) -> tuple[
     return "correction", text, why
 
 
-def interpret(transcript: str, rb: A.ReadBack, client) -> Interpretation:
-    """Ask the model what an unmatched answer means. `secs` is the wall time
-    of the whole call, retries and failures included."""
+def interpret(transcript: str, rb: A.ReadBack, client, name: str = CURRENT) -> Interpretation:
+    """Ask the model what an unmatched answer means, with prompt revision
+    `name`. `secs` is the wall time of the whole call, retries and failures
+    included. A ServerTransport adds that revision's extra request fields."""
     t0 = time.monotonic()
     raw = finish = None
     error = None
     transport = getattr(client, "transport", None)
+    rev = revision(name)
     if isinstance(transport, ServerTransport):
         transport.last_timings = None
+        transport.extra = rev.request_extra()
     try:
-        reply = client.chat(messages(transcript, rb), MAX_TOKENS, json_schema=SCHEMA)
+        reply = client.chat(messages(transcript, rb, name), MAX_TOKENS, json_schema=rev.json_schema())
         raw, finish = reply.text, reply.finish_reason
     except Exception as e:  # noqa: BLE001 - any failure of the call is an "ask", never a commit
         error = f"{type(e).__name__}: {e}"[:300]
@@ -251,13 +341,13 @@ def to_answer(it: Interpretation) -> A.Answer:
     return Ask(it.reason)
 
 
-def answer(transcript: str, rb: A.ReadBack, config: A.Config, client) -> tuple[str, A.Answer]:
+def answer(transcript: str, rb: A.ReadBack, config: A.Config, client, name: str = CURRENT) -> tuple[str, A.Answer]:
     """The answer to a pending read-back: the pattern parser's ("patterns"),
     or, when it matches nothing, the model's ("model")."""
     parsed = A.parse(transcript, rb, config)
     if not isinstance(parsed, A.NoMatch):
         return "patterns", parsed
-    return "model", to_answer(interpret(transcript, rb, client))
+    return "model", to_answer(interpret(transcript, rb, client, name))
 
 
 def apply(rb: A.ReadBack, ans: A.Answer) -> A.ReadBack:
@@ -272,16 +362,18 @@ def apply(rb: A.ReadBack, ans: A.Answer) -> A.ReadBack:
 
 
 class ServerTransport:
-    """llm.Client's transport for the real server: adds REQUEST_EXTRA to the
-    body and keeps the reply's `timings` (llama.cpp's per-request breakdown)."""
+    """llm.Client's transport for the real server: adds the revision's extra
+    fields (`extra`, set by interpret; REQUEST_EXTRA by default) to the body
+    and keeps the reply's `timings` (llama.cpp's per-request breakdown)."""
 
     def __init__(self, base: str, timeout: float):
         self.base, self.timeout = base.rstrip("/"), timeout
+        self.extra: dict = dict(REQUEST_EXTRA)
         self.last_timings: dict | None = None
 
     def __call__(self, body: dict) -> dict:
         request = urllib.request.Request(f"{self.base}/v1/chat/completions",
-                                         data=json.dumps({**body, **REQUEST_EXTRA}).encode(),
+                                         data=json.dumps({**body, **self.extra}).encode(),
                                          headers={"content-type": "application/json"})
         with urllib.request.urlopen(request, timeout=self.timeout) as reply:
             data = json.load(reply)

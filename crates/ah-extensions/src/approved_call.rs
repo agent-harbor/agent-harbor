@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use ah_domain_types::McpTransportType;
 
 use crate::schema::{
-    ExtraError, ExtraManifest, InjectTarget, SAAS_CONNECTOR_CATEGORY, interpolate_options,
+    ExtensionError, ExtensionManifest, InjectTarget, SAAS_CONNECTOR_CATEGORY, interpolate_options,
 };
 
 /// The `params._meta` key a stdio `tools/call` carries its idempotency key
@@ -118,6 +118,32 @@ pub struct ApprovedCallPlan {
     /// The requesting session's sandbox profile.
     #[serde(default)]
     pub sandbox: ApprovedCallSandbox,
+    /// For a wrapped upstream MCP server, each approvable operation with the
+    /// vendor's own tool name, from the manifest's `[[gate_mcp_tools]]`; empty
+    /// for any other connector. The proposal records the operation, and the
+    /// vendor's server knows only its own names ([`Self::upstream_tool`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_tools: BTreeMap<String, String>,
+}
+
+impl ApprovedCallPlan {
+    /// The tool name the server is called with for the approved `operation`:
+    /// the operation itself for a connector that is not a wrapped upstream, and
+    /// the vendor's name for one that is. A wrapped server's plan that does not
+    /// resolve the operation is refused, because the vendor's server would
+    /// receive a name it does not know.
+    pub fn upstream_tool<'a>(&'a self, operation: &'a str) -> Result<&'a str, String> {
+        if self.upstream_tools.is_empty() {
+            return Ok(operation);
+        }
+        self.upstream_tools.get(operation).map(String::as_str).ok_or_else(|| {
+            format!(
+                "the approved operation '{operation}' maps to no tool of the wrapped MCP \
+                 server '{}', so the call was not sent",
+                self.server
+            )
+        })
+    }
 }
 
 /// Why a connector's call cannot be planned. Each refuses the approval before
@@ -158,7 +184,7 @@ pub enum ApprovedCallPlanError {
         connector: String,
         /// The interpolation error.
         #[source]
-        source: ExtraError,
+        source: ExtensionError,
     },
     /// The call's key is not a proposal id (`prop_<ULID>`), so it is not the
     /// idempotency key of an approved proposal.
@@ -166,6 +192,15 @@ pub enum ApprovedCallPlanError {
     ProposalId {
         /// What was given.
         proposal_id: String,
+    },
+    /// Two upstream tools of a wrapped server map the same operation, so the
+    /// vendor's tool an approval meant cannot be told.
+    #[error("connector '{connector}': {why}")]
+    AmbiguousUpstreamTool {
+        /// The connector's name.
+        connector: String,
+        /// Which operation and tools.
+        why: String,
     },
     /// An executor credential without a service or an `env` target (refused by
     /// manifest validation, checked again here).
@@ -195,7 +230,7 @@ pub enum ApprovedCallPlanError {
 pub fn plan_approved_call(
     connector: &str,
     proposal_id: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     builtin: bool,
     sandbox: ApprovedCallSandbox,
 ) -> Result<ApprovedCallPlan, ApprovedCallPlanError> {
@@ -280,6 +315,19 @@ pub fn plan_approved_call(
             env: env.clone(),
         });
     }
+    let tool_map = crate::gate_mcp::ToolMap::for_server(manifest, &server.name);
+    let mut upstream_tools = BTreeMap::new();
+    for operation in manifest.gate_mcp_tools.iter().filter(|t| t.server == server.name) {
+        let upstream = tool_map.upstream_for(&operation.operation).map_err(|why| {
+            ApprovedCallPlanError::AmbiguousUpstreamTool {
+                connector: connector.to_string(),
+                why,
+            }
+        })?;
+        if let Some(upstream) = upstream {
+            upstream_tools.insert(operation.operation.clone(), upstream.to_string());
+        }
+    }
     Ok(ApprovedCallPlan {
         connector: connector.to_string(),
         idempotency_key: proposal_id.to_string(),
@@ -291,13 +339,14 @@ pub fn plan_approved_call(
         credentials,
         allowed_egress_hosts: policy.allowed_egress_hosts.clone(),
         sandbox,
+        upstream_tools,
     })
 }
 
 /// Whether `tool` is a write-gated tool of `manifest` whose rule declares the
 /// connector's server idempotent for it (`idempotent = true`): a lost answer
 /// may then be re-sent under the same key.
-pub fn tool_is_idempotent(manifest: &ExtraManifest, tool: &str) -> bool {
+pub fn tool_is_idempotent(manifest: &ExtensionManifest, tool: &str) -> bool {
     manifest.connector_policy.as_ref().is_some_and(|policy| {
         policy.write_gated_tools.iter().any(|rule| rule.tool == tool && rule.idempotent)
     })
@@ -323,8 +372,8 @@ pub fn tool_call_request(id: &str, tool: &str, arguments: &serde_json::Value) ->
 mod tests {
     use super::*;
 
-    fn manifest(text: &str) -> ExtraManifest {
-        let manifest: ExtraManifest = toml::from_str(text).expect("parses");
+    fn manifest(text: &str) -> ExtensionManifest {
+        let manifest: ExtensionManifest = toml::from_str(text).expect("parses");
         manifest.validate().expect("validates");
         manifest
     }
@@ -466,5 +515,70 @@ write_gated_tools = [
         assert_eq!(request["id"], "prop_1");
         assert_eq!(request["params"]["_meta"][IDEMPOTENCY_META_KEY], "prop_1");
         assert_eq!(request["params"]["arguments"], serde_json::json!({"a": 1}));
+    }
+
+    #[test]
+    fn a_wrapped_servers_plan_replays_the_vendors_tool_name() {
+        let mut manifest = manifest(LEDGER);
+        let server = manifest.mcp_servers[0].name.clone();
+        manifest.gate_mcp_tools.push(crate::gate::GateMcpTool {
+            server,
+            upstream: "create_refund".into(),
+            operation: "ledger.refunds.create".into(),
+            action: None,
+            risk: None,
+            resource: None,
+            schema_digest: None,
+        });
+        let plan = plan_approved_call(
+            "ledger",
+            "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+            &manifest,
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.upstream_tool("ledger.refunds.create").unwrap(),
+            "create_refund"
+        );
+        // A wrapped server is called with its own names only: another operation is refused.
+        let error = plan.upstream_tool("ledger.notes.update").unwrap_err();
+        assert!(
+            error.contains("ledger.notes.update") && error.contains("not sent"),
+            "{error}"
+        );
+        // Two vendor tools for one operation cannot say which the approval meant.
+        manifest.gate_mcp_tools.push(crate::gate::GateMcpTool {
+            upstream: "refund_create_v2".into(),
+            ..manifest.gate_mcp_tools[0].clone()
+        });
+        assert!(matches!(
+            plan_approved_call(
+                "ledger",
+                "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+                &manifest,
+                false,
+                Default::default()
+            ),
+            Err(ApprovedCallPlanError::AmbiguousUpstreamTool { .. })
+        ));
+    }
+
+    #[test]
+    fn a_connector_that_is_not_wrapped_keeps_its_operation_names() {
+        let plan = plan_approved_call(
+            "ledger",
+            "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+            &manifest(LEDGER),
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(plan.upstream_tools.is_empty());
+        assert_eq!(
+            plan.upstream_tool("ledger.refunds.create").unwrap(),
+            "ledger.refunds.create"
+        );
     }
 }

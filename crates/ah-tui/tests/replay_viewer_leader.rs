@@ -12,8 +12,16 @@
 //! `TestBackend` (`tests/support/replay_fixture.rs`). The keys are the
 //! events crossterm reports for each spelling of the leader, as
 //! `live_recorder_leader_decoding.rs` decodes them from a real
-//! pseudo-terminal. Nothing is mocked; the version popup's daemon is a PID
-//! file path where none exists, so opening it asks no daemon of this host.
+//! pseudo-terminal. The version popup's daemon is a PID file path where none
+//! exists, so opening it asks no daemon of this host.
+//!
+//! One double: the `tools` chips' test gives the viewer `RecordingTools`, a
+//! fake of the `WorkspaceTools` port (`ah_tui::workspace_tools`), which is
+//! the boundary between the viewer and how a tool is started (the
+//! `[workspace-tools]` configuration and `ah session run`, the TUI Workspace
+//! Tools plan's M3). It answers which tools are configured and records the
+//! openings asked of it; what is checked is the viewer's side: the chips it
+//! draws and what a click or a key asks the port for.
 //!
 //! Vacuity guards: every test asserts that leader mode is off and the
 //! ordinary row (with its caption) is drawn before the leader, then the
@@ -25,11 +33,13 @@ mod replay_fixture;
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use ah_tui::live_keys::LeaderForm;
 use ah_tui::settings::Settings;
 use ah_tui::view::status_bar::{Gutter, GutterSetting};
 use ah_tui::view::status_popup::StatusPopupKind;
+use ah_tui::workspace_tools::{ToolOpening, WorkspaceTool, WorkspaceToolError, WorkspaceTools};
 use ah_tui::{ReplayKeyOutcome, ReplayViewer};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -182,8 +192,8 @@ impl Fixture {
         assert!(
             [CAPTION, "Ctrl+6 \u{2026}"]
                 .iter()
-                .any(|caption| row.trim_end().ends_with(caption)),
-            "the ordinary row ends in the caption: {row:?}"
+                .any(|caption| row.trim_start().starts_with(caption)),
+            "the ordinary row starts with the caption (SVSB-AREQ14): {row:?}"
         );
     }
 }
@@ -357,9 +367,10 @@ async fn the_followers_open_their_popups() {
 }
 
 /// `Esc` leaves leader mode without arming the exit confirmation; the leader
-/// again, the live recorder's other followers and commands, and the viewer's
-/// own keys leave it and are discarded: leader `q` does not quit, leader `/`
-/// starts no search, leader `i` opens no overlay.
+/// again, the live recorder's other followers (`h`, `?`, `a`, `Tab`, `t`,
+/// `g`, `e`) and commands, and the viewer's own keys leave it and are
+/// discarded: leader `q` does not quit, leader `/` starts no search, leader
+/// `i` opens no overlay.
 #[tokio::test]
 async fn esc_and_other_keys_leave_leader_mode() {
     let mut fx = Fixture::new(2).await;
@@ -371,14 +382,19 @@ async fn esc_and_other_keys_leave_leader_mode() {
         !fx.viewer.view_model().exit_confirmation_armed,
         "Esc after the leader armed the exit confirmation"
     );
-    assert!(fx.status_row(120).trim_end().ends_with(CAPTION));
+    assert!(fx.status_row(120).trim_start().starts_with(CAPTION));
 
     let discarded = [
         leader(),
         key(KeyCode::Char('h')),
         key(KeyCode::Char('?')),
         key(KeyCode::Char('a')),
+        // The switch to the AH TUI and the workspace tools' followers
+        // (LRK-AREQ9): a replay opens no tool from the keyboard.
+        key(KeyCode::Tab),
         key(KeyCode::Char('t')),
+        key(KeyCode::Char('g')),
+        key(KeyCode::Char('e')),
         key(KeyCode::F(4)),
         key(KeyCode::F(10)),
         key(KeyCode::F(6)),
@@ -401,11 +417,11 @@ async fn esc_and_other_keys_leave_leader_mode() {
         assert!(!vm.task_entry_visible, "{other:?} opened the overlay");
         assert_eq!(vm.scroll_offset, offset, "{other:?} scrolled the view");
         assert!(!vm.exit_confirmation_armed);
-        assert!(fx.status_row(120).trim_end().ends_with(CAPTION));
+        assert!(fx.status_row(120).trim_start().starts_with(CAPTION));
     }
 }
 
-/// The ordinary row ends in the caption naming the leader, in its narrow
+/// The ordinary row starts with the caption naming the leader (SVSB-AREQ14), in its narrow
 /// forms on a narrow row and as `Ctrl+Shift+6` where the host takes
 /// `Ctrl+6`; a click on it enters leader mode, and a click on the version
 /// item of the leader-mode row ends leader mode and opens the version popup.
@@ -414,14 +430,14 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     let mut log = TestLog::new("the_caption_names_the_leader_and_a_click_enters_leader_mode");
     let mut fx = Fixture::new(2).await;
     let row = fx.status_row(120);
-    assert!(row.ends_with(&format!("{CAPTION}  ")), "{row:?}");
+    assert!(row.starts_with(&format!("  {CAPTION}  ")), "{row:?}");
     // The narrow forms, as the row narrows.
     let mut forms = Vec::new();
     for width in (10..=120).rev() {
         let row = fx.status_row(width);
         let form = ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]
             .into_iter()
-            .find(|form| row.trim_end().ends_with(form));
+            .find(|form| row.trim_start().starts_with(form));
         if let Some(form) = form {
             if forms.last() != Some(&form) {
                 log.line(format!("{width}: {row:?}"));
@@ -432,7 +448,10 @@ async fn the_caption_names_the_leader_and_a_click_enters_leader_mode() {
     assert_eq!(forms, ["Ctrl+6 then key", "Ctrl+6 \u{2026}"]);
     fx.viewer.set_leader_form(LeaderForm::Shifted);
     let shifted = fx.status_row(120);
-    assert!(shifted.ends_with("Ctrl+Shift+6 then key  "), "{shifted:?}");
+    assert!(
+        shifted.starts_with("  Ctrl+Shift+6 then key  "),
+        "{shifted:?}"
+    );
     fx.viewer.set_leader_form(LeaderForm::Plain);
 
     // A click on the caption enters leader mode.
@@ -606,4 +625,106 @@ async fn the_bare_keys_still_act_without_the_leader() {
         assert!(!vm.task_entry_visible, "leader {code:?}");
         assert!(!vm.exit_confirmation_armed, "leader {code:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The `tools` chips (SVSB-AREQ13)
+// ---------------------------------------------------------------------------
+
+/// A recording fake of the `WorkspaceTools` port (justified in the header).
+#[derive(Clone, Default)]
+struct RecordingTools {
+    configured: Vec<WorkspaceTool>,
+    calls: Arc<Mutex<Vec<(WorkspaceTool, ToolOpening)>>>,
+}
+
+impl RecordingTools {
+    fn calls(&self) -> Vec<(WorkspaceTool, ToolOpening)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl WorkspaceTools for RecordingTools {
+    fn is_configured(&self, tool: WorkspaceTool) -> bool {
+        self.configured.contains(&tool)
+    }
+
+    fn open(
+        &mut self,
+        tool: WorkspaceTool,
+        opening: ToolOpening,
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, WorkspaceToolError> {
+        self.calls.lock().unwrap().push((tool, opening));
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
+    }
+}
+
+/// The replay viewer's leader opens only its popups (LRK-AREQ9), so its
+/// `tools` chips carry no keys: the row's right group reads `Shell  Editor`
+/// before the caption for the two configured tools (SVSB-AREQ13), and a
+/// click on `Editor` opens (or focuses) the editor. Leader `e` still opens
+/// nothing (LRK-AREQ9), and a click between the chips nothing either.
+///
+/// Negative control: before any tool is configured the row has no chip and
+/// a click where `Editor` is drawn later asks for nothing.
+#[tokio::test]
+async fn the_tools_chips_carry_no_keys_and_a_click_opens_the_tool() {
+    let mut log = TestLog::new("the_tools_chips_carry_no_keys_and_a_click_opens_the_tool");
+    let mut fx = Fixture::new(2).await;
+    fx.assert_ordinary(120);
+    let bare = fx.status_row(120);
+    log.line(format!("nothing configured: {bare:?}"));
+    assert!(
+        !bare.contains("Shell") && !bare.contains("Editor"),
+        "{bare:?}"
+    );
+
+    let tools = RecordingTools {
+        configured: vec![WorkspaceTool::Terminal, WorkspaceTool::Editor],
+        ..RecordingTools::default()
+    };
+    fx.viewer.set_workspace_tools(Box::new(tools.clone()));
+    let row = fx.status_row(120);
+    log.line(format!("terminal and editor: {row:?}"));
+    assert!(
+        row.starts_with(&format!(
+            "  {CAPTION}  ? All shortcuts \u{2022} Shell  Editor "
+        )),
+        "the chips, keyless, after the caption and All shortcuts (SVSB-AREQ14): {row:?}"
+    );
+    assert!(
+        !row.contains("t Shell") && !row.contains("e Editor"),
+        "{row:?}"
+    );
+
+    // Columns, not byte offsets: the row holds multi-byte glyphs (`•`).
+    let column_of = |needle: &str| -> u16 {
+        let at = row.find(needle).unwrap_or_else(|| panic!("`{needle}` in {row:?}"));
+        u16::try_from(row[..at].chars().count()).expect("a column")
+    };
+    let editor = column_of("Editor");
+
+    // Leader `e` is discarded in a replay (LRK-AREQ9).
+    fx.key(leader());
+    fx.key(key(KeyCode::Char('e')));
+    assert!(tools.calls().is_empty(), "leader e: {:?}", tools.calls());
+    fx.assert_ordinary(120);
+
+    // A click between the chips, then on `Editor`.
+    let shell_end = column_of("Shell") + "Shell".len() as u16;
+    for column in shell_end..editor {
+        fx.click(column, HEIGHT - 1);
+    }
+    assert!(
+        tools.calls().is_empty(),
+        "between the chips: {:?}",
+        tools.calls()
+    );
+    fx.click(editor + 1, HEIGHT - 1);
+    assert_eq!(
+        tools.calls(),
+        vec![(WorkspaceTool::Editor, ToolOpening::OpenOrFocus)]
+    );
+    assert!(!fx.viewer.leader_pending());
+    assert_eq!(fx.popup_kind(), None, "a chip opens no popup");
 }

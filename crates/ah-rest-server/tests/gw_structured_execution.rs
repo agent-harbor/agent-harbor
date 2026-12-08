@@ -815,6 +815,7 @@ async fn create_task(
     };
     let request = CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -851,7 +852,7 @@ async fn create_task(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -867,6 +868,7 @@ async fn create_task(
             "webui",
         )),
         sub_session_launch: None,
+        completion_criteria: None,
     };
     let client = RestClient::from_url(&server.replica.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;
