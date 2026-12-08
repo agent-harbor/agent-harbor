@@ -337,6 +337,14 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
   });
 
+  it('wcall_areq5_the_confidence_shows_the_turns_it_cites', () => {
+    const { call } = mount({ events: [...ENDED] });
+    call.emit(toConfirm({ confidence: 'low', confidenceTurns: [2, 4] }));
+    const shown = screen.getByTestId('call-verdict-confidence').textContent ?? '';
+    expect(shown).toContain('Low confidence');
+    expect(shown).toContain('turns 2, 4');
+  });
+
   it('a low confidence is shown first', () => {
     mount({
       events: [
