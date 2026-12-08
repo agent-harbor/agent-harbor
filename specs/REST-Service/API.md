@@ -4212,7 +4212,7 @@ Responses:
   `delivered`, `rejected`, `uncertain` or `reconciled`.
 - `accepted` is `true` for `pending`, `claimed`, `acknowledged` and `delivered` — the message
   is committed and either delivered or still owned by a materializer that will deliver it.
-- `promptStatus` (**proposed amendment, 2026-12-08, for the operator's review**) says how far the
+- `promptStatus` (amendment approved 2026-12-08 by the operator, relayed by agent-upgrades) says how far the
   message got into the agent, separately from the durable state:
   - `accepted`: committed, with no evidence yet that the agent received it. This covers a
     message still queued, one in flight, one written to the terminal of a recorder that

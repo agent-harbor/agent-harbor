@@ -135,6 +135,10 @@ Manager Agent, a channel adapter) sends a message into a session:
      program the agent started in the terminal. Until then the message waits in the
      durable inbox, in order.
 
+     _Approved 2026-12-08 by the operator (relayed by agent-upgrades): boundary typing
+     through the recorder, its answers (delivered, unconfirmed, not delivered,
+     ambiguous), processed, the queueing of later messages and at-most-once._
+
      **The recorder types it, through the notification channel's gate.** Only the
      recorder knows every byte of input the agent received, when its turn ended and what
      is on its screen, so the server never writes the message as raw terminal input. It
