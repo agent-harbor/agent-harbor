@@ -1463,7 +1463,8 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   sections: Authoritative Requirements; 2. Directory Topology & Resource Taxonomy; 5. World Data (new; later sections renumbered 6-9); 9. Cross-Reference Table
   summary: New AHLIB-AREQ1 [status:proposed], quoting the operator's two 2026-12-08 statements verbatim: ah-lib carries world data (providers' current models and prices, browser-automation scripts), updated independently of Agent Harbor releases behind a schema version per data kind; an unknown version is refused and reported, never guessed; observed when a provider's new model or price reaches a running Agent Harbor by updating ah-lib alone. A fourth resource class, World Data (world-data/, one directory per data kind; providers/<provider>.toml). § 5 states the contract: schema and schema-version in every file, unknown version or unparsable file refused and reported with the next layer down the overlay chain left in effect, read through the ah-lib overlay chain the trusted layers select (linked, not restated) on every use, as-of date and source per fact, refresh-interval-days per catalog checked by a freshness check that reports and does not refuse; and the provider-models catalog (models, prices, tier models in order of preference).
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/ah-lib/ah-lib-file-inventory.md
   sections: 13. World Data (new)
   summary: Indexes world-data/providers/<provider>.toml (schema provider-models) and points to the overview's contract.
@@ -1473,27 +1474,32 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   sections: Model and reasoning effort
   summary: The split: a tier resolves to the operator's agent-config.model-tiers value when configured (the launch report names the override), otherwise to the first of the world data's tier models for the agent's provider that the agent version's built-in catalog (its static ACM record) offers; OpenCode follows its configured provider; an unknown provider, missing or refused catalog, or no offered tier model is partial with the reason. The shipped ah-lib://agent-config/model-tiers.toml defaults and the "Codex and OpenCode have none" text are replaced by world data; examples (Codex gpt-6-luna / gpt-6.1-sol / gpt-6-astra, Antigravity CLI fast hydrogen) are labelled world data as of 2026-12-08.
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (introduction; The upkeep check)
   summary: The facet holds only facts stemming from the agent's code (keys a version accepts, native forms, its model provider where the code fixes one, the models its built-in catalog offers, read from Codex models.json or agy's catalog); tier models and the providers' current models and prices are world data (AHLIB-AREQ1). The upkeep check reports a release whose built-in catalog offers none of the models the world data names for a tier.
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Configuration.md
   sections: Configuration Layers and Precedence (layer 14, Built-in defaults)
   summary: The built-in defaults layer no longer carries agent-config.model-tiers from model-tiers.toml; an unconfigured tier comes from ah-lib's world data, which is not a configuration layer. Consistency with the Session-Settings change.
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Shared-Agent-Configuration/Subagents.md
   sections: Keys § Never wider (the paragraph on a subagent's model)
   summary: A tier resolves through the configured model-tiers value and otherwise through world data limited to what the agent version can select; a world-data tier model gets a report line only when used. Consistency with the Session-Settings change.
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 - spec: specs/Voice-Transcription.md
   sections: Stage 2: Domain Error Correction § Correction Strategies (strategy 4)
   summary: The fast tier comes from world data unless configured (example Codex gpt-6-luna as of 2026-12-08) instead of the shipped model-tiers.toml; drops "Codex and OpenCode have no fast model". Consistency with the Session-Settings change.
   commits: 77098a060a
-  approval: pending
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
 
 *** Verification
 - test_name: sac_m14_world_data_schema_version_refused
