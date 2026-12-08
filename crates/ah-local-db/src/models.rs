@@ -3294,6 +3294,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Set the row's `started_at` to `started_at` (RFC 3339) only while it
+    /// holds the epoch (1970-01-01), which is no start: a daemon registered
+    /// that when an event without a time of its own read as 1970. A start
+    /// the row already knows is never replaced. Returns whether it was set.
+    pub async fn replace_epoch_started_at(
+        &self,
+        session_id: &str,
+        started_at: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET started_at = ? \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND started_at LIKE '1970-01-01T%'",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated > 0)
+    }
+
     /// Replace the row's `runtime_config` alone, leaving its lifecycle and
     /// agent columns as they are: a direct session's re-registration
     /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
