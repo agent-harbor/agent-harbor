@@ -1934,6 +1934,35 @@ async fn fsa8_gemini_session_of_its_metadata_record_is_an_empty_session() {
     assert_eq!(converted.stats.mapped_events, 1, "the prompt");
 }
 
+/// FSA8 (home-pc, 2026-12-08): a session file of no bytes at all, which an
+/// agent created and never wrote (two Codex rollouts, one Goose log), has no
+/// record to convert and is an empty session, as the audit already counts
+/// it. A file holding only a line still being written (no newline yet) is
+/// not: it is refused until the line is complete.
+#[tokio::test]
+async fn fsa8_a_session_file_of_no_bytes_is_an_empty_session() {
+    let mut log = FailureLog::new(SUITE, "fsa8_session_file_of_no_bytes");
+    let temp = TempDir::new().expect("temp dir");
+    let codex = codex_rollout(temp.path(), CODEX_SESSION);
+    let goose = temp.path().join(".local/share/goose/sessions/20250625_133816.jsonl");
+    for (input, agent) in [
+        (&codex, SessionFileAgent::Codex),
+        (&goose, SessionFileAgent::Goose),
+    ] {
+        std::fs::create_dir_all(input.parent().expect("parent")).expect("mkdir");
+        std::fs::write(input, b"").expect("write");
+        assert_empty_session(&mut log, input, agent, 0).await;
+    }
+
+    let partial = codex_no_prompt_lines()[0].clone();
+    std::fs::write(&codex, partial.as_bytes()).expect("write");
+    let error = convert_native_session(&codex, &options(SessionFileAgent::Codex))
+        .await
+        .expect_err("a line still being written converts to nothing yet");
+    log.note(&format!("codex (partial line): {error:#}"));
+    assert!(error.downcast_ref::<EmptySession>().is_none(), "{error:#}");
+}
+
 /// A Muse record envelope (`docs/research/Muse-Session-File-Format.md`).
 fn muse_record(sequence: u64, payload_type: &str, payload: Value) -> String {
     json!({"schema_version": 1, "id": format!("rec-{sequence}"), "sequence": sequence,

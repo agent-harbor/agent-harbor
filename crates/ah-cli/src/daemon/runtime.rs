@@ -4596,6 +4596,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if let Some(handle) = &account_limits_handle {
         account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
     }
+    // Hub Hot-Path Performance A1: the built-in manifest reads, every
+    // ten minutes while they change.
+    crate::daemon::manifest_reads_log::start();
     // Account limits (AL16): the server synchronization worker, in a device
     // daemon only, like the scheduler. It does nothing but publish `local`
     // until the user configuration names a `sync-server`, which it re-reads

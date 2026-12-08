@@ -19875,3 +19875,46 @@ async fn the_seeded_launch_chooses_one_account_it_can_carry() {
         );
     }
 }
+
+/// Every agent gets a managed home of its own: no two agents share
+/// `$AH_HOME/agents/<name>`, and none lands in a catch-all directory. Amp and
+/// Qwen Code once shared `agents/unknown`, so one agent's delivered
+/// configuration and login landed in the other's home
+/// (`issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org`;
+/// `specs/Shared-Agent-Configuration/README.md` § "Delivery", rule 2).
+#[test]
+fn every_agent_has_a_distinct_managed_home() {
+    let root = std::path::Path::new("/ah-home");
+    let mut seen = std::collections::HashMap::new();
+    for agent in AgentSoftware::all() {
+        let home = AgentStartArgs::managed_agent_home_path(root, *agent);
+        assert_eq!(
+            home.parent(),
+            Some(root.join("agents").as_path()),
+            "{agent:?}: {home:?}"
+        );
+        assert_ne!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some("unknown"),
+            "{agent:?} has no home of its own"
+        );
+        if let Some(other) = seen.insert(home.clone(), *agent) {
+            panic!(
+                "{agent:?} and {other:?} share the managed home {}",
+                home.display()
+            );
+        }
+    }
+    // The homes already on disk keep their names.
+    for (agent, name) in [
+        (AgentSoftware::Claude, "claude"),
+        (AgentSoftware::CursorCli, "cursor-cli"),
+        (AgentSoftware::AntiGravity, "agy"),
+        (AgentSoftware::MinimaxCode, "minimax-code"),
+        (AgentSoftware::Amp, "amp"),
+        (AgentSoftware::Qwen, "qwen"),
+    ] {
+        assert_eq!(AgentStartArgs::managed_agent_home_name(agent), name);
+    }
+    assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
+}

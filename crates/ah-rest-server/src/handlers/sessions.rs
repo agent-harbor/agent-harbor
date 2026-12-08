@@ -2210,6 +2210,8 @@ pub(crate) struct LegacySessionEventSummary {
     pub(crate) event_count: usize,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) latest_event_at: Option<DateTime<Utc>>,
+    /// See `latest_activity_at`.
+    pub(crate) latest_record_at: Option<DateTime<Utc>>,
     pub(crate) status: Option<SessionStatus>,
     pub(crate) status_at: Option<DateTime<Utc>>,
     pub(crate) agent: Option<AgentChoice>,
@@ -2931,8 +2933,8 @@ fn reconcile_internal_session_with_events(
     if let Some(started_at) = internal.session.started_at {
         internal.session.created_at = internal.session.created_at.min(started_at);
     }
-    if let Some(latest_event_at) = summary.latest_event_at {
-        internal.touch_at_least(latest_event_at);
+    if let Some(at) = summary.latest_activity_at() {
+        internal.touch_at_least(at);
     }
     internal.events = events;
     internal
@@ -3067,8 +3069,8 @@ fn reconcile_session_with_event_summary_and_recorders(
             session.task.prompt = title.clone();
         }
     }
-    if let Some(latest_event_at) = summary.latest_event_at {
-        session.updated_at = session.updated_at.max(latest_event_at);
+    if let Some(at) = summary.latest_activity_at() {
+        session.updated_at = session.updated_at.max(at);
     }
     if let Some(started_at) = summary.started_at {
         session.started_at =
@@ -3809,6 +3811,7 @@ fn legacy_internal_session_from_summary_and_recorders(
 ) -> InternalSession {
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
+    let active_at = summary.latest_activity_at();
     let wait = summary.wait.clone();
     let execution_ended = summary.recorder_ended_its_execution();
     let status = summary.status.unwrap_or(SessionStatus::Completed);
@@ -3866,7 +3869,7 @@ fn legacy_internal_session_from_summary_and_recorders(
             llm_provider: None,
             status: status.clone(),
             created_at: started_at.unwrap_or(now),
-            updated_at: summary.latest_event_at.or(started_at).unwrap_or(now),
+            updated_at: active_at.or(started_at).unwrap_or(now),
             started_at,
             ended_at,
             parent_session_ids: Vec::new(),
@@ -6824,6 +6827,7 @@ pub async fn session_view(
         crate::wait_state::copy_rows_into(&state, std::iter::once(&mut internal_session.session))
             .await;
     }
+    crate::recording_summaries::raise_to_latest_record(&state, &mut internal_session.session).await;
     if allow_unscoped_sessions(&state)
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
