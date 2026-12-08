@@ -1318,7 +1318,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M12: Per-agent forms, agent-specific keys and the native pass-through
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M11
 :END:
 
