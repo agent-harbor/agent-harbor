@@ -274,6 +274,88 @@ pub trait LocalSessions: Send + Sync {
     async fn adopt_name(&self, _session_id: &str, _name: &SessionName) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// Write `digest`, a responsibility's standing entry a server sends, into
+    /// the session's queue (`specs/Agent-Notification-Channel.md` ANC-AREQ3):
+    /// the status and body of [`standing_digest_answer`] over this machine's
+    /// notification store. Asked only for a session this machine sends that
+    /// server. The default serves none.
+    async fn standing_digest(
+        &self,
+        _session_id: &str,
+        _digest: &ah_notification_routing::StandingDigest,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+}
+
+/// Write a responsibility's standing entry a server sent
+/// ([`DaemonChannelRequest::StandingDigest`]) into `session_id`'s queue in
+/// `store`, this machine's notification store (the file the session's readers
+/// drain), composing its text from the line's checked fields
+/// ([`ah_notification_routing::apply_standing_digest`]). `200` with the
+/// `outcome` (`appended`, `replaced`, `unchanged`, `retracted`,
+/// `nothing_standing`) and the entry's `eventId`; `422` for a line whose
+/// fields fail their checks; `500` when the queue fails. Nothing is reported
+/// as delivered to the server: the digest stays pending there until the
+/// holder acknowledges it.
+pub async fn standing_digest_answer(
+    store: &ah_notification_routing::NotificationStore,
+    session_id: &str,
+    digest: &ah_notification_routing::StandingDigest,
+) -> DaemonDiffAnswer {
+    use ah_notification_routing::{DutyError, StandingOutcome};
+    let queue = ah_notification_routing::responsibility_duty_queue(store);
+    let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let loggable = ah_rest_server::handlers::direct_sessions::loggable_id(session_id);
+    match ah_notification_routing::apply_standing_digest(&queue, &org_id, session_id, digest).await
+    {
+        Ok(outcome) => {
+            let (outcome, event_id) = match outcome {
+                StandingOutcome::Appended(event) => ("appended", Some(event.id)),
+                StandingOutcome::Replaced(event) => ("replaced", Some(event.id)),
+                StandingOutcome::Unchanged(id) => ("unchanged", Some(id)),
+                StandingOutcome::Retracted(id) => ("retracted", Some(id)),
+                StandingOutcome::NothingStanding => ("nothing_standing", None),
+            };
+            info!(
+                event = "standing_digest_applied",
+                session_id = %loggable,
+                outcome,
+                unacknowledged = digest.unacknowledged,
+                "a server's standing digest was written into the session's queue"
+            );
+            DaemonDiffAnswer {
+                status: 200,
+                body: serde_json::json!({ "outcome": outcome, "eventId": event_id }),
+            }
+        }
+        Err(DutyError::Invalid(reason)) => {
+            warn!(
+                event = "standing_digest_refused",
+                session_id = %loggable,
+                reason = %reason,
+                "refused a server's standing digest"
+            );
+            DaemonDiffAnswer {
+                status: 422,
+                body: serde_json::json!({ "code": "standing_digest_invalid", "message": reason }),
+            }
+        }
+        Err(DutyError::Queue(error)) => {
+            let reason = scrubbed(&error.to_string());
+            warn!(
+                event = "standing_digest_not_written",
+                session_id = %loggable,
+                reason = %reason,
+                "a server's standing digest could not be written into the session's queue"
+            );
+            DaemonDiffAnswer {
+                status: 500,
+                body: serde_json::json!({ "code": "standing_digest_not_written", "message": reason }),
+            }
+        }
+    }
 }
 
 /// Environment variable that makes a daemon of a `test-support` build hold
@@ -2495,6 +2577,25 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::StandingDigest {
+            id,
+            session_id,
+            digest,
+        } => {
+            // A write into the session's queue, so only for a session this
+            // machine sends to this server, as for a prompt: a server may
+            // write only to what it was given
+            // (Agent-Notification-Channel.md ANC-AREQ3, "only for a session
+            // it registered with that hub").
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "standing digest", async move {
+                prompt_for_server(sent_there, async move {
+                    local.standing_digest(&session_id, &digest).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2994,6 +3095,23 @@ async fn own_handle(
 
 #[async_trait::async_trait]
 impl LocalSessions for AppStateLocalSessions {
+    async fn standing_digest(
+        &self,
+        session_id: &str,
+        digest: &ah_notification_routing::StandingDigest,
+    ) -> DaemonDiffAnswer {
+        let Some(store) = self.state.notification_routes.as_ref() else {
+            return DaemonDiffAnswer {
+                status: 503,
+                body: serde_json::json!({
+                    "code": "notification_store_unavailable",
+                    "message": "this daemon has no notification store to queue into",
+                }),
+            };
+        };
+        standing_digest_answer(store, session_id, digest).await
+    }
+
     async fn delete_session(&self, session_id: &str) -> Result<(), String> {
         ah_rest_server::handlers::sessions::delete_session_deleted_upstream(
             &self.state,

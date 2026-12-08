@@ -196,6 +196,7 @@ pub mod registry_credentials_provider;
 pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
+pub(crate) mod responsibility_feed;
 pub mod resume_machinery;
 pub mod review_record;
 pub mod roster;

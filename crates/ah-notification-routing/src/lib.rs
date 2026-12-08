@@ -33,6 +33,7 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_injection;
 pub mod agent_session_anti_halting;
+pub mod agent_session_duties;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
@@ -95,6 +96,12 @@ pub use agent_session_anti_halting::{
     proxy_silence_correlation_id, proxy_silence_event, proxy_silence_kind, proxy_silence_summary,
     register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
     stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
+};
+pub use agent_session_duties::{
+    ALERTS_DIGEST, DutyError, HolderFeed, RESPONSIBILITY_DUTY_SOURCE, StandingDigest,
+    StandingOutcome, alerts_digest_kind, apply_standing_digest, digest_correlation_id,
+    digest_reference, register_responsibility_duty_producers, responsibility_duty_queue,
+    standing_digest_follow_up, standing_digest_for, standing_digest_summary,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

@@ -214,6 +214,20 @@ pub enum DaemonChannelRequest {
         item_id: String,
         claimant: String,
     },
+    /// The condition of a responsibility's one standing entry in the queue of
+    /// the session holding it, "N unacknowledged digests for `<label>`"
+    /// (`specs/Agent-Notification-Channel.md` ANC-AREQ3; Notification-Routing.md
+    /// § Publish from outside the substrate, "How it reaches the session"). The
+    /// origin writes, replaces or retracts the entry itself, composing its text
+    /// from the checked fields ([`ah_notification_routing::apply_standing_digest`]),
+    /// only for a session it sends this server, and answers `200` with what it
+    /// did. The server sends it whenever the condition may have changed and on
+    /// every new stream, so a line that is lost or late is restated.
+    StandingDigest {
+        id: String,
+        session_id: String,
+        digest: ah_notification_routing::StandingDigest,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -234,7 +248,8 @@ impl DaemonChannelRequest {
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
             | Self::ClaimItem { session_id, .. }
-            | Self::ReleaseClaim { session_id, .. } => Some(session_id),
+            | Self::ReleaseClaim { session_id, .. }
+            | Self::StandingDigest { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -754,6 +769,28 @@ impl DaemonChannels {
             DaemonChannelRequest::SessionDeleted {
                 id,
                 session_id: session_id.to_string(),
+            }
+        })
+        .await
+        .map_err(|(error, _)| error)
+    }
+
+    /// Send `device_id` the standing entry `digest` for its session
+    /// `session_id` ([`DaemonChannelRequest::StandingDigest`]) and wait for
+    /// its answer. A failure is not logged here: the caller logs what it
+    /// means for the digest (it stays pending until the next stream).
+    pub async fn request_standing_digest(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        digest: &ah_notification_routing::StandingDigest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json_unlogged(org_id, device_id, |id| {
+            DaemonChannelRequest::StandingDigest {
+                id,
+                session_id: session_id.to_string(),
+                digest: digest.clone(),
             }
         })
         .await

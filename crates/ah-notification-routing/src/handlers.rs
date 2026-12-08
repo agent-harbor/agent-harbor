@@ -447,6 +447,12 @@ pub struct NotificationApiState {
     /// ([`crate::source_publish`]). `None`: a session recipient is refused
     /// `503`, as on a hub that serves no session store.
     pub session_resolver: Option<Arc<dyn crate::source_publish::SessionRecipientResolver>>,
+    /// Told when the digests of a responsibility change (one published, one
+    /// acknowledged), so the holder's standing entry is restated
+    /// (Agent-Notification-Channel.md ANC-AREQ3,
+    /// [`crate::agent_session_duties`]). `None`: the digest stays `pending`
+    /// on the hub and reaches no queue.
+    pub holder_feed: Option<Arc<dyn crate::agent_session_duties::HolderFeed>>,
 }
 
 impl NotificationApiState {
@@ -460,6 +466,17 @@ impl NotificationApiState {
         self
     }
 
+    /// This state, restating a responsibility's standing entry through
+    /// `feed` when its digests change.
+    #[must_use]
+    pub fn with_holder_feed(
+        mut self,
+        feed: Arc<dyn crate::agent_session_duties::HolderFeed>,
+    ) -> Self {
+        self.holder_feed = Some(feed);
+        self
+    }
+
     /// Build a state with the default resolver (the router will build
     /// one from the store on each publish) and a fresh awaiters
     /// registry.
@@ -470,6 +487,7 @@ impl NotificationApiState {
             resolver: None,
             awaiters: Arc::new(PendingAwaitRegistry::new()),
             session_resolver: None,
+            holder_feed: None,
         }
     }
 
@@ -488,6 +506,7 @@ impl NotificationApiState {
             resolver: Some(resolver),
             awaiters: Arc::new(PendingAwaitRegistry::new()),
             session_resolver: None,
+            holder_feed: None,
         }
     }
 
@@ -507,6 +526,7 @@ impl NotificationApiState {
             resolver: Some(resolver),
             awaiters,
             session_resolver: None,
+            holder_feed: None,
         }
     }
 }
@@ -893,6 +913,15 @@ async fn acknowledge_notification(
         .store
         .acknowledge_notification(&tenant.0, id, caller.user_id.as_deref(), hint.as_deref())
         .await?;
+    // An acknowledged digest leaves its responsibility's count: the holder's
+    // standing entry is replaced with the new count, or retracted at zero
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    if let (Some(feed), Some(reference)) = (
+        state.holder_feed.as_ref(),
+        crate::agent_session_duties::digest_reference(&notif),
+    ) {
+        feed.restate(&tenant.0, reference);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

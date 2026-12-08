@@ -959,9 +959,15 @@ As implemented, the route publishes under the caller's tenant and marks every
 notification it accepts `trust: external`, whatever the body claims. Without a
 source token its recipients are users, roles and services only. With one, or
 with a session recipient, it follows § Publish from outside the substrate
-below, up to storing the notification: its delivery to the holder's daemon by
-the feed, and the standing entry in the session's queue, are not implemented
-yet, so such a notification stays `pending` and no sink receives it.
+below. Such a notification stays `pending` and no sink receives it. The hub
+sends the holder's daemon the responsibility's standing entry (the count of
+open digests and the newest one's id, as the daemon-channel request
+`standingDigest`) down the reverse stream that daemon opened, whenever a
+digest is published or acknowledged and on each new stream of that daemon,
+and the daemon writes, replaces or retracts the entry in the session's queue.
+Only a holder a daemon registered with the hub (a direct session) is reached
+this way; the hub keeps no journal of these lines and they carry no `eid`,
+since the fleet feed they would be deduplicated against does not exist yet.
 
 The wire shapes of that section as implemented: the recipient is
 `{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the

@@ -967,6 +967,10 @@ pub async fn daemon_channel_stream(
     // made meanwhile is sent at least once.
     crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
         .await;
+    // And the standing entry of every responsibility whose holder it
+    // registered here: a digest published or acknowledged while it was away
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    crate::responsibility_feed::tell_the_holders_on(&state, &org_id, &origin);
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",
