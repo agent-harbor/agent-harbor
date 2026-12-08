@@ -405,11 +405,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
 13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
-    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions))
-    and the model tiers that ship in ah-lib
-    (`agent-config.model-tiers`, from `ah-lib://agent-config/model-tiers.toml`,
-    which may set nothing else; [Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
-    Both are read through the ah-lib overlay chain the trusted layers select.
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)),
+    read through the ah-lib overlay chain the trusted layers select. The model
+    tiers are not a configuration layer: with no configured
+    `agent-config.model-tiers` value a tier comes from ah-lib's world data
+    ([Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
     Never a configuration file; every configured layer overrides it and may pin
     over it, and `ah config <key> --explain` reports it as the `built-in` layer.
 

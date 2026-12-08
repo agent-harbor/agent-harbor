@@ -551,9 +551,13 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
-    /// SDS5: the address of the daemon's token-only session listener, when
-    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
-    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    /// SDS5: the address of the token-only session listener, when the
+    /// embedder binds and serves it itself (`ah daemon` through
+    /// `BoundServer::with_session_listener`, `ah acp` through
+    /// `Server::spawn_session_listener`). Launched sessions are told it as
+    /// `AH_DAEMON_SESSION_URL`. `None` makes a server whose executor launches
+    /// sessions bind its own on loopback and serve it from `Server::bind`
+    /// (`crate::data_auth::SessionListenerSlot`).
     pub session_listener_addr: Option<SocketAddr>,
 
     /// Where to serve `GET /metrics` (Prometheus text format), on a listener

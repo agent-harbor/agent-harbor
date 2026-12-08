@@ -47,6 +47,9 @@ pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
             resources: None,
         },
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: None,
+            transport: None,
             snapshot_provider: "vm".to_string(),
             snapshot_preference: Vec::new(),
             mount_path: "/w".to_string(),

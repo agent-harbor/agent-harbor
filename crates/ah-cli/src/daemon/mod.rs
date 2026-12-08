@@ -61,6 +61,7 @@ pub mod hub_database;
 pub mod idle;
 pub mod launchd_start;
 mod live_runners;
+pub(crate) mod manifest_reads_log;
 pub mod modes;
 pub(crate) mod nofile;
 pub mod queue_writer;

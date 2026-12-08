@@ -4212,6 +4212,21 @@ Responses:
   `delivered`, `rejected`, `uncertain` or `reconciled`.
 - `accepted` is `true` for `pending`, `claimed`, `acknowledged` and `delivered` — the message
   is committed and either delivered or still owned by a materializer that will deliver it.
+- `promptStatus` (**proposed amendment, 2026-12-08, for the operator's review**) says how far the
+  message got into the agent, separately from the durable state:
+  - `accepted`: committed, with no evidence yet that the agent received it. This covers a
+    message still queued, one in flight, and one written to the terminal of a recorder that
+    predates boundary delivery, where nothing confirms the submit.
+  - `delivered`: the agent received it as a turn of its own. Either a structured consumer
+    acknowledged it, or the session's recorder submitted it at the prompt boundary
+    ([Session-Lifecycle.md § Unified Delivery](../Session-Lifecycle.md#unified-delivery)).
+  - `processed`: the agent started the turn the message submitted, as its recorder observed.
+
+  It is absent when `accepted` is `false`. A response usually says `delivered`, because the
+  recorder reports the turn start after the submit. A retry with the same `operationId`
+  answers the settled operation, and then says `processed` once the turn has started.
+  `ah session prompt` prints it on success (`accepted` when the server predates the field).
+
 - When `accepted` is `false` the body carries a `stopReason`, one of
   `structured_prompt_unavailable` (no transport could reach the session),
   `delivery_rejected` (a registered consumer explicitly refused the frame),
@@ -4903,6 +4918,7 @@ them identically:
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
+  - ☐ Proposed (ANC-AREQ3, 2026-12-01): `standingDigest`: `{"id", "kind": "standingDigest", "sessionId", "digest": {"label", "tokenName", "unacknowledged", "notificationId"}}` — the condition of a responsibility's one standing entry in the queue of the session holding it, "`unacknowledged` unacknowledged digests for `label`" ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-AREQ3). The server sends it whenever a digest addressed to the responsibility is published or acknowledged, and for every bound responsibility on each new stream of the origin, so a line lost while the origin was away is restated. The origin writes the entry for a session it uploads to this server only (the rule of `prompt`; any other is answered `404` `{"code": "session_not_found"}`), composing its text from the checked fields: it appends the entry, replaces it when the count changed, leaves it when it says the same, and retracts it at `0`. It answers `{"status": 200, "body": {"outcome", "eventId"}}`, `422` for a field that fails its check. Nothing is reported to the server as delivered: the digests stay `pending` there.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 

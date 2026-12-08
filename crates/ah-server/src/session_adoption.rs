@@ -14,8 +14,10 @@
 //! reconnects later finds that mark as its session's latest word and the
 //! daemon adopts the session again: it records `running` and clears the row's
 //! end. A session that ended any other way — its own terminal status, its
-//! agent's exit (`ExitStatus` / `PtyExit`), the disconnect marker after a live
-//! recorder left — carries no such mark and is never revived.
+//! agent's exit (`ExitStatus` / `PtyExit`) — carries no such mark and is never
+//! revived. One the disconnect marker interrupted while the daemon ran is
+//! revived by its returning recorder too, unless its agent's exit is recorded
+//! or an operator stopped it (`RecordingAggregator::adopt_reconnected_session`).
 //!
 //! Recordings written before the mark existed read as ended by their
 //! `stopped`, as before. Recordings a daemon before NI-OD5 marked carry a
@@ -64,6 +66,11 @@ pub struct RecordedLifecycle {
     pub stopped_by_startup_reconciliation_at: Option<u64>,
     /// The agent's exit is recorded after the latest status event.
     pub exited: bool,
+    /// The agent's exit is recorded after the latest `running` status: the
+    /// execution ended, whatever status was written after it (the startup
+    /// reconciliation interrupts such a session without its mark). A
+    /// returning recorder does not revive it.
+    pub exited_since_running: bool,
 }
 
 impl RecordedLifecycle {
@@ -84,11 +91,15 @@ impl RecordedLifecycle {
                         SessionStatus::Interrupted | SessionStatus::Stopped
                     )
                 });
+                if status.status == SessionStatus::Running {
+                    self.exited_since_running = false;
+                }
                 self.latest_status = Some(status.status.clone());
                 self.exited = false;
             }
             SessionEvent::Log(SessionLogEvent { message, .. }) if is_exit_log(message) => {
                 self.exited = true;
+                self.exited_since_running = true;
             }
             _ => {}
         }
@@ -380,6 +391,7 @@ pub fn recorded_recorder_alive(recordings_dir: &Path, session_id: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_rest_api_contract::SessionLogLevel;
 
     fn status(status: SessionStatus, at: u64) -> SessionEvent {
         SessionEvent::status(status, at)
@@ -392,6 +404,32 @@ mod tests {
             None,
             5,
         )
+    }
+
+    /// An exit recorded after the session last ran stays recorded through
+    /// the statuses written after it, until the session runs again.
+    #[test]
+    fn an_exit_since_the_session_last_ran_survives_later_statuses() {
+        let exit = SessionEvent::log(SessionLogLevel::Info, "[exit] status=0".into(), None, 2);
+        let ran_exited_interrupted = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit.clone(),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(ran_exited_interrupted.exited_since_running);
+        assert!(!ran_exited_interrupted.exited);
+        let ran_again = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            exit,
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+            SessionEvent::status(SessionStatus::Running, 4),
+        ]);
+        assert!(!ran_again.exited_since_running);
+        let interrupted_without_exit = RecordedLifecycle::from_events(&[
+            SessionEvent::status(SessionStatus::Running, 1),
+            SessionEvent::status(SessionStatus::Interrupted, 3),
+        ]);
+        assert!(!interrupted_without_exit.exited_since_running);
     }
 
     #[test]

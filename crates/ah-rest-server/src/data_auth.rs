@@ -31,7 +31,9 @@
 //! The daemon also serves the application on a second, **token-only** loopback
 //! port, the *session listener* ([`session_listener_gate`]). It is the only
 //! daemon port a sandbox can reach: the main port's other routes are
-//! unauthenticated, so exposing it would expose them all.
+//! unauthenticated, so exposing it would expose them all. Every server that
+//! launches sessions serves one and tells each session it launches its
+//! address ([`SessionListenerSlot`]).
 //!
 //! The design and its rationale are in `specs/Sensitive-Data-Sources.md`,
 //! § "Daemon authentication as implemented (SDS5)".
@@ -2503,13 +2505,133 @@ pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
     Ok(url.to_string())
 }
 
+/// SDS5: the session listener whose address the sessions a server launches
+/// are told ([`SESSION_URL_ENV`]), shared by the executor that tells them
+/// ([`SessionCapabilities`]) and the server that serves it
+/// ([`crate::server::Server::bind`]), so the address a session is told is
+/// always the listener that is served.
+///
+/// Every server that launches sessions serves one, because a sandboxed
+/// session reaches the daemon through it alone, and a sandboxed launch that
+/// cannot report its narrowed browser network there does not start its agent
+/// (`specs/Browser-Automation/Browser-Command.md`). Where it comes from:
+///
+/// - an embedder that binds the listener itself names its address in
+///   [`crate::config::ServerConfig::session_listener_addr`] and serves it
+///   ([`Self::named`]): `ah daemon`, which must keep the same port across an
+///   in-place exec, through `BoundServer::with_session_listener`, and `ah acp`,
+///   which serves no REST port, through `Server::spawn_session_listener`;
+/// - otherwise a server whose executor launches sessions binds its own
+///   ([`Self::bind_own`]) when its dependencies are built, before the
+///   executor starts (it may relaunch persisted sessions at once), and
+///   `Server::bind` serves it. Connections a session makes before then wait
+///   in the listener's backlog.
+///
+/// A server that launches no session (a read-only replay server, the mock
+/// dependencies) has none and tells nobody one.
+#[derive(Clone, Default)]
+pub struct SessionListenerSlot(std::sync::Arc<Mutex<SessionListenerSlotInner>>);
+
+#[derive(Default)]
+struct SessionListenerSlotInner {
+    /// The address launched sessions are told.
+    addr: Option<std::net::SocketAddr>,
+    /// The listener the server bound itself, until `Server::bind` takes it.
+    own: Option<std::net::TcpListener>,
+}
+
+impl std::fmt::Debug for SessionListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionListenerSlot")
+            .field("addr", &self.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionListenerSlot {
+    /// The listener at `addr`, which the embedder binds and serves itself;
+    /// `None` names none.
+    pub fn named(addr: Option<std::net::SocketAddr>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(SessionListenerSlotInner {
+            addr,
+            own: None,
+        })))
+    }
+
+    /// Bind the server's own session listener: always loopback, on an
+    /// OS-assigned port, as `ah daemon` binds its own. It is bound now, not
+    /// when it is served, so its address is final before any session is told
+    /// it (no port can be taken in between). A failure is the server's: it
+    /// cannot launch the sessions it runs.
+    pub fn bind_own() -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Tokio serves it (`tokio::net::TcpListener::from_std`).
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        Ok(Self(std::sync::Arc::new(Mutex::new(
+            SessionListenerSlotInner {
+                addr: Some(addr),
+                own: Some(listener),
+            },
+        ))))
+    }
+
+    /// The address launched sessions are told, if any.
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
+        self.lock().addr
+    }
+
+    /// The listener the server bound itself, for `Server::bind` to serve;
+    /// `None` when the embedder serves the listener, or it was taken already.
+    pub(crate) fn take_own(&self) -> Option<std::net::TcpListener> {
+        self.lock().own.take()
+    }
+
+    /// The embedder serves the listener whose address is `addr` instead
+    /// (`BoundServer::with_session_listener`): sessions launched from now on
+    /// are told it, and a listener of the server's own not yet served is
+    /// closed.
+    ///
+    /// When the attached listener's address cannot be read, no address is
+    /// told any more: the one held before may name a listener that is no
+    /// longer served (the server's own, which the attached one replaces), and
+    /// a session told an unserved address would wait on it. A session
+    /// launched without one fails closed instead: its launcher refuses a
+    /// session token without a listener (`ah agent start`). Returns the
+    /// error so the embedder can report it.
+    pub(crate) fn serve_attached(
+        &self,
+        addr: std::io::Result<std::net::SocketAddr>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        inner.own = None;
+        match addr {
+            Ok(addr) => {
+                inner.addr = Some(addr);
+                Ok(())
+            }
+            Err(error) => {
+                inner.addr = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionListenerSlotInner> {
+        // The guarded state is two plain fields, each written whole.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Mints the session capability environment of a session the executor
-/// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
-/// listener, [`SESSION_URL_ENV`].
+/// launches: [`SESSION_TOKEN_ENV`] and, when the server serves a session
+/// listener ([`SessionListenerSlot`]), [`SESSION_URL_ENV`].
 #[derive(Clone)]
 pub struct SessionCapabilities {
     issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
-    session_url: Option<String>,
+    /// Read at each launch: the listener's address may be named after the
+    /// executor is built (`BoundServer::with_session_listener`).
+    session_listener: SessionListenerSlot,
     /// SDS7: which sources the configuration offers to agent sessions
     /// (`agent-access = "granted"`). A grant naming any other source is
     /// dropped from the token.
@@ -2524,21 +2646,31 @@ pub struct SessionCapabilities {
 impl std::fmt::Debug for SessionCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCapabilities")
-            .field("session_url", &self.session_url)
+            .field("session_listener", &self.session_listener)
             .finish_non_exhaustive()
     }
 }
 
 impl SessionCapabilities {
     /// Capabilities with the default data-source policy, which offers no
-    /// source to agents; see [`Self::with_data_access_policy`].
+    /// source to agents; see [`Self::with_data_access_policy`]. Sessions are
+    /// told the session listener at `session_listener`, if any.
     pub fn new(
         issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
         session_listener: Option<std::net::SocketAddr>,
     ) -> Self {
+        Self::for_listener(issuer, SessionListenerSlot::named(session_listener))
+    }
+
+    /// [`Self::new`], telling sessions the listener `session_listener` holds
+    /// when each is launched (the server's, [`crate::state::AppState::session_listener`]).
+    pub fn for_listener(
+        issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+        session_listener: SessionListenerSlot,
+    ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(session_listener_url),
+            session_listener,
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
             manager_credentials: None,
@@ -2622,8 +2754,8 @@ impl SessionCapabilities {
                 ServerError::Internal(format!("encode the data-source grant: {error}"))
             })?,
         ));
-        if let Some(url) = &self.session_url {
-            env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        if let Some(addr) = self.session_listener.addr() {
+            env.push((SESSION_URL_ENV.to_string(), session_listener_url(addr)));
         }
         // SDS10: every granted endpoint gets its broker and its secret-free
         // URL. A launch whose endpoint cannot be brokered fails, rather than
@@ -3311,6 +3443,48 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    /// SDS5: a listener attached in place of the server's own is the one
+    /// sessions are told from then on; one whose address cannot be read
+    /// leaves sessions told none (they fail closed), never the replaced
+    /// listener's address, which is no longer served.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_attached_session_listener_replaces_the_servers_own_or_none_is_told() {
+        let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
+        let url_of = |capabilities: &SessionCapabilities| {
+            capabilities
+                .environment("ses-7", &[])
+                .expect("env")
+                .into_iter()
+                .find(|(key, _)| key == SESSION_URL_ENV)
+                .map(|(_, value)| value)
+        };
+
+        let slot = SessionListenerSlot::bind_own().expect("bind the server's own listener");
+        let own = slot.addr().expect("the server's own listener has an address");
+        assert!(
+            own.ip().is_loopback(),
+            "the server's own listener is loopback: {own}"
+        );
+        assert_ne!(own.port(), 0, "the OS assigned the port");
+        let capabilities = SessionCapabilities::for_listener(issuer, slot.clone());
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(own)));
+
+        let attached: std::net::SocketAddr = "127.0.0.1:4243".parse().expect("addr");
+        slot.serve_attached(Ok(attached)).expect("an attached address");
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(attached)));
+        assert!(slot.take_own().is_none(), "the replaced listener is closed");
+
+        let unreadable = std::io::Error::other("no address");
+        assert!(slot.serve_attached(Err(unreadable)).is_err());
+        assert_eq!(slot.addr(), None);
+        assert_eq!(
+            url_of(&capabilities),
+            None,
+            "an unreadable attached listener leaves sessions told no address"
+        );
     }
 
     fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

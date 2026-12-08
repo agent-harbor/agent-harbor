@@ -11,6 +11,10 @@
 //!   "<qualifier>:<name>"}`: bind the label to that handle.
 //! * `DELETE /api/v1/responsibilities/{label}`: remove the binding.
 //!
+//! A bind or an unbind changes who holds the responsibility, so its standing
+//! digest entry is restated (`crate::responsibility_feed`): the new holder is
+//! sent the count, a former holder's entry is retracted.
+//!
 //! Bindings are kept per tenant by the stores that claim handles: a
 //! single-user hub, whose caller is its operator. A multi-tenant server
 //! (whose store claims no handles until Session-Handles milestone M7)
@@ -149,6 +153,11 @@ pub async fn bind_responsibility(
         .await
         .map_err(ServerError::Database)?;
     tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    crate::responsibility_feed::restate_soon(
+        &state,
+        org_id,
+        &format!("responsibility:{}", stored.label.as_str()),
+    );
     Ok(Json(binding_view(&stored, false, holder)))
 }
 
@@ -169,6 +178,13 @@ pub async fn unbind_responsibility(
         .await
         .map_err(ServerError::Database)?;
     tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    if removed.is_some() {
+        crate::responsibility_feed::restate_soon(
+            &state,
+            org_id,
+            &format!("responsibility:{}", label.as_str()),
+        );
+    }
     match removed {
         Some(_) => Ok(StatusCode::NO_CONTENT),
         None if context.configured.contains_key(label.as_str()) => {

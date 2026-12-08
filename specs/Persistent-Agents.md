@@ -300,6 +300,14 @@ no account handoff, and the exposure is not derived from anything else (the
 parent's row in a daemon database, the account a server's session view names).
 _Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
 
+A recording that `ah session import` converts from an agent's native session file
+carries an account handoff, so a seed from an imported session proceeds like any
+other. The handoff is that of a session with no account: no associated account, no
+allow-list, and an empty exposure set, with the import's workspace facts
+([Fleet Session Archive](Fleet-Session-Archive.md) § 3, "The frames of an imported
+session"). The refusal above applies to every other recording that carries none.
+_Approved 2026-12-07 by ZK (record 24: an imported session's recording carries an account handoff)._
+
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the
 import record (the fields the seeded session's record holds under that name), and
