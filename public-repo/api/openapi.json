@@ -31100,6 +31100,13 @@
             ],
             "minimum": 0
           },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
           "remainingChars": {
             "type": [
               "integer",

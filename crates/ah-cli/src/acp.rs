@@ -994,6 +994,7 @@ mod tests {
                 accepted: true,
                 operation_id: request.operation_id.clone(),
                 delivery_state: Some("delivered".to_string()),
+                prompt_status: None,
                 stop_reason: None,
                 stop_detail: None,
                 limit_chars: None,

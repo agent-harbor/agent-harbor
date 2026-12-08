@@ -12166,6 +12166,7 @@ fn session_prompt_delivery_response(
     state: ah_local_db::SessionDeliveryState,
     structured_prompt_unavailable: Option<String>,
     recorded_error: Option<String>,
+    prompt_status: Option<ah_local_db::PromptStatus>,
 ) -> SessionPromptResponse {
     use ah_local_db::SessionDeliveryState;
 
@@ -12223,6 +12224,9 @@ fn session_prompt_delivery_response(
         accepted,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
+        // How far an accepted message got into the agent; nothing for one
+        // that was not accepted.
+        prompt_status: prompt_status.filter(|_| accepted).map(|status| status.as_str().to_string()),
         stop_reason,
         stop_detail,
         limit_chars: None,
@@ -12546,6 +12550,7 @@ async fn deliver_admitted_prompt(
             accepted: false,
             operation_id: None,
             delivery_state: None,
+            prompt_status: None,
             stop_reason: Some("context_limit".into()),
             stop_detail: None,
             limit_chars: Some(MAX_CONTEXT_CHARS),
@@ -12566,6 +12571,7 @@ async fn deliver_admitted_prompt(
                 accepted: false,
                 operation_id: None,
                 delivery_state: None,
+                prompt_status: None,
                 stop_reason: Some("context_limit".into()),
                 stop_detail: None,
                 limit_chars: Some(MAX_CONTEXT_CHARS),
@@ -12602,7 +12608,8 @@ async fn deliver_admitted_prompt(
             operation_id,
             operation.state,
             None,
-            operation.last_error,
+            operation.last_error.clone(),
+            Some(operation.prompt_status()),
         ))),
         (Err(error), Some(operation))
             if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
@@ -12616,7 +12623,8 @@ async fn deliver_admitted_prompt(
                 operation_id,
                 operation.state,
                 unavailable,
-                operation.last_error.or_else(|| Some(error.to_string())),
+                operation.last_error.clone().or_else(|| Some(error.to_string())),
+                Some(operation.prompt_status()),
             )))
         }
         (Err(error), Some(_)) => Err(error),
@@ -17978,6 +17986,7 @@ mod tests {
             SessionDeliveryState::Rejected,
             Some("session session-a: no live prompt subscriber".to_string()),
             Some("an older transport error".to_string()),
+            Some(ah_local_db::PromptStatus::Accepted),
         );
         assert!(!unavailable.accepted);
         assert_eq!(
@@ -17996,6 +18005,7 @@ mod tests {
             SessionDeliveryState::Uncertain,
             None,
             Some("transport error: session fork failed".to_string()),
+            None,
         );
         assert_eq!(uncertain.stop_reason.as_deref(), Some("delivery_uncertain"));
         assert_eq!(
@@ -18010,8 +18020,14 @@ mod tests {
             SessionDeliveryState::Delivered,
             None,
             Some("an error from a retried earlier attempt".to_string()),
+            Some(ah_local_db::PromptStatus::Processed),
         );
         assert!(delivered.accepted);
+        assert_eq!(delivered.prompt_status.as_deref(), Some("processed"));
+        assert_eq!(
+            unavailable.prompt_status, None,
+            "a prompt that was not accepted has no prompt status"
+        );
         assert_eq!(
             delivered.stop_detail, None,
             "a delivered prompt has no cause to report, however its attempts went"

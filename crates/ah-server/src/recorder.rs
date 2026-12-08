@@ -1170,6 +1170,22 @@ impl RecordingAggregator {
         let writer_finished_first = loop {
             tokio::select! {
                 read = TaskManagerMessage::read_from(&mut reader) => match read {
+                    // The recorder types delivered prompts at the agent's
+                    // boundary, and answers for each one it was handed
+                    // (`ah_rest_server::boundary_prompts`): both belong to the
+                    // controller that delivers prompts, with this connection.
+                    Ok(TaskManagerMessage::SessionEventSeq(payload))
+                        if payload.is_boundary_prompts_offer() =>
+                    {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_offers_boundary_prompts(&session_id, &sender).await;
+                        }
+                    }
+                    Ok(TaskManagerMessage::PromptDeliveryAck(ack)) => {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_prompt_answer(&session_id, &ack).await;
+                        }
+                    }
                     Ok(msg) => {
                         // The control link carries no acknowledgements: its
                         // events are the PTY's, never numbered by a producer.
