@@ -1203,25 +1203,29 @@ capture or the agent's recorded session, never only on the written file).
   summary: every native-forms list of the promoted keys is now the 2026-12-07 measurement (each "differs from spec" row of Promoted-Keys-Measurements.md, notes 5–46, applied; Kimi and Crush forms noted as having no launcher). Notable: Claude Code =autoCompactWindow= is range-bounded, =max-turns= is =--print=-only, =shell= is =CLAUDE_CODE_SHELL= and =shell-timeout-secs= =BASH_DEFAULT_TIMEOUT_MS=; Copilot checkpointing partial; OpenCode threshold is =compaction.reserved= and =max-turns= =agent.build.steps=; Gemini =tools.exclude= is a native removal, =experimental.enableAgents=, =ui.useAlternateBuffer=, =ui.inlineThinkingMode=, tool env =security.environmentVariableRedaction=; Codex =features.multi_agent=, =tools.experimental_request_user_input=, =--add-dir=, =tui.show_tooltips=, =tui.collapse_turn_details=; Grok ask-user, =[compat.*]=, =tool_call_density=, =[cli] show_tips=, =[keys] vim = "all"=, secondary model; Muse subagent, web, ask-user, screen, vim forms; Goose has no session-naming switch and no destructive-command guard; Antigravity =editor= is one string. Merge: =additional-directories= is a union, consented per path; =disabled-tools= the highest layer. Delivery: Copilot =settings.json= and Cursor =sandbox.json= delivery-merged; MiniMax settings have no location; =LAUNCH_MODE_FLAGS=.
   why: the measurement on this host (2026-12-07) differed from the documentation snapshot in 72 rows; implementation needed decisions the spec left open (merge of two lists, where exec-only flags go, the window a token conversion uses).
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Agent-Sandbox.md
   sections: Merge and trust; Native forms (new table and translation paragraph)
   summary: measured table (notes 1–4: Claude =strictAllowlist=, Codex =":workspace_roots"= and =default_permissions=, Grok =read_write= literal directories, Grok network partial on Linux); Claude has no =read-only= mode (a weakening, not partial); Codex allow-list delivered as off; Cursor network launcher-owned; Antigravity rule text unverified; launchers yield their own sandbox flag; one report line per field, weakening vs stricter-than-asked; all lists unions; =strict = false= from a repository layer ignored.
   why: measurement and implementation; the spec's table was an unmeasured snapshot.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/LSP.md
   sections: Native forms
   summary: measured table: Copilot =lspServers= shape (=fileExtensions= required, no =env=), Copilot =enabled= unsupported; Grok =enabled= partial; Claude =enabled= unsupported; OpenCode V2 is 2.x; one file holding every server.
   why: measurement notes 47–48.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   summary: the SAC-M11 records, the Promoted form, =MODEL_CONTEXT_WINDOWS=, =LAUNCH_MODE_FLAGS=; no seeded record replaced.
   why: SAC-AREQ5.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/3rd-Party-Agents/Grok-Build.md; specs/3rd-Party-Agents/Muse.md
   sections: Grok-Build.md, the launch options table; Muse.md, the integration notes (foreign personal context, nested sandboxing)
   summary: Grok: no headless =--max-turns= default; =--max-turns= only from =max-turns= or =AH_GROK_MAX_TURNS=; =--no-subagents= only for =subagent-delegation = false=. Muse: =exec= passes no =--no-foreign-personal-context=; =context.read-other-agents = false= is =-c context.foreign_personal_*=false= in every mode; =--disable-sandbox= yields to =agent-sandbox=.
@@ -1233,19 +1237,22 @@ capture or the agent's recorded session, never only on the written file).
   summary: SAC-M6 follow-up: elsewhere a removed tool falls back to a bare =deny= rule decided and delivered by the permission emitter, never wider, reported on the =disabled-tools= line as at best partial(offered, refused); OpenCode =permission.<tool> = "deny"=; Codex, Muse, Qwen, Goose and the Cursor CLI report it unsupported (a weakening) with SAC-M6's reason; =permissions.strict= governs configured rules only; tool-removing switches take the same fallback; Grok =web_fetch=/=web_search= named. Replaces the text "reported =unsupported= until SAC-M6's permission emitter exists".
   why: SAC-M6 landed; its facet decides which agents can express a bare deny rule; Grok's tool names were found in its embedded documentation.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Agent-Specific.md
   sections: Crush (=crush=, reserved)
   summary: =dangerous-commands= marked unverified: Crush 0.105.0 refuses =option dangerous-commands= and no =permissions block=/=safe=/=unblock= form was observed accepted.
   why: measurement note 33.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation
   summary: SAC-M11's modules listed; the remaining list now names only SAC-M12's facet entries. SAC-AREQ1..5 untouched.
   why: implementation status.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 
 ** SAC-M12: Per-agent forms, agent-specific keys and the native pass-through
 :PROPERTIES:
