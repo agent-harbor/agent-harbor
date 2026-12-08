@@ -11615,7 +11615,8 @@ impl AgentStartArgs {
                 // (`ah_sandbox_macos::SbplBuilder`).
                 if let Some(exposure) = &projection_exposure {
                     for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
-                        launcher_config.deny_read(form.to_string_lossy().into_owned());
+                        launcher_config =
+                            launcher_config.deny_read(form.to_string_lossy().into_owned());
                     }
                 }
                 for path in &self.directory_exposure.hidden {
