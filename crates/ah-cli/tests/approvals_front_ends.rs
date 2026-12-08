@@ -330,10 +330,11 @@ async fn revoking_removes_the_key_only_after_the_server_revoked() {
     );
 }
 
-/// This build holds no decision key on any platform yet: asking for the
-/// platform's key store is refused with a reason that names what is missing
-/// (APR-AREQ12: macOS Secure Enclave, Windows Hello, the Linux decision
-/// helper), never with a key held in software.
+/// Where this host holds no decision key store (macOS and Windows in this
+/// build; Linux without the key-custody broker running, as here), asking for
+/// it is refused with a reason that names what is missing (APR-AREQ12:
+/// Secure Enclave, Windows Hello, the Linux decision helper), never with a
+/// key held in software.
 ///
 /// @tag ah-cli approvals
 /// @spec specs/Interactive-Login-Requests.md#apr-areq12-an-operator-trusted-front-end-decides-approval-requests-itself-statusproposed
@@ -345,4 +346,82 @@ fn no_platform_key_store_is_available_yet() {
         || message.contains("Windows Hello")
         || message.contains("decision helper");
     assert!(names_store, "{message}");
+}
+
+/// On Linux the decision keys are the key-custody broker's (APR-AREQ14): the
+/// adapter sends the broker its requests and hands back the public half and
+/// the signature base64url, as the server takes them. Without a broker the
+/// refusal names the decision helper and the NixOS option that brings it up
+/// (APR-AREQ15).
+///
+/// @tag ah-cli approvals
+/// @spec specs/Interactive-Login-Requests.md#apr-areq14-the-linux-decision-helper-lives-inside-ah-key-custodys-broker-statusapproved
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_the_decision_keys_are_the_brokers() {
+    use ah_key_custody::protocol::GREETING;
+    use ah_key_custody::{Request, Response};
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("custody.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+    let answers = vec![
+        Response::DecisionKey(vec![4; 65]),
+        Response::Signature(vec![9; 64]),
+        Response::Done,
+    ];
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&seen);
+    let broker = std::thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().expect("accept");
+            writeln!(stream, "{GREETING}").expect("greet");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("request");
+            recorded
+                .lock()
+                .unwrap()
+                .push(Request::parse(line.trim_end()).expect("a request"));
+            writeln!(stream, "{}", answer.encode()).expect("answer");
+        }
+    });
+
+    let keys = approvals_cmd::broker_decision_keys(&socket);
+    assert_eq!(
+        keys.create("codetracer").expect("create"),
+        URL_SAFE_NO_PAD.encode([4u8; 65])
+    );
+    assert_eq!(
+        keys.sign("codetracer", b"message", "Approve it").expect("sign"),
+        URL_SAFE_NO_PAD.encode([9u8; 64])
+    );
+    keys.remove("codetracer").expect("remove");
+    broker.join().expect("broker");
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![
+            Request::DecisionCreate {
+                name: "codetracer".to_string()
+            },
+            Request::DecisionSign {
+                name: "codetracer".to_string(),
+                message: b"message".to_vec(),
+                prompt: "Approve it".to_string(),
+            },
+            Request::DecisionDelete {
+                name: "codetracer".to_string()
+            },
+        ]
+    );
+
+    let missing = dir.path().join("no-broker.sock");
+    let refused = approvals_cmd::platform_decision_keys_at(&missing);
+    let message = format!("{:#}", refused.err().expect("no broker"));
+    assert!(
+        message.contains("decision helper") && message.contains("approvalDecisions"),
+        "{message}"
+    );
 }
