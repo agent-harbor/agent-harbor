@@ -2557,6 +2557,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 *** Spec Changes
     - =specs/Manager-Agent.md= § The seed script: the format (agreed with FM20, 2026-11-24), assembly from the workspace, one launch configuration for S and its forks, and why the seeded launch may run inside a git repository.
     - =specs/CLI/manager.md=: =ah manager tui=, =ah manager journal=.
+    - One account for S, the operator's fork and every event fork; sandboxed host-home launches choose, take =--account= and project like unsandboxed ones. _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._ (relayed by fm-mgr). Changed: =specs/Credentials-Management.md= § Stored accounts with the host HOME (the sandboxed host-home exception removed; carriers in and out of the sandbox, cleanup by the launcher, the hardened interposer option not taken), =specs/CLI/direct-launchers.md= (=--home-isolation host=), =specs/Manager-Agent.md= (=launchConfig.account=; § The seed script, "One account"), =specs/CLI/manager.md= (=ah manager tui --account/--accounts-strategy=). Cause (m4 step-0 smoke 6, 2026-12-07): S and the operator's fork ran sandboxed in the host home without =--account=, so =host_home_keeps_its_own_login= kept Claude Code's expired OAuth login although m4 held five stored accounts.
 
 *** Deliverables
     - [X] The format, agreed with FM20 (=specs/Manager-Agent.md= § The seed script). Its type, =ah_domain_types::manager_seed::SeedScript=, lands with FM20's branch.
@@ -2565,6 +2566,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] =ah manager journal --workspace <dir>=: the journal window with its cut stated, for the seed's journal step.
     - [ ] Event forks start from S with the launch's working directory, environment and system-prompt file, not =<daemon-db-dir>/manager-workdir=. Split agreed with manager-ux-spec (FM14) 2026-11-24: this milestone owns =FreshSpawnHost::{new, request, launch}=, the proxy-fed host's adoption of an externally seeded baseline, the executor's in-process environment for a Manager task and the daemon registration; FM14 owns the =ManagerSessionHost= trait (its defaulted =continue_turn=), =manager_conversation_reply.rs= and =install()='s event-fork settings. A fork launched with the launch configuration must accept =continue_turn= (event-forking TTL above 0).
     - [ ] Watches armed in the operator's fork (v1: through its first message).
+    - [X] One account: =launchConfig.account= (=ManagerLaunchConfig::account=), =--account= on S and the operator's fork, =agents[].settings.account= on every event fork's task request (=manager_task_request=); =ah manager tui --account/--accounts-strategy=; without =--account=, local mode chooses one account by the selection policy before S starts (=launch_credentials::choose_seeded_launch_account=), remote mode leaves it to the fleet proxy (Q119).
+    - [X] Sandboxed host-home accounts: a sandboxed host-home launch selects and projects as an unsandboxed one (=host_home_keeps_its_own_login=, =project_host_home_account=); a directory carrier's own projection home is the one the sandbox exposes, writable, under the hidden projection root (=host_home_projection::sandbox_projection_exposure=; Linux binds, macOS Seatbelt re-open); the macOS stand-in releases the projection before =process::exit=.
 
 *** Verification
     - test_name: seeded_launch_fork_runs_a_tool_on_the_launch_path
@@ -2572,6 +2575,34 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Launched in a directory with a tool on PATH, a fork at an event can run that tool, and its first request's prefix is served from the cache.
       status: pending
       allowed_mocks: scenario LLM mock for the upstream provider
+    - test_name: every_process_runs_on_the_launchs_one_account
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: S and the operator's fork carry --account, and the registration's launch configuration names it; without one, nothing names an account.
+      status: passing
+    - test_name: a_launch_configurations_account_pins_every_event_fork
+      file: crates/ah-rest-server/src/manager_fresh_spawn.rs
+      description: An event fork's task request carries the launch configuration's account as agents[].settings.account.
+      status: passing
+    - test_name: a_launch_configuration_may_pin_one_account
+      file: crates/ah-domain-types/src/manager_feed_launch.rs
+      description: launchConfig.account round-trips; an empty or non-string account is refused.
+      status: passing
+    - test_name: a_sandboxed_host_home_launch_projects_its_account
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Sandboxed, --account carries Claude's setup token and claude.ai login in the environment and projects a Codex login into the one home the sandbox exposes; the launcher releases it.
+      status: passing
+    - test_name: a_sandboxed_host_home_launch_chooses_a_stored_account
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Sandboxed without --account, the launch chooses a stored account by the policy instead of keeping the agent's own login.
+      status: passing
+    - test_name: the_seeded_launch_chooses_one_account_it_can_carry
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: The seeded launch's up-front choice picks the policy's account, sandboxed or not, and pins none without a stored account.
+      status: passing
+    - test_name: the_tui_takes_an_account_or_a_strategy
+      file: crates/ah-cli/src/manager_seeded_launch_tests.rs
+      description: ah manager tui takes --account or --accounts-strategy, not both.
+      status: passing
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:

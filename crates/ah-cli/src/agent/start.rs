@@ -11585,10 +11585,16 @@ impl AgentStartArgs {
                 // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
                 // carve-out like them.
+                let projection_exposure = host_home_projection::sandbox_projection_exposure();
                 let macos_mount_rw: Vec<PathBuf> = self
                     .sandbox_rw_paths()
                     .into_iter()
                     .chain(self.directory_exposure.read_write.iter().cloned())
+                    .chain(
+                        projection_exposure
+                            .iter()
+                            .flat_map(|exposure| exposure.writable_homes.iter().cloned()),
+                    )
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
@@ -11605,6 +11611,14 @@ impl AgentStartArgs {
                 // SDS7: every directory data source the session is not granted is
                 // denied like Agent Harbor's own state (Seatbelt denies by rule, so
                 // files created later are covered too).
+                // The projection root is denied like a hidden data source; the
+                // launch's own home, a write allowance inside it, is re-opened
+                // (`ah_sandbox_macos::SbplBuilder`).
+                if let Some(exposure) = &projection_exposure {
+                    for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
+                        launcher_config.deny_read(form.to_string_lossy().into_owned());
+                    }
+                }
                 for path in &self.directory_exposure.hidden {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
@@ -11744,6 +11758,10 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
+                // The agent has exited: re-import its refreshes and release
+                // the projection homes before `process::exit`, which runs no
+                // destructors.
+                Self::release_host_home_projections_of_this_process().await;
                 let status = status?;
                 let code = ah_proc_contain::forward_signals::stand_in_exit_code(status);
                 // `process::exit` runs nothing after it, so the session row
@@ -12093,6 +12111,15 @@ impl AgentStartArgs {
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
+                // A host-home account's projection home: this launch's own,
+                // writable, under a hidden projection root (operator ruling
+                // 2026-12-07; `host_home_projection::sandbox_projection_exposure`).
+                let projection_exposure = host_home_projection::sandbox_projection_exposure();
+                let mut hidden_paths = self.directory_exposure.hidden.clone();
+                if let Some(exposure) = &projection_exposure {
+                    hidden_paths.push(exposure.hidden_root.clone());
+                    extended_mount_rw.extend(exposure.writable_homes.iter().cloned());
+                }
 
                 // M-S4 (a)+(b): the safety preflight measures this sandbox
                 // from inside it, before the agent starts, and its probe
@@ -12145,7 +12172,7 @@ impl AgentStartArgs {
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
-                    &self.directory_exposure.hidden,
+                    &hidden_paths,
                     &read_only_paths,
                     &self.sandbox_blacklist(),
                     delegated_cgroup_root,
@@ -15653,16 +15680,12 @@ impl AgentStartArgs {
                 );
             }
         }
-        if self.sandboxed() {
-            // The projection home lives under the AH state root and is
-            // released when this process has waited for its agent; neither is
-            // arranged for a sandboxed launch.
-            anyhow::bail!(
-                "--home-isolation host with --account '{}' is supported for unsandboxed launches \
-                 only; add --no-sandbox, or use --home-isolation isolated",
-                account.name
-            );
-        }
+        // A sandboxed launch projects as an unsandboxed one does (operator
+        // ruling 2026-12-07): an environment carrier is read here, outside the
+        // sandbox, and a directory carrier's home is the one projection home
+        // the sandbox exposes (`host_home_projection::sandbox_projection_exposure`).
+        // The launcher waits for the agent on both sandbox paths and releases
+        // the home then.
         let projected = self.project_account_for_host_home(account).await?;
         if account.agent == AgentSoftware::AntiGravity {
             // agy reads its login only from `$HOME/.gemini` and the OS
@@ -15893,14 +15916,13 @@ impl AgentStartArgs {
     }
 
     /// Whether this is a host-home launch without `--account` that no stored
-    /// account can serve (an agent without a host-home carrier, or a
-    /// sandboxed launch), so the agent keeps its own host login and no
-    /// account is chosen.
+    /// account can serve (an agent without a host-home carrier), so the agent
+    /// keeps its own host login and no account is chosen. A sandboxed launch
+    /// chooses like an unsandboxed one (operator ruling 2026-12-07).
     fn host_home_keeps_its_own_login(&self) -> bool {
         !self.home_isolation.enabled()
             && self.account.is_none()
-            && (self.sandboxed()
-                || !host_home_projection::has_host_home_carrier(self.credential_agent()))
+            && !host_home_projection::has_host_home_carrier(self.credential_agent())
     }
 
     /// The agent whose accounts `--account` is limited to, when the command
