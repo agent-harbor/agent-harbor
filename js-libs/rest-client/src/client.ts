@@ -419,6 +419,7 @@ import {
   type VoiceRingRespondResult,
   type VoiceRingResponse,
   type VoiceSurface,
+  type VoiceSurfaceDeclaration,
 } from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
@@ -5094,10 +5095,28 @@ export class ApiClient {
   /**
    * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
    * `EventSource`: first a `ring_started` for every ring still ringing, then
-   * every change. Read its frames with `parseVoiceRingEvent`.
+   * every change. Read its frames with `parseVoiceRingEvent`. With
+   * `surfaceId`, it names the subscribing surface, declared before with
+   * `declareVoiceSurface`, whose last-seen time the hub refreshes.
    */
-  voiceRingEventsUrl(): string {
-    return `${this.baseUrl}/voice/rings/events`;
+  voiceRingEventsUrl(surfaceId?: string): string {
+    const url = `${this.baseUrl}/voice/rings/events`;
+    return surfaceId ? `${url}?surface=${encodeURIComponent(surfaceId)}` : url;
+  }
+
+  /**
+   * Declares or corrects a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`;
+   * specs/Voice-Channel.md § Surface capabilities): its label, and any of its
+   * capabilities; one left out keeps what was declared before.
+   */
+  async declareVoiceSurface(
+    surfaceId: string,
+    declaration: VoiceSurfaceDeclaration,
+  ): Promise<void> {
+    await this.request<unknown>(`/voice/surfaces/${encodeURIComponent(surfaceId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(declaration),
+    });
   }
 
   /**
