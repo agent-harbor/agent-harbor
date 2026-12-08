@@ -3449,7 +3449,7 @@
               "description": "The Manager's watches, armed in the operator's conversation fork.",
               "items": {
                 "additionalProperties": false,
-                "description": "One watch: a command the operator's fork runs under its stream-watching tool (`ah agent monitor …`, or any command that prints one event a line).",
+                "description": "One watch: a command the operator's fork runs under its stream-watching tool (`ah agent notifications …`, or any command that prints one event a line).",
                 "properties": {
                   "command": {
                     "default": "",

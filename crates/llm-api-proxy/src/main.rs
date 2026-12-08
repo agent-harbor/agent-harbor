@@ -1197,7 +1197,7 @@ enum Commands {
         #[arg(long = "collection-mode", value_name = "AGENT")]
         collection_mode: Option<String>,
 
-        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// The session's first-response `ah agent notifications` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
         /// capability record. The session's first qualifying Anthropic Messages
@@ -3365,7 +3365,7 @@ fn build_monitor_bootstrap(
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
-                "not bootstrapping ah agent monitor for this session: {error:#}"
+                "not bootstrapping ah agent notifications for this session: {error:#}"
             );
             None
         }
@@ -9677,7 +9677,7 @@ async fn handle_prepare_session(
             }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
-            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
             // its work, so a refused bootstrap is reported and logged instead.
             let monitor_bootstrap = match body.get("monitor_bootstrap") {
@@ -9693,7 +9693,7 @@ async fn handle_prepare_session(
                                 tracing::warn!(
                                     component = "llm-api-proxy",
                                     operation = "monitor_bootstrap",
-                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                    "not bootstrapping ah agent notifications for this session: {error:#}"
                                 );
                                 format!("disabled: {error:#}")
                             }
@@ -14818,7 +14818,7 @@ timeline:
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
             "session_id": "ses-flag", "org_id": "org-flag", "database": null,
-            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "command": "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "ledger": null
         })
         .to_string();
@@ -14865,7 +14865,7 @@ timeline:
             "a spec that names no organization is refused"
         );
         let blank_command = spec.replace(
-            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
