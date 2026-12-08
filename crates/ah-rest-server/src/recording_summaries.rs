@@ -1356,7 +1356,14 @@ impl RecordingSummaryMaintainer {
             }
         }
         let source = crate::wait_state::HistorySource::Recordings(self.recordings_dir.clone());
-        let rebuilt = match crate::wait_state::rebuild_row(&self.pool, &source, session_id).await {
+        let rebuilt = match crate::wait_state::rebuild_row(
+            &self.pool,
+            &source,
+            session_id,
+            "recording_summaries",
+        )
+        .await
+        {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => return,
             Err(error) => {

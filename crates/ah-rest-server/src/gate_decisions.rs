@@ -112,6 +112,7 @@ async fn parked(
             state.session_store.as_ref(),
             state.config.recordings_dir.as_deref(),
             session_id,
+            "gate_decisions_parked",
         )
         .await
     };

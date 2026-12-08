@@ -2182,7 +2182,7 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     // The backfill replays the racer; a live resume is stored meanwhile and
     // starts its row. The replay, which saw only the question, is not written
     // over it.
-    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer")
+    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer", "test")
         .await
         .expect("rebuild")
         .expect("a readable history");

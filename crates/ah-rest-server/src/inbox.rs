@@ -2411,6 +2411,7 @@ async fn waiting_sessions_from_history(
                         state.session_store.as_ref(),
                         state.config.recordings_dir.as_deref(),
                         &session.id,
+                        "inbox_waiting",
                     )
                 })
                 .await

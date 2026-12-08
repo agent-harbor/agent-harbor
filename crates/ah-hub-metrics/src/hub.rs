@@ -288,8 +288,9 @@ impl HubMetrics {
             ),
             history_loads_total: Family::new(
                 "ah_hub_history_loads_total",
-                "Whole-history reads of a session, by source (the recording, the database).",
-                &["source"],
+                "Whole-history reads of a session, by source (the recording, the database) and \
+                 caller (the call site).",
+                &["source", "caller"],
                 Counter::default,
             ),
             topic_history_only_total: Family::new(
