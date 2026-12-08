@@ -1,0 +1,48 @@
+#+TITLE: The monitor's blocking wait (ah agent monitor --until-event) is proposed in the notification-channel spec and awaits approval
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor @ cc16df0e6a
+  :area: specs/Agent-Notification-Channel.md (Keeping the monitor armed: proxy re-arm after expiry, "Open question — a blocking wait instead of a watch")
+  :kind: pending-approval
+  :severity: low
+  :END:
+
+* Observed
+
+  =specs/Agent-Notification-Channel.md= § "Keeping the monitor armed: proxy
+  re-arm after expiry" ends with "Open question — a blocking wait instead of a
+  watch", whose recommendation (added in 81c20331c6) is not approved:
+  keep =Monitor= with proxy re-arm as the primary path, and add
+  =ah agent monitor --until-event= with the same proxy re-arm as the fallback
+  for agents whose capability record names a notifying background-command
+  facility but no stream watcher.
+
+  The proposal was carried as Spec Changes record 3 of milestone FM2 of
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=. On
+  2026-11-27 the operator took it out of FM2: it stays pending, and no FM2
+  deliverable depends on it (FM2 Implementation Notes, "2026-11-27, operator
+  rulings"). On 2026-12-08 the operator moved the record here, still pending,
+  because no milestone of =milestones/2026-09-26-Agent-Notification-Channel.milestones.org=
+  covers it; FM2's record 3 is now a stub pointing to this issue.
+
+* The record (as carried by FM2)
+
+  #+begin_example
+  - spec: specs/Agent-Notification-Channel.md
+    sections: Keeping the monitor armed: proxy re-arm after expiry (Open question — a blocking wait instead of a watch)
+    summary: Existing proposed recommendation: add =ah agent monitor --until-event=, a background command that blocks until the next admitted event or batch, prints it and exits, re-armed by the proxy on its completion notice, as the fallback for agents with a notifying background command but no stream watcher. Out of FM2 (operator, 2026-11-27): it stays pending, and no FM2 deliverable depends on it.
+    commits: 81c20331c6
+    approval: pending
+  #+end_example
+
+* Expected
+
+  An operator decision on the recommendation. If approved, the work (the
+  =--until-event= mode and its proxy re-arm keyed on the command's completion
+  notice, with the test FM2 moved out,
+  =monitor_until_event_returns_the_next_batch_over_sqlite_and_the_drain_socket=)
+  is planned in a milestone of the notification-channel plan, which then
+  carries this record. If rejected, the open question is removed from the spec.
