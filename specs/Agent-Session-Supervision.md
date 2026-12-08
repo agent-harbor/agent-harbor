@@ -999,11 +999,14 @@ daemon launched or adopted, on every platform:
 - **Answered only once verified.** A pause is answered as paused only after
   the controller has observed every process of the containment stopped: the
   kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
-  member found reads as stopped (state `T` in `/proc/<pid>/stat` on Linux,
-  the equivalent state on macOS), or every thread of every process of the Job
-  Object is suspended. A resume is answered as running only after the
-  controller has observed the same processes running again. The answer, and
-  the paused state the daemon records, name the mechanism used
+  thread of every member found reads as stopped (state `T` in
+  `/proc/<pid>/task/<tid>/stat` on Linux, where a thread stopped by its tracer
+  (`t`) or exited (`Z`) cannot run either; a process's own `/proc/<pid>/stat`
+  shows only its main thread, which can read `T` while another thread has not
+  stopped; the equivalent state on macOS), or every thread of every process
+  of the Job Object is suspended. A resume is answered as running only after
+  the controller has observed the same processes running again. The answer,
+  and the paused state the daemon records, name the mechanism used
   (`cgroup-freeze`, `signal-stop` or `job-suspend`), and a resume, also one
   after a daemon restart, undoes the mechanism the pause used.
 - **Refused only when nothing works.** Where no mechanism can stop the

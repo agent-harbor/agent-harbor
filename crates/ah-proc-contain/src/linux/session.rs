@@ -98,6 +98,35 @@
 //! signalled through it (it is under the cgroup mount, a plain session name,
 //! not a unit, and not this process's cgroup or an ancestor of it).
 //!
+//! # Pausing
+//!
+//! A pause stops every process of an execution and a resume lets them go on
+//! (Agent Session Supervision §4, "Pausing and resuming a daemon-launched
+//! session"), behind [`ContainedProcess::pause`] and
+//! [`ContainedProcess::resume`], with the first mechanism that works:
+//!
+//! - **The session cgroup's freezer** (`cgroup.freeze`), when the execution
+//!   has a session cgroup that has one: answered once the kernel reports
+//!   `frozen 1` ([`PauseMechanism::CgroupFreeze`]).
+//! - **A signal stop of the exact tree** otherwise, and when the freeze
+//!   fails (a `cgroup.freeze` this user cannot write, one the kernel does
+//!   not confirm): `SIGSTOP` to every member, found as the process-group
+//!   tier finds them (the root's process group, while the root holds its
+//!   identity and so its group number, and every descendant of every member
+//!   seen, plus the session cgroup's members in the cgroup tier), each
+//!   signalled by its identity as above. The passes repeat until one finds
+//!   no member running, so a process forked during a pass is stopped by the
+//!   next; the pause is answered only once every thread of every member
+//!   reads as stopped (`T` in `/proc/<pid>/task/<tid>/stat`; a thread stopped
+//!   by its tracer or exited counts as not running) in a complete reading
+//!   ([`PauseMechanism::SignalStop`]). A resume sends `SIGCONT` to the same
+//!   members, found the same way, until none reads as stopped. A member that
+//!   left both the root's group and its descendants between two readings is
+//!   not found, the limit of the process-group tier.
+//!
+//! A pause that does not reach every member within its bound is undone
+//! (the cgroup thawed, `SIGCONT` to every member it stopped) and refused.
+//!
 //! # What dropping does
 //!
 //! Nothing is killed on drop: a runner must survive the loss of whoever held
@@ -125,7 +154,7 @@ use crate::command_rebuild::rebuild_command;
 use crate::error::ContainError;
 use crate::id::ContainerId;
 use crate::tier::ContainmentTier;
-use crate::traits::{ContainedProcess, ProcessContainer};
+use crate::traits::{ContainedProcess, PauseMechanism, ProcessContainer};
 use crate::walk;
 
 /// How often the confirmation loop re-reads the boundary.
@@ -137,6 +166,11 @@ const KILL_PASSES: usize = 8;
 
 /// The cgroup v2 mount point.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The bound of the trait's [`ContainedProcess::freeze`] and
+/// [`ContainedProcess::thaw`] (which take none) when they stop or continue
+/// a tree with signals.
+const SIGNAL_STOP_BOUND: Duration = Duration::from_secs(10);
 
 /// Which boundary a [`SessionContainer`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +236,9 @@ struct ProcEntry {
     ppid: i32,
     pgid: i32,
     start: u64,
+    /// The state letter (`proc(5)` field 3): `T` for a process stopped by a
+    /// signal, `t` for one stopped by its tracer, `Z` for a zombie.
+    state: u8,
 }
 
 /// What reading one process's `/proc/<pid>/stat` showed.
@@ -223,6 +260,7 @@ fn parse_stat(text: &str) -> Option<ProcEntry> {
     // the whole line, index 19 here.
     Some(ProcEntry {
         pid,
+        state: *fields.first()?.as_bytes().first()?,
         ppid: fields.get(1)?.parse().ok()?,
         pgid: fields.get(2)?.parse().ok()?,
         start: fields.get(19)?.parse().ok()?,
@@ -246,6 +284,79 @@ fn identity_present(id: Identity) -> Option<bool> {
         StatRead::Gone => Some(false),
         StatRead::Unreadable => None,
         StatRead::Entry(entry) => Some(entry.start == id.start),
+    }
+}
+
+/// Where a member stands for a pause or a resume, judged over every one of
+/// its threads: a process's `/proc/<pid>/stat` shows only its main thread,
+/// which can read `T` while another thread has not acted on the stop yet
+/// (it is still on a CPU, or in an uninterruptible wait such as a vfork
+/// parent's, which acts on a stop only once the wait ends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberState {
+    /// No thread is stopped by a signal, and one runs (or can run: sleeping,
+    /// waiting on I/O).
+    Running,
+    /// Some threads are stopped by a signal (`T`) and some are not: a stop
+    /// or a continue that not every thread has acted on yet.
+    Stopping,
+    /// A thread is stopped by a signal (`T`), and none can run.
+    Stopped,
+    /// No thread can run, and none is stopped by a signal: each is stopped
+    /// by its tracer (`t`) or exited and not yet reaped (`Z`, `X`).
+    Halted,
+    /// No process has its identity any more.
+    Gone,
+    /// Its `/proc` entries cannot be read.
+    Unreadable,
+}
+
+/// The state of the process with identity `id`, read under that identity
+/// from every one of its threads (`/proc/<pid>/task/<tid>/stat`, `proc(5)`).
+/// The identity is checked before and after the threads are read: a PID is
+/// not reused while its process exists, so threads read between two
+/// matching checks are that process's.
+fn member_state(id: Identity) -> MemberState {
+    match identity_present(id) {
+        Some(true) => {}
+        Some(false) => return MemberState::Gone,
+        None => return MemberState::Unreadable,
+    }
+    let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", id.pid)) else {
+        return match identity_present(id) {
+            Some(true) | None => MemberState::Unreadable,
+            Some(false) => MemberState::Gone,
+        };
+    };
+    let (mut can_run, mut stopped) = (false, false);
+    for task in tasks {
+        let Ok(task) = task else {
+            return MemberState::Unreadable;
+        };
+        let path = task.path().join("stat");
+        match fs::read_to_string(&path) {
+            Ok(text) => match parse_stat(&text).map(|entry| entry.state) {
+                Some(b'T') => stopped = true,
+                Some(b't' | b'Z' | b'X' | b'x') => {}
+                Some(_) => can_run = true,
+                None if text.is_empty() => {}
+                None => return MemberState::Unreadable,
+            },
+            // A thread that exited between the listing and the read.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
+            Err(_) => return MemberState::Unreadable,
+        }
+    }
+    match identity_present(id) {
+        Some(true) => {}
+        Some(false) => return MemberState::Gone,
+        None => return MemberState::Unreadable,
+    }
+    match (stopped, can_run) {
+        (false, true) => MemberState::Running,
+        (true, true) => MemberState::Stopping,
+        (true, false) => MemberState::Stopped,
+        (false, false) => MemberState::Halted,
     }
 }
 
@@ -375,6 +486,16 @@ struct Execution {
 }
 
 impl Execution {
+    /// Whether the root's process group number is the root's now, so that a
+    /// process in that group is the execution's: the root is this
+    /// controller's unreaped child, or a root another owner reaps that is
+    /// present under its identity (a PID, and so a group number, is not
+    /// reused while its process exists, zombie included).
+    fn group_reserved(&self) -> bool {
+        lock(&self.child, "child").is_some()
+            || (self.reaped_elsewhere && identity_present(self.root) == Some(true))
+    }
+
     /// The root's termination, read without reaping it.
     fn root_termination(&self) -> Option<RootTermination> {
         if let Some(done) = *lock(&self.root_exit, "root exit") {
@@ -429,6 +550,14 @@ impl Execution {
 
     /// Read the boundary and refresh the remembered members.
     fn observe(&self) -> Observation {
+        self.observe_with(false)
+    }
+
+    /// [`Self::observe`]; with `walk_tree`, the cgroup tier also walks the
+    /// process table as the process-group tier always does (the root's
+    /// process group and the descendants of every member), which is how a
+    /// signal stop finds its members (module docs, "Pausing").
+    fn observe_with(&self, walk_tree: bool) -> Observation {
         let mut remembered = lock(&self.members, "members");
         let mut complete = true;
         let mut present: Vec<Identity> = Vec::new();
@@ -442,9 +571,8 @@ impl Execution {
                 }
             }
         }
-        let root_unreaped = lock(&self.child, "child").is_some();
-        match &self.boundary {
-            Boundary::Cgroup { dir } => match Boundary::cgroup_pids(dir) {
+        if let Boundary::Cgroup { dir } = &self.boundary {
+            match Boundary::cgroup_pids(dir) {
                 Some(pids) => {
                     for pid in pids {
                         match read_stat(pid) {
@@ -458,14 +586,20 @@ impl Execution {
                     }
                 }
                 None => complete = false,
-            },
-            Boundary::ProcessGroup => match list_processes() {
+            }
+        }
+        if walk_tree || matches!(self.boundary, Boundary::ProcessGroup) {
+            // The group is the root's only if the root held its identity
+            // both before and after the listing.
+            let reserved_before = self.group_reserved();
+            match list_processes() {
                 Some(entries) => {
-                    let found = discover(&entries, &present, self.root, root_unreaped);
+                    let reserved = reserved_before && self.group_reserved();
+                    let found = discover(&entries, &present, self.root, reserved);
                     present.extend(found);
                 }
                 None => complete = false,
-            },
+            }
         }
         let mut seen = HashSet::new();
         present.retain(|id| seen.insert(*id));
@@ -546,6 +680,128 @@ impl Execution {
         cgroup_kill_error.map_or(Ok(()), Err)
     }
 
+    /// Stop every member with `SIGSTOP` and return once a complete reading
+    /// shows none running (module docs, "Pausing"), or undo and fail.
+    fn stop_tree(&self, timeout: Duration) -> Result<(), ContainError> {
+        if identity_present(self.root) != Some(true) {
+            return Err(ContainError::not_found(format!(
+                "the root {} of the tree to stop is gone",
+                self.root.pid
+            )));
+        }
+        let deadline = Instant::now() + timeout;
+        // Every member this stop sent `SIGSTOP`, for the undo.
+        let mut stopped: Vec<Identity> = Vec::new();
+        loop {
+            let observation = self.observe_with(true);
+            let mut running = Vec::new();
+            let mut readable = observation.complete;
+            for id in &observation.members {
+                match member_state(*id) {
+                    MemberState::Running | MemberState::Stopping => running.push(*id),
+                    MemberState::Unreadable => readable = false,
+                    MemberState::Stopped | MemberState::Halted | MemberState::Gone => {}
+                }
+            }
+            // Verified: a pass that found nothing to stop.
+            if readable && running.is_empty() {
+                debug!(
+                    members = observation.members.len(),
+                    "every member of the tree is stopped"
+                );
+                return Ok(());
+            }
+            let mut denied = Vec::new();
+            for id in running {
+                match signal_identity(id, libc::SIGSTOP) {
+                    Delivery::Sent => {
+                        if !stopped.contains(&id) {
+                            stopped.push(id);
+                        }
+                    }
+                    Delivery::Denied => denied.push(id.pid),
+                    Delivery::Gone => {}
+                }
+            }
+            let failure = if !denied.is_empty() {
+                Some(ContainError::permission_denied(format!(
+                    "not permitted to SIGSTOP tree members {denied:?}"
+                )))
+            } else if Instant::now() >= deadline {
+                Some(if readable {
+                    ContainError::Timeout
+                } else {
+                    ContainError::IoError(
+                        "the tree's processes could not all be read to see them stopped"
+                            .to_string(),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                Self::continue_members(&stopped);
+                return Err(failure);
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Undo a stop: `SIGCONT` to every member it stopped, by identity.
+    fn continue_members(stopped: &[Identity]) {
+        for id in stopped {
+            if let Delivery::Denied = signal_identity(*id, libc::SIGCONT) {
+                warn!(
+                    pid = id.pid,
+                    "not permitted to SIGCONT a member this stop stopped"
+                );
+            }
+        }
+    }
+
+    /// Send `SIGCONT` to every member stopped by a signal and return once a
+    /// complete reading shows none stopped.
+    fn continue_tree(&self, timeout: Duration) -> Result<(), ContainError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let observation = self.observe_with(true);
+            let mut stopped = Vec::new();
+            let mut readable = observation.complete;
+            for id in &observation.members {
+                match member_state(*id) {
+                    MemberState::Stopped | MemberState::Stopping => stopped.push(*id),
+                    MemberState::Unreadable => readable = false,
+                    MemberState::Running | MemberState::Halted | MemberState::Gone => {}
+                }
+            }
+            if readable && stopped.is_empty() {
+                return Ok(());
+            }
+            let mut denied = Vec::new();
+            for id in stopped {
+                if let Delivery::Denied = signal_identity(id, libc::SIGCONT) {
+                    denied.push(id.pid);
+                }
+            }
+            if !denied.is_empty() {
+                return Err(ContainError::permission_denied(format!(
+                    "not permitted to SIGCONT tree members {denied:?}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(if readable {
+                    ContainError::Timeout
+                } else {
+                    ContainError::IoError(
+                        "the tree's processes could not all be read to see them running"
+                            .to_string(),
+                    )
+                });
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     fn kill_root(&self) {
         if let Some(pin) = &self.root_pidfd {
             let _ = pin.send_signal(libc::SIGKILL);
@@ -617,7 +873,8 @@ impl Drop for Execution {
 }
 
 /// The process-group tier's discovery: the root's group (while its number is
-/// reserved by the unreaped root) and the descendants of every present member.
+/// reserved by the root, [`Execution::group_reserved`]) and the descendants
+/// of every present member.
 ///
 /// A child is attributed to a parent only if it is no older than the parent,
 /// and the parent is re-checked after the listing: the parent then held its
@@ -627,7 +884,7 @@ fn discover(
     entries: &[ProcEntry],
     present: &[Identity],
     root: Identity,
-    root_unreaped: bool,
+    group_reserved: bool,
 ) -> Vec<Identity> {
     let mut children: HashMap<i32, Vec<&ProcEntry>> = HashMap::new();
     for entry in entries {
@@ -635,7 +892,7 @@ fn discover(
     }
     let mut members: HashSet<Identity> = present.iter().copied().collect();
     let mut found = Vec::new();
-    if root_unreaped {
+    if group_reserved {
         for entry in entries.iter().filter(|entry| entry.pgid == root.pid) {
             let id = Identity {
                 pid: entry.pid,
@@ -836,8 +1093,9 @@ impl SessionContainer {
     /// # Errors
     ///
     /// [`ContainError::FreezeNotSupported`] for the process-group tier and a
-    /// cgroup without `cgroup.freeze` (a `SIGSTOP` sweep is not a freeze: it
-    /// misses what forks meanwhile), [`ContainError::Timeout`] when the kernel
+    /// cgroup without `cgroup.freeze` (the signal stop of an execution's tree
+    /// is [`ContainedProcess::pause`]'s, which needs the execution's root),
+    /// [`ContainError::Timeout`] when the kernel
     /// did not report `frozen 1` in time, and the write or read error
     /// otherwise.
     pub fn freeze_session(&self, timeout: Duration) -> Result<(), ContainError> {
@@ -1280,6 +1538,109 @@ impl SessionContainer {
         })
     }
 
+    /// Take over, to pause and resume it, the process tree a runner recorded
+    /// without a session cgroup (Agent Session Supervision §4, "Pausing and
+    /// resuming a daemon-launched session", the process-tree mechanism): its
+    /// root's PID and start time. Use it on a container from
+    /// [`Self::process_group_only`]; [`ContainedProcess::pause`] then stops
+    /// the root's process group and every descendant of the root with
+    /// signals, and [`ContainedProcess::kill`] and
+    /// [`ContainedProcess::wait_empty`] fence the same members.
+    ///
+    /// The root must be present under its recorded identity and lead its own
+    /// process group (as a root the runner's PTY layer starts does, through
+    /// `setsid`): the group signalled is then the root's own, never the
+    /// group of the process that started it. A process that now holds the
+    /// PID with another start time is not the root and is never signalled.
+    ///
+    /// # Errors
+    ///
+    /// [`ContainError::NotSupported`] for the cgroup tier (a root in a
+    /// session cgroup is taken over with [`Self::adopt_recorded_root`]) and
+    /// for a root that does not lead its process group,
+    /// [`ContainError::ContainerNotFound`] when no process has the recorded
+    /// identity, [`ContainError::NotConfirmedGone`] when an execution this
+    /// container already holds is not confirmed gone,
+    /// [`ContainError::IoError`] when the root's `/proc` entry cannot be read,
+    /// and [`ContainError::SpawnFailed`] for a PID that cannot be a root.
+    pub fn adopt_recorded_tree(
+        &self,
+        pid: u32,
+        root_start_ticks: u64,
+    ) -> Result<SessionContainedProcess, ContainError> {
+        if !matches!(self.boundary, Boundary::ProcessGroup) {
+            return Err(ContainError::not_supported(
+                "a recorded process tree is taken over by the process-group tier",
+            ));
+        }
+        let me = std::process::id() as i32;
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1 && *pid != me)
+            .ok_or_else(|| ContainError::spawn_failed(format!("{pid} is not a root pid")))?;
+        if let Some(previous) = lock(&self.previous, "previous").clone() {
+            if !previous.confirmed.load(Ordering::SeqCst) {
+                return Err(ContainError::NotConfirmedGone(format!(
+                    "execution rooted at pid {} of {} was not confirmed gone",
+                    previous.root.pid, self.label
+                )));
+            }
+        }
+        let root = Identity {
+            pid,
+            start: root_start_ticks,
+        };
+        // Pin first, then compare, so the process checked is the process a
+        // later signal reaches (as `signal_identity` does).
+        let pin = if pidfd_available() {
+            PidFd::open(pid as u32).ok()
+        } else {
+            None
+        };
+        match read_stat(pid) {
+            StatRead::Entry(entry) if entry.start == root_start_ticks => {
+                if entry.pgid != pid {
+                    return Err(ContainError::not_supported(format!(
+                        "the recorded root {pid} is in process group {}, not one it leads",
+                        entry.pgid
+                    )));
+                }
+            }
+            StatRead::Entry(_) | StatRead::Gone => {
+                return Err(ContainError::not_found(format!(
+                    "no process is the recorded root {pid} (start time {root_start_ticks})"
+                )));
+            }
+            StatRead::Unreadable => {
+                return Err(ContainError::IoError(format!(
+                    "cannot read /proc/{pid} to tell whether it is the recorded root"
+                )));
+            }
+        }
+        let execution = Arc::new(Execution {
+            root,
+            boundary: self.boundary.clone(),
+            root_pidfd: pin,
+            child: Mutex::new(None),
+            members: Mutex::new(vec![root]),
+            root_exit: Mutex::new(None),
+            confirmed: AtomicBool::new(false),
+            reaped_elsewhere: true,
+        });
+        *lock(&self.previous, "previous") = Some(Arc::clone(&execution));
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let id = ContainerId::new(format!(
+            "linux-session:{}:{}@{}#{serial}",
+            self.label, root.pid, root.start
+        ));
+        debug!(container = %id.as_str(), "adopted a recorded process tree");
+        Ok(SessionContainedProcess {
+            id,
+            execution,
+            freeze_available: false,
+        })
+    }
+
     /// Remove the session cgroup once the last execution is confirmed gone.
     /// The process-group tier has nothing to remove.
     ///
@@ -1302,6 +1663,44 @@ impl SessionContainer {
             }
         }
         Ok(())
+    }
+}
+
+/// The root of a process tree as a runner records it for the process-tree
+/// pause ([`read_tree_root`], [`SessionContainer::adopt_recorded_tree`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeRoot {
+    /// Its PID.
+    pub pid: u32,
+    /// Its start time (`proc(5)` field 22, clock ticks since boot), its
+    /// birth identity.
+    pub start_ticks: u64,
+    /// The process group it is in (`proc(5)` field 5).
+    pub process_group: u32,
+}
+
+/// Read the identity and the process group of the process `pid`, as one
+/// reading of its `/proc/<pid>/stat`.
+///
+/// # Errors
+///
+/// [`ContainError::ContainerNotFound`] when it is gone,
+/// [`ContainError::IoError`] when its entry cannot be read.
+pub fn read_tree_root(pid: u32) -> Result<TreeRoot, ContainError> {
+    let signed = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or_else(|| ContainError::not_found(format!("{pid} is not a process")))?;
+    match read_stat(signed) {
+        StatRead::Entry(entry) => Ok(TreeRoot {
+            pid,
+            start_ticks: entry.start,
+            process_group: u32::try_from(entry.pgid).unwrap_or(0),
+        }),
+        StatRead::Gone => Err(ContainError::not_found(format!("process {pid} is gone"))),
+        StatRead::Unreadable => Err(ContainError::IoError(format!(
+            "cannot read /proc/{pid}/stat"
+        ))),
     }
 }
 
@@ -1728,19 +2127,74 @@ impl ContainedProcess for SessionContainedProcess {
         Ok(self.execution.observe().members.iter().map(|id| id.pid as u32).collect())
     }
 
-    /// The cgroup freezer (`cgroup.freeze`, Linux 5.2) in the cgroup tier;
-    /// [`ContainError::FreezeNotSupported`] otherwise, for the reason the
-    /// macOS container gives: a `SIGSTOP` sweep cannot freeze atomically.
+    /// The cgroup freezer (`cgroup.freeze`, Linux 5.2) in a cgroup tier that
+    /// has one; otherwise the signal stop of the exact tree (module docs,
+    /// "Pausing"), bounded by ten seconds and undone when it does not
+    /// complete.
     fn freeze(&self) -> Result<(), ContainError> {
         match &self.execution.boundary {
             Boundary::Cgroup { dir } if self.freeze_available => freeze_cgroup(dir),
-            _ => Err(ContainError::FreezeNotSupported),
+            _ => self.execution.stop_tree(SIGNAL_STOP_BOUND),
         }
     }
 
+    /// The inverse of [`ContainedProcess::freeze`]: thaw the cgroup, or
+    /// `SIGCONT` the tree.
     fn thaw(&self) -> Result<(), ContainError> {
         match &self.execution.boundary {
             Boundary::Cgroup { dir } if self.freeze_available => thaw_cgroup(dir),
+            _ => self.execution.continue_tree(SIGNAL_STOP_BOUND),
+        }
+    }
+
+    /// Freeze the session cgroup and return once the kernel reports it
+    /// frozen; where there is no freezable session cgroup, or the freeze
+    /// fails (it is undone first), stop the exact tree with signals and
+    /// return once every member reads as stopped (module docs, "Pausing").
+    fn pause(&self, timeout: Duration) -> Result<PauseMechanism, ContainError> {
+        let mut cgroup_failure = None;
+        if let Boundary::Cgroup { dir } = &self.execution.boundary {
+            if self.freeze_available {
+                match super::cgroup::freeze::freeze_cgroup_with_timeout(dir, timeout) {
+                    Ok(()) => return Ok(PauseMechanism::CgroupFreeze),
+                    Err(error) => {
+                        if let Err(undo) =
+                            super::cgroup::freeze::thaw_cgroup_with_timeout(dir, timeout)
+                        {
+                            // A cgroup that may still be frozen is not
+                            // stopped a second way: its frozen members could
+                            // not act on a signal, and the refusal must not
+                            // leave it half frozen behind a stop.
+                            warn!(cgroup = %dir.display(), %error, %undo, "an unconfirmed freeze could not be undone");
+                            return Err(error);
+                        }
+                        warn!(cgroup = %dir.display(), %error, "the session cgroup could not be frozen; stopping its tree with signals");
+                        cgroup_failure = Some(error);
+                    }
+                }
+            }
+        }
+        match self.execution.stop_tree(timeout) {
+            Ok(()) => Ok(PauseMechanism::SignalStop),
+            Err(error) => Err(match cgroup_failure {
+                Some(cgroup) => with_context(
+                    error,
+                    &format!("the session cgroup could not be frozen either: {cgroup}"),
+                ),
+                None => error,
+            }),
+        }
+    }
+
+    /// Thaw the session cgroup ([`PauseMechanism::CgroupFreeze`]) or
+    /// `SIGCONT` the tree ([`PauseMechanism::SignalStop`]), and return once
+    /// the kernel reports the cgroup thawed or no member reads as stopped.
+    fn resume(&self, mechanism: PauseMechanism, timeout: Duration) -> Result<(), ContainError> {
+        match (mechanism, &self.execution.boundary) {
+            (PauseMechanism::CgroupFreeze, Boundary::Cgroup { dir }) if self.freeze_available => {
+                super::cgroup::freeze::thaw_cgroup_with_timeout(dir, timeout)
+            }
+            (PauseMechanism::SignalStop, _) => self.execution.continue_tree(timeout),
             _ => Err(ContainError::FreezeNotSupported),
         }
     }
@@ -1766,6 +2220,24 @@ impl ContainedProcess for SessionContainedProcess {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+}
+
+/// `error` with `context` added to its message, for the variants that carry
+/// one.
+fn with_context(error: ContainError, context: &str) -> ContainError {
+    match error {
+        ContainError::PermissionDenied(message) => {
+            ContainError::PermissionDenied(format!("{message}; {context}"))
+        }
+        ContainError::IoError(message) => ContainError::IoError(format!("{message}; {context}")),
+        ContainError::ContainerNotFound(message) => {
+            ContainError::ContainerNotFound(format!("{message}; {context}"))
+        }
+        ContainError::NotSupported(message) => {
+            ContainError::NotSupported(format!("{message}; {context}"))
+        }
+        other => other,
     }
 }
 
@@ -2117,6 +2589,418 @@ mod tests {
         log.record(format!("root status: {status:?}"));
         assert_eq!(adopted.wait_empty(Duration::from_secs(10)), Ok(true));
         session.remove().expect("remove the session cgroup");
+    }
+
+    /// The libtest name of [`a_process_tree_is_stopped_and_continued_by_signals`].
+    const SIGNAL_STOP: &str =
+        "linux::session::tests::a_process_tree_is_stopped_and_continued_by_signals";
+
+    /// The state letter of `pid` (`proc(5)` field 3).
+    fn state_of(pid: u32) -> Option<char> {
+        match read_stat(pid as i32) {
+            StatRead::Entry(entry) => Some(char::from(entry.state)),
+            _ => None,
+        }
+    }
+
+    /// The process-tree mechanism of a pause (Agent Session Supervision §4,
+    /// "Pausing and resuming a daemon-launched session"), on a recorded tree
+    /// without a session cgroup: a root that leads its process group, a
+    /// helper it started in its group, and a grandchild that left the group
+    /// (`setsid`) and is found only as a descendant. The pause answers
+    /// `signal-stop` only once every one of them reads `T`, and then none of
+    /// them makes progress; a process outside the tree is never stopped, and
+    /// neither is a process holding the recorded root's PID under another
+    /// start time (PID reuse); the resume answers once none reads `T`, and
+    /// all go on. A pause that cannot see everything stopped within its
+    /// bound (here a zero bound, which ends before the verifying pass) is
+    /// undone and refused, and the tree runs on. Real processes, isolated in
+    /// a PID namespace of their own as the contract suite is.
+    #[test]
+    fn a_process_tree_is_stopped_and_continued_by_signals() {
+        use crate::contract::TestLog;
+        use crate::contract::linux::{Isolation, isolated};
+        if isolated(SIGNAL_STOP, Isolation::DelegatedScopeAndPidNamespace).is_none() {
+            return;
+        }
+        let mut log =
+            TestLog::new("a_process_tree_is_stopped_and_continued_by_signals").expect("log");
+        let files = tempfile::tempdir().expect("files");
+        let file = |name: &str| files.path().join(name);
+        let mut outsider = Command::new("sleep").arg("600").spawn().expect("outsider");
+        let outsider_pid = outsider.id();
+        let outsider_start = match read_stat(outsider_pid as i32) {
+            StatRead::Entry(entry) => entry.start,
+            _ => panic!("cannot read the outsider's start time"),
+        };
+        // The root ticks, starts a helper in its group that ticks, and a
+        // subshell whose child leaves the group (`setsid`) and ticks too.
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"( while :; do printf h >> "$2"; sleep 0.05; done ) &
+                   echo $! > "$4"
+                   ( setsid sh -c 'echo $$ > "$2"; while :; do printf g >> "$1"; sleep 0.05; done' sh "$3" "$5" ; ) &
+                   while :; do printf t >> "$1"; sleep 0.05; done"#,
+            )
+            .arg("sh")
+            .arg(file("root"))
+            .arg(file("helper"))
+            .arg(file("grandchild"))
+            .arg(file("helper.pid"))
+            .arg(file("grandchild.pid"))
+            .process_group(0)
+            .spawn()
+            .expect("root");
+        let root_pid = root.id();
+        let size = |name: &str| fs::metadata(file(name)).map_or(0, |m| m.len());
+        let pid_in = |name: &str| -> Option<u32> {
+            fs::read_to_string(file(name)).ok()?.trim().parse().ok()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size("root") < 3
+            || size("helper") < 3
+            || size("grandchild") < 3
+            || pid_in("helper.pid").is_none()
+            || pid_in("grandchild.pid").is_none()
+        {
+            assert!(Instant::now() < deadline, "the tree never ticked");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let helper = pid_in("helper.pid").expect("helper pid");
+        let grandchild = pid_in("grandchild.pid").expect("grandchild pid");
+        let named = [root_pid, helper, grandchild];
+
+        // A recorded root whose PID now names another process (another
+        // start time) is not the root: nothing is taken over or stopped.
+        let reused = SessionContainer::process_group_only("reuse")
+            .expect("pg")
+            .adopt_recorded_tree(outsider_pid, outsider_start + 1);
+        log.record(format!("a reused pid: {reused:?}"));
+        assert!(
+            matches!(reused, Err(ContainError::ContainerNotFound(_))),
+            "a process holding the recorded root's pid under another start time was taken over"
+        );
+
+        let root_tree = read_tree_root(root_pid).expect("the root's identity");
+        assert_eq!(
+            root_tree.process_group, root_pid,
+            "the root leads its group"
+        );
+        let session = SessionContainer::process_group_only("tree").expect("pg");
+        let adopted = session
+            .adopt_recorded_tree(root_pid, root_tree.start_ticks)
+            .expect("adopt the tree");
+
+        let mechanism = adopted.pause(Duration::from_secs(10));
+        // Read at once: the answer must come only after every member stopped.
+        let states_at_answer: Vec<_> = named.iter().map(|pid| state_of(*pid)).collect();
+        let members = adopted.list_pids().expect("members");
+        let member_states: Vec<_> = members.iter().map(|pid| (*pid, state_of(*pid))).collect();
+        log.record(format!(
+            "pause: {mechanism:?}; root, helper, grandchild {states_at_answer:?}; members \
+             {member_states:?}; outsider {:?}",
+            state_of(outsider_pid)
+        ));
+        assert_eq!(mechanism, Ok(PauseMechanism::SignalStop));
+        assert_eq!(
+            states_at_answer,
+            vec![Some('T'); 3],
+            "the pause was answered before the root, its helper and the grandchild that left \
+             the group were all stopped"
+        );
+        assert!(
+            members.contains(&grandchild)
+                && member_states.iter().all(|(_, state)| *state == Some('T')),
+            "a member of the tree was not stopped: {member_states:?}"
+        );
+        assert_ne!(
+            state_of(outsider_pid),
+            Some('T'),
+            "a process outside the tree was stopped"
+        );
+        let paused_at = (size("root"), size("helper"), size("grandchild"));
+        std::thread::sleep(Duration::from_millis(600));
+        let still = (size("root"), size("helper"), size("grandchild"));
+        log.record(format!("paused at {paused_at:?}, 600 ms later {still:?}"));
+        assert_eq!(still, paused_at, "a stopped tree made progress");
+
+        adopted
+            .resume(PauseMechanism::SignalStop, Duration::from_secs(10))
+            .expect("resume");
+        let states: Vec<_> = named.iter().map(|pid| state_of(*pid)).collect();
+        log.record(format!("after the resume: {states:?}"));
+        assert!(
+            states.iter().all(|state| state.is_some_and(|state| state != 'T')),
+            "the resume was answered while a member was still stopped: {states:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size("root") <= still.0 + 2
+            || size("helper") <= still.1 + 2
+            || size("grandchild") <= still.2 + 2
+        {
+            assert!(Instant::now() < deadline, "the resumed tree did not go on");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        // Nothing can be seen stopped within a zero bound: the stop is
+        // undone and refused.
+        let refused = adopted.pause(Duration::ZERO);
+        log.record(format!("a pause within a zero bound: {refused:?}"));
+        assert_eq!(refused, Err(ContainError::Timeout));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while named.iter().any(|pid| state_of(*pid) == Some('T')) {
+            assert!(
+                Instant::now() < deadline,
+                "a refused pause left a member stopped"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let refused_at = (size("root"), size("helper"), size("grandchild"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size("root") <= refused_at.0 + 2
+            || size("helper") <= refused_at.1 + 2
+            || size("grandchild") <= refused_at.2 + 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the tree did not run on after a refused pause"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        adopted.kill().expect("kill");
+        let status = root.wait().expect("reap the root");
+        log.record(format!("root status: {status:?}"));
+        assert_eq!(adopted.wait_empty(Duration::from_secs(10)), Ok(true));
+        assert_ne!(
+            state_of(outsider_pid),
+            None,
+            "the fence reached the outsider"
+        );
+        outsider.kill().expect("kill the outsider");
+        let _ = outsider.wait();
+    }
+
+    /// The libtest name of [`a_member_that_cannot_stop_is_never_answered_paused`].
+    const UNSTOPPABLE: &str =
+        "linux::session::tests::a_member_that_cannot_stop_is_never_answered_paused";
+
+    /// The libtest name of [`vfork_waiter_helper`].
+    const VFORK_WAITER: &str = "linux::session::tests::vfork_waiter_helper";
+
+    /// The directory [`vfork_waiter_helper`] reports to; it does nothing
+    /// without it.
+    const VFORK_WAITER_DIR_ENV: &str = "AH_TEST_VFORK_WAITER_DIR";
+
+    /// How long the child of [`vfork_waiter_helper`] sleeps while running.
+    const VFORK_CHILD_SLEEP_SECS: libc::time_t = 3;
+
+    /// Runs only as the root of the tree of
+    /// [`a_member_that_cannot_stop_is_never_answered_paused`]: a thread other
+    /// than the main one starts a child with `CLONE_VFORK` and so waits in
+    /// the kernel (state `D`, killable but not interruptible) until that
+    /// child exits, which it does after sleeping
+    /// [`VFORK_CHILD_SLEEP_SECS`] of running time. A `SIGSTOP` stops the main
+    /// thread and the child at once, but the waiting thread acts on it only
+    /// once the child has exited, and the stopped child never does: until it
+    /// is continued, this process has a thread that is not stopped. Once the
+    /// wait is over, the process ticks into `tick` until it is killed.
+    #[test]
+    fn vfork_waiter_helper() {
+        let Some(dir) = std::env::var_os(VFORK_WAITER_DIR_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let waiter_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            // SAFETY: gettid(2) has no preconditions.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            fs::write(waiter_dir.join("waiter.tid"), tid.to_string()).expect("waiter tid");
+            let sleep = libc::timespec {
+                tv_sec: VFORK_CHILD_SLEEP_SECS,
+                tv_nsec: 0,
+            };
+            // SAFETY: `CLONE_VFORK` without `CLONE_VM` (clone(2)): the child
+            // runs on a copy of this process's memory, as after fork(2), and
+            // calls only nanosleep(2) and _exit(2), which are
+            // async-signal-safe; this thread waits until the child exits.
+            let child = unsafe {
+                libc::syscall(
+                    libc::SYS_clone,
+                    libc::CLONE_VFORK | libc::SIGCHLD,
+                    0usize,
+                    0usize,
+                    0usize,
+                    0usize,
+                )
+            };
+            if child == 0 {
+                // SAFETY: as above; the child never returns into Rust code.
+                unsafe {
+                    libc::nanosleep(&sleep, std::ptr::null_mut());
+                    libc::_exit(0);
+                }
+            }
+            assert!(child > 0, "clone: {}", io::Error::last_os_error());
+            fs::write(waiter_dir.join("waited"), child.to_string()).expect("waited");
+        });
+        waiter.join().expect("the waiter");
+        loop {
+            let _ = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("tick"))
+                .and_then(|mut file| io::Write::write_all(&mut file, b"t"));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A pause is answered only once every thread of every member reads as
+    /// stopped (Agent Session Supervision §4, "Pausing and resuming a
+    /// daemon-launched session": "answered only once verified", "refused
+    /// only when nothing works"). The root is [`vfork_waiter_helper`], whose
+    /// main thread and vfork child stop at once while its waiting thread
+    /// cannot until the stopped child exits: a pause within a 1 s bound must
+    /// not answer paused, must refuse with [`ContainError::Timeout`], and
+    /// must undo the stop it sent (the child sleeps on and exits, the
+    /// waiter returns and the root ticks). Once nothing waits in the kernel
+    /// the same pause succeeds with every thread `T` and no progress, and the
+    /// resume lets it go on. Real processes, in a PID namespace of their own.
+    #[test]
+    fn a_member_that_cannot_stop_is_never_answered_paused() {
+        use crate::contract::TestLog;
+        use crate::contract::linux::{Isolation, isolated};
+        if isolated(UNSTOPPABLE, Isolation::DelegatedScopeAndPidNamespace).is_none() {
+            return;
+        }
+        let mut log =
+            TestLog::new("a_member_that_cannot_stop_is_never_answered_paused").expect("log");
+        let files = tempfile::tempdir().expect("files");
+        let file = |name: &str| files.path().join(name);
+        let size = |name: &str| fs::metadata(file(name)).map_or(0, |m| m.len());
+        let mut root = Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", VFORK_WAITER, "--nocapture", "--test-threads=1"])
+            .env(VFORK_WAITER_DIR_ENV, files.path())
+            .process_group(0)
+            .spawn()
+            .expect("root");
+        let root_pid = root.id();
+        let task_state = |tid: &str| -> Option<char> {
+            let text = fs::read_to_string(format!("/proc/{root_pid}/task/{tid}/stat")).ok()?;
+            parse_stat(&text).map(|entry| char::from(entry.state))
+        };
+        let thread_states = || -> Vec<(String, Option<char>)> {
+            let mut states: Vec<_> = fs::read_dir(format!("/proc/{root_pid}/task"))
+                .map(|dir| {
+                    dir.filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .map(|tid| {
+                            let state = task_state(&tid);
+                            (tid, state)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            states.sort();
+            states
+        };
+        // Wait for the waiter thread to sit in its vfork wait.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let waiter = loop {
+            if let Ok(tid) = fs::read_to_string(file("waiter.tid")) {
+                if task_state(tid.trim()) == Some('D') {
+                    break tid.trim().to_string();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the waiter never waited on its vfork child"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        };
+        let root_tree = read_tree_root(root_pid).expect("the root's identity");
+        let session = SessionContainer::process_group_only("unstoppable").expect("pg");
+        let adopted = session
+            .adopt_recorded_tree(root_pid, root_tree.start_ticks)
+            .expect("adopt the tree");
+        let members = adopted.list_pids().expect("members");
+        let child = members.iter().copied().find(|pid| *pid != root_pid);
+        log.record(format!(
+            "before: members {members:?}, root threads {:?}",
+            thread_states()
+        ));
+        assert!(
+            child.is_some(),
+            "the vfork child is not a member: {members:?}"
+        );
+
+        let started = Instant::now();
+        let refused = adopted.pause(Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        let threads_at_answer = thread_states();
+        log.record(format!(
+            "a pause while the waiter waits: {refused:?} after {elapsed:?}; root threads \
+             {threads_at_answer:?}; child {:?}",
+            child.map(state_of)
+        ));
+        assert_eq!(
+            refused,
+            Err(ContainError::Timeout),
+            "a pause was answered while a thread of a member was not stopped: \
+             {threads_at_answer:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "the pause gave up before its bound: {elapsed:?}"
+        );
+        // The refusal undid the stop: the child sleeps on and exits, the
+        // waiter returns, and the root goes on.
+        let deadline = Instant::now() + Duration::from_secs(VFORK_CHILD_SLEEP_SECS as u64 + 10);
+        while size("tick") < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "a refused pause left the tree stopped: root threads {:?}, child {:?}",
+                thread_states(),
+                child.map(state_of)
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        assert!(
+            file("waited").exists(),
+            "the root ticks before its waiter returned"
+        );
+        log.record(format!(
+            "after the refusal the waiter returned and the root ticks; waiter {waiter}"
+        ));
+
+        // Nothing waits in the kernel now: the same pause stops everything.
+        let mechanism = adopted.pause(Duration::from_secs(10));
+        let threads_at_answer = thread_states();
+        log.record(format!(
+            "a pause after the wait: {mechanism:?}; root threads {threads_at_answer:?}"
+        ));
+        assert_eq!(mechanism, Ok(PauseMechanism::SignalStop));
+        assert!(
+            !threads_at_answer.is_empty()
+                && threads_at_answer.iter().all(|(_, state)| *state == Some('T')),
+            "the pause was answered before every thread was stopped: {threads_at_answer:?}"
+        );
+        let paused_at = size("tick");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(size("tick"), paused_at, "a paused root made progress");
+        adopted
+            .resume(PauseMechanism::SignalStop, Duration::from_secs(10))
+            .expect("resume");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while size("tick") <= paused_at + 2 {
+            assert!(Instant::now() < deadline, "the resumed root did not go on");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        adopted.kill().expect("kill");
+        let status = root.wait().expect("reap the root");
+        log.record(format!("root status: {status:?}"));
+        assert_eq!(adopted.wait_empty(Duration::from_secs(10)), Ok(true));
     }
 
     #[test]

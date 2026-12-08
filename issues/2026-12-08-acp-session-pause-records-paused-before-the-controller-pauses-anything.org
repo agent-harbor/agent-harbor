@@ -21,10 +21,12 @@
 * Expected
 
   =specs/Agent-Session-Supervision.md= §4, "Pausing and resuming a
-  daemon-launched session" (operator decision 2026-12-08): a pause is
-  answered as paused only once the kernel reports the session cgroup frozen,
-  a session without a session cgroup is refused with its state unchanged, and
-  the daemon never answers that a session is paused while its processes keep
+  daemon-launched session" (operator decisions 2026-12-08): a pause is
+  answered as paused only once the controller observed every process of the
+  containment stopped (the session cgroup frozen, or, without a usable session
+  cgroup, every member of the process tree stopped by signals), a pause no
+  mechanism can perform is refused with the state unchanged, and the daemon
+  never answers that a session is paused while its processes keep
   running. The ACP handlers should call the controller first and record
   =paused= only on its success. Not changed in the M4 pause work: the order
   also decides what an interactive ACP session's pause does today, which

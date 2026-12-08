@@ -3279,6 +3279,85 @@ impl SessionObligationStore {
         .transpose()
     }
 
+    /// The mechanism that paused `session_id` (`cgroup-freeze` or
+    /// `signal-stop`, Agent Session Supervision §4, "Pausing and resuming a
+    /// daemon-launched session"), as [`Self::record_pause_mechanism`]
+    /// recorded it; `None` when none is recorded or there is no obligation.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn pause_mechanism(&self, session_id: &str) -> Result<Option<String>> {
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT pause_mechanism FROM session_obligations \
+                 WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        match row {
+            Some(row) => Ok(row.try_get("pause_mechanism")?),
+            None => Ok(None),
+        }
+    }
+
+    /// Record the mechanism that paused `session_id` (`Some`, once the pause
+    /// was verified) or clear it (`None`, once a resume undid it), so that a
+    /// resume, also one by a daemon that restarted since, undoes the
+    /// mechanism the pause used (Agent Session Supervision §4, "Pausing and
+    /// resuming a daemon-launched session"). Only an open obligation is
+    /// written; the pause mechanism is not part of the state a
+    /// compare-and-swap reads, so `revision` does not advance.
+    ///
+    /// # Errors
+    ///
+    /// An empty mechanism, no open obligation for `session_id`, or a database
+    /// error; nothing is written then.
+    pub async fn record_pause_mechanism(
+        &self,
+        session_id: &str,
+        mechanism: Option<&str>,
+    ) -> Result<()> {
+        if let Some(mechanism) = mechanism {
+            require_non_empty("pause_mechanism", mechanism)?;
+        }
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET pause_mechanism = ?, updated_at = ? \
+                 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND desired_progress <> 'terminal'"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(mechanism)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "session {session_id} has no open obligation to record its pause mechanism on"
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get(&self, session_id: &str) -> Result<Option<SessionObligation>> {
         let (org_id, mut tx) = self.begin_operation().await?;
         let row = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?;

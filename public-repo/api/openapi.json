@@ -35166,6 +35166,13 @@
             "type": "string",
             "description": "Session ID."
           },
+          "pauseMechanism": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted: `cgroup-freeze` (its session cgroup was frozen) or\n`signal-stop` (its process tree was stopped with signals). Present\nonly in the answer of a pause of such a session."
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",
             "description": "Session status after the operation."
@@ -35221,7 +35228,7 @@
             "items": {
               "$ref": "#/components/schemas/TaskControlFailedSession"
             },
-            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session without a session cgroup)."
+            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session that no mechanism can pause or\nresume)."
           },
           "id": {
             "type": "string",

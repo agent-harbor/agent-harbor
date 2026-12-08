@@ -4926,15 +4926,18 @@ impl TaskExecutor {
         }
 
         // A supervised session this daemon launched or adopted resumes by
-        // thawing its session cgroup, and is `running` only once the kernel
-        // reports it thawed (`session_freeze`). The check comes first so a
-        // refusal leaves the session's state as it was.
-        if session_freeze::control_session_cgroup(
+        // undoing the mechanism its pause used (thawing its session cgroup,
+        // or `SIGCONT` to its process tree), and is `running` only once the
+        // controller observed the tree running again (`session_freeze`). The
+        // check comes first so a refusal leaves the session's state as it
+        // was.
+        if session_freeze::control_session_tree(
             &self.db,
             &session.session,
-            session_freeze::SessionCgroupControl::Thaw,
+            session_freeze::SessionTreeControl::Resume,
         )
         .await?
+        .is_some()
         {
             self.transition_session_status(session_id, SessionStatus::Running, None).await?;
             return Ok(());
@@ -11364,8 +11367,9 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 
 /// Pause a session through the runtime controller boundary — the shared core of
 /// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. A supervised
-/// session this daemon launched or adopted is paused by freezing its session
-/// cgroup, or refused ([`session_freeze`]); any other session is transitioned
+/// session this daemon launched or adopted is paused by its containment
+/// controller (its session cgroup frozen, or its process tree stopped with
+/// signals), or refused ([`session_freeze`]); any other session is transitioned
 /// to Pausing, its runtime SIGSTOPped (when connected), and then marked
 /// Paused. Factored out so both the REST `/pause` path and the spool-pressure
 /// pause use the exact same mechanism (DRY).
@@ -11397,17 +11401,19 @@ async fn pause_session_core(
         return Ok(());
     }
 
-    // A supervised session this daemon launched or adopted is paused by
-    // freezing its session cgroup, and is `paused` only once the kernel
-    // reports it frozen; one without a session cgroup is refused with its
-    // state unchanged (Agent Session Supervision §4, "Pausing and resuming a
-    // daemon-launched session"; `session_freeze`).
-    if session_freeze::control_session_cgroup(
+    // A supervised session this daemon launched or adopted is paused by its
+    // containment controller, and is `paused` only once the controller
+    // observed its whole tree stopped and the mechanism is recorded; one no
+    // mechanism can pause is refused with its state unchanged (Agent Session
+    // Supervision §4, "Pausing and resuming a daemon-launched session";
+    // `session_freeze`).
+    if session_freeze::control_session_tree(
         &db,
         &session.session,
-        session_freeze::SessionCgroupControl::Freeze,
+        session_freeze::SessionTreeControl::Pause,
     )
     .await?
+    .is_some()
     {
         transition(SessionStatus::Paused).await?;
         return Ok(());

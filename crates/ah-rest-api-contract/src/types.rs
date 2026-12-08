@@ -13246,6 +13246,16 @@ pub struct TaskControlAffectedSession {
     pub id: String,
     /// Session status after the operation.
     pub status: SessionStatus,
+    /// The mechanism that paused a supervised session the daemon launched or
+    /// adopted: `cgroup-freeze` (its session cgroup was frozen) or
+    /// `signal-stop` (its process tree was stopped with signals). Present
+    /// only in the answer of a pause of such a session.
+    #[serde(
+        rename = "pauseMechanism",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pause_mechanism: Option<String>,
 }
 
 /// A session skipped during task-level lifecycle fan-out.
@@ -13291,7 +13301,8 @@ pub struct TaskControlResponse {
     /// Per-session failures. A non-empty list is returned with aggregate
     /// `status = "partial"` and HTTP 502, or HTTP 409 when no session was
     /// affected and every failure is a refusal that changed nothing (a pause
-    /// or resume of a daemon-launched session without a session cgroup).
+    /// or resume of a daemon-launched session that no mechanism can pause or
+    /// resume).
     #[serde(rename = "failedSessions", default)]
     pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result

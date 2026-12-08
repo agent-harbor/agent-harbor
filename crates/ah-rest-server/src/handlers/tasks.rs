@@ -4663,6 +4663,27 @@ async fn call_lifecycle_controller(
     }
 }
 
+/// The mechanism recorded with the pause of a supervised session the daemon
+/// launched or adopted (Agent Session Supervision §4, "Pausing and resuming
+/// a daemon-launched session": the answer names the mechanism the recorded
+/// paused state names). `None` for any other session, and when it cannot be
+/// read (the pause itself succeeded; a failed read is logged).
+async fn recorded_pause_mechanism(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    let obligations =
+        ah_local_db::SessionObligationStore::for_database(state.db.as_ref(), tenant_ctx);
+    match obligations.pause_mechanism(session_id).await {
+        Ok(mechanism) => mechanism,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "the pause mechanism of a paused session could not be read");
+            None
+        }
+    }
+}
+
 async fn task_lifecycle_fanout(
     tenant_ctx: TenantContext,
     state: AppState,
@@ -4723,11 +4744,11 @@ async fn task_lifecycle_fanout(
         }
 
         if let Err(err) = call_lifecycle_controller(&state, operation, &session_id).await {
-            // A refused pause or resume of a daemon-launched session (it has
-            // no session cgroup to freeze, Agent Session Supervision §4
-            // "Pausing and resuming a daemon-launched session") leaves the
-            // session's state as it was: the transitional status written
-            // above is put back.
+            // A refused pause or resume of a daemon-launched session (no
+            // mechanism could pause or resume its tree, Agent Session
+            // Supervision §4 "Pausing and resuming a daemon-launched
+            // session") leaves the session's state as it was: the
+            // transitional status written above is put back.
             if err.downcast_ref::<crate::executor::SessionControlRefused>().is_some() {
                 refused_sessions += 1;
                 if operation.transitional_status().is_some() {
@@ -4755,6 +4776,11 @@ async fn task_lifecycle_fanout(
             Ok(status) => affected_sessions.push(TaskControlAffectedSession {
                 id: session_id.clone(),
                 status,
+                pause_mechanism: if matches!(operation, TaskLifecycleOperation::Pause) {
+                    recorded_pause_mechanism(&state, &tenant_ctx, &session_id).await
+                } else {
+                    None
+                },
             }),
             Err(err) => failed_sessions.push(TaskControlFailedSession {
                 id: session_id.clone(),

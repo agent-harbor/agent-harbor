@@ -43,15 +43,17 @@
 //! The same binary holds the M4 rehydration tests of the adopted runner's
 //! controls (see the section comment below), among them pause and resume
 //! (Agent Session Supervision §4, "Pausing and resuming a daemon-launched
-//! session", operator decision 2026-12-08). The only cgroup those tests
+//! session", operator decisions 2026-12-08). The only cgroup those tests
 //! cause to be frozen is the session cgroup of the session they launched,
-//! frozen by the daemon under test; the test process is never in it. One
-//! more environment setting, and why it is allowed:
-//! `test_session_supervision_pause_without_session_cgroup_is_refused` gives
-//! its daemon and CLI an `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`
-//! that reach no user manager, which is how a host without one looks to the
-//! daemon; the production fallback then runs the agent without a session
-//! cgroup. Nothing is mocked: it is the real daemon, runner and fallback.
+//! and the only processes they cause to be stopped are that session's agent
+//! tree, frozen or stopped by the daemon under test; the test process is
+//! never part of it. One more environment setting, and why it is allowed:
+//! `test_session_supervision_pause_without_session_cgroup_stops_the_tree`
+//! gives its daemon and CLI an `XDG_RUNTIME_DIR` and
+//! `DBUS_SESSION_BUS_ADDRESS` that reach no user manager, which is how a
+//! host without one looks to the daemon; the production fallback then runs
+//! the agent without a session cgroup, and the pause uses the process-tree
+//! mechanism. Nothing is mocked: it is the real daemon, runner and fallback.
 
 #![cfg(target_os = "linux")]
 
@@ -1051,6 +1053,18 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
         log.path().display()
     );
     assert_eq!(
+        (
+            pause_mechanism_answered(&body),
+            column(&world, "pause_mechanism", &adopted.session)
+        ),
+        (
+            Some("cgroup-freeze".to_string()),
+            "cgroup-freeze".to_string()
+        ),
+        "the answer or the recorded paused state does not name the cgroup freeze: {body}; log: {}",
+        log.path().display()
+    );
+    assert_eq!(
         session_status(&world, &adopted.session),
         "paused",
         "the frozen session is not recorded paused; log: {}",
@@ -1129,9 +1143,12 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
         },
     );
     assert_eq!(
-        session_status(&world, &adopted.session),
-        "running",
-        "the resumed session is not running; log: {}",
+        (
+            session_status(&world, &adopted.session),
+            column(&world, "pause_mechanism", &adopted.session)
+        ),
+        ("running".to_string(), "NULL".to_string()),
+        "the resumed session is not running, or still records a pause mechanism; log: {}",
         log.path().display()
     );
     assert!(
@@ -1141,11 +1158,83 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
     );
 }
 
-/// A daemon-launched session whose runner has no session cgroup cannot be
-/// paused (Agent Session Supervision §4, "Pausing and resuming a
-/// daemon-launched session", refused fallback): the pause is refused with an
-/// error that says the session cannot be paused, its recorded state is not
-/// changed, and its agent and the helper it started keep running.
+/// The `pauseMechanism` the pause answer names for its (only) affected
+/// session.
+fn pause_mechanism_answered(body: &str) -> Option<String> {
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    answer["affectedSessions"][0]["pauseMechanism"].as_str().map(str::to_string)
+}
+
+/// Every process of the tree rooted at `root`: its process group and every
+/// descendant of it, with its state letter, read from one listing of
+/// `/proc`. A descendant is attributed only through a parent no younger
+/// than itself, so a recycled PID is not taken for a member.
+fn tree_states(root: u32) -> Vec<(u32, char)> {
+    struct Entry {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        start: u64,
+        state: char,
+    }
+    let entries: Vec<Entry> = std::fs::read_dir("/proc")
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+                .filter_map(|pid| {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    let fields: Vec<&str> =
+                        stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+                    Some(Entry {
+                        pid,
+                        state: fields.first()?.chars().next()?,
+                        ppid: fields.get(1)?.parse().ok()?,
+                        pgid: fields.get(2)?.parse().ok()?,
+                        start: fields.get(19)?.parse().ok()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut members: Vec<(u32, u64)> = entries
+        .iter()
+        .filter(|entry| entry.pid == root || entry.pgid == root)
+        .map(|entry| (entry.pid, entry.start))
+        .collect();
+    let mut frontier = members.clone();
+    while let Some((parent, parent_start)) = frontier.pop() {
+        for child in entries.iter().filter(|e| e.ppid == parent && e.start >= parent_start) {
+            if !members.iter().any(|(pid, _)| *pid == child.pid) {
+                members.push((child.pid, child.start));
+                frontier.push((child.pid, child.start));
+            }
+        }
+    }
+    entries
+        .iter()
+        .filter(|entry| members.iter().any(|(pid, _)| *pid == entry.pid))
+        .map(|entry| (entry.pid, entry.state))
+        .collect()
+}
+
+/// A daemon-launched session whose runner has no session cgroup is paused
+/// by stopping its exact process tree with signals (Agent Session
+/// Supervision §4, "Pausing and resuming a daemon-launched session", the
+/// process-tree mechanism, operator decision 2026-12-08). Each part of the
+/// decision's observation, on the real processes:
+///
+/// - the pause answers `200` only once every process of the agent's tree is
+///   stopped: the agent, its terminal reader, the helper it started and
+///   every other member of its process group and its descendants read `T`
+///   right after the answer, with no wait; the answer and the recorded
+///   paused state name `signal-stop`, and the session is `paused`;
+/// - while paused, the tree makes no progress: neither the agent's ticks nor
+///   its helper's advance;
+/// - nothing outside the tree is stopped: the runner (the agent's parent)
+///   and the daemon keep running;
+/// - the resume answers `200` once no member reads `T` any more, the session
+///   is `running` with no pause mechanism recorded, both the agent and its
+///   helper go on, and the execution is the one that was paused.
 ///
 /// The session gets no session cgroup the way a host without a reachable
 /// systemd user manager gives it none: the daemon and the CLI run with
@@ -1154,14 +1243,23 @@ fn test_session_supervision_adopted_runner_pauses_and_resumes() {
 /// answers no one. The daemon then starts the runner as its own child
 /// (`specs/Live-Upgrades.md` § Who starts the runner, rule 3), and the
 /// runner, which cannot read whether its unit is delegated, runs the agent
-/// without a session cgroup and records why in its manifest. This is the
-/// production fallback path, not a stand-in; the daemon itself is still
-/// started in a unit of the real user manager by this test.
+/// without a session cgroup, records why in its manifest, and records the
+/// agent's process tree. This is the production fallback path, not a
+/// stand-in; the daemon itself is still started in a unit of the real user
+/// manager by this test.
+///
+/// A pause that no mechanism can perform is not driven here: every process
+/// of the tree is this user's, so no signal to it can be refused, and the
+/// daemon's bound cannot be shortened from outside. The refusal and its undo
+/// are covered on real processes by `ah_proc_contain`'s
+/// `a_process_tree_is_stopped_and_continued_by_signals` (a zero bound) and
+/// `a_member_that_cannot_stop_is_never_answered_paused` (a member thread that
+/// cannot act on `SIGSTOP` within the bound).
 #[test]
-fn test_session_supervision_pause_without_session_cgroup_is_refused() {
+fn test_session_supervision_pause_without_session_cgroup_stops_the_tree() {
     let mut log = FailureLog::new(
         SUITE,
-        "test_session_supervision_pause_without_session_cgroup_is_refused",
+        "test_session_supervision_pause_without_session_cgroup_stops_the_tree",
     );
     require_user_manager();
     let mut world = World::new("ahrn");
@@ -1198,34 +1296,50 @@ fn test_session_supervision_pause_without_session_cgroup_is_refused() {
         "the supervised launch failed; log: {}",
         log.path().display()
     );
+    let reader_file = world.world.path().join("reader");
+    let helper_file = world.world.path().join("helper");
     world.wait(
         "the agent and its helper to tick",
         PATIENCE,
         &mut log,
-        || world.started_agent().is_some() && line_count(&files.helper_ticks) > 2,
+        || {
+            world.started_agent().is_some()
+                && read_pid(&reader_file).is_some()
+                && read_pid(&helper_file).is_some()
+                && line_count(&files.helper_ticks) > 2
+        },
     );
     let (session, agent_pid) = world.started_agent().expect("the agent started");
+    let agent_start = start_ticks(agent_pid).expect("the agent's start time");
+    let reader_pid = read_pid(&reader_file).expect("the reader's pid");
+    let helper_pid = read_pid(&helper_file).expect("the helper's pid");
     world.wait("the obligation to be live", PATIENCE, &mut log, || {
         world.obligation(&session).is_some_and(|row| row.observed_execution == "live")
     });
     let manifest_path = std::path::PathBuf::from(column(&world, "runner_manifest_id", &session));
-    let mut containment = serde_json::Value::Null;
+    let mut manifest = serde_json::Value::Null;
     world.wait(
-        "the runner to record its containment",
+        "the runner to record its agent's process tree",
         PATIENCE,
         &mut log,
         || {
-            containment = std::fs::read(&manifest_path)
+            manifest = std::fs::read(&manifest_path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .map(|manifest| manifest["containment"].clone())
                 .unwrap_or_default();
-            containment["status"].is_string()
+            manifest["containment"]["process_tree"]["root_pid"].is_u64()
         },
     );
+    let containment = manifest["containment"].clone();
+    let root = u32::try_from(containment["process_tree"]["root_pid"].as_u64().unwrap_or(0))
+        .expect("root pid");
+    let runner_pid = u32::try_from(manifest["pid"].as_u64().unwrap_or(0)).expect("runner pid");
+    let runner_start = start_ticks(runner_pid);
     log.note(&format!(
-        "session {session}, agent {agent_pid} in {}, containment {containment:#}",
-        cgroup_of(agent_pid)
+        "session {session}, agent {agent_pid} (reader {reader_pid}, helper {helper_pid}) in {}, \
+         runner {runner_pid}, containment {containment:#}, tree {:?}",
+        cgroup_of(agent_pid),
+        tree_states(root)
     ));
     assert_eq!(
         containment["status"].as_str(),
@@ -1233,12 +1347,20 @@ fn test_session_supervision_pause_without_session_cgroup_is_refused() {
         "the runner has a session cgroup after all; log: {}",
         log.path().display()
     );
+    let members = tree_states(root);
+    assert!(
+        [agent_pid, reader_pid, helper_pid]
+            .iter()
+            .all(|pid| members.iter().any(|(member, _)| member == pid))
+            && !members.iter().any(|(member, _)| *member == runner_pid),
+        "the recorded tree is not the agent's: {members:?}; log: {}",
+        log.path().display()
+    );
     let task = world
         .ledger_texts("SELECT task_id FROM sessions WHERE id = ?", &session)
         .into_iter()
         .next()
         .unwrap_or_default();
-    let status_before = session_status(&world, &session);
     let rest = rest_base(&world);
 
     let (status, body) = rest_call(
@@ -1246,45 +1368,102 @@ fn test_session_supervision_pause_without_session_cgroup_is_refused() {
         &format!("{rest}/api/v1/tasks/{task}/pause"),
         Some(serde_json::json!({})),
     );
-    log.note(&format!("POST pause: {status} {body}"));
-    let ticks_at_refusal = (line_count(&files.ticks), line_count(&files.helper_ticks));
+    // Read at once: the answer must come only after every member stopped.
+    let named_at_answer: Vec<Option<char>> = [agent_pid, reader_pid, helper_pid]
+        .iter()
+        .map(|pid| process_state(*pid))
+        .collect();
+    let tree_at_answer = tree_states(root);
+    log.note(&format!(
+        "POST pause: {status} {body}; agent, reader, helper {named_at_answer:?}; tree \
+         {tree_at_answer:?}; runner {:?}",
+        process_state(runner_pid)
+    ));
     assert_eq!(
         status,
-        409,
-        "the pause of a session without a session cgroup was not refused: {body}; log: {}",
+        200,
+        "the pause of a session without a session cgroup failed: {body}; log: {}",
         log.path().display()
     );
-    let answer: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    let error = answer["failedSessions"][0]["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains(&format!("session {session} cannot be paused"))
-            && error.contains("no session cgroup"),
-        "the refusal does not say the session cannot be paused: {body}; log: {}",
+        named_at_answer == vec![Some('T'); 3]
+            && tree_at_answer.iter().all(|(_, state)| matches!(state, 'T' | 'Z')),
+        "the pause was answered while a process of the tree still ran: agent, reader, helper \
+         {named_at_answer:?}, tree {tree_at_answer:?}; log: {}",
         log.path().display()
-    );
-    assert_eq!(
-        (status_before.as_str(), session_status(&world, &session)),
-        ("running", "running".to_string()),
-        "the refused pause changed the session's recorded state; log: {}",
-        log.path().display()
-    );
-    world.wait(
-        "the agent and its helper to keep ticking",
-        PATIENCE,
-        &mut log,
-        || {
-            line_count(&files.ticks) > ticks_at_refusal.0 + 3
-                && line_count(&files.helper_ticks) > ticks_at_refusal.1 + 3
-        },
     );
     assert_eq!(
         (
-            cgroup_frozen(agent_pid),
+            pause_mechanism_answered(&body),
+            column(&world, "pause_mechanism", &session),
+            session_status(&world, &session)
+        ),
+        (
+            Some("signal-stop".to_string()),
+            "signal-stop".to_string(),
+            "paused".to_string()
+        ),
+        "the answer or the recorded paused state does not name the signal stop: {body}; log: {}",
+        log.path().display()
+    );
+    let paused_at = (line_count(&files.ticks), line_count(&files.helper_ticks));
+    std::thread::sleep(Duration::from_secs(3));
+    let still = (line_count(&files.ticks), line_count(&files.helper_ticks));
+    log.note(&format!(
+        "ticks (agent, helper) at the pause {paused_at:?}, 3 s later {still:?}; runner state {:?}",
+        process_state(runner_pid)
+    ));
+    assert_eq!(
+        still,
+        paused_at,
+        "the paused agent or its helper kept running; log: {}",
+        log.path().display()
+    );
+    assert!(
+        start_ticks(runner_pid) == runner_start
+            && process_state(runner_pid).is_some_and(|state| state != 'T')
+            && unit_active(&world.daemon_unit),
+        "the pause reached the runner or the daemon; log: {}",
+        log.path().display()
+    );
+
+    let (status, body) = rest_call(
+        reqwest::Method::POST,
+        &format!("{rest}/api/v1/tasks/{task}/resume"),
+        Some(serde_json::json!({})),
+    );
+    let tree_at_resume = tree_states(root);
+    log.note(&format!(
+        "POST resume: {status} {body}; tree {tree_at_resume:?}"
+    ));
+    assert_eq!(
+        status,
+        200,
+        "resume failed: {body}; log: {}",
+        log.path().display()
+    );
+    assert!(
+        !tree_at_resume.is_empty() && tree_at_resume.iter().all(|(_, state)| *state != 'T'),
+        "the resume was answered while a process of the tree was still stopped: \
+         {tree_at_resume:?}; log: {}",
+        log.path().display()
+    );
+    world.wait(
+        "the agent and its helper to tick again",
+        PATIENCE,
+        &mut log,
+        || line_count(&files.ticks) > still.0 + 3 && line_count(&files.helper_ticks) > still.1 + 3,
+    );
+    assert_eq!(
+        (
             session_status(&world, &session),
+            column(&world, "pause_mechanism", &session),
+            start_ticks(agent_pid) == Some(agent_start),
             world.started_agents().len()
         ),
-        (Some(false), "running".to_string(), 1),
-        "the refused pause froze something or changed the session; log: {}",
+        ("running".to_string(), "NULL".to_string(), true, 1),
+        "the resumed session is not running, still records a pause mechanism, or its execution \
+         was replaced; log: {}",
         log.path().display()
     );
     let _ = std::fs::write(&world.stop, b"");
