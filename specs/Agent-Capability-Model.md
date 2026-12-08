@@ -290,6 +290,18 @@ The **configuration facet** records, per `(agent, version-scope)`, which
 agent hosts and in which native form. Like the screen-facts facet it is a
 facet of the agent, not of a mode.
 
+The facet holds only facts that stem from the agent's own code: the keys a
+version accepts, their native forms, its model provider where its code fixes
+one, and the models its built-in catalog offers (read from the harness's own
+catalog where it ships one: Codex `models.json`, Antigravity CLI's catalog).
+Which model fills each model tier, and the upstream providers' current models
+and prices, change over time without an agent release; they are world data in
+`ah-lib`
+([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)),
+and the tier resolver limits the world data's tier models to the ones this
+facet says the version can select
+([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
   (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
@@ -561,6 +573,10 @@ this version`. The proposed adaptation of step (c) updates the facet: the
   holds from and the support the observation suggests. ZCode entries are
   checked from its documentation and source only, since running `zcode`
   opens its desktop application.
+  The check also reads the release's built-in model catalog against the
+  world data: a tier whose provider catalog names models the release's
+  catalog does not offer gets a line (`codex 0.170.0: model tier fast,
+world data: gpt-6-luna, not in the release's catalog`).
 
 <a id="mode-events"></a>
 
