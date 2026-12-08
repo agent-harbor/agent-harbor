@@ -207,12 +207,33 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
   active channel: it is the fallback below. One function answers this
   question for every caller.
-- **The channel is the primary route.** A message addressed to a session
-  that has an active channel is delivered on that channel: one from the hub's
-  session prompt route (`ah session prompt`) or from another agent. It
-  travels as the class 3 event `session.messaged` (§ "3. Messages addressed
-  to this agent"). A Manager Agent's correction keeps its own kind,
-  `manager.corrected`.
+- **A channel that cannot wake the agent has a backstop** (proposed
+  amendment, 2026-12-08, for the operator's review). `native-hook` delivers at
+  the agent's next tool call or model step, and `proxy-inject` at its next
+  request, so neither reaches an agent idle at its prompt. Only the session's
+  own `ah agent notifications` and TUI injection start a turn by themselves.
+  On those two tiers, a `session.messaged` event that none of the session's
+  delivering readers has passed when the agent reaches its prompt is typed
+  there by TUI injection. It claims the event through the shared reader
+  cursors (`agent_session_reader_cursors`), as the proxy note and the monitor
+  do, so the agent receives it once.
+- **The channel is the primary route for messages between agents**
+  (amended 2026-12-08, for the operator's review, after the operator's words
+  "the primary inter-agent delivery mechanism"). A message addressed to a
+  session that has an active channel is delivered on that channel when its
+  sender is an agent or the substrate: another agent or session, a Manager
+  Agent, or an automated source outside Agent Harbor such as a webhook.
+  `ah session prompt` run inside a session marks its sender as an
+  agent. That mark is the client's claim: it chooses the route, and never
+  authenticates the sender (below). It travels as the class 3 event
+  `session.messaged` (§ "3. Messages addressed to this agent"). A Manager
+  Agent's correction keeps its own kind, `manager.corrected`.
+- **A human's prompt stays a turn.** A prompt a person sends through the
+  hub's prompt route (the WebUI's composer, an inbox reply, a participant
+  in a chat channel, `ah session prompt` outside a session) asks the agent to
+  start a turn. It is typed at
+  the next turn boundary as the fallback below types it, whether or not the
+  session has an active channel.
 - **A message from another session carries its text inline.** This is a
   narrow exception to the class's rule that a sender's words never ride the
   channel, and it covers only a message whose sender the hub authenticated as
@@ -224,10 +245,10 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   so the frame cannot be forged from inside the text (§ "Hook-mediated delivery",
   "The trust label is framed explicitly"). A longer text is cut at the bound
   and ends with a note naming the `follow_up` command. A message from anyone
-  else (a human through the WebUI, a webhook, a chat source or a sender the
-  hub could not authenticate as a session) is a pointer as before: the
-  summary names the sender as an authenticated identity or a role, and the
-  text is read with `ah session delivery`. Every message, inline or not,
+  else on the channel (a webhook, an automation or a sender the hub could not
+  authenticate as a session) is a pointer as before: the summary names the
+  sender as an authenticated identity, or as the role the client claimed,
+  worded as a claim, and the text is read with `ah session delivery`. Every message, inline or not,
   stays readable through `ah session delivery`, which is its history.
 - **The fallback mimics the fleet tooling.** A session with no active channel
   receives the message as a prompt, typed at its next turn boundary into an
@@ -252,14 +273,18 @@ Observed when it holds:
 - `ah agent notifications` and `ah agent monitor` produce the same stream.
 - The bootstrap's launch and every tier's prompt section name
   `ah agent notifications`.
-- A hub prompt to a session whose `ah agent notifications` is attached
+- An agent's message to a session whose `ah agent notifications` is attached
   arrives as one `session.messaged` element, with no keystrokes typed into
   its terminal.
+- A human's prompt to the same session is typed and submitted as a turn.
+- An agent's message to a `native-hook` or `proxy-inject` session idle at its
+  prompt is typed there once, as the event, and starts a turn; one the hook
+  delivered first is not typed.
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
-- A message from a human or from outside the substrate arrives as a pointer,
-  with no word of its text in the event.
+- A message from outside the substrate arrives as a pointer, with no word of
+  its text in the event.
 - The same prompt to a session without a channel is typed and submitted
   through the gate.
 - The sender's status moves from `accepted` to `delivered` to `processed` on
