@@ -98,7 +98,9 @@ export const DraftTaskCardView = (
       <div class="relative px-3 pt-2 pb-3">
         {/* The composer's one field (ComposerField): the autocomplete of a
             new task and the send keys, Enter launching (PRD "Task Launch
-            Keyboard Shortcuts"). */}
+            Keyboard Shortcuts"). It wraps and grows by whole lines
+            (ds-composer-grow); inline in the list, the card grows downwards
+            and its controls stay right under the text. */}
         <ComposerField
           ref={props.registerPromptTextarea}
           testId="draft-task-textarea"
@@ -110,13 +112,13 @@ export const DraftTaskCardView = (
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
-            w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
+            w-full rounded-md border-0 bg-transparent p-0 pr-16
             ${COMPOSER_PROSE} text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
           ghostClass={`${COMPOSER_PROSE} pr-16`}
-          rows={3}
+          keepBottom={false}
           ariaLabel="Task description"
         />
 

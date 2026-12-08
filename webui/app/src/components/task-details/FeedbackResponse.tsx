@@ -39,6 +39,7 @@ import { FeedbackFullScreen } from './FeedbackFullScreen';
 import { Description, RelatedOptionsForm } from './RelatedOptionsForm';
 import type { DescriptionLinker } from '../../lib/description-links';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import { ComposerTextarea } from '@agent-harbor/webui-shared/components/common/ComposerTextarea';
 
 interface FeedbackResponseProps {
   feedbackId: string;
@@ -544,13 +545,12 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
             >
               Your answer
             </label>
-            <textarea
+            <ComposerTextarea
               id={`feedback-answer-${props.feedbackId}`}
               value={textResponse()}
               onInput={e => setTextResponse(e.currentTarget.value)}
               placeholder="Type your answer…"
-              rows={3}
-              class="block min-h-[5.5rem] w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-ring"
+              class="block w-full rounded-md border border-bdr-interactive bg-surface-input p-2 font-[inherit] text-sm text-primary placeholder:text-muted focus-ring"
               data-testid="feedback-response-textarea"
             />
           </div>

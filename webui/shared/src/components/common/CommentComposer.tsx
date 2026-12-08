@@ -8,6 +8,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { ComposerTextarea } from './ComposerTextarea.js';
+
 export interface CommentComposerProps {
   /** The selected text, or null for a comment on the whole item. */
   quote: string | null;
@@ -31,8 +33,9 @@ export interface CommentComposerProps {
 
 /**
  * The one comment composer (RSB-22/23): the range popover's and the AREQ
- * card's docked one. The quote in a left-ruled block (<= 3 lines), a 3-row
- * textarea, the destination on its own line (it wraps, never truncated), then
+ * card's docked one. The quote in a left-ruled block (<= 3 lines), the
+ * comment's field (one line, it wraps and grows upwards: ds-composer-grow),
+ * the destination on its own line (it wraps, never truncated), then
  * Cancel and Send; "Sent to the Manager." in the success tone once sent.
  * Escape cancels, Ctrl/⌘+Enter sends.
  */
@@ -58,10 +61,9 @@ export function CommentComposer(props: CommentComposerProps): JSX.Element {
           </p>
         }
       >
-        <textarea
+        <ComposerTextarea
           ref={el => setTimeout(() => el.focus(), 0)}
-          class="w-full resize-y rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
-          rows={3}
+          class="block w-full rounded border border-bdr-interactive bg-surface-input p-1.5 text-xs text-heading focus:border-brand focus:outline-none"
           placeholder="Your comment for the Manager…"
           aria-label="Comment for the Manager"
           value={props.value}

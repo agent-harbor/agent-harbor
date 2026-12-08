@@ -28,6 +28,7 @@ import { ActivityFeed, type ActivityFeedProps } from './ActivityFeed';
 import { ModifiedFiles } from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
 import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { SuggestComposer } from '@agent-harbor/webui-shared/components/task-details/SuggestComposer';
+import { ComposerTextarea } from '@agent-harbor/webui-shared/components/common/ComposerTextarea';
 import type { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 import {
   SharedSessionTimeline,
@@ -262,7 +263,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                   Someone else is composing — coordinate to avoid contradictory instructions.
                 </div>
               </Show>
-              <textarea
+              <ComposerTextarea
                 value={draft()}
                 onInput={e => {
                   setDraft(e.currentTarget.value);
@@ -275,8 +276,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                   }
                 }}
                 placeholder="Steer the agent as a co-driver…"
-                rows={2}
-                class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand/40"
+                class="block w-full rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand/40"
                 data-testid="co-driver-input"
                 aria-label="Co-driver message"
               />
