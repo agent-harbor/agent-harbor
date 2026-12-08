@@ -190,6 +190,18 @@ answered. `test_copilot_folder_trust_dialog_is_not_a_permission_gate` in
 `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
 those three options, not as a permission gate.
 
+## Claude Code's folder-trust dialog
+
+`claude_2_1_322_folder_trust.screen` is a capture (`tmux capture-pane`, 80×24)
+of Claude Code 2.1.322 started in a new temporary folder: the "Accessing
+workspace:" dialog naming the folder, its "Quick safety check" question, and
+the unnumbered `❯ No, exit` and `Yes, I trust this folder`. Claude Code shows it
+again at a relaunch whose folder it has not recorded as trusted. The temporary
+folder's path is left as captured. It was dismissed with Esc, so nothing was
+trusted. `test_claude_folder_trust_dialog_is_recognized_as_a_dialog` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those two options, its heading and its folder, not as a permission gate.
+
 ## Codex CLI's command approval
 
 `codex_0_169_0_permission_prompt.screen` is a capture (`tmux capture-pane`,

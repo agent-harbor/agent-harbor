@@ -633,7 +633,9 @@ pub async fn discover_sdk(
 ///
 /// Sub-sessions cannot reintroduce it — [`create_sub_session`] refuses a spawn
 /// carrying a budget label — so the only writer is task creation.
-fn task_budget_ceiling(sessions: &[Session]) -> ServerResult<crate::budget::BudgetCeiling> {
+pub(crate) fn task_budget_ceiling(
+    sessions: &[Session],
+) -> ServerResult<crate::budget::BudgetCeiling> {
     for session in sessions {
         match crate::budget::BudgetCeiling::from_labels(&session.task.labels) {
             Ok(Some(ceiling)) => return Ok(ceiling),
@@ -1584,6 +1586,27 @@ async fn admit_sub_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            branch_id: None,
+            // The request's opt-in names a provider; a template's workspace opts in
+            // only where the template did.
+            continuous_snapshots: Some(
+                match (resolved_workspace.as_ref(), request.working_copy, template) {
+                    (Some(resolved), _, _) => crate::auto_snapshot::requested_continuous_snapshots(
+                        &resolved.snapshot_provider,
+                    ),
+                    (None, Some(mode), _) => crate::auto_snapshot::requested_continuous_snapshots(
+                        mode.snapshot_provider(),
+                    ),
+                    (None, None, Some(session)) => {
+                        crate::auto_snapshot::inherited_continuous_snapshots(
+                            &session.workspace,
+                            &session.workspace.snapshot_provider,
+                        )
+                    }
+                    (None, None, None) => ah_rest_api_contract::ContinuousSnapshots::Off,
+                },
+            ),
+            transport: None,
             snapshot_provider: match (resolved_workspace.as_ref(), request.working_copy) {
                 (Some(resolved), _) => resolved.snapshot_provider.clone(),
                 (None, Some(mode)) => mode.snapshot_provider().to_string(),
@@ -1670,6 +1693,7 @@ async fn admit_sub_session(
     };
 
     let mut internal = InternalSession {
+        created_from_request: true,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -3737,6 +3761,16 @@ async fn record_ask_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
+            branch_id: None,
+            // A copy of the template's workspace opts in only where the template did.
+            continuous_snapshots: Some(match template {
+                Some(session) => crate::auto_snapshot::inherited_continuous_snapshots(
+                    &session.workspace,
+                    &session.workspace.snapshot_provider,
+                ),
+                None => ah_rest_api_contract::ContinuousSnapshots::Off,
+            }),
+            transport: None,
             snapshot_provider: template
                 .map(|session| session.workspace.snapshot_provider.clone())
                 .unwrap_or_else(|| "in_place".to_string()),
@@ -3807,6 +3841,7 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
+        created_from_request: true,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,

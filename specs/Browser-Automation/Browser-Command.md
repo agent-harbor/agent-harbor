@@ -666,12 +666,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   daemon reads the stored request instead), it reports that
   (`POST /api/v1/browser-network`, `{"network":"none"}`, audited as
   `browser_network_narrowed`), and it does not start the agent when the
-  report is not recorded. A launch given the session's token but no session
-  listener (a server that binds none) reports nothing and starts its agent:
-  its sandbox passes the token alone and opens no listener port, so the
-  session reaches no daemon route and can drive no browser of the daemon,
-  and there is no browser network to narrow. _(Agent-proposed amendment,
-  2026-12-06, approval pending.)_ The route only narrows (the token is also the
+  report is not recorded. The route only narrows (the token is also the
   agent's; any other value is `400`, audited as
   `browser_network_widen_refused`), and the daemon keeps a narrowing for the
   session's lifetime, also across its own restart (in

@@ -551,9 +551,13 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
-    /// SDS5: the address of the daemon's token-only session listener, when
-    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
-    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    /// SDS5: the address of the token-only session listener, when the
+    /// embedder binds and serves it itself (`ah daemon` through
+    /// `BoundServer::with_session_listener`, `ah acp` through
+    /// `Server::spawn_session_listener`). Launched sessions are told it as
+    /// `AH_DAEMON_SESSION_URL`. `None` makes a server whose executor launches
+    /// sessions bind its own on loopback and serve it from `Server::bind`
+    /// (`crate::data_auth::SessionListenerSlot`).
     pub session_listener_addr: Option<SocketAddr>,
 
     /// Where to serve `GET /metrics` (Prometheus text format), on a listener
@@ -2342,8 +2346,17 @@ pub async fn resolve_org_context_in_workspace(
     };
     let paths = config_core::paths::discover_paths(workspace_root);
     let resolved = resolve_session_config(db, &selectors, &paths, None).await?;
+    org_context_from_configuration(&resolved.json)
+}
 
-    match resolved.json.get("org") {
+/// The org context of a merged configuration document (CFG4): its `org`
+/// subtree deserialized and lowered, `None` when it has no `[org]` sections,
+/// and an error when they are malformed (see
+/// [`resolve_session_org_context`] for what callers do with each).
+pub fn org_context_from_configuration(
+    configuration: &serde_json::Value,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    match configuration.get("org") {
         Some(value) if !value.is_null() => {
             let cfg: ah_config_types::org::OrgConfig = serde_json::from_value(value.clone())
                 .map_err(|e| anyhow::anyhow!("malformed [org] configuration sections: {e}"))?;

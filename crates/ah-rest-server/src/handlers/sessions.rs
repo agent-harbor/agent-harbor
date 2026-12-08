@@ -904,15 +904,34 @@ fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     }
 }
 
-/// Normalize a session's configured workspace provider into the storage
-/// provider that actually owns its timeline snapshots (Session-Analytics M2).
+/// Normalize a session's workspace record into the storage provider that
+/// actually owns its timeline snapshots (Session-Analytics M2).
 ///
 /// Session timeline snapshots are persisted through the AgentHarborFS
 /// content-addressed store, so unknown / `in_place` / `none` providers
 /// resolve to `agentharborfs`. Interpose is surfaced distinctly because its
 /// snapshots are metadata-only and therefore not byte-reportable.
-fn session_snapshot_provider_label(workspace_provider: &str) -> String {
-    let provider = workspace_provider.trim().to_ascii_lowercase();
+///
+/// An AgentHarborFS workspace's record names the transport its branch was
+/// made through in its provider metadata (`workspace.transport`;
+/// `specs/CLI/README.md` § "Session Workspace Recording"), and that decides.
+/// A record without it (one written before the key existed, or a REST
+/// session whose `snapshotProvider` holds a working-copy mode such as
+/// `overlay_interpose`) falls back to reading the provider string.
+fn session_snapshot_provider_label(workspace: &WorkspaceInfo) -> String {
+    if let Some(transport) = workspace
+        .transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|transport| !transport.is_empty())
+    {
+        return if transport.eq_ignore_ascii_case("interpose") {
+            "agentharborfs-interpose".to_string()
+        } else {
+            "agentharborfs".to_string()
+        };
+    }
+    let provider = workspace.snapshot_provider.trim().to_ascii_lowercase();
     if provider.contains("interpose") {
         "agentharborfs-interpose".to_string()
     } else if provider.starts_with("zfs") {
@@ -2187,6 +2206,8 @@ pub(crate) struct LegacySessionEventSummary {
     pub(crate) event_count: usize,
     pub(crate) started_at: Option<DateTime<Utc>>,
     pub(crate) latest_event_at: Option<DateTime<Utc>>,
+    /// See `latest_activity_at`.
+    pub(crate) latest_record_at: Option<DateTime<Utc>>,
     pub(crate) status: Option<SessionStatus>,
     pub(crate) status_at: Option<DateTime<Utc>>,
     pub(crate) agent: Option<AgentChoice>,
@@ -2576,7 +2597,7 @@ pub(crate) async fn require_tenant_session(
         )
         .await?
     {
-        let events = load_session_events(state, session_id).await;
+        let events = load_session_events(state, session_id, "tenant_session_check").await;
         let agent_config_authority =
             persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
         return Ok(reconcile_internal_session_with_events(
@@ -2595,7 +2616,7 @@ pub(crate) async fn require_tenant_session(
         // a session as completed-at-this-instant while `ah session list`
         // (which loads the events) still showed it Running. Load the
         // events and reuse the same constructor so both endpoints agree.
-        let events = load_session_events(state, session_id).await;
+        let events = load_session_events(state, session_id, "tenant_session_legacy").await;
 
         // Adaptive-Execution-Loops in-place regression: when the session is
         // reconstructed from events (e.g. a *different* `ah` process auto-
@@ -2908,8 +2929,8 @@ fn reconcile_internal_session_with_events(
     if let Some(started_at) = internal.session.started_at {
         internal.session.created_at = internal.session.created_at.min(started_at);
     }
-    if let Some(latest_event_at) = summary.latest_event_at {
-        internal.touch_at_least(latest_event_at);
+    if let Some(at) = summary.latest_activity_at() {
+        internal.touch_at_least(at);
     }
     internal.events = events;
     internal
@@ -3044,8 +3065,8 @@ fn reconcile_session_with_event_summary_and_recorders(
             session.task.prompt = title.clone();
         }
     }
-    if let Some(latest_event_at) = summary.latest_event_at {
-        session.updated_at = session.updated_at.max(latest_event_at);
+    if let Some(at) = summary.latest_activity_at() {
+        session.updated_at = session.updated_at.max(at);
     }
     if let Some(started_at) = summary.started_at {
         session.started_at =
@@ -3855,6 +3876,7 @@ fn legacy_internal_session_from_summary_and_recorders(
 ) -> InternalSession {
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
+    let active_at = summary.latest_activity_at();
     let wait = summary.wait.clone();
     let execution_ended = summary.recorder_ended_its_execution();
     let status = summary.status.unwrap_or(SessionStatus::Completed);
@@ -3865,6 +3887,7 @@ fn legacy_internal_session_from_summary_and_recorders(
     };
 
     let mut internal = InternalSession {
+        created_from_request: false,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -3889,6 +3912,9 @@ fn legacy_internal_session_from_summary_and_recorders(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: summary
                     .workspace_provider
                     .unwrap_or_else(|| "in_place".to_string()),
@@ -3908,7 +3934,7 @@ fn legacy_internal_session_from_summary_and_recorders(
             llm_provider: None,
             status: status.clone(),
             created_at: started_at.unwrap_or(now),
-            updated_at: summary.latest_event_at.or(started_at).unwrap_or(now),
+            updated_at: active_at.or(started_at).unwrap_or(now),
             started_at,
             ended_at,
             parent_session_ids: Vec::new(),
@@ -3968,8 +3994,14 @@ pub(crate) fn event_timestamp_to_ms(timestamp: u64) -> u64 {
 }
 
 /// An event timestamp as a time: legacy recordings carry seconds, current
-/// events milliseconds.
+/// events milliseconds. `0` is an event without a time of its own (the
+/// usage gap marker, built from defaults), not 1970-01-01: `None`, so it
+/// moves neither a session's start (the earliest event's time) nor its
+/// latest update.
 pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+    if timestamp == 0 {
+        return None;
+    }
     let seconds = timestamp < SECONDS_TIMESTAMP_BOUND;
     let timestamp = i64::try_from(timestamp).ok()?;
     if seconds {
@@ -3984,8 +4016,13 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
         .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
 }
 
-pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
-    load_session_events_with_ahr(state, session_id).await.events
+/// `caller` names the reader on `ah_hub_history_loads_total` ([`count_history_load`]).
+pub(crate) async fn load_session_events(
+    state: &AppState,
+    session_id: &str,
+    caller: &'static str,
+) -> Vec<SessionEvent> {
+    load_session_events_with_ahr(state, session_id, caller).await.events
 }
 
 /// Load merged SQL/cache and AHR histories for a task projection page.
@@ -4069,11 +4106,13 @@ fn session_ids_from_event_maps(
 pub(crate) async fn load_session_events_with_ahr(
     state: &AppState,
     session_id: &str,
+    caller: &'static str,
 ) -> LoadedSessionEvents {
     load_session_events_from(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         session_id,
+        caller,
     )
     .await
 }
@@ -4085,8 +4124,9 @@ async fn load_session_events_from(
     store: &dyn crate::models::SessionStore,
     recordings_dir: Option<&FsPath>,
     session_id: &str,
+    caller: &'static str,
 ) -> LoadedSessionEvents {
-    count_history_load("session_events", session_id);
+    count_history_load("session_events", caller, session_id);
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
@@ -4131,11 +4171,13 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
 }
 
 /// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
-/// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
-/// `source` names the reader: `session_events`, `wait_state`.
-pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
+/// export it as `ah_hub_history_loads_total{source, caller}` (HHP audit X1).
+/// `source` names what was read (`session_events`, `wait_state`), `caller`
+/// the call site that read it (production 0.6.18 HF-warmth: a rate no
+/// request route explained could not be told apart by source alone).
+pub(crate) fn count_history_load(source: &'static str, caller: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
+    ah_hub_metrics::hub().history_loads_total.with(&[source, caller]).inc();
     #[cfg(test)]
     {
         *HISTORY_LOADS_BY_SESSION
@@ -4175,8 +4217,9 @@ pub(crate) async fn load_session_history(
     store: &dyn crate::models::SessionStore,
     recordings_dir: Option<&FsPath>,
     session_id: &str,
+    caller: &'static str,
 ) -> Vec<SessionEvent> {
-    load_session_events_from(store, recordings_dir, session_id).await.events
+    load_session_events_from(store, recordings_dir, session_id, caller).await.events
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4487,7 +4530,7 @@ async fn event_anchor_for_session(
     state: &AppState,
     session_id: &str,
 ) -> (Option<usize>, Option<u64>) {
-    let events = load_session_events(state, session_id).await;
+    let events = load_session_events(state, session_id, "event_anchor").await;
     events
         .iter()
         .enumerate()
@@ -4635,8 +4678,7 @@ async fn build_timeline_data(
         }
     }
 
-    let provider_label =
-        session_snapshot_provider_label(&internal_session.session.workspace.snapshot_provider);
+    let provider_label = session_snapshot_provider_label(&internal_session.session.workspace);
     // The session's current/active snapshot is the most recent one on the
     // timeline; it is pinned so time-travel/branch flows are not broken.
     let active_snapshot_id = snapshots
@@ -5223,6 +5265,13 @@ pub async fn create_session(
         // The name the store claims for the session when its row is written
         // (Session-Handles.md SH-AREQ5); a held one is refused, as `409`.
         if let serde_json::Value::Object(map) = &mut config {
+            // This server creates the session from the request
+            // (`InternalSession::created_from_request`), read back after a
+            // restart as the other server-created sessions' marker is.
+            map.insert(
+                crate::models::PERSISTED_CREATED_FROM_REQUEST_KEY.to_string(),
+                json!(true),
+            );
             if let Some(name) = request.name.as_deref() {
                 map.insert(
                     ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
@@ -5355,6 +5404,7 @@ pub async fn create_session(
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: origin_front_end.clone(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     };
 
@@ -5401,6 +5451,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        created_from_request: true,
         extensions_request: None,
         // The consent the evaluation scheduler enforces, as for a task.
         manager_request: request.manager.clone(),
@@ -5422,6 +5473,9 @@ pub async fn create_session(
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::Off),
+                transport: None,
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
@@ -6838,6 +6892,7 @@ pub async fn session_view(
         crate::wait_state::copy_rows_into(&state, std::iter::once(&mut internal_session.session))
             .await;
     }
+    crate::recording_summaries::raise_to_latest_record(&state, &mut internal_session.session).await;
     if allow_unscoped_sessions(&state)
         && status_carries_failure_reason(&internal_session.session.status)
         && internal_session.session.activity.failure_reason.is_none()
@@ -6863,7 +6918,7 @@ pub async fn session_view(
         internal_session.session.activity.cache_warmth = state
             .cache_warmth
             .session_warmth(&internal_session.session, || async {
-                load_session_events_with_ahr(&state, &session_id).await.events
+                load_session_events_with_ahr(&state, &session_id, "session_detail").await.events
             })
             .await;
     }
@@ -7410,6 +7465,12 @@ async fn create_hosted_session_branch(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
+                &parent.session.workspace,
+                &parent.session.workspace.snapshot_provider,
+            )),
+            transport: None,
             snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
             snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
@@ -7465,6 +7526,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        created_from_request: true,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -7957,6 +8019,12 @@ async fn create_session_branch_from_request(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
+            branch_id: None,
+            continuous_snapshots: Some(crate::auto_snapshot::inherited_continuous_snapshots(
+                &parent.session.workspace,
+                &child_snapshot_provider,
+            )),
+            transport: None,
             snapshot_provider: child_snapshot_provider,
             snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
@@ -8012,6 +8080,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        created_from_request: true,
         extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
@@ -8202,7 +8271,8 @@ pub async fn list_session_fs_snapshots(
         return relay_direct_session_answer::<ListSessionFsSnapshotsResponse>(answer, "snapshots");
     }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
-    let snapshots_disabled = fs_snapshots_disabled(&load_session_events(&state, &session_id).await);
+    let snapshots_disabled =
+        fs_snapshots_disabled(&load_session_events(&state, &session_id, "fs_snapshots").await);
     let mut snapshots: Vec<_> = data
         .fs_snapshots
         .into_iter()
@@ -12166,6 +12236,7 @@ fn session_prompt_delivery_response(
     state: ah_local_db::SessionDeliveryState,
     structured_prompt_unavailable: Option<String>,
     recorded_error: Option<String>,
+    prompt_status: Option<ah_local_db::PromptStatus>,
 ) -> SessionPromptResponse {
     use ah_local_db::SessionDeliveryState;
 
@@ -12223,6 +12294,9 @@ fn session_prompt_delivery_response(
         accepted,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
+        // How far an accepted message got into the agent; nothing for one
+        // that was not accepted.
+        prompt_status: prompt_status.filter(|_| accepted).map(|status| status.as_str().to_string()),
         stop_reason,
         stop_detail,
         limit_chars: None,
@@ -12546,6 +12620,7 @@ async fn deliver_admitted_prompt(
             accepted: false,
             operation_id: None,
             delivery_state: None,
+            prompt_status: None,
             stop_reason: Some("context_limit".into()),
             stop_detail: None,
             limit_chars: Some(MAX_CONTEXT_CHARS),
@@ -12566,6 +12641,7 @@ async fn deliver_admitted_prompt(
                 accepted: false,
                 operation_id: None,
                 delivery_state: None,
+                prompt_status: None,
                 stop_reason: Some("context_limit".into()),
                 stop_detail: None,
                 limit_chars: Some(MAX_CONTEXT_CHARS),
@@ -12602,7 +12678,8 @@ async fn deliver_admitted_prompt(
             operation_id,
             operation.state,
             None,
-            operation.last_error,
+            operation.last_error.clone(),
+            Some(operation.prompt_status()),
         ))),
         (Err(error), Some(operation))
             if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
@@ -12616,7 +12693,8 @@ async fn deliver_admitted_prompt(
                 operation_id,
                 operation.state,
                 unavailable,
-                operation.last_error.or_else(|| Some(error.to_string())),
+                operation.last_error.clone().or_else(|| Some(error.to_string())),
+                Some(operation.prompt_status()),
             )))
         }
         (Err(error), Some(_)) => Err(error),
@@ -12823,7 +12901,7 @@ pub async fn get_session_participants(
 ) -> ServerResult<Json<SessionParticipantsResponse>> {
     // Authorize access to the session (tenant scoping) before reading.
     let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participants").await;
     let roster = SessionRoster::from_events(&events).with_owner();
     let mut attachments: Vec<SessionAttachment> =
         launch_terminal_attachment(&state, &tenant_ctx, &session)
@@ -12929,7 +13007,7 @@ pub async fn remove_session_participant(
     Path((session_id, participant_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participant_remove").await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
         .get(&participant_id)
@@ -12966,7 +13044,7 @@ pub async fn downgrade_session_participant(
 ) -> ServerResult<Json<RosterEntry>> {
     let _req = body.map(|Json(b)| b).unwrap_or_default();
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "participant_downgrade").await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
         .get(&participant_id)
@@ -13100,7 +13178,7 @@ pub async fn get_session_logs(
     }
 
     let stored_logs = state.session_store.get_session_logs(&session_id, &query).await?;
-    let event_logs = load_session_events(&state, &session_id)
+    let event_logs = load_session_events(&state, &session_id, "session_logs")
         .await
         .into_iter()
         .filter_map(session_event_log_entry)
@@ -13509,6 +13587,75 @@ mod fs_snapshots_policy_tests {
             metadata(json!({"fs_snapshots": "zfs"})),
             metadata(json!({"fs_snapshots": "disable"})),
         ]));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_provider_label_tests {
+    use super::*;
+
+    fn workspace(provider: &str, transport: Option<&str>) -> WorkspaceInfo {
+        let mut workspace: WorkspaceInfo =
+            serde_json::from_value(json!({ "snapshotProvider": provider, "mountPath": "/w" }))
+                .expect("a workspace record");
+        workspace.transport = transport.map(str::to_string);
+        workspace
+    }
+
+    /// An AgentHarborFS record's `transport` decides its timeline snapshots'
+    /// label and whether they capture content, whatever the provider says
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): an interpose
+    /// branch's are metadata-only, a kernel transport's are not.
+    #[test]
+    fn the_recorded_transport_labels_an_agentharborfs_sessions_snapshots() {
+        for (transport, label, reportable) in [
+            ("interpose", "agentharborfs-interpose", false),
+            ("fuse", "agentharborfs", true),
+            ("fskit", "agentharborfs", true),
+            ("winfsp", "agentharborfs", true),
+        ] {
+            let shown =
+                session_snapshot_provider_label(&workspace("agentharborfs", Some(transport)));
+            assert_eq!(shown, label, "{transport}");
+            assert_eq!(
+                session_snapshot_reportability(&shown, 10) != SnapshotReportability::NotReportable,
+                reportable,
+                "{transport}"
+            );
+        }
+        // The provider string does not override the recorded transport.
+        assert_eq!(
+            session_snapshot_provider_label(&workspace("agentharborfs-interpose", Some("fuse"))),
+            "agentharborfs"
+        );
+    }
+
+    /// A record without a transport (an older row, or a REST session whose
+    /// provider holds a working-copy mode) is labelled from the provider
+    /// string, as before.
+    #[test]
+    fn a_record_without_a_transport_falls_back_to_the_provider() {
+        for (provider, label) in [
+            ("overlay_interpose", "agentharborfs-interpose"),
+            ("agentharborfs-interpose", "agentharborfs-interpose"),
+            ("agentharborfs", "agentharborfs"),
+            ("zfs", "zfs"),
+            ("btrfs", "btrfs"),
+            ("git", "git"),
+            ("in_place", "agentharborfs"),
+            ("", "agentharborfs"),
+        ] {
+            assert_eq!(
+                session_snapshot_provider_label(&workspace(provider, None)),
+                label,
+                "{provider:?}"
+            );
+        }
+        assert_eq!(
+            session_snapshot_provider_label(&workspace("agentharborfs", Some("  "))),
+            "agentharborfs",
+            "a blank transport is none"
+        );
     }
 }
 
@@ -15344,7 +15491,7 @@ async fn legacy_session_timeline(
         ahr_event_count,
         ahr_events_path,
         ..
-    } = load_session_events_with_ahr(state, session_id).await;
+    } = load_session_events_with_ahr(state, session_id, "session_event_sse").await;
 
     let session_id = session_id.to_string();
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
@@ -17554,7 +17701,7 @@ pub async fn get_session_events_history(
     }
     let limit = query.limit.min(200);
 
-    let all_events = load_session_events(&state, &session_id).await;
+    let all_events = load_session_events(&state, &session_id, "events_history").await;
 
     let total_count = all_events.len();
 
@@ -17978,6 +18125,7 @@ mod tests {
             SessionDeliveryState::Rejected,
             Some("session session-a: no live prompt subscriber".to_string()),
             Some("an older transport error".to_string()),
+            Some(ah_local_db::PromptStatus::Accepted),
         );
         assert!(!unavailable.accepted);
         assert_eq!(
@@ -17996,6 +18144,7 @@ mod tests {
             SessionDeliveryState::Uncertain,
             None,
             Some("transport error: session fork failed".to_string()),
+            None,
         );
         assert_eq!(uncertain.stop_reason.as_deref(), Some("delivery_uncertain"));
         assert_eq!(
@@ -18010,8 +18159,14 @@ mod tests {
             SessionDeliveryState::Delivered,
             None,
             Some("an error from a retried earlier attempt".to_string()),
+            Some(ah_local_db::PromptStatus::Processed),
         );
         assert!(delivered.accepted);
+        assert_eq!(delivered.prompt_status.as_deref(), Some("processed"));
+        assert_eq!(
+            unavailable.prompt_status, None,
+            "a prompt that was not accepted has no prompt status"
+        );
         assert_eq!(
             delivered.stop_detail, None,
             "a delivered prompt has no cause to report, however its attempts went"
@@ -19001,6 +19156,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            created_from_request: false,
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -19127,6 +19283,9 @@ mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "vm".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/home/agent/agent-harbor".to_string(),
@@ -20860,6 +21019,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            created_from_request: false,
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -21014,6 +21174,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            created_from_request: false,
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -22184,6 +22345,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            created_from_request: false,
             extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
@@ -23010,7 +23172,11 @@ mod tests {
             )
             .await
             .expect("inbox");
-            if let Some(item) = inbox.items.iter().find(|item| item.session.id == id) {
+            if let Some(item) = inbox
+                .items
+                .iter()
+                .find(|item| item.session.as_ref().expect("a session item").id == id)
+            {
                 shown.push(format!("inbox ({:?})", item.kind));
             }
             shown
@@ -23107,7 +23273,11 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{id}: {error:?}"));
                 let detail = serde_json::to_value(&detail).expect("detail json");
-                let item = inbox.items.iter().find(|item| item.session.id == *id).cloned();
+                let item = inbox
+                    .items
+                    .iter()
+                    .find(|item| item.session.as_ref().expect("a session item").id == *id)
+                    .cloned();
                 seen.push((id.to_string(), InChannels { list, detail, item }));
             }
             seen
@@ -23125,7 +23295,10 @@ mod tests {
                 self.detail["awaiting_input"],
                 self.detail["state"],
                 self.detail["liveness"],
-                self.item.as_ref().map(|item| (&item.kind, &item.session.status)),
+                self.item.as_ref().map(|item| (
+                    &item.kind,
+                    &item.session.as_ref().expect("a session item").status
+                )),
             )
         }
     }
@@ -23410,7 +23583,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if !waits && *state != "ended" {
                 assert_eq!(
@@ -23667,7 +23844,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if *status == SessionStatus::Interrupted {
                 assert_eq!(
@@ -25184,7 +25365,7 @@ mod recorder_table_tests {
                 readers.spawn(async move {
                     match round % 3 {
                         // A history load (cache warmth, inbox, budget, SSE).
-                        0 => drop(load_session_events(&state, &id).await),
+                        0 => drop(load_session_events(&state, &id, "test").await),
                         // GET /sessions/{id}: the history and the sync
                         // reconcile with the recorder after it.
                         1 => drop(require_tenant_session(&state, &tenant, &id).await),

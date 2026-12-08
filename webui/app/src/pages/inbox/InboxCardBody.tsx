@@ -37,7 +37,12 @@ import { ApprovalRequestVM } from '@agent-harbor/webui-shared/viewmodel/approval
 import { DomainApprovalVM } from '@agent-harbor/webui-shared/viewmodel/domain-approval-vm';
 import { LoginRequestVM } from '@agent-harbor/webui-shared/viewmodel/login-request-vm';
 import { SudoApprovalVM } from '@agent-harbor/webui-shared/viewmodel/sudo-approval-vm';
-import { inboxSessionTitle } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  hasSession,
+  inboxItemKey,
+  inboxSessionTitle,
+  type SessionInboxItem,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import { AreqCard } from '../../components/changes-sidebar/AreqCard';
 import { InboxItemSummary } from '../../components/inbox/InboxItemSummary';
@@ -62,7 +67,7 @@ const isReframed = (item: InboxItem) => item.managerDisposition?.kind === 'refra
 /** One card's body: its kind's form, collapsed, or answered. */
 export function InboxCardBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
   const vm = props.vm;
-  const key = () => props.card.item.session.id;
+  const key = () => inboxItemKey(props.card.item);
   let box: HTMLDivElement | undefined;
 
   // The person works in this card: a read must not replace it (INBP-5).
@@ -117,7 +122,7 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
   return (
     <p class="flex items-center gap-2 text-xs text-secondary" data-testid="inbox-card-answered">
       <span>Answered</span>
-      <Show when={withdraw()}>
+      <Show when={hasSession(props.item) && withdraw()}>
         {undo => (
           <>
             <span aria-hidden="true">·</span>
@@ -130,8 +135,8 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
                 event.stopPropagation();
                 setUndoing(true);
                 try {
-                  await undo()(props.item);
-                  props.vm.unmarkAnswered(props.item.session.id);
+                  if (hasSession(props.item)) await undo()(props.item);
+                  props.vm.unmarkAnswered(inboxItemKey(props.item));
                 } finally {
                   setUndoing(false);
                 }
@@ -146,12 +151,58 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
   );
 }
 
-/** The kind's own form. */
+/**
+ * The kind's own form: a session's item's ({@link SessionKindBody}), or what
+ * an item no session raised shows ({@link SessionlessBody}).
+ */
 function KindBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
+  const sessionItem = () => (hasSession(props.card.item) ? props.card.item : undefined);
+  return (
+    <Show when={sessionItem()} fallback={<SessionlessBody vm={props.vm} item={props.card.item} />}>
+      {item => <SessionKindBody vm={props.vm} item={item()} />}
+    </Show>
+  );
+}
+
+/**
+ * An item no session raised. A note (specs/Inbox-Prioritization.md § Inbox
+ * Items, `unreviewed_note`) is not answered here: only the user reviews it,
+ * on the Notes page, so the card links there, with where and when it was
+ * captured.
+ */
+function SessionlessBody(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element {
+  return (
+    <>
+      <InboxItemSummary item={props.item} serverNowMs={props.vm.serverNow()} />
+      <Show when={props.item.kind === 'unreviewed_note' && props.item.note}>
+        {note => (
+          <p class="flex flex-wrap items-center gap-2 pl-7 text-xs text-secondary">
+            <span data-testid="inbox-card-note-surface">{note().surface}</span>
+            <a
+              class="btn btn-ghost btn-sm focus-ring"
+              href={props.vm.itemHref(props.item)}
+              data-testid="inbox-card-open-note"
+              onClick={event => {
+                if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+                event.preventDefault();
+                props.vm.openSession(props.item);
+              }}
+            >
+              Review the note
+            </a>
+          </p>
+        )}
+      </Show>
+    </>
+  );
+}
+
+/** The form of a session's item, by its kind. */
+function SessionKindBody(props: { vm: InboxPageVM; item: SessionInboxItem }): JSX.Element {
   const vm = props.vm;
-  const item = () => props.card.item;
+  const item = () => props.item;
   const services = vm.cardServices;
-  const done = () => vm.markAnswered(item().session.id);
+  const done = () => vm.markAnswered(inboxItemKey(item()));
   const summary = () => <InboxItemSummary item={item()} serverNowMs={vm.serverNow()} />;
 
   return (
@@ -213,7 +264,7 @@ function KindBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
 }
 
 /** Reads once per wait (the item's `id`), so a refresh of the same wait reads nothing. */
-function useOnce<T>(item: InboxItem, read: (item: InboxItem) => Promise<T>) {
+function useOnce<T>(item: SessionInboxItem, read: (item: SessionInboxItem) => Promise<T>) {
   const [data] = createResource(
     () => item.id,
     async () => {
@@ -245,7 +296,7 @@ function ReadFailed(props: { error: string }): JSX.Element {
 
 function QuestionBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
   fallback: JSX.Element;
 }): JSX.Element {
@@ -279,7 +330,7 @@ function QuestionBody(props: {
 
 function FeedbackBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
   fallback: JSX.Element;
 }): JSX.Element {
@@ -324,7 +375,7 @@ function FeedbackBody(props: {
 
 function EndedTurnBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
 }): JSX.Element {
   const services = props.vm.cardServices;
@@ -386,8 +437,8 @@ function EndedTurnBody(props: {
 
 function ApprovalBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
-  fetch: (item: InboxItem) => Promise<import('@agent-harbor/rest-client').ApprovalRequest[]>;
+  item: SessionInboxItem;
+  fetch: (item: SessionInboxItem) => Promise<import('@agent-harbor/rest-client').ApprovalRequest[]>;
   onDone: () => void;
 }): JSX.Element {
   const requests = useOnce(props.item, props.fetch);
@@ -414,8 +465,8 @@ function ApprovalBody(props: {
 }
 
 function LoginBody(props: {
-  item: InboxItem;
-  fetch: (item: InboxItem) => Promise<import('@agent-harbor/rest-client').LoginRequest[]>;
+  item: SessionInboxItem;
+  fetch: (item: SessionInboxItem) => Promise<import('@agent-harbor/rest-client').LoginRequest[]>;
   onDone: () => void;
 }): JSX.Element {
   const requests = useOnce(props.item, props.fetch);
@@ -437,7 +488,7 @@ function LoginBody(props: {
 
 function SecurityBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   gate: 'sudo' | 'egress';
   onDone: () => void;
 }): JSX.Element {
@@ -497,9 +548,9 @@ function SecurityBody(props: {
 
 function AreqBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   fetch: (
-    item: InboxItem,
+    item: SessionInboxItem,
   ) => Promise<import('../../components/changes-sidebar/changes-api').Areq | undefined>;
   onDone: () => void;
 }): JSX.Element {
@@ -524,12 +575,16 @@ function AreqBody(props: {
 }
 
 /** The command's terminal, interactive, bounded (INBP-12; AAH-AREQ5). */
-function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => void }): JSX.Element {
+function CommandBody(props: {
+  vm: InboxPageVM;
+  item: SessionInboxItem;
+  onDone: () => void;
+}): JSX.Element {
   const services = props.vm.cardServices;
   const command = () => props.item.command!;
   const terminal = () => services.commandTerminal?.(props.item);
   const [busy, setBusy] = createSignal(false);
-  const act = (run: ((item: InboxItem) => Promise<void>) | undefined, finish: boolean) =>
+  const act = (run: ((item: SessionInboxItem) => Promise<void>) | undefined, finish: boolean) =>
     run
       ? async () => {
           setBusy(true);
@@ -619,7 +674,7 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
  * task page's activity feed, read-only, scrolled to the end, read only when
  * opened. Escape closes it.
  */
-export function InboxPeek(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element {
+export function InboxPeek(props: { vm: InboxPageVM; item: SessionInboxItem }): JSX.Element {
   const read = props.vm.cardServices.sessionEvents;
   const [events] = createResource(
     () => props.item.session.id,

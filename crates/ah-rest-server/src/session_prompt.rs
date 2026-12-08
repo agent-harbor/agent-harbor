@@ -127,6 +127,9 @@ pub(crate) async fn session_prompt_snapshot(
     db: &Database,
     session_id: &str,
     session: &Session,
+    // The configuration inputs of the task the executor launches
+    // (`crate::task_config`), which a fresh assembly resolves from.
+    task: Option<&crate::task_config::TaskConfigInputs>,
     extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<PromptSnapshot>> {
@@ -140,6 +143,7 @@ pub(crate) async fn session_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Recorded,
+        task,
         extensions_request,
         entitlement,
     )
@@ -188,6 +192,7 @@ pub(crate) async fn placement_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Given(scope),
+        None,
         extensions_request,
         entitlement,
     )
@@ -225,12 +230,14 @@ enum ScopeSource {
 
 /// The session's prompt snapshot and whether it is already recorded, or
 /// `None` when the session gets no assembled prompt.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_session_prompt(
     db: &Database,
     org_id: &str,
     session_id: &str,
     session: &Session,
     scope_source: ScopeSource,
+    task: Option<&crate::task_config::TaskConfigInputs>,
     extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<(PromptSnapshot, bool)>> {
@@ -300,6 +307,7 @@ async fn resolve_session_prompt(
             let task = crate::extensions_consume::resolve_prompt_task_set(
                 db,
                 &scope,
+                task,
                 extensions_request,
                 &extension_store,
                 entitlement,

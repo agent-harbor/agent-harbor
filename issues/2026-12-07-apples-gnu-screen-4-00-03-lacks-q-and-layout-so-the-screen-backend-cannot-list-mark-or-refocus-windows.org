@@ -1,0 +1,82 @@
+#+TITLE: Apple's GNU screen 4.00.03 lacks =-Q= and =layout=, so the screen backend cannot list, mark or refocus windows with it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 9bfc5a55d8 (=m3-mac=, M3 of =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=), macOS 26.5 on Apple silicon (m3), =/usr/bin/screen= "Screen version 4.00.03 (FAU) 23-Oct-06"
+  :area: =crates/ah-mux/src/screen.rs=; =crates/ah-tui/tests/workspace_tools_screen.rs=; =specs/Terminal-Multiplexers/GNU-Screen.md=
+  :severity: low (macOS users who run ah under the screen that ships with the OS get no window lookup; the dev shell's screen 5.0.1 works)
+  :END:
+
+* Observed
+
+  The screen macOS ships in =/usr/bin/screen= is GNU screen 4.00.03 (2006).
+  Against a private =SCREENDIR= session it:
+
+  - refuses =-Q= outright: =screen -S <s> -Q windows= prints the usage text
+    and =Error: Unknown option -Q=, exit 1;
+  - accepts =-X layout new x= and =-X layout dump <file>= with exit 0 (a
+    =-X= command is sent, not checked), but does nothing: no dump file is
+    written, because 4.00.03 has no =layout= command;
+  - exits 1 from =screen --version= and =screen -v=, although it prints
+    its version.
+
+  So with Apple's screen first on =PATH=:
+
+  - =a_split_tool_under_screen_opens_in_the_viewer_and_screen_is_not_split=
+    (=crates/ah-tui/tests/workspace_tools_screen.rs=) fails in its fixture:
+    the region count it reads from =layout dump= never appears, and the
+    assertion "the display shows one region" fails after its 30 s wait
+    (line 163). With the dev shell's screen 5.0.1 the same test passes.
+  - Read from the code: =ScreenMultiplexer::window_records= and the
+    =list_windows= fallback both use =-Q windows=, so every window listing
+    is empty or =None= on 4.00.03. =open_window= then never finds a
+    window it opened before (pressing a tool's key again opens another
+    window instead of focusing it), and =find_tagged_panes= returns
+    =NotAvailable=. =init_agent_harbor_screen_layout= and =open_window='s
+    =layout new= are silently ignored.
+  - Read from the code: =is_available= and =version= require
+    =screen --version= to exit 0, so on 4.00.03 the backend reports screen
+    unavailable and its version as unknown.
+
+* Expected
+
+  =specs/Terminal-Multiplexers/GNU-Screen.md= § Detection and Version
+  Compatibility: "This integration assumes GNU Screen with support for
+  regions (=split=) and =stuff=, available in widely-deployed 4.x+
+  versions", and § Cross-Platform Notes, macOS: "the Apple-supplied version
+  may lag behind upstream". 4.00.03 is a 4.x release, so by the spec it is
+  supported, yet the backend depends on =-Q= and =layout=, which it lacks.
+  Either the spec states the real minimum (the first release with =-Q= and
+  =layout=) and =ah= says so when it meets an older screen (=ah health=,
+  and the backend refusing rather than silently opening duplicates), or the
+  backend keeps a working path without =-Q=. Which one is a spec decision.
+
+* Evidence
+
+  - Commands run on m3, 2026-12-07, in a private =SCREENDIR=
+    (=mktemp -d=), session stopped with =-X quit= afterwards:
+    =/usr/bin/screen -dmS <s>=; =-S <s> -Q windows= (usage, "Unknown option
+    -Q", rc 1); =-S <s> -X layout dump <dir>/dump= (rc 0, no file);
+    =/usr/bin/screen --version= (rc 1).
+  - =cargo nextest run -p ah-tui --test workspace_tools_screen= with a
+    =PATH= whose first =screen= is =/usr/bin/screen=: 0 passed, 1 failed
+    (=workspace_tools_screen.rs:163=); with the dev shell's 5.0.1: 1 passed.
+
+* Notes
+
+  - The dev shell (=flake.nix=) provides screen 5.0.1, so the M3 suites
+    run against a supported release; only a user's own =PATH= reaches
+    Apple's.
+  - Found during the macOS verification of M3; M3 does not change the
+    screen backend's version handling.
+
+* Related
+
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3
+    (Verification, macOS 26.5 run)
+  - =specs/Terminal-Multiplexers/GNU-Screen.md= § Detection and Version
+    Compatibility, § Cross-Platform Notes
+  - =issues/2026-12-04-ah-health-recommends-zellij-0-43-1-or-older-though-the-minimum-is-now-0-44.org=
+    (the same kind of gap for zellij)

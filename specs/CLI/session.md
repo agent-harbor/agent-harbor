@@ -634,18 +634,23 @@ ah session run <SESSION_ID> <PROCESS> [ARGS...]
 ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
-  Launch a process (e.g., VS Code, debugger) inside the session namespace to
-  inspect the filesystem and running processes safely.
+  Launch a process (e.g., VS Code, debugger) in the session's workspace and
+  runtime context, as the `--` form below describes, to inspect the filesystem
+  and running processes.
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
-  with the session's workspace as its working directory: directly for a local
-  session (for a snapshot session, whose workspace is a clone bound over the
-  source path, in a path-preserving view of that workspace, where `sudo` is
-  unavailable), inside the container or VM for a devcontainer or VM session, and on
-  the session's executor over its terminal channel for a remote one. `--tty`
-  allocates a terminal for an interactive tool. It runs with the caller's
-  rights, not under the agent's sandbox policy. This is how the session TUI's
-  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+  with the session's workspace as its working directory: for a local session,
+  where its agent sees the workspace (for a session whose workspace is bound
+  over the source path — a ZFS or Btrfs clone, or on Linux an AgentHarborFS
+  branch made through the kernel transport — in the same path-preserving view,
+  at the source path, where `sudo` is unavailable; for any other AgentHarborFS
+  session, interpose or off Linux, in the branch directory its agent works in,
+  with no namespace; otherwise directly in the workspace), inside the container or VM
+  for a devcontainer or VM session, and on the session's executor over its
+  terminal channel for a remote one. `--tty` allocates a terminal for an
+  interactive tool. It runs with the caller's rights, not under the agent's
+  sandbox policy. This is how the session TUI's workspace tools run
+  (TUI-PRD.md "Task Window and Workspace Tools").
 
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
@@ -1896,7 +1901,10 @@ the home dataset bound over the canonical workspace path
 `show` additionally prints an `Isolated:` line naming the clone's
 dataset/subvolume identifier and the path it is bound at, so an operator (or a
 coordinator watching `ah agent monitor`) can tell a safely isolated run from one
-running in place. A provider recorded as `unrecorded` is rendered distinctly
+running in place. An AgentHarborFS workspace has no dataset, so for an
+AgentHarborFS session, bound over the source path or not, the line names the
+branch id and the transport the branch was made through instead
+(`Isolated:  agentharborfs branch <id> (fuse)`; operator, 2026-12-04). A provider recorded as `unrecorded` is rendered distinctly
 from a confirmed `in_place`, so an unrecorded provider is never presented as a
 confirmed in-place run.
 

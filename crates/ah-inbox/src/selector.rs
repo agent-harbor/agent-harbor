@@ -53,11 +53,17 @@ pub enum InboxItemKind {
     /// A command the agent started waits on a terminal prompt and was
     /// handed to a person.
     InteractiveCommand,
+    /// A call's verdict the user has not yet confirmed or discarded. No
+    /// agent waits on it, so no cache ages.
+    CallVerdict,
+    /// A rough note the user has not reviewed yet. No agent waits on it, so
+    /// no cache ages, and no session raised it.
+    UnreviewedNote,
 }
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 10] = [
+    pub const ALL: [InboxItemKind; 12] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
@@ -68,6 +74,8 @@ impl InboxItemKind {
         InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict,
+        InboxItemKind::UnreviewedNote,
     ];
 
     /// Whether the agent is stopped while the item waits. Only a stopped
@@ -77,7 +85,22 @@ impl InboxItemKind {
     pub fn agent_stopped(self) -> bool {
         !matches!(
             self,
-            InboxItemKind::AsyncFeedback | InboxItemKind::AreqApproval
+            InboxItemKind::AsyncFeedback
+                | InboxItemKind::AreqApproval
+                | InboxItemKind::CallVerdict
+                | InboxItemKind::UnreviewedNote
+        )
+    }
+
+    /// Whether the item is something the user keeps, not an agent's wait:
+    /// no agent waits on it at all (a call's verdict, a rough note). Its
+    /// explanation says only how long it has waited; the server names the
+    /// item before it (`specs/Inbox-Prioritization.md` § Inbox Items, "What
+    /// it shows").
+    pub fn awaits_no_agent(self) -> bool {
+        matches!(
+            self,
+            InboxItemKind::CallVerdict | InboxItemKind::UnreviewedNote
         )
     }
 
@@ -94,6 +117,8 @@ impl InboxItemKind {
             InboxItemKind::SecurityApproval => "security_approval",
             InboxItemKind::AreqApproval => "areq_approval",
             InboxItemKind::InteractiveCommand => "interactive_command",
+            InboxItemKind::CallVerdict => "call_verdict",
+            InboxItemKind::UnreviewedNote => "unreviewed_note",
         }
     }
 }
@@ -103,8 +128,9 @@ impl InboxItemKind {
 pub struct InboxCandidate {
     /// The item's id, stable while it waits.
     pub id: String,
-    /// The session the item belongs to.
-    pub session_id: String,
+    /// The session the item belongs to; `None` for an item no session
+    /// raised (an unreviewed note).
+    pub session_id: Option<String>,
     pub kind: InboxItemKind,
     /// The session's user-set level.
     pub priority: SessionPriority,

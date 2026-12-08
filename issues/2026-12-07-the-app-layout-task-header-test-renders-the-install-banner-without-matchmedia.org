@@ -1,0 +1,27 @@
+#+TITLE: The app-layout task-header test renders the install banner without matchMedia
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/routes/__tests__/app-layout-task-header.test.tsx=, =webui/app/src/lib/pwa/install-offer.ts=, =InstallAppBanner=
+  :owner: [[file:../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org][Agent-Harbor-Phone.milestones.org]] PHN-M1 (the install offer, 3704cd9966e)
+  :spec: [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] TDP-AREQ2; [[file:../specs/Public/Phone-PWA.md][Phone-PWA.md]] (the install offer)
+  :END:
+
+* Observed
+
+  The three =tdp_areq2_*= tests of =app-layout-task-header.test.tsx= fail with
+  =TypeError: host.matchMedia is not a function= at
+  =createInstallOffer src/lib/pwa/install-offer.ts:114=
+  (=host.matchMedia('(pointer: coarse)')=), reached from =InstallAppBanner= in
+  the app layout. The test's host (jsdom) has no =matchMedia=, and the
+  install offer does not guard for it. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]] TDP-AREQ2 (the tests' subject):
+  the layout renders on every route. A host without =matchMedia= (jsdom, an
+  old browser) gets no install offer rather than an exception; or the test
+  supplies =matchMedia= as the other layout tests do.

@@ -186,6 +186,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let config = UnifiedServerConfig {
         pid_file_path,
+        startup_service: false,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
