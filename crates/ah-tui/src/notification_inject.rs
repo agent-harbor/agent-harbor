@@ -369,6 +369,33 @@ impl ComposerModel {
     }
 }
 
+/// `bytes` without the keys that submit the composer, by
+/// [`ComposerModel`]'s own rule (a carriage return, a line feed, the kitty
+/// keyboard protocol's Enter), and how many were left out. Every other key,
+/// an escape sequence whole, and the text of a bracketed paste (whose line
+/// breaks submit nothing) are kept in order. An incomplete sequence at the
+/// end is kept.
+fn without_submit_keys(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let mut model = ComposerModel::default();
+    let mut kept = Vec::with_capacity(bytes.len());
+    // The bytes of the key being read, until the parser is back between keys.
+    let mut key = Vec::new();
+    let mut dropped = 0;
+    for &byte in bytes {
+        key.push(byte);
+        if model.observe(&[byte]).submitted {
+            dropped += 1;
+            key.clear();
+            continue;
+        }
+        if matches!(model.parser, InputParser::Ground | InputParser::Paste(_)) {
+            kept.append(&mut key);
+        }
+    }
+    kept.append(&mut key);
+    (kept, dropped)
+}
+
 /// The characters (UTF-8 start bytes and ASCII) in `bytes`.
 fn count_chars(bytes: &[u8]) -> usize {
     bytes.iter().filter(|byte| !(0x80..=0xbf).contains(*byte)).count()
@@ -457,16 +484,19 @@ impl PromptGate {
         self.boundary
     }
 
-    /// Input written to the agent by anyone but the injector.
-    pub fn observe_operator_input(&mut self, bytes: &[u8], now: Instant) {
+    /// Input written to the agent by anyone but the injector. Returns
+    /// whether it submitted the composer.
+    pub fn observe_operator_input(&mut self, bytes: &[u8], now: Instant) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         self.last_operator_input = Some(now);
-        if self.composer.observe(bytes).submitted {
+        let submitted = self.composer.observe(bytes).submitted;
+        if submitted {
             // A submit starts a turn; the next boundary is that turn's end.
             self.at_prompt_since = None;
         }
+        submitted
     }
 
     /// The agent reported its turn end: it is at its prompt.
@@ -1240,8 +1270,18 @@ impl TuiInjectionHost {
             verifying.held_operator_input.extend_from_slice(bytes);
             return None;
         }
-        self.gate.observe_operator_input(bytes, now);
+        self.operator_wrote(bytes, now);
         Some(bytes)
+    }
+
+    /// The operator's `bytes` are written to the agent now. A submit of
+    /// theirs starts a turn of their own, so a turn start a delivered prompt
+    /// still waits for may be theirs: it is credited to no prompt.
+    fn operator_wrote(&mut self, bytes: &[u8], now: Instant) {
+        if self.gate.observe_operator_input(bytes, now) && self.prompts.awaits_turn_start() {
+            self.prompts.awaiting_processed = None;
+            self.prompts.turn_start_unattributable = true;
+        }
     }
 
     /// Offer the injector a chance to deliver when the gate is open, no offer
@@ -1632,12 +1672,12 @@ impl TuiInjectionHost {
             // The operator's keys join the prompt's text in the composer,
             // where they see both; only their submit keys are left out, so
             // nothing of theirs submits the two as one turn unseen.
-            let typed = held.len();
-            held.retain(|byte| *byte != b'\r' && *byte != b'\n');
+            let dropped_submit_keys;
+            (held, dropped_submit_keys) = without_submit_keys(&held);
             warn!(
                 component = COMPONENT,
                 operation = OPERATION,
-                dropped_submit_keys = typed - held.len(),
+                dropped_submit_keys,
                 "a delivered prompt stayed in the composer; the operator's input typed meanwhile \
                  is written after it without its submit keys"
             );
@@ -1645,7 +1685,7 @@ impl TuiInjectionHost {
                 return;
             }
         }
-        self.gate.observe_operator_input(&held, now);
+        self.operator_wrote(&held, now);
         let _ = write(&held);
     }
 
@@ -1707,7 +1747,7 @@ impl TuiInjectionHost {
             }
         }
         if !in_flight.held_operator_input.is_empty() {
-            self.gate.observe_operator_input(&in_flight.held_operator_input, now);
+            self.operator_wrote(&in_flight.held_operator_input, now);
             let _ = write(&in_flight.held_operator_input);
         }
     }
@@ -1803,7 +1843,10 @@ mod tests {
             "not delivered at the carriage return"
         );
         // Operator input while it is confirmed waits for it.
-        assert_eq!(host.operator_input(b"typed\r", quiet(start)), None);
+        assert_eq!(
+            host.operator_input(b"typed\r\x1b[13u\x1b[D", quiet(start)),
+            None
+        );
         // The text stays: the submit key again, twice more.
         for press in 2..=SUBMIT_ATTEMPTS {
             host.verify(quiet(start), ComposerOnScreen::Text, |bytes| {
@@ -1832,7 +1875,9 @@ mod tests {
             "{answers:?}"
         );
         let mut expected = vec![b"\r".to_vec(); usize::from(SUBMIT_ATTEMPTS)];
-        expected.push(b"typed".to_vec());
+        // Neither Enter (a carriage return, the kitty protocol's), and the
+        // other keys (a cursor key) whole.
+        expected.push(b"typed\x1b[D".to_vec());
         assert_eq!(
             written, expected,
             "the held input follows a prompt left in the composer, without its submit key"
@@ -1924,6 +1969,38 @@ mod tests {
             acks(&mut idle),
             vec![("op-idle".into(), PromptOutcome::Processed)]
         );
+    }
+
+    /// The submit keys are left out by the composer model's rule: a pasted
+    /// line break submits nothing and stays, as does an incomplete sequence.
+    #[test]
+    fn only_the_keys_the_composer_model_submits_on_are_left_out() {
+        assert_eq!(
+            without_submit_keys(b"a\rb\nc\x1b[13ud\x1b[200~x\ry\x1b[201~\x1b[1"),
+            (b"abcd\x1b[200~x\ry\x1b[201~\x1b[1".to_vec(), 3)
+        );
+    }
+
+    /// An operator submit between a delivered prompt and its turn start
+    /// starts a turn of the operator's: the turn start that follows may be
+    /// either's, so the prompt is not credited with it.
+    #[test]
+    fn an_operator_submit_before_the_turn_start_takes_the_credit_away() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.submit(quiet(start), |_| true);
+        host.verify(quiet(start), ComposerOnScreen::Empty, |_| true);
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Delivered)]
+        );
+        assert!(host.operator_input(b"mine\r", quiet(start)).is_some());
+        host.turn_started();
+        assert_eq!(acks(&mut host), vec![]);
     }
 
     /// Two delivered prompts that both wait for their turn start: the one
