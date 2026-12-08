@@ -12,7 +12,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { createKeyPressGuard, isBackKey } from '../keys';
+import { arrowsMoveFocusFrom, createKeyPressGuard, isBackKey, nearestInDirection } from '../keys';
 
 describe('isBackKey (WCALL-AREQ10)', () => {
   it('is Escape, and a remote Back key as TV browsers report it', () => {
@@ -97,5 +97,60 @@ describe('createKeyPressGuard (WCALL-AREQ10, "Where focus starts")', () => {
     at(1100);
     g.keyDown('KeyA', false);
     expect(g.blocksActivation()).toBe(false);
+  });
+});
+
+describe('nearestInDirection (WCALL-AREQ10, "Focus")', () => {
+  type Box = { left: number; top: number; width: number; height: number };
+  const box = (left: number, top: number, width = 80, height = 30): Box => ({
+    left,
+    top,
+    width,
+    height,
+  });
+  // Confirm, Edit and Discard in a row; Hang up above Confirm; a far control below.
+  const confirm = box(0, 100);
+  const edit = box(100, 100);
+  const discard = box(200, 100);
+  const hangUp = box(0, 0);
+  const below = box(300, 300);
+  const all = [confirm, edit, discard, hangUp, below];
+
+  it('moves to the nearest control in the direction of the arrow', () => {
+    expect(nearestInDirection(confirm, all, 'right')).toBe(edit);
+    expect(nearestInDirection(edit, all, 'left')).toBe(confirm);
+    expect(nearestInDirection(confirm, all, 'up')).toBe(hangUp);
+    expect(nearestInDirection(discard, all, 'down')).toBe(below);
+  });
+
+  it('stays when nothing lies that way', () => {
+    expect(nearestInDirection(confirm, all, 'left')).toBeUndefined();
+    expect(nearestInDirection(hangUp, all, 'up')).toBeUndefined();
+  });
+
+  it('prefers what is in line over what is nearer but off to the side', () => {
+    const inLine = box(400, 100);
+    const offSide = box(150, 230);
+    expect(nearestInDirection(discard, [discard, inLine, offSide], 'right')).toBe(inLine);
+  });
+});
+
+describe('arrowsMoveFocusFrom (WCALL-AREQ10: the arrows keep their role)', () => {
+  it('a plain control lets the arrows move the focus', () => {
+    expect(arrowsMoveFocusFrom(document.createElement('button'))).toBe(true);
+    expect(arrowsMoveFocusFrom(document.createElement('a'))).toBe(true);
+  });
+
+  it('a text field, a select, a slider and a composite widget keep the arrows', () => {
+    expect(arrowsMoveFocusFrom(document.createElement('textarea'))).toBe(false);
+    expect(arrowsMoveFocusFrom(document.createElement('input'))).toBe(false);
+    expect(arrowsMoveFocusFrom(document.createElement('select'))).toBe(false);
+    const range = Object.assign(document.createElement('input'), { type: 'range' });
+    expect(arrowsMoveFocusFrom(range)).toBe(false);
+    for (const role of ['radio', 'listbox', 'option', 'grid', 'menuitem', 'slider', 'tab']) {
+      const element = document.createElement('div');
+      element.setAttribute('role', role);
+      expect(arrowsMoveFocusFrom(element)).toBe(false);
+    }
   });
 });

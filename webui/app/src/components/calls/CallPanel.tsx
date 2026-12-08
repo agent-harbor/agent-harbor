@@ -32,7 +32,7 @@ import {
   type CallActivation,
   type CallActivationMode,
 } from '../../lib/voice/calls/activation';
-import { isBackKey } from '~/lib/voice/calls/keys';
+import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
 
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
@@ -322,6 +322,8 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       // Back collapses the panel into the call bar; it never hangs up and
       // never confirms (WCALL-AREQ10).
       onKeyDown={event => {
+        // The arrows move the focus between the panel's controls.
+        if (moveFocusByArrow(event, event.currentTarget)) return;
         if (event.defaultPrevented || !isBackKey(event) || !props.onCollapse) return;
         event.preventDefault();
         props.onCollapse();
@@ -518,6 +520,8 @@ export function CallBar(props: CallBarProps): JSX.Element {
       class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
       role="region"
       aria-label={`Call: ${props.vm.title}`}
+      // The arrows move the focus between the bar's controls (WCALL-AREQ10).
+      onKeyDown={event => void moveFocusByArrow(event, event.currentTarget)}
       data-testid="call-bar"
       data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >
