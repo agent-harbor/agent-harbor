@@ -82,7 +82,7 @@
 //! its standard output — a stdio MCP or language server the agent launched
 //! through a shell — is released as soon as its first message shows it
 //! ([`speaks_protocol`]), long before any deadline, and so is a command that
-//! runs Agent Harbor's own `ah agent monitor`, which idles by design. Without
+//! runs Agent Harbor's own `ah agent notifications`, which idles by design. Without
 //! a configured agent host (a synthetic feed) every command-string shell
 //! outside a monitored tree is a command.
 //!
@@ -120,7 +120,7 @@
 //!   on the session's queue) or `auto_background` (`StallDelivery::InBand`:
 //!   the hung foreground command taken over, `[AH-ANTI-HALT]` in its tool
 //!   result). `mode = "auto"` asks the agent's version-pinned capability
-//!   record whether the agent can read `ah agent monitor` output while a
+//!   record whether the agent can read `ah agent notifications` output while a
 //!   foreground command runs, and the command's [`CommandLaunch`] whether it
 //!   is one. The record is looked up for the agent **and version the command
 //!   itself reports** — Claude Code tags every Bash-tool shell
@@ -352,7 +352,7 @@ pub struct TakeoverUnavailable(pub String);
 ///
 /// The configuration is resolved by whoever owns the session — the recorder
 /// (`ah agent record`), with the session's identity, organization and daemon
-/// database resolved the way `ah agent monitor` resolves them — and handed to
+/// database resolved the way `ah agent notifications` resolves them — and handed to
 /// [`CommandTraceBridgeConfig::anti_halting`](super::CommandTraceBridgeConfig::anti_halting).
 #[derive(Clone)]
 pub struct LiveAntiHaltingSetup {
@@ -458,7 +458,7 @@ impl LiveAntiHaltingSetup {
     /// Agent Harbor, with no relay between the agent and them. Under
     /// `mode = "auto"` the delivery is resolved per command at its
     /// conclusion; a command it resolves to `monitor` for (one the agent
-    /// backgrounded, an agent acting on `ah agent monitor` output) is relayed
+    /// backgrounded, an agent acting on `ah agent notifications` output) is relayed
     /// but never taken over.
     ///
     /// # Errors
@@ -1638,7 +1638,7 @@ impl LiveCommands {
                     if is_agent_harbor_monitor(&executable, &args) {
                         self.release(
                             root,
-                            "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+                            "it runs Agent Harbor's `ah agent notifications`, which waits by design",
                         );
                     }
                 }
@@ -1652,7 +1652,7 @@ impl LiveCommands {
         if is_agent_harbor_monitor(executable, args) {
             self.release(
                 key,
-                "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+                "it runs Agent Harbor's `ah agent notifications`, which waits by design",
             );
             return;
         }
@@ -3557,9 +3557,10 @@ pub fn agent_shim_incompatibility(
     })
 }
 
-/// Whether `executable args…` is Agent Harbor's own `ah agent monitor`: the
-/// session's notification stream, which an agent runs as a background
-/// command and which waits for notifications by design.
+/// Whether `executable args…` is Agent Harbor's own `ah agent notifications`
+/// (or its `ah agent monitor` alias): the session's notification stream, which
+/// an agent runs as a background command and which waits for notifications by
+/// design.
 fn is_agent_harbor_monitor(executable: &str, args: &[String]) -> bool {
     let words: Vec<&str> =
         std::iter::once(executable).chain(args.iter().map(String::as_str)).collect();
@@ -3568,7 +3569,7 @@ fn is_agent_harbor_monitor(executable: &str, args: &[String]) -> bool {
             && words[index + 1..]
                 .windows(2)
                 .take(8)
-                .any(|pair| pair[0] == "agent" && pair[1] == "monitor")
+                .any(|pair| pair[0] == "agent" && matches!(pair[1], "notifications" | "monitor"))
     })
 }
 
@@ -4033,10 +4034,29 @@ mod tests {
         assert!(!blocked("/bin/bash", &["agent.sh"], None));
     }
 
-    /// Agent Harbor's own `ah agent monitor`, however it is spelled.
+    /// Agent Harbor's own `ah agent notifications`, under its name or its
+    /// `ah agent monitor` alias, however it is spelled
+    /// (`specs/Agent-Notification-Channel.md` ANC-AREQ7).
     #[test]
     #[serial_test::parallel(env)]
     fn the_notification_monitor_is_recognised() {
+        assert!(is_agent_harbor_monitor(
+            "/usr/local/bin/ah",
+            &args(&["ah", "agent", "notifications", "--session=s"])
+        ));
+        assert!(is_agent_harbor_monitor(
+            "/nix/store/x/bin/.ah-wrapped",
+            &args(&[
+                "/nix/store/x/bin/.ah-wrapped",
+                "agent",
+                "notifications",
+                "--session=s"
+            ])
+        ));
+        assert!(!is_agent_harbor_monitor(
+            "/usr/local/bin/ah",
+            &args(&["ah", "agent", "evidence", "show", "notifications"])
+        ));
         assert!(is_agent_harbor_monitor(
             "/usr/local/bin/ah",
             &args(&["ah", "agent", "monitor", "--session=s"])
@@ -4956,7 +4976,7 @@ mod tests {
     }
 
     /// A command that turns out to be a stdio server (its first output a
-    /// JSON-RPC message), or that runs Agent Harbor's `ah agent monitor`, is
+    /// JSON-RPC message), or that runs Agent Harbor's `ah agent notifications`, is
     /// released; a command's ordinary output keeps it monitored.
     #[test]
     #[serial_test::parallel(env)]
@@ -4973,6 +4993,8 @@ mod tests {
                 (9_005, 9_004),
                 (9_006, AGENT),
                 (9_007, 9_006),
+                (9_008, AGENT),
+                (9_009, 9_008),
             ],
         );
         start(
@@ -5060,6 +5082,30 @@ mod tests {
             monitored(&live),
             [9_003],
             "the Nix-wrapped notification monitor waits by design too"
+        );
+
+        // The bootstrap now names the command `ah agent notifications`.
+        start(
+            &mut live,
+            9_008,
+            AGENT,
+            &[
+                "/bin/zsh",
+                "-c",
+                "AH_SESSION_ID=s ah agent notifications --session=s",
+            ],
+        );
+        assert_eq!(monitored(&live), [9_003, 9_008]);
+        start(
+            &mut live,
+            9_009,
+            9_008,
+            &["/usr/local/bin/ah", "agent", "notifications", "--session=s"],
+        );
+        assert_eq!(
+            monitored(&live),
+            [9_003],
+            "the notification channel waits by design under its new name"
         );
     }
 

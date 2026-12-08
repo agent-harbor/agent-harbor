@@ -2896,12 +2896,12 @@ Response `200 OK`:
 ```
 
 - `status` summarizes the task's aggregate state after fan-out (`paused` when every still-actionable session was successfully paused; `partial` if at least one per-session call failed; `unchanged` if no sessions were eligible to act on).
-- `affectedSessions`: sessions on which the per-session call succeeded.
+- `affectedSessions`: sessions on which the per-session call succeeded. In the answer of a pause, a session the daemon launched or adopted also carries `pauseMechanism`, the mechanism that paused it and that its recorded paused state names, one of the containment controller's mechanism names: `cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its process tree was stopped with signals) or `job-suspend` (every process of its Job Object was suspended) ([Agent Session Supervision §4](../Agent-Session-Supervision.md), "Pausing and resuming a daemon-launched session"; _amendment of 2026-12-08, approved by the manager on the operator's decision of 2026-12-08, checked against the diff_).
 - `skippedSessions`: sessions that were skipped (already in a terminal state, or rejected the call); each entry includes the current `status` and a short `reason`.
 
 Idempotency: pausing an already-paused task or stopping an already-stopped one returns `200 OK` with `status: "unchanged"` and the appropriate skipped list — never `4xx`.
 
-Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result.
+Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result. Response `409 Conflict` (_amendment of 2026-12-08, approved by the operator on 2026-12-08_) when no session was affected and every per-session failure is a refusal that changed nothing: a pause or resume of a session the daemon launched or adopted that no mechanism can pause or resume ([Agent Session Supervision §4](../Agent-Session-Supervision.md), "Pausing and resuming a daemon-launched session"; _wording amended 2026-12-08, approved by the manager on the operator's decision of 2026-12-08, checked against the diff: a session without a session cgroup is now paused by stopping its process tree, not refused_). Each refused session is listed in `failedSessions` with its unchanged `status` and an `error` that says the session cannot be paused (or resumed) and why; the body has the same shape as for `502`.
 
 #### Close a Task
 
@@ -4319,7 +4319,7 @@ Returns one durable delivery addressed to the session, by its stable operation i
 **Class-3 pointers.** When the durable inbox finalizes a delivery that is an answer to a
 parked feedback request, or a correction from the Manager Agent, the server appends a
 `feedback.responded` / `manager.corrected` pointer event to the recipient session's
-notification queue (the queue `ah agent monitor` streams). Every finalization path —
+notification queue (the queue `ah agent notifications` streams). Every finalization path —
 the live push, the queued materializer, the Manager's answer sink, reconciliation and
 the startup recovery sweep — converges on the one projection step that publishes it, keyed
 by the request so a replay refreshes the same entry rather than adding one.

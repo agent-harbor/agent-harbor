@@ -153,7 +153,7 @@ impl TaskExecutor {
     }
 
     /// Give the executor the notification store whose queues the sessions'
-    /// `ah agent monitor` reads, so a not-met verdict reaches the agent
+    /// `ah agent notifications` reads, so a not-met verdict reaches the agent
     /// (TCC-AREQ7). Without one the verdict is still recorded and the session
     /// still continued, and a warning says the agent was not told.
     pub fn with_notification_store(

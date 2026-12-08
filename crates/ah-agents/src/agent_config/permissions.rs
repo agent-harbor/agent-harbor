@@ -2593,7 +2593,7 @@ mod tests {
     #[test]
     fn claude_lists_are_appended_to_the_adapters_own() {
         let mut settings =
-            serde_json::json!({"permissions": {"allow": ["Bash(ah agent monitor)"]}});
+            serde_json::json!({"permissions": {"allow": ["Bash(ah agent notifications)"]}});
         let native = NativePermissions {
             settings: vec![(
                 "permissions".into(),
@@ -2605,7 +2605,7 @@ mod tests {
         assert_eq!(
             settings,
             serde_json::json!({"permissions": {
-                "allow": ["Bash(ah agent monitor)", "Read"],
+                "allow": ["Bash(ah agent notifications)", "Read"],
                 "deny": ["Bash(git push*)"],
             }})
         );

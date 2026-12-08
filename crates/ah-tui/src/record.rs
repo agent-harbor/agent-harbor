@@ -9229,7 +9229,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         ));
     }
     // Every process of a session carries its id, whatever launched the
-    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // recording. It is what `ah agent notifications`, `ah agent list-background`
     // and the rest resolve the session from without a flag, and it is the
     // tag the crash-recovery sweep matches in a process's **kernel**
     // environment when a descendant has double-forked away from every other

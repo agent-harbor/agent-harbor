@@ -47,7 +47,7 @@
 //!   never redacts (`packages/core/src/services/environmentSanitization.ts`,
 //!   `shouldRedactEnvironmentVariable`).
 //!
-//! The organization never goes on a command line: as for `ah agent monitor`,
+//! The organization never goes on a command line: as for `ah agent notifications`,
 //! a caller's claim about its own tenancy is never a flag. Codex and Cline
 //! hooks inherit the agent's full environment, so they read it from
 //! `AH_TENANT_ID`, which `ah agent start` does not scrub. Gemini CLI's strict
