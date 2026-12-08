@@ -1399,6 +1399,23 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
     cargo build -p ah-url-handler
     "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
 
+# SAC-M8 (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org):
+# every agent of the plan's list that is installed and logged in on this host
+# is launched through `ah <agent>` with one command, rule, subagent, hook and
+# deny rule, given `/review src/lib.rs`, and checked against the model
+# requests Agent Harbor's transparent capture recorded and the hook's file.
+# The two matrix tests are `#[ignore]`d in the ordinary suite because they
+# spend model tokens (one cheap turn per agent); `--run-ignored all` runs them
+# and the harness's own unit tests. Agents not installed or not logged in are
+# skipped by name (the skip report below lists them); with
+# AH_TEST_REQUIRE_REAL_AGENTS=1 a missing agent fails. The capture wrapper is
+# `llm-api-proxy` beside `ah`, built first.
+[doc("Run the SAC-M8 real-agent matrix: each installed, logged-in agent launched through ah with the shared configuration, checked against its captured model requests")]
+[positional-arguments]
+test-agent-config-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
