@@ -1134,9 +1134,12 @@ _Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
   the verdict and the request.
 - A refused enrolment removes the key it created. A revoked front-end's key
   is removed from the machine once the server has revoked it.
-- **Not yet:** the platforms' key stores. Until each one lands, enrolling and
-  deciding on that platform are refused with a reason that names the missing
-  store; the command never holds a decision key in software.
+- **Not yet:** the macOS and Windows key stores. Until each one lands,
+  enrolling and deciding on that platform are refused with a reason that names
+  the missing store; the command never holds a decision key in software. On
+  Linux the key store is the key-custody broker (APR-AREQ14): `ah approvals`
+  asks it over its socket, and `ah server key-custody --decision-keys` runs it
+  (2026-12-08).
 
 ### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
 

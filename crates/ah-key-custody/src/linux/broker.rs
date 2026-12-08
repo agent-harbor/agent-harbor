@@ -186,6 +186,20 @@ impl Broker {
         }
         Ok(outcomes)
     }
+
+    /// Serve until the process ends, keeping no outcome: the long-running
+    /// form `ah server key-custody` uses, where [`Broker::serve`]'s record
+    /// of every outcome would grow without bound. Connections are served one
+    /// at a time, so a decision signature waiting for the person's polkit
+    /// prompt holds the others until it is answered.
+    pub fn serve_forever(&self) -> ! {
+        loop {
+            let Ok(mut connection) = self.accept() else {
+                continue;
+            };
+            while let Ok(Some(_outcome)) = connection.serve_one() {}
+        }
+    }
 }
 
 impl Drop for Broker {

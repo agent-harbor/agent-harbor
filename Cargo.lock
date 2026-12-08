@@ -1641,6 +1641,7 @@ dependencies = [
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-unix-image",
+ "ah-user-presence",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",

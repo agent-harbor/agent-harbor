@@ -16,6 +16,8 @@
 //! (A user-namespace uid-split measurement is not written yet.)
 
 pub mod broker;
+pub mod daemon;
+pub mod decision_client;
 pub mod policy;
 pub mod process;
 pub mod secret_service;
