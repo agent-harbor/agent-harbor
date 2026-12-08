@@ -1,0 +1,65 @@
+#+TITLE: Local account selection keeps handing out an account its organization refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor agents @ 6ab789bce1ef; a relaunch by agent-upgrades (local mode, automatic selection)
+  :area: crates/ah-cli/src/agent/credential_selection.rs, crates/ah-cli/src/agent/limit_rollover.rs, crates/ah-credentials/src/account_health.rs
+  :found_by: agent-upgrades (relayed by fm-mgr)
+  :owner: mgr-seed-launch
+  :END:
+
+* Observed
+
+  Automatic selection gave a relaunch a stored Claude account (named in
+  agent-upgrades' disable record). Every request on that account is
+  answered "Your organization has disabled Claude subscription access for
+  Claude Code" (Anthropic's "OAuth authentication is currently not allowed
+  for this organization", Claude Code's =oauth_org_not_allowed=).
+  agent-upgrades took it out of rotation by hand with =ah credentials
+  disable= and a recorded reason.
+
+  The remote LLM proxy already handles this refusal
+  (=specs/Remote-LLM-Proxy-Account-Selection.md= § The organization refusal,
+  RLP-AREQ7). On the first occurrence it marks the account unhealthy
+  (=AccountHealthBook::record_organization_refusal=), switches the session,
+  and re-checks the account until the refusal ends. Local mode does none of
+  this:
+  - The local launch path records only the provider's limit windows: the
+    wrapper's limit recorder, and =limit_rollover= for a limit met at start.
+  - Local selection (=credential_selection.rs=) reads the limit book
+    (=AccountLimits::limited_until=) and never reads account health.
+  So the next local selection picks the refused account again.
+
+* Expected
+
+  A local launch whose agent meets the organization refusal takes the
+  account out of rotation by itself, as it does for a usage limit met at
+  start:
+  - The refusal, recognised by =is_organization_refusal= on a =401= or =403=,
+    is recorded for the account with cause =organization_refused=.
+  - Local selection skips an account so marked while another permitted
+    account exists.
+  - A one-shot launch refused before producing anything is made again on
+    the next account, as FC10 does for a limit.
+  - =ah credentials status= shows the mark with the reason it already
+    prints for the proxy's mark.
+  - Only a verification after the mark (=ah credentials verify=), or a
+    re-check finding the account restored, ends it.
+
+* Notes
+
+  - Spec first: =specs/Credentials-Management.md= § Multi-Account Selection
+    Policy describes only usage limits for local selection ("A limit met at
+    start", FC10). The local rule needs a proposal there, citing the
+    approval, before code.
+  - Red test first: a scripted upstream (=ah-cred-test-server= or the
+    scenario LLM mock) answers =403= with the refusal message. The test
+    asserts the launch's next selection does not choose that account, and
+    that a one-shot launch moves to the next one.
+  - Open question: where the local mark lives. Options are the proxy's
+    account-health file (=read_account_health=, which =ah credentials status=
+    already reads) or the daemon database beside the limit book. Sharing
+    one record lets the remote and local paths agree.
+  - Planned after the spec-discovery experiment, unless it turns out small.
