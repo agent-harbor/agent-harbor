@@ -4857,7 +4857,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // runtime's bounded shutdown covers it.
     #[cfg(unix)]
     lease_sweeper.abort();
-    {
+    //
+    // A daemon drained for a hand-over says nothing (step 4, amended
+    // 2026-12-08): no `Goodbye`, and its enrollment connections are not
+    // closed either, because a server releases the executor on any closed
+    // connection, `Goodbye` or not. They stay open until this process exits;
+    // the successor's enrollment claims the executor meanwhile, and the
+    // server times the old connection out, as it would a crash's. A
+    // successful hand-over thus never drops the executor, or its sessions,
+    // from the server.
+    if super::handover::drained_for_handover(&pid_file_path, std::process::id()) {
+        info!(
+            "drained for a hand-over: no Goodbye, and the fleet enrollment connections stay open for the successor to take over"
+        );
+        // Never dropped: dropping the pool's live connections would close
+        // them.
+        std::mem::forget(fleet_pool);
+    } else {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),
             "daemon shutting down",

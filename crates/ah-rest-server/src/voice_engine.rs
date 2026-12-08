@@ -370,6 +370,8 @@ fn verdict_frame(verdict: &CallVerdict) -> CallFrame {
 pub struct VoiceCalls {
     pub rings: Arc<RingStore>,
     pub engine: Arc<VoiceEngine>,
+    /// The user's surfaces and their capabilities (VCP-M1i).
+    pub surfaces: Arc<crate::voice_surfaces::SurfaceRegistry>,
 }
 
 impl VoiceCalls {
@@ -380,7 +382,11 @@ impl VoiceCalls {
             config.engine_token.clone(),
             Arc::clone(&rings),
         );
-        Arc::new(Self { rings, engine })
+        Arc::new(Self {
+            rings,
+            engine,
+            surfaces: Arc::new(crate::voice_surfaces::SurfaceRegistry::default()),
+        })
     }
 }
 

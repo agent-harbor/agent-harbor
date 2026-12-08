@@ -581,7 +581,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2
 :END:
 
@@ -683,7 +683,7 @@ capture or the agent's recorded session, never only on the written file).
   summary: Payload fields per event and =tool: null= for an unmapped tool; blocking events defined (=pre-tool-use=, =permission-request=, =user-prompt-submit=); =ask= applied as =deny= and =additional_context= not passed until measured; an untrusted snapshot is a deny. Codex registers through the launch's =-c hooks={…}= session-flags override (trust key =/<session-flags>/config.toml:…=, timeout in the hash); Gemini, Grok, OpenCode and Amp files are session-named; Muse uses =-c hooks.<Event>=; Kimi has no launcher; only facet-delivering rows are registered; AH's hooks are separate entries that run regardless. File forms in a shared managed home are guarded by =AH_AGENT_HOOK_SESSION=, host home gets =no-session-private-location=, the shim applies the matcher. The shim's deadline is a tenth (≤ 1 s) under the native timeout and it kills the process group. The command line is =ah agent-hook run --session <snapshot> --digest <sha256> <id>=, snapshot location and digest check.
   why: a managed home is shared by the agent's sessions, so per-process launch forms and session guards are needed for session-private hooks; Muse scrubs the hook environment, so the snapshot cannot be found from the environment alone and the command line names it; only exit-2 deny was measured anywhere.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
   review amendment (2026-12-06): § The neutral payload and answer: an untrusted snapshot is a deny unless the agent's own payload names a non-blocking native event, where the session proceeds; why: exit 2 on Claude Code's and Codex CLI's =Stop= is "do not stop", not a deny that is ignored.
   review amendment (2026-12-07): § Session-private registration: the =AH_AGENT_HOOK_SESSION= guard fails closed (the shim skips a shared-location hook only when the variable names another session; a missing variable runs it), and the section records per file-registered agent the source evidence that it passes its environment to hooks (Qwen Code 0.23.4, Copilot CLI 1.0.40, Goose 1.61.0, Cursor CLI 2026.11.10-731fb78 with one inferred link) in place of the deferral to SAC-M8; why: a missing variable answered =allow= unseen, so an agent that drops its environment (Goose under Flatpak) would silently disable a user's deny hook.
 - spec: specs/Shared-Agent-Configuration/Hooks.md
@@ -691,19 +691,19 @@ capture or the agent's recorded session, never only on the written file).
   summary: (amended 2026-12-06, the remaining rows) Qwen Code registers a session-private extension =~/.qwen/extensions/agent-harbor-hooks-<session>/= (not =.qwen/settings.json=); Copilot CLI a session-named =$COPILOT_HOME/hooks/agent-harbor-hooks-<session>.json= (=bash=, =timeoutSec=); Cursor CLI an untracked =.cursor/hooks.json= in the workspace (rule 3), not =~/.cursor/hooks.json=; Goose a session-private plugin =~/.agents/plugins/agent-harbor-hooks-<session>/hooks/hooks.json= with no matcher; Antigravity CLI is =unverified= and not registered (form: a session-private plugin under =~/.gemini/config/plugins/=; measured on 1.5.5, no hook ran under =agy -p=); ZCode is =no-session-private-location= (its user =config.json= hooks need no trust step but the file is shared by its sessions and rewritten by the launcher; workspace hooks need =zcode hooks trust grant=, which only running ZCode records). The registered rows are listed (measured and documented). Cursor's, Copilot's and Antigravity's documented JSON answers are written by the shim (Antigravity's allow is ={}=, never ="allow"=). Environment passing to hooks for the four documented rows was settled from source by the review amendment of 2026-12-07 (above), and the session guard fails closed.
   why: a managed home's =.qwen/settings.json=, =~/.cursor/hooks.json= and =~/.gemini/config/hooks.json= are single documents Agent Harbor's own turn hooks are merged into, and delivery never edits a present file (README § Delivery), so each row needed a location of the session's own (read in qwen-code 0.23.4, cursor-agent 2026.11.10 and Goose source, and agy 1.5.5's embedded documents); the Antigravity measurement contradicted the documented row (measurement wins); ZCode's source contradicted the row's trust step, and no location satisfies the delivery rules without running ZCode.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   summary: (amended 2026-12-06, after the rebase onto SAC-M10) the =hooks= records are SAC-M5's in =config_facet_records.rs= and replace SAC-M10's seeded ones (the line on "every other key" now excludes =hooks=); supported measured (Claude Code, Codex, Gemini, Grok, Muse, OpenCode), supported documented (Qwen, Copilot, Cursor CLI, Goose), unverified (Amp, Antigravity CLI 1.5.5 measured, MiniMax, GUI launchers), unsupported ZCode (=no-session-private-location=); the =Hooks= native form carries =at= as well.
   why: the records moved into SAC-M10's single records file, and the rows' measurements and locations changed as above.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/CLI/agent-config.md
   sections: ah agent-hook run
   summary: (amended 2026-12-06) the answer section names the JSON the shim also writes for Cursor CLI, Copilot CLI and Antigravity CLI.
   why: the shim's answer is now spelled per dialect, and the command's interface describes what it writes.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation; Key Integration Tests
   summary: lists the SAC-M5 modules and tests.
@@ -713,12 +713,12 @@ capture or the agent's recorded session, never only on the written file).
   sections: Configuration Facet (Records)
   summary: the =hooks= records: native form (registration, dialect, timeout caps), features (events, deny, ask, additional-context), supported and unverified agents.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/CLI/agent-config.md, specs/CLI/README.md
   sections: ah agent-hook run (new); index row
   summary: interface of =ah agent-hook run= (=--session=, =--digest=, =HOOK-ID=; fast path).
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 
 ** SAC-M6: Permission rules and approval mode
 :PROPERTIES:
