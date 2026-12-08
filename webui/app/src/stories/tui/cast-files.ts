@@ -6,8 +6,8 @@
  * (`native-casts/<agent>[-idle].cast.gz`, recorded through the scenario proxy
  * at 120x40) and the hand-authored design-direction casts
  * (`design/<direction>/<variant>[-reduced].cast.gz`, written by
- * `design/generate.py`). They are stored gzipped (the 24 native casts are 5 MB
- * as text, 0.3 MB gzipped; one is over the repository's 1 MB file limit) and
+ * `design/generate.py`). They are stored gzipped (the first 24 native casts are
+ * 5 MB as text, 0.3 MB gzipped; one is over the repository's 1 MB file limit) and
  * fetched as URLs, so a story loads only the casts it plays.
  */
 
@@ -39,6 +39,27 @@ export const NATIVE_AGENTS = [
   'qwen',
   'minimax',
   'amp',
+  // Agents with no Agent Harbor adapter, recorded through the scenario proxy
+  // by a generic PTY driver (numtide llm-agents.nix 703363a2be47, nixpkgs
+  // 9166c1c574e3 for Aider): their own TUIs against a placeholder key.
+  'pi',
+  'kimi',
+  'muse',
+  'codebuddy',
+  'kilo',
+  'cline',
+  'omp',
+  'maki',
+  'forge',
+  'jcode',
+  'nanocoder',
+  'reasonix',
+  'aider',
+  'vibe',
+  'command-code',
+  'junie',
+  'letta',
+  'every-code',
 ] as const;
 export type NativeAgent = (typeof NATIVE_AGENTS)[number];
 
