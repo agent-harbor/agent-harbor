@@ -1400,17 +1400,33 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
 
 # SAC-M8 (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org):
-# every agent of the plan's list that is installed and logged in on this host
-# is launched through `ah <agent>` with one command, rule, subagent, hook and
-# deny rule, given `/review src/lib.rs`, and checked against the model
-# requests Agent Harbor's transparent capture recorded and the hook's file.
-# The two matrix tests are `#[ignore]`d in the ordinary suite because they
-# spend model tokens (one cheap turn per agent); `--run-ignored all` runs them
-# and the harness's own unit tests. Agents not installed or not logged in are
-# skipped by name (the skip report below lists them); with
-# AH_TEST_REQUIRE_REAL_AGENTS=1 a missing agent fails. The capture wrapper is
-# `llm-api-proxy` beside `ah`, built first.
-[doc("Run the SAC-M8 real-agent matrix: each installed, logged-in agent launched through ah with the shared configuration, checked against its captured model requests")]
+# every agent of the plan's list that is installed on this host and has a
+# test credential is launched through `ah <agent>` with one command, rule,
+# subagent, hook and deny rule, given `/review src/lib.rs`, and checked
+# against the model requests Agent Harbor's transparent capture recorded and
+# the hook's file. The two matrix tests are `#[ignore]`d in the ordinary suite
+# because they spend model tokens (one cheap turn per agent);
+# `--run-ignored all` runs them and the harness's own unit tests.
+#
+# Credentials: the operator's own agent logins, keyring and GitHub CLI are
+# never read. Each row reads one file of the development-credentials set
+# `agent-harbor-sac-e2e` (metacraft-dev-guidelines policies/dev-credentials.md),
+# in $AGENT_HARBOR_SAC_E2E_CREDENTIALS_DIR, else
+# ${XDG_CONFIG_HOME:-$HOME/.config}/metacraft/dev-credentials/agent-harbor-sac-e2e
+# (directory 0700, files 0600, one value per file): anthropic-api-key,
+# openai-api-key, gemini-api-key, copilot-github-token, cursor-api-key,
+# opencode-api-key, amp-api-key, xai-api-key, meta-api-key, minimax-api-key.
+# The header of crates/ah-cli/tests/agent_config_sac_m8.rs ("Test
+# credentials") says what each holds and how to create it. Each launch runs
+# with private HOME/TMPDIR, no XDG variables and its own session bus
+# (dbus-run-session, activating nothing, so no keyring is reachable).
+#
+# Agents not installed, without a credential file, or with no API-key route
+# (agy; zcode is never run) are reported not run by name with the reason (the
+# skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a missing
+# agent fails, and an unsafe credentials directory always fails. The capture
+# wrapper is `llm-api-proxy` beside `ah`, built first.
+[doc("Run the SAC-M8 real-agent matrix: each installed agent with a test credential (dev-credentials set agent-harbor-sac-e2e) launched through ah with the shared configuration, checked against its captured model requests")]
 [positional-arguments]
 test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy

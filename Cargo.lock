@@ -1780,6 +1780,7 @@ dependencies = [
  "x509-parser 0.16.0",
  "zbus 3.15.2",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
