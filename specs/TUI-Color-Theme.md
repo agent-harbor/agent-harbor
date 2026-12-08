@@ -1,6 +1,6 @@
 # TUI Color Theme Specification
 
-<!-- cspell:words COLORFGBG -->
+<!-- cspell:words COLORFGBG COLORTERM terminfo -->
 
 This document defines the shared color theme and semantic color mappings used across all Agent Harbor TUI components (Dashboard, Agent Activity, SessionViewer).
 
@@ -30,7 +30,8 @@ theme = "solarized-dark"            # a bundled theme
 
 | Name                              | What it is                                                                         |
 | :-------------------------------- | :--------------------------------------------------------------------------------- |
-| `catppuccin-mocha`                | The default ([below](#color-palette-catppuccin-mocha)).                            |
+| `account`                         | The default: the GUI's theme, in true colour (TCT-AREQ3).                          |
+| `catppuccin-mocha`                | The palette [below](#color-palette-catppuccin-mocha).                              |
 | `solarized-dark`                  | The WebUI's `solar-dark` theme, from its tokens (the table below), so both match.  |
 | `solarized-light`                 | The WebUI's `solar-light` theme, the same way.                                     |
 | `high-contrast`                   | The existing high-contrast palette (also `high_contrast = true`).                  |
@@ -101,6 +102,46 @@ terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
 - _Observed by:_ a TestBackend test that no cell of any view carries an RGB
   colour under `terminal`; and the TUI stories, whose terminal palette
   picker repaints the `terminal` captures (WTA-AREQ15).
+
+<a id="tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default"></a>
+
+### TCT-AREQ3: The TUI follows the account's theme in true colour by default `[status:proposed]`
+
+Operator, 2026-12-08: "I think we should not shy away from taking over the
+terminal coloring with true color themes. It should be a configuration option
+of course. We support themes in the GUI and by default the product can use the
+same true color theme in the TUI as well with a separate configuration flag
+that can be used to override just the TUI."
+
+- With no `[tui]` `theme` set (or `theme = "account"`), the TUI paints the
+  account's GUI theme ([Themes.md THM-1](Design-System/Themes.md),
+  [THM-8](Design-System/Themes.md)) in 24-bit colour: every role of the TUI
+  theme is taken from that theme's tokens by the token-to-role mapping of
+  TCT-AREQ1, which the Solarized themes already use. Every GUI theme has
+  this mapping, and a test compares them, so a new GUI theme cannot ship
+  without it.
+- The TUI takes over the terminal's colours. Every cell it draws carries the
+  theme's background (`--surface-page` for the page), so the screen looks the
+  same in any terminal and under any terminal palette. Nothing is left on the
+  terminal's default background, and nothing relies on its 16 colours.
+- `system` follows the terminal: the OSC 11 reply (or `COLORFGBG`) picks
+  the dark or light theme of THM-5, as `prefers-color-scheme` does in the
+  browser.
+- The value comes from the account the TUI is connected to, read when it
+  starts. A failed read falls back to the last value it read (kept in the
+  user's state directory), else `system`. The TUI never writes the
+  account's value.
+- `[tui]` `theme` overrides it for the TUI only (TCT-AREQ1): a named theme,
+  a TOML file, or `terminal` for those who want the terminal's own palette
+  (TCT-AREQ2).
+- A terminal without true colour (no `COLORTERM=truecolor|24bit` and no
+  terminfo `Tc`/`RGB`) gets the same theme reduced to the 256-colour cube,
+  never the 16 colours. `[tui]` `color_depth = "truecolor" | "256"` forces
+  either.
+- _Observed by:_ a test that each GUI theme resolves to a TUI theme whose
+  roles match its tokens; a TestBackend test that under `account` every
+  drawn cell has an RGB background; the TUI stories' theme picker, which
+  lists every GUI theme.
 
 ## Color Palette (Catppuccin Mocha)
 
