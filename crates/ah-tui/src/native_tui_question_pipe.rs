@@ -272,6 +272,8 @@ pub enum QuestionAnswerRefusalReason {
     QuestionNotHeld,
     /// The answer chooses an option the parked question no longer shows.
     OptionNotVisible,
+    /// The answer's keystrokes could not be written to the agent's terminal.
+    NotDelivered,
 }
 
 /// A refused answer: why, and a message for the person who sent it.
@@ -1019,31 +1021,12 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer_as(&mut self, answer: &str, deliverer: SessionDeliverer) -> bool {
-        let state = std::mem::replace(&mut self.state, PipeState::Idle);
-        let PipeState::Parked { recognized, .. } = state else {
-            self.state = state;
+        // A frame that names no request (one from a server that predates the
+        // request binding) answers whatever is parked now.
+        let Some(request) = self.parked_request().map(str::to_owned) else {
             return false;
         };
-        match self.inject_answer(&recognized, answer) {
-            Ok(spec) => {
-                self.state = PipeState::Confirming {
-                    recognized,
-                    spec: Box::new(spec),
-                    deliverer,
-                    deadline: Instant::now() + CONFIRM_TIMEOUT,
-                };
-                true
-            }
-            Err(e) => {
-                warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
-                // Re-park so the answer can be retried.
-                self.state = PipeState::Parked {
-                    request: format!("{}:native-question:{}", self.session_id, self.request_seq),
-                    recognized,
-                };
-                false
-            }
-        }
+        self.deliver_answer_for(&request, answer, deliverer).is_ok()
     }
 
     /// The request id of the question parked now, while it waits for an
@@ -1055,21 +1038,69 @@ impl RecorderQuestionPipe {
         }
     }
 
-    /// Deliver `deliverer`'s answer to the question parked under `request`.
+    /// Deliver `deliverer`'s answer to the question parked under `request`
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    ///
+    /// The answer is driven only while `request` is the question parked now.
+    /// An answer for another request, for a question already answered (its
+    /// confirmation pending or done), or with nothing parked is refused as
+    /// [`QuestionAnswerRefusalReason::QuestionNotHeld`] and nothing is typed:
+    /// a late answer never lands on the next question, and a repeated frame is
+    /// never driven twice. An answer the screen cannot take (an option it no
+    /// longer shows, or a PTY that refused the bytes) is refused and the
+    /// question stays parked under the same request, for a retry.
     pub fn deliver_answer_for(
         &mut self,
         request: &str,
         answer: &str,
         deliverer: SessionDeliverer,
     ) -> Result<(), QuestionAnswerRefusal> {
-        let _ = request;
-        if self.deliver_answer_as(answer, deliverer) {
-            Ok(())
-        } else {
-            Err(QuestionAnswerRefusal {
+        if self.parked_request() != Some(request) {
+            return Err(QuestionAnswerRefusal {
                 reason: QuestionAnswerRefusalReason::QuestionNotHeld,
-                message: String::new(),
-            })
+                message: format!("{request} is not the question waiting for an answer"),
+            });
+        }
+        let state = std::mem::replace(&mut self.state, PipeState::Idle);
+        let PipeState::Parked {
+            request: parked,
+            recognized,
+        } = state
+        else {
+            // `parked_request` matched only the `Parked` state above.
+            self.state = state;
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::QuestionNotHeld,
+                message: format!("{request} is not the question waiting for an answer"),
+            });
+        };
+        match self.inject_answer(&recognized, answer) {
+            Ok(spec) => {
+                self.state = PipeState::Confirming {
+                    recognized,
+                    spec: Box::new(spec),
+                    deliverer,
+                    deadline: Instant::now() + CONFIRM_TIMEOUT,
+                };
+                Ok(())
+            }
+            Err(e) => {
+                warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
+                let reason = if e.kind() == std::io::ErrorKind::InvalidInput {
+                    QuestionAnswerRefusalReason::OptionNotVisible
+                } else {
+                    QuestionAnswerRefusalReason::NotDelivered
+                };
+                // Re-park under the same request so the answer can be retried.
+                self.state = PipeState::Parked {
+                    request: parked,
+                    recognized,
+                };
+                Err(QuestionAnswerRefusal {
+                    reason,
+                    message: e.to_string(),
+                })
+            }
         }
     }
 
