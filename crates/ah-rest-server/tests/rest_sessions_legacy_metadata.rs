@@ -1428,3 +1428,105 @@ async fn history_orders_a_seconds_era_approval_by_its_own_stores_next_event() {
         );
     }
 }
+
+/// An event without a time of its own (`timestamp: 0`) says nothing about
+/// when its session started or was last updated. The live usage feed writes
+/// one: its usage gap marker (`source: gap`, LLM-Request-Capture.md
+/// LRC-AREQ1) is built from defaults. Read as a time it is 1970-01-01, and a
+/// session's start is its earliest event's, so a session holding one was
+/// shown with `createdAt` and `started_at` 1970-01-01 by its daemon, the
+/// hub it registered with, and the fleet's harvest, which took it for 57
+/// years stale while it waited on a question (needs-input false-negative
+/// sweep, 2026-12-08). The show and the list of active sessions keep the
+/// session's real start, and the show its latest event's time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_without_a_time_moves_neither_the_sessions_start_nor_its_update() {
+    let mut log = TestLog::new("event-without-a-time");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let session_id = "00000000-0000-4000-8000-0000000c0de0";
+    let started_ms: u64 = 1_796_000_000_000;
+    let latest_ms = started_ms + 60_000;
+
+    let registry = AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+    let metadata = SessionEvent::Orchestration(SessionOrchestrationEvent {
+        kind: b"session_metadata".to_vec(),
+        target_session_id: Some(session_id.as_bytes().to_vec()),
+        description: None,
+        payload: Some(
+            serde_json::to_vec(&json!({ "agent": reviewer_agent_choice() }))
+                .expect("serialize metadata payload"),
+        ),
+        timestamp: started_ms,
+    });
+    // The gap marker as the live usage feed builds it (`offer_remote`).
+    let gap_marker = SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        source: ah_rest_api_contract::LLM_USAGE_SOURCE_GAP.as_bytes().to_vec(),
+        session_id: Some(session_id.as_bytes().to_vec()),
+        ..Default::default()
+    });
+    let events = [
+        metadata,
+        SessionEvent::status(SessionStatus::Running, started_ms + 1_000),
+        gap_marker,
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "still working".into(),
+            None,
+            latest_ms,
+        ),
+    ];
+    for (idx, event) in events.iter().enumerate() {
+        registry.write_event(session_id, event, idx as u32).expect("write event");
+    }
+    registry.flush_session(session_id);
+
+    let server = spawn_server(&recordings_dir).await;
+    let client = Client::new();
+    let get = |path: String| {
+        let request = client.get(format!("{}{path}", server.base_url));
+        async move {
+            request
+                .send()
+                .await
+                .expect("request")
+                .error_for_status()
+                .expect("status")
+                .json::<Value>()
+                .await
+                .expect("JSON")
+        }
+    };
+    let show = get(format!("/api/v1/sessions/{session_id}")).await;
+    let list = get("/api/v1/sessions?status=running".to_string()).await;
+    let listed = list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["id"] == session_id)
+        .unwrap_or_else(|| panic!("the session is listed: {list}"))
+        .clone();
+    log.record(format!("show={show}\nlisted={listed}"));
+    let millis = |session: &Value, field: &str| {
+        let text = session[field].as_str().unwrap_or_else(|| panic!("{field} in {session}"));
+        chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("{field} {text:?}: {error}"))
+            .timestamp_millis() as u64
+    };
+    for (view, session) in [("show", &show), ("list", &listed)] {
+        for field in ["createdAt", "started_at"] {
+            assert_eq!(
+                millis(session, field),
+                started_ms,
+                "{view}: {field} is the session's first event's time, not the gap marker's \
+                 missing one; {session}"
+            );
+        }
+    }
+    assert_eq!(
+        millis(&show, "updatedAt"),
+        latest_ms,
+        "show: updatedAt is the latest event's time; {show}"
+    );
+}
