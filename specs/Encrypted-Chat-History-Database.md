@@ -927,11 +927,11 @@ pub enum ChatSurface {
 1. **Default Ephemeral Behavior Inside `IN_AGENT_SHELL` (`crates/ah-cli/src/ask.rs`):**
    - `AskArgs::resolve_incognito_with_env` inspects `IN_AGENT_SHELL`. When an agent invokes `ah ask` inside an Agent Harbor shell without `--no-private` / `--private=false`, `incognito` resolves to `true`.
    - Under `incognito = true`, the browser adapter uses an ephemeral/temporary chat mode (e.g., `https://chatgpt.com/?temporary-chat=true` or fresh incognito context), so no persistent thread is created in the user's cloud sidebar.
-   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). If also indexed in `chat_sessions` for cross-session auditability, it is stored with `origin_kind = 'agent_ask'`, `in_agent_shell = 1`, `incognito = 1`, and linked via `ahr_session_id` / `ahr_path`.
+   - The consultation is already recorded as part of the enclosing session's `.ahr` archive (`specs/ah-agent-record.md`). A temporary chat has no `provider_conversation_id`, so it is not recorded in `chat_sessions` and not sent to the hub ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created), Decision 3).
 
 2. **Explicit `--private=no` Override Inside `IN_AGENT_SHELL`:**
    - If an agent or tool explicitly passes `ah ask --private=false` (or `--no-private`) inside `IN_AGENT_SHELL`, the cloud provider creates a remote thread with a `provider_conversation_id`.
-   - Immediately upon completion of `ah ask`, the CLI records `(provider, profile_name, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`.
+   - Immediately upon completion of `ah ask`, the CLI records the chat of `(provider, account_key, provider_conversation_id)` in `chat_sessions` with **`origin_kind = 'agent_ask'`** and `in_agent_shell = 1`. An `ah ask` outside an agent shell that creates or continues a provider thread is recorded the same way, with `in_agent_shell = 0`. The account key needs the `providerAccountId` that `submitResearchBrief` returns ([Chat-History-Sync-State.md §4.1.2](Chat-History-Sync-State.md#412-account-ids-per-provider)); without it the chat is not recorded and the ask reports `account-id-unavailable`. The recorded chat is sent to the device's hub at once ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
 
 3. **Backfill Deduplication & Origin Preservation Rule (Monotonic `agent_ask` Precedence):**
    - When the background backfill worker later scrapes `listThreads` from the provider sidebar and encounters a `provider_conversation_id` that already exists in `chat_sessions` with `origin_kind = 'agent_ask'`, **upsert MUST preserve `origin_kind = 'agent_ask'`** (along with its `in_agent_shell`, `ahr_session_id`, and `ahr_path` fields) and MUST NEVER overwrite it to `Human { surface: Backfill }`.
@@ -1781,6 +1781,60 @@ blind index needed; the session index ranked by tiers of text classes.
   word finds nothing; ties order by recency, then id. "Not decompressed" is
   observed by overwriting a record's payload frame with bytes that do not
   decompress.
+
+#### A coding session's source on its index entry (HSS6)
+
+Serves: HSS-AREQ7, through the `source:` key of
+[Hub-Synced-Session-Search.md → "The `source:` key on the hub"](Hub-Synced-Session-Search.md#the-source-key-on-the-hub)
+(Decision 5 there; session-search-mgr, 2026-12-08; fsa-mgr may object). A
+session index entry stores whether its session was recorded by Agent Harbor
+or imported from a native store, so the hub filters coding sessions by source
+inside the index, before the candidate cap, on both backends.
+
+- **The column.** `coding_source`, a text column that is either NULL or one
+  of two values:
+
+  | Value      | The entry's session                                                                         |
+  | ---------- | ------------------------------------------------------------------------------------------- |
+  | `native`   | Has no `imported_sessions` row: a session Agent Harbor recorded                             |
+  | `imported` | Has an `imported_sessions` row (Fleet-Session-Archive.md §3): converted from a native store |
+  | NULL       | The row is not a session index entry (a chat, an adapter conversation), or not yet filled   |
+
+  Where it is:
+  - **SQLite:** `chat_sessions.coding_source TEXT` in `history.sqlite`,
+    where an entry is the `chat_sessions` record of kind `coding`, and the
+    same column on `daemon.sqlite`'s `chat_sessions` for the SDS8 store's
+    entries. The open-time guard that appends `org_id` and
+    `index_source_seq` (`ensure_schema`) appends it, nullable, with no
+    default and
+    `CHECK (coding_source IS NULL OR (session_kind = 'coding' AND coding_source IN ('native', 'imported')))`.
+  - **PostgreSQL:** `conversations.coding_source text`, appended by a
+    migration, nullable, with no default and
+    `CHECK (coding_source IS NULL OR (source = 'session-history' AND owner_user_id = '' AND coding_source IN ('native', 'imported')))`,
+    the rows `conversations_index_check` allows an index entry on.
+
+- **Written.** The session index writes it each time it builds or rebuilds
+  an entry (a replace, a rebuild of the backlog), from whether the session
+  has an `imported_sessions` row: `daemon.sqlite`, read on the caller's
+  connection as the backlog reads the sessions, on SQLite; the same database,
+  in the transaction the index writes in, on PostgreSQL. A live append does
+  not change it. A session's value never changes, because the registration
+  writes the `imported_sessions` row in the same transaction as the session
+  row, before any recording of it is indexed.
+- **Existing entries.** An entry written before the column exists has NULL.
+  The catch-up that brings the index up to date before a search finds such
+  entries a keyset page at a time and sets `coding_source` from
+  `imported_sessions`, an update of that column only: the transcript is not
+  rendered again and the segments are not touched. An entry not yet reached
+  matches neither `source:native` nor `source:imported`.
+- **Read.** The session index's lookup filters its candidates by the column
+  before the candidate cap, and every coding hit carries the value as its
+  `source` (Federated-Session-Search.md §5).
+- **Tests.** `ah-local-db` `coding_source_is_written_and_filled_on_both_backends`:
+  a built entry of a native and of an imported session carries `native` and
+  `imported`; an entry with NULL is filled by the catch-up without a
+  re-render; the CHECK refuses a value on a chat row; a filter by each value
+  finds only its entries past a candidate cap of other entries.
 
 ### ☐ Page-level encryption of the history database (SDS2, SDS3)
 
@@ -3601,6 +3655,19 @@ file can load the key as the daemon does.
   gated step ([Converting an existing database](#converting-an-existing-database-is-a-gated-step-sds-areq14-sds-areq15)).
   A process that loads the key, the daemon included, opens an encrypted file
   keyed, or a plaintext one unkeyed, and never converts.
+- **A hub also holds the history vault's keys** (HSS-AREQ10). A hub that
+  indexes synced chats loads its daemon key and history key as any host
+  does, and also unlocks the history vault to open the bundles it is sent
+  ([Hub-Synced-Session-Search.md → "The ingestion route"](Hub-Synced-Session-Search.md#the-ingestion-route)),
+  so it holds the vault's identity keys and can read every synced chat. It
+  refuses a bundle of another vault, and every bundle while its vault is
+  locked, writing nothing. The chats it stores are plaintext to it,
+  protected at rest only by its disk encryption (LUKS2 under HA). Its
+  database keys, like every database key, need an escrow outside their
+  database's directory before any at-rest conversion
+  ([SDS-AREQ15](#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+  _Approved 2026-12-08 by ZK (does the hub join the history vault as a
+  device)._
 
 **Built on Linux (2026-11-24, plan steps 1 and 2; amendments of this
 section).** Implementation made five choices the decision left open; each is
@@ -5037,6 +5104,21 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   revoked-source rejection needs identity-key rotation, which is part of the
   same issue.
 
+  **The hub is a device of the vault** (HSS-AREQ10). A hub that indexes
+  synced chats holds the vault's identity keys, as every enrolled device
+  does, and unlocks the vault to open each bundle it is sent, so it can read
+  every chat synced to it
+  ([Hub-Synced-Session-Search.md → "What the hub can and cannot see"](Hub-Synced-Session-Search.md#what-the-hub-can-and-cannot-see)).
+  It refuses a bundle of another vault, and every bundle while its vault is
+  locked or absent, and then writes nothing. It stores the chats in
+  plaintext to itself, protected at rest only by its disk encryption (LUKS2
+  under HA; on a SQLite hub also the page encryption of `history.sqlite`,
+  under a history key the hub loads itself). A database key needs an escrow
+  outside its directory before any at-rest conversion
+  ([SDS-AREQ15](#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+  _Approved 2026-12-08 by ZK (does the hub join the history vault as a
+  device)._
+
 - **What is exported.** Human chat sessions (`origin_kind = human`,
   `session_kind = chat`): the conversations a backfill captures, and any
   other human chat in the same table. `ah ask` consultations made by an agent
@@ -5124,6 +5206,13 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      conversation means the same provider, account key and conversation id
      (bare for Gemini), whatever the profile, since two accounts' sessions
      of one conversation id are two conversations.
+     - An entry of origin `agent_ask` (a chat Agent Harbor's browser
+       automation created) is accepted too, when it carries a provider
+       conversation id and no `ahrPath`. Export selects human chats only;
+       the hub sync and the creation-time send write such entries
+       ([Hub-Synced-Session-Search.md → "Browser-automation chats are indexed when they are created"](Hub-Synced-Session-Search.md#browser-automation-chats-are-indexed-when-they-are-created)).
+       _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may
+       object)._
 
   The first failure is reported and nothing is written. Then each entry is
   matched to a stored session as the upsert matches it (an alias resolved,
