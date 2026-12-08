@@ -4246,13 +4246,15 @@ Responses:
   `delivered`, `rejected`, `uncertain` or `reconciled`.
 - `accepted` is `true` for `pending`, `claimed`, `acknowledged` and `delivered` — the message
   is committed and either delivered or still owned by a materializer that will deliver it.
-- `promptStatus` (**proposed amendment, 2026-12-08, for the operator's review**) says how far the
+- `promptStatus` (amendment approved 2026-12-08 by the operator, relayed by agent-upgrades) says how far the
   message got into the agent, separately from the durable state:
   - `accepted`: committed, with no evidence yet that the agent received it. This covers a
-    message still queued, one in flight, and one written to the terminal of a recorder that
-    predates boundary delivery, where nothing confirms the submit.
+    message still queued, one in flight, one written to the terminal of a recorder that
+    predates boundary delivery, and one the recorder submitted at the prompt boundary without
+    being able to read the agent's composer: in both, nothing confirms the submit.
   - `delivered`: the agent received it as a turn of its own. Either a structured consumer
-    acknowledged it, or the session's recorder submitted it at the prompt boundary
+    acknowledged it, or the session's recorder submitted it at the prompt boundary and saw the
+    composer empty or a turn start
     ([Session-Lifecycle.md § Unified Delivery](../Session-Lifecycle.md#unified-delivery)).
   - `processed`: the agent started the turn the message submitted, as its recorder observed.
 

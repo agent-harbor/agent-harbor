@@ -795,7 +795,9 @@ pub struct PromptDeliveryAckPayload {
     /// before dispatch ([`PROMPT_ACK_NOT_DELIVERED`]), `2` ambiguous after
     /// dispatch may have begun ([`PROMPT_ACK_AMBIGUOUS`]). A recorder typing at
     /// the prompt boundary also sends `3` ([`PROMPT_ACK_PROCESSED`]) after a
-    /// `1`, when the agent started the turn the prompt submitted.
+    /// `1`, when the agent started the turn the prompt submitted, and `4`
+    /// ([`PROMPT_ACK_UNCONFIRMED`]) instead of `1` when it could not confirm
+    /// the submit. A receiver that predates a value takes it as ambiguous.
     pub accepted: u8,
     pub detail: Vec<u8>,
 }
@@ -870,6 +872,12 @@ pub const PROMPT_ACK_AMBIGUOUS: u8 = 2;
 /// [`PromptDeliveryAckPayload::accepted`]: a second answer for a delivered
 /// prompt, sent by a recorder when the agent started the turn it submitted.
 pub const PROMPT_ACK_PROCESSED: u8 = 3;
+/// [`PromptDeliveryAckPayload::accepted`] from a recorder typing at the
+/// prompt boundary: the prompt was pasted and its submit key written, and the
+/// screen could not show whether the composer emptied. Nothing says it is
+/// still there, so it is not ambiguous; nothing confirms it was submitted, so
+/// it is not delivered.
+pub const PROMPT_ACK_UNCONFIRMED: u8 = 4;
 
 /// Payload for the M9 sequence-numbered SessionEvent. `seq` is the
 /// recorder-assigned monotonic counter; `event_bytes` is the SSZ-encoded

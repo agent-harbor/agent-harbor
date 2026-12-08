@@ -3301,7 +3301,8 @@ these hold:
   also leaves the composer uncertain. Focus reports change nothing. The model
   can therefore hold a notice back while the composer is empty, until the
   operator's next submit. It never types into the operator's text.
-  The screen is read as well (amended 2026-12-08): the composer's input line,
+  The screen is read as well (amended 2026-12-08, approved by the operator the
+  same day, relayed by agent-upgrades): the composer's input line,
   read by the agent's live-upgrade declaration the way a safe checkpoint reads
   it (`ah_agent_activity::read_draft_undimmed`), must not hold text. That
   catches a draft the model never saw, such as one restored after a resume or
@@ -3387,7 +3388,8 @@ session, such as a resume that gained or lost a proxy or gained a verified
 hook, therefore never repeats an event. A session whose own monitor could
 record nothing is declined, as the note is (§ "Active Proxy delivery").
 
-**Delivered prompts share the gate.** A message a session's live delivery sends over the
+**Delivered prompts share the gate** (approved 2026-12-08 by the operator, relayed by
+agent-upgrades). A message a session's live delivery sends over the
 terminal is typed by this same recorder, through this same gate, paste and submit
 ([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)). It is
 the operator's own text, so it is made paste-safe (`paste_safe`) and not inert: an `@path`
