@@ -5893,8 +5893,8 @@ the archived resume).
   close (the lookup itself would have to change). The PostgreSQL latency
   issue for (b) stays open. Recorded in Encrypted-Chat-History-Database.md
   "The default is option (b)". FSA8 now waits only on the hub pin.
-- [ ] Backfill: =ah session import --upload --all= on every host except
-  home-pc (home-pc too, if the operator approves). For each host, the
+- [ ] Backfill: =ah session import --upload --all= on every host, home-pc
+  included (operator decision 2026-11-17, dotfiles =560ff6d=). For each host, the
   server's session counts reconcile with the host's store census, with
   exclusions accounted for. The reconciliation table and the stored size
   against the native size go in Implementation Details.
@@ -6071,8 +6071,9 @@ of one CPU midway, so it was slow and not stuck. Its =excluded= are =empty=
 244 and =test-pollution:test-dataset-cwd= 2; =left out= is mostly
 =empty= 148,535 and =duplicate-copy= 80,932. Its =would-upload=: goose
 1,114, codex 1,093, claude-code 465, cursor 101, copilot-chat 86, opencode
-72, anti-gravity 12, gemini 6, grok 3. home-pc's history is imported only
-if the operator approves it (Deliverables), so these wait on that too.
+72, anti-gravity 12, gemini 6, grok 3. home-pc imports like every other
+host (operator decision 2026-11-17, dotfiles =560ff6d=; =excludeHosts= is
+empty), so these wait only on the hourly import's resumption.
 
 =would-upload= by agent: arch claude-code 93, codex 1; eli-pc claude-code
 1,846, codex 503, opencode 241, anti-gravity 22; gpu-server-001
