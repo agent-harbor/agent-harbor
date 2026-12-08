@@ -19465,3 +19465,208 @@ async fn test_a_seeded_launch_composes_its_role_and_task_first_turn() {
         .unwrap();
     assert_eq!(config.prompt.as_deref(), Some("SEED-TASK"));
 }
+
+/// Operator ruling 2026-12-07: a sandboxed host-home launch takes `--account`
+/// and projects the account as an unsandboxed one does. Claude's accounts
+/// reach Claude Code in the environment (Agent Harbor reads the projected
+/// file before the sandbox starts); a Codex login is read from its projection
+/// home, which is the one directory of the projection root the sandbox
+/// exposes, writable. The launcher releases the home when the agent exits.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_projects_its_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-account");
+    let fixture = Hl5Fixture::new().await;
+    let before = fixture.host_agent_state();
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let sandboxed = |agent: AgentSoftware, account: &str| {
+        let mut args = Wrapper::parse_from([
+            "cmd".to_string(),
+            "--agent".to_string(),
+            agent.cli_arg().to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            fixture.work.path().to_string_lossy().into_owned(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--non-interactive".to_string(),
+            "--account".to_string(),
+            account.to_string(),
+        ])
+        .args;
+        set_test_sandbox(&mut args, "local");
+        assert!(args.sandboxed());
+        args
+    };
+    for (agent, account, carrier, value) in [
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-setup",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            HL5_CLAUDE_SETUP_TOKEN,
+        ),
+        (
+            AgentSoftware::Claude,
+            "hl5-claude-oauth",
+            "ANTHROPIC_AUTH_TOKEN",
+            HL5_CLAUDE_OAUTH_TOKEN,
+        ),
+    ] {
+        let args = sandboxed(agent, account);
+        let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+        let config = args
+            .build_agent_config(agent, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: projected in the sandbox: {error:#}"));
+        let cmd = ah_agents::agent_by_name(agent.cli_arg())
+            .expect("adapter")
+            .prepare_launch(config)
+            .await
+            .unwrap_or_else(|error| panic!("{account}: launch prepares: {error}"));
+        assert_eq!(
+            hl5_effective_env(&cmd, carrier).as_deref(),
+            Some(value),
+            "{account}"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+        assert!(fixture.projection_homes().is_empty(), "{account}: released");
+    }
+
+    let args = sandboxed(AgentSoftware::Codex, "hl5-codex-chatgpt");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let config = args
+        .build_agent_config(AgentSoftware::Codex, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("codex: projected in the sandbox: {error:#}"));
+    let homes = fixture.projection_homes();
+    assert_eq!(homes.len(), 1, "one projection home: {homes:?}");
+    let codex_home = config
+        .env_vars
+        .iter()
+        .find(|(key, _)| key == "CODEX_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .expect("CODEX_HOME names the projection");
+    assert!(
+        codex_home.starts_with(&homes[0]),
+        "{codex_home:?} in {homes:?}"
+    );
+    let exposure = host_home_projection::sandbox_projection_exposure()
+        .expect("a sandboxed launch holding a projection exposes it");
+    assert_eq!(exposure.hidden_root, fixture.projection_root());
+    assert_eq!(
+        exposure
+            .writable_homes
+            .iter()
+            .map(|h| h.canonicalize().unwrap())
+            .collect::<Vec<_>>(),
+        vec![homes[0].canonicalize().unwrap()],
+        "only this launch's home is exposed"
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+    assert!(fixture.projection_homes().is_empty(), "codex: released");
+    assert!(host_home_projection::sandbox_projection_exposure().is_none());
+    assert!(
+        hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
+        "the caller's native agent paths changed"
+    );
+}
+
+/// Without `--account`, a sandboxed host-home launch chooses among the
+/// agent's stored accounts by the policy, as an unsandboxed one does
+/// (operator ruling 2026-12-07), instead of keeping the agent's own login.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_sandboxed_host_home_launch_chooses_a_stored_account() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("sandboxed-host-home-choice");
+    let fixture = Hl5Fixture::with_accounts(
+        hl5_accounts()
+            .into_iter()
+            .filter(|(name, _, _)| *name == "hl5-claude-oauth")
+            .collect(),
+        &[],
+    )
+    .await;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "claude",
+        "--home-isolation",
+        "host",
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        fixture.work.path().to_str().expect("utf-8"),
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    set_test_sandbox(&mut args, "local");
+    let resolved = args.resolve_credentials(None).await.expect("credentials resolve");
+    let ResolvedCredentials::Account(chosen) = &resolved else {
+        panic!("the sandboxed launch chooses a stored account, not the agent's own login");
+    };
+    assert_eq!(chosen.name, "hl5-claude-oauth");
+    let config = args
+        .build_agent_config(AgentSoftware::Claude, &resolved)
+        .await
+        .unwrap_or_else(|error| panic!("the chosen account is projected: {error:#}"));
+    let cmd = ah_agents::agent_by_name("claude")
+        .expect("adapter")
+        .prepare_launch(config)
+        .await
+        .expect("launch prepares");
+    assert_eq!(
+        hl5_effective_env(&cmd, "ANTHROPIC_AUTH_TOKEN").as_deref(),
+        Some(HL5_CLAUDE_OAUTH_TOKEN)
+    );
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+}
+
+/// The seeded Manager launch chooses its one account before S starts, by the
+/// policy a host-home launch of Claude Code uses (operator ruling
+/// 2026-12-07): a setup token or a claude.ai login alike; without a stored
+/// Claude account it pins none.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_chooses_one_account_it_can_carry() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-account");
+    let only = |name: &'static str| {
+        hl5_accounts()
+            .into_iter()
+            .filter(move |(account, _, _)| *account == name)
+            .collect()
+    };
+    {
+        for name in ["hl5-claude-setup", "hl5-claude-oauth"] {
+            let fixture = Hl5Fixture::with_accounts(only(name), &[]).await;
+            assert_eq!(
+                choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+                SeededLaunchAccount::Chosen(name.into())
+            );
+        }
+    }
+    {
+        let fixture = Hl5Fixture::with_accounts(only("hl5-codex-chatgpt"), &[]).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::NoStoredAccount
+        );
+    }
+}

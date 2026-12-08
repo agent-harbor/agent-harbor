@@ -541,6 +541,7 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
             )),
             pinned_executor: None,
             sandbox: Default::default(),
+            account: None,
         },
     };
     assert_eq!(slot.adopt(adopted.clone()), None);
