@@ -206,7 +206,18 @@ The production-grade path is transparent capture:
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
-   classifies each request.
+   classifies each request. A redirected connection is routed by its TLS SNI,
+   not by the address it was made to: several host names can share one
+   provider address (Copilot CLI's `api.githubcopilot.com` and
+   `api.individual.githubcopilot.com`), so a connection redirected for one
+   routed host's address may name another host. One whose SNI names a routed
+   host is intercepted under a certificate for that name; one whose SNI names
+   a host with no route is relayed unopened to that host's port 443, as a
+   `CONNECT` to an unrouted host is tunnelled, so the client completes TLS
+   with the host's own certificate. Collection mode refuses it instead. The
+   SNI is read without consuming the ClientHello, and a connection that has
+   not sent its whole ClientHello record within 10 seconds is closed, neither
+   intercepted nor relayed.
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
