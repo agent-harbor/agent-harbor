@@ -545,8 +545,33 @@ facet says the version can select
   are `unverified` (`Any`). OpenCode `lsp.servers` has a second record, from
   `2.0.0` (V2), `unsupported`.
 
-  ☐ SAC-M12's agent-specific keys, `native` (with Cursor's `known_paths`)
-  and `native-files.<id>` get entries with their schema keys.
+  SAC-M12's records (`config_facet/agent_specific.rs`; measured 2026-12-08
+  on xps-nixos; approval: pending). Each agent-specific key
+  (`agents.claude.language`, …) is spelled with its agent and has a record
+  for that agent only; its form is the **AgentSpecific** form
+  (`NativeForm::AgentSpecific(SpecificForm)`: a settings key, its fields
+  at their own keys, a `-c` override, a flag, a flag per entry, a variable, a
+  keyed map, `false`-only, or a project file). `supported` from the measured
+  version: Claude Code `language` (`2.1.322`), Codex `model-verbosity`
+  (`0.167.1`), OpenCode `formatters` (`1.19.5`), Grok Build `goal`
+  (`1.0.77`), MiniMax Code `prompt-mode` (`0.7.6`, `exec` only, in
+  `LAUNCH_MODE_FLAGS`), Copilot CLI `start-mode` (`1.0.40`, as `--mode`;
+  from `1.0.105` the documented `defaultMode`, unverified) and Goose
+  `builtin-extensions` (`1.50.1`); every other key `unverified`, with the
+  documented form and the reason (not measured, not installed, needs a
+  login, or ZCode never run). `agents.<agent>.native` has a record for every
+  launcher agent, its form the **NativePassThrough** form
+  (`NativeForm::NativePassThrough(NativeTarget)`: a session-private settings
+  document, one `-c` override per leaf in TOML or JSON, or a file in the
+  launcher's home): `supported` for Claude Code, Codex, Gemini CLI, OpenCode,
+  Amp, Grok Build, Muse, Antigravity CLI and the Cursor CLI (from
+  `2026.11.10-731fb78`, with `known_paths` read from its bundled default
+  settings); `unverified` for Copilot CLI, Qwen Code, Goose and ZCode;
+  `unsupported(no-session-private-location)` for MiniMax Code and the GUI
+  launchers. `native-files.<id>`: OpenCode `tui` `supported`; the Cursor CLI
+  `sandbox`, Grok Build `sandbox`, Antigravity CLI `keybindings` and MiniMax
+  Code `tui` `unverified`. The per-agent form of a shared key reads the
+  shared key's record.
 
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches

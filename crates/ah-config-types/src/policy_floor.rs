@@ -2007,6 +2007,31 @@ security_critical_keys! {
         GrantFloor::ConfiguredScopesOnly {
             refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
         };
+    /// `agent-config.agents.<agent>.native` (SAC-M12;
+    /// `Agent-Specific.md` § The native pass-through): every leaf of an
+    /// agent's native pass-through, which can name a credential helper, a
+    /// provider URL or a command the agent runs. Consent is per leaf, keyed
+    /// by its dotted path.
+    AgentConfigNative => "agent-config.agents.*.native",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over native settings.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// The agent-specific keys `Agent-Specific.md` marks **SC** (SAC-M12):
+    /// they run code, widen what the agent may touch or loosen its approval
+    /// (Cursor's `worktree-setup`, OpenCode's `formatters` and `share`,
+    /// Goose's built-ins and recipe sources, Grok's `load-envrc`, the agents'
+    /// own approval modes, …). `share` is also monotonic, which the resolver
+    /// applies per value.
+    AgentConfigAgentSpecific => "agent-config.agents.*.<security-critical key>",
+        Monotonicity::Unordered,
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
     /// `agent-config.dangerous-command-guard` (SAC-M11): extra confirmation
     /// before destructive shell commands. A repository or workspace layer may
     /// turn it on; `false` from one needs consent.
@@ -2167,6 +2192,46 @@ pub fn agent_config_key(dotted: &str) -> Option<SecurityCriticalKey> {
                 .map(|_| *key)
         })
         .or_else(|| agent_config_table_key(dotted))
+        .or_else(|| agent_config_per_agent_key(dotted))
+}
+
+/// A key of `agent-config.agents.<agent>` (SAC-M12): a native leaf, a
+/// security-critical agent-specific key, or the per-agent form of a
+/// security-critical shared key, which keeps the shared key's class
+/// (`README.md` § Security: "each of these in its per-agent form too").
+fn agent_config_per_agent_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    let rest = dotted.strip_prefix("agent-config.agents.")?;
+    let (agent, key) = rest.split_once('.')?;
+    if agent.is_empty() || key.is_empty() {
+        return None;
+    }
+    let head = key.split('.').next().unwrap_or(key);
+    if head == "native" || head == "native-files" {
+        return Some(SecurityCriticalKey::AgentConfigNative);
+    }
+    let agent = crate::agent_config::agents::AGENT_SPELLINGS
+        .iter()
+        .find(|(canonical, alias)| *canonical == agent || *alias == Some(agent))
+        .map_or(agent, |(canonical, _)| *canonical);
+    if let Some(spec) = crate::agent_config::agents::specific_key(agent, head) {
+        use crate::agent_config::agents::SpecificClass;
+        return matches!(
+            spec.class,
+            SpecificClass::SecurityCritical | SpecificClass::Monotonic(_)
+        )
+        .then_some(SecurityCriticalKey::AgentConfigAgentSpecific);
+    }
+    let shared = format!("agent-config.{key}");
+    SecurityCriticalKey::from_dotted(&shared)
+        .or_else(|| agent_config_table_key(&shared))
+        .or_else(|| {
+            // `agent-config.env.<NAME>` and the permission lists are
+            // classified by their table.
+            ["agent-config.env", "agent-config.permissions.allow"]
+                .into_iter()
+                .find(|table| shared.starts_with(&format!("{table}.")))
+                .and_then(SecurityCriticalKey::from_dotted)
+        })
 }
 
 /// The SAC-M11 tables whose every field is the one security-critical key of
@@ -3530,7 +3595,9 @@ mod tests {
         // command and url; a command's template — Shared Agent Configuration
         // SAC-M1) and 6 more (the agent's own sandbox, language servers,
         // shell, tool environment, additional directories and the
-        // dangerous-command guard — SAC-M11).
+        // dangerous-command guard — SAC-M11) and 2 more (the native
+        // pass-through and the security-critical agent-specific keys —
+        // SAC-M12).
         assert_eq!(
             10 + 3
                 + 5
@@ -3560,10 +3627,11 @@ mod tests {
                 + 20
                 + 3
                 + 10
-                + 6,
-            152
+                + 6
+                + 2,
+            154
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 152);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 154);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -4493,6 +4561,9 @@ mod tests {
                 K::AgentConfigDangerousCommandGuard,
                 AbsentFloor::LowerScopeStands,
             ),
+            // SAC-M12: gated by the section's own resolver too.
+            (K::AgentConfigNative, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigAgentSpecific, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {

@@ -41,7 +41,8 @@ per-agent-only keys of Session-Settings.md (`model`, `fallback-models`,
 
 `<agent>` is the `--agent` spelling: `claude`, `codex`, `gemini`, `qwen`,
 `copilot`, `cursor-cli`, `opencode`, `amp`, `goose`, `grok`, `agy`, `muse`,
-`zcode`, `minimax-code`. An alias (`claude-code`, `mcode`) is read as its
+`zcode`, `minimax-code`, and the GUI launchers `cursor-gui` and
+`antigravity`. An alias (`claude-code`, `mcode`) is read as its
 `--agent` spelling; two spellings of one agent in one layer are a fault of the
 layer. `crush` and `kimi` are reserved for the launchers to come: their tables
 are specified below, and until a launcher exists they fail validation as an
@@ -49,8 +50,10 @@ unknown agent, as any other name does.
 
 Each agent's table refuses unknown keys, so a key of one agent set under
 another (`agents.claude.model-verbosity`) is an error naming both. The GUI
-launchers `cursor` and `antigravity` have no session-private settings file;
-every key here is reported `unsupported(no-session-private-location)` for them.
+launchers `cursor-gui` and `antigravity` have no session-private settings
+file; every key here is reported `unsupported(no-session-private-location)`
+for them. (SAC-M12, approval: pending: the Cursor GUI launcher's `--agent`
+spelling is `cursor-gui`; `cursor` reads as the Cursor CLI.)
 
 **Merge.** A scalar or array key resolves by layer precedence; an array is
 replaced whole. A keyed map (`formatters.<name>`, `model-aliases.<name>`)
@@ -65,14 +68,18 @@ value a repository or workspace layer introduces or changes needs consent,
 keyed by its dotted key with its canonical JSON as the text, and under a
 third-party grant it is refused (`third_party_repo_agent_config_forbidden`).
 
-**Agent-native approval modes.** `agents.<agent>.approval-mode` is the
-per-agent form of `agent-config.permissions.approval-mode`
-([Permissions.md](Permissions.md#keys)). For the agents below it also accepts
-the agent's own extra values: Antigravity `proceed-in-sandbox` and `strict`,
-ZCode `guarded`, MiniMax `smart`, Crush `sysadmin`. A neutral value follows the
-monotonic rule of Permissions.md; an agent-only value from a repository or
-workspace layer always needs consent, since it has no place in the neutral
-order.
+**Agent-native approval modes.** The per-agent form of
+`agent-config.permissions.approval-mode` is
+`agents.<agent>.permissions.approval-mode`
+([Permissions.md](Permissions.md#keys)), and takes the neutral values. For
+the agents below, `agents.<agent>.approval-mode` takes the agent's own extra
+values: Antigravity `proceed-in-sandbox` and `strict`, ZCode `guarded`,
+MiniMax `smart`, Crush `sysadmin`. Set, it is the most specific form of the
+approval mode for that agent. It is security-critical: from a repository or
+workspace layer it always needs consent, since it has no place in the neutral
+order. (SAC-M12, approval: pending: a neutral value in
+`agents.<agent>.approval-mode` would be a second spelling of the per-agent
+form, so that key takes the agent's own values only.)
 
 ## The native pass-through
 
@@ -100,7 +107,8 @@ no JSON or YAML form and is a validation error. A quoted TOML key is one path
 segment, so Amp's `"amp.showCosts"` stays one key.
 
 **Merge across layers.** Per leaf: a leaf is a scalar or an array, and a
-higher layer's leaf replaces a lower layer's. Arrays are replaced whole.
+higher layer's leaf replaces a lower layer's, and any lower leaf above or
+under it. Arrays are replaced whole.
 `ah config agent-config.agents.<agent>.native --explain` shows each leaf and
 its layer.
 
@@ -117,7 +125,15 @@ today, applies the shared, per-agent and agent-specific keys, then merges the
 - **A launcher-owned leaf** (a path each agent's table lists as
   launcher-owned: the session's credentials, endpoint, recording hooks, trust
   and unattended mode) is equal to, under or above a path the launcher
-  writes. It is never delivered, and is reported `ignored (launcher-owned)`.
+  writes. It is never delivered, and is reported `ignored (launcher-owned)`:
+  the resolver drops it before it could need consent, from the one table
+  `ah_config_types::agent_config::launcher_owned` holds, and the launchers
+  read the same table (Claude Code drops those paths from the session's
+  settings document before merging it into its own, keeping `statusLine`,
+  the form of `ui.status-line` it chains; Codex drops a `-c` at or under such
+  a path). A launcher-owned path that is launcher-owned only in some launches
+  (Cursor's `network.useHttp1ForAgent` with a custom endpoint) is not in the
+  table.
 - **Every other leaf** is delivered as written. Agent Harbor does not know every
   agent's schema, so a misspelled native key is delivered and the agent's own
   validation decides. The exception is the Cursor CLI, which discards its whole
@@ -163,7 +179,10 @@ Serves: SAC-AREQ3, SAC-AREQ4, SAC-AREQ5.
 
 Support for each key here, and for `native` and each `native-files.<id>`, is
 read from the [configuration facet](README.md#capability-facets-and-the-launch-report)
-of the Agent Capability Model, per agent version. `native` is `supported` when
+of the Agent Capability Model, per agent version. A leaf for a shared concept
+is delivered last into the same document or argument list as the shared key's
+value, so the shared value's line is reported `ignored`, shadowed by the
+leaf, for that agent only. `native` is `supported` when
 the agent version has the session-private target, `unsupported` otherwise.
 The launch report lists each key and each native leaf with its result, the
 native key it became, its layer and the form that supplied it.
@@ -181,8 +200,27 @@ native.model_provider      ignored    launcher-owned                       nativ
 Each table lists the agent-specific keys (prefix
 `agent-config.agents.<agent>.`), then the native target and the
 launcher-owned native paths. The tables are a snapshot of the configuration
-facet from the survey's documentation and source on 2026-12-04, unmeasured;
-the implementing milestone measures each key and records it in the facet.
+facet from the survey's documentation and source on 2026-12-04. Measured on
+2026-12-08 (SAC-M12, approval: pending), each in effect in the installed
+agent and `supported` from that version: Claude Code `language` (2.1.322: the
+request carries "Always respond in <language>"), Codex `model-verbosity`
+(0.167.1: the request's `text.verbosity`), OpenCode `formatters.<name>`
+(1.19.5: the formatter rewrote the file the model's `write` created), Grok
+`goal` (1.0.77: `false` turns `/goal` mode off; `true` is its default), MiniMax
+`prompt-mode` (0.7.6: a different system prompt per mode; `exec` only),
+Copilot CLI `start-mode` (1.0.40, the repository's development-shell pin,
+through its BYOK provider with no GitHub login: `--mode autopilot` puts the
+autopilot block in the request, while `defaultMode` in `settings.json` has no
+effect in that version, so 1.0.40's form is the flag; from 1.0.105 the
+documented `defaultMode` stays unverified), Goose `builtin-extensions`
+(1.50.1, the development-shell pin: `--with-builtin memory` offers the model
+the `memory__*` tools; the Goose launcher now passes agent-config's launch
+arguments). Every other key is `unverified` with the documented form, which
+delivers nothing: Qwen Code is not installed on the measuring host,
+Cursor CLI, Antigravity CLI and MiniMax Code's other keys need a login, ZCode
+is never run, and the rest were not measured. The native pass-through was
+measured in effect for Amp (`amp.permissions` in `--settings-file`, read back
+by `amp permissions test`) and Muse (`-c run.subagent_delegation_mode="off"`).
 
 ### Claude Code (`claude`)
 
@@ -221,7 +259,9 @@ observes compaction), `model_provider`, `model_providers`, `openai_base_url`,
 | ---------------------- | ----------------------------- | --------------------------- | ----------------------------------- |
 | `model-aliases.<name>` | table in Gemini's alias shape | A named model configuration | `modelConfigs.customAliases.<name>` |
 
-Native target: `$GEMINI_CLI_HOME/.gemini/settings.json`. Launcher-owned:
+Native target: the session's system settings
+(`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, the document SAC-M7 delivers session
+settings in; SAC-M12, approval: pending). Launcher-owned:
 `general.disableAutoUpdate`, `general.enableAutoUpdate`,
 `general.disableUpdateNag`, `ide`, `security.auth`, `security.folderTrust`.
 
@@ -230,6 +270,13 @@ Native target: `$GEMINI_CLI_HOME/.gemini/settings.json`. Launcher-owned:
 | Key           | Type                                                      | Meaning                                                   | Native target                                                |
 | ------------- | --------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------ |
 | `side-models` | table: `vision`, `compaction`, `image`, `voice` (strings) | Models for those side tasks (`fast` is `secondary-model`) | `visionModel`, `compactionModel`, `imageModel`, `voiceModel` |
+
+`side-models.fast`, Qwen's `fastModel` as studied among its side models, was
+promoted with Kimi Code's secondary model to `agents.<agent>.secondary-model`.
+It is accepted for one release as the deprecated alias of
+`agents.qwen.secondary-model`; each use is reported deprecated by `ah config`
+and the launch report, and a layer setting both is a fault (SAC-M12,
+approval: pending).
 
 Native target: the session home's `~/.qwen/settings.json`. Launcher-owned:
 `ide`, `security.folderTrust`. `tools.approvalMode`, which the launcher writes
@@ -267,9 +314,10 @@ Native target: `cli-config.json` of the session's `CURSOR_CONFIG_DIR`;
 | `formatters.<name>` (SC) | table: `command` (argv, `$FILE`), `extensions` (array), `environment` (table), `enabled` | A formatter run after an edit     | `formatter.<name>` |
 | `share` (SC, monotonic)  | `disabled` \| `manual` \| `auto`                                                         | Session sharing as public links   | `share`            |
 
-Native target: the launch's `OPENCODE_CONFIG_CONTENT`, merged with the
-launcher's own content; `native-files.tui` is `cli.json` (V2) or `tui.json`
-(V1). Launcher-owned: `provider.local` / `providers.local`, `autoupdate` /
+Native target: the session's `OPENCODE_CONFIG` file (the document SAC-M7
+delivers session settings in, merged by OpenCode with the launcher's
+`OPENCODE_CONFIG_CONTENT`; SAC-M12, approval: pending); `native-files.tui` is
+the session's `OPENCODE_TUI_CONFIG` file. Launcher-owned: `provider.local` / `providers.local`, `autoupdate` /
 `update`.
 
 ### Amp (`amp`)
@@ -346,8 +394,7 @@ No agent-specific key: its sandbox, permission profiles and approval judge are
 native forms of `agent-config.agent-sandbox` and
 `agent-config.permissions.approval-mode` (`auto` is `:auto-review` with the
 judge on), and its other studied concepts are shared. Native target: one `-c
-KEY=JSON` per leaf (the session's `settings.json` when the launch has a session
-home). Launcher-owned: `schema_version`, `endpoint_transport`,
+KEY=JSON` per leaf. Launcher-owned: `schema_version`, `endpoint_transport`,
 `--trust-workspace`, `--worktree`.
 
 ### ZCode (`zcode`)

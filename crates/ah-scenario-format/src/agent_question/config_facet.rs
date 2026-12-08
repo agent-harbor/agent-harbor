@@ -54,6 +54,7 @@
 //! the translator renders; they replace the seeded records of those pairs, so
 //! the table still holds one record per agent and key.
 
+pub mod agent_specific;
 pub mod promoted;
 pub mod session_settings;
 
@@ -243,6 +244,12 @@ pub enum NativeForm {
     /// sandbox, language servers, output-style files
     /// ([`promoted::PromotedForm`]).
     Promoted(promoted::PromotedForm),
+    /// An agent-specific key's form (SAC-M12;
+    /// [`agent_specific::SpecificForm`]).
+    AgentSpecific(agent_specific::SpecificForm),
+    /// Where an agent's native pass-through goes (SAC-M12;
+    /// [`agent_specific::NativeTarget`]).
+    NativePassThrough(agent_specific::NativeTarget),
 }
 
 /// Where an agent reads the hook shim's registration
@@ -382,6 +389,8 @@ impl NativeForm {
             NativeForm::Native { at, .. } | NativeForm::Hooks { at, .. } => Some(at),
             NativeForm::Session(form) => Some(form.at()),
             NativeForm::Promoted(form) => Some(form.at()),
+            NativeForm::AgentSpecific(form) => Some(form.at()),
+            NativeForm::NativePassThrough(target) => Some(target.at()),
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }
@@ -2348,6 +2357,9 @@ pub static CONFIG_FACETS: ConfigFacets = ConfigFacets::new(&[
     promoted::PROMOTED_FACETS,
     promoted::UNMEASURED_FACETS,
     super::config_facet_records::RECORDS,
+    agent_specific::AGENT_SPECIFIC_FACETS,
+    agent_specific::NATIVE_FACETS,
+    agent_specific::NATIVE_FILES_FACETS,
 ]);
 
 /// What the model says of one key in one agent version.
@@ -2437,9 +2449,8 @@ macro_rules! key {
 /// `sac_m10_facet_entry_for_every_agent_and_concept`.
 ///
 /// The keys SAC-M11 promoted (`agent-sandbox`, `checkpointing`, `lsp.*`, …)
-/// are listed with their records in [`promoted`]. ☐ SAC-M12's
-/// agent-specific keys, `native` and `native-files.<id>` join this list with
-/// their schema keys.
+/// are listed with their records in [`promoted`]; SAC-M12's agent-specific
+/// keys, `native` and `native-files.<id>` with theirs in [`agent_specific`].
 pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!(COMMANDS),
     ConfigKey {
@@ -2534,6 +2545,55 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!("agents.<agent>.fallback-models"),
     key!("agents.<agent>.secondary-model"),
     key!("agents.<agent>.keymap"),
+    // SAC-M12: each agent's own keys (spelled with that agent, so only it
+    // has a record), the native pass-through of every agent, and the
+    // native-files ids ([`agent_specific`]). The per-agent form of a shared
+    // key (`agents.<agent>.web-search`) is the shared key's record.
+    key!("agents.claude.language"),
+    key!("agents.claude.thinking"),
+    key!("agents.claude.spinner-tips-override"),
+    key!("agents.claude.spinner-verbs"),
+    key!("agents.claude.worktree"),
+    key!("agents.claude.plans-directory"),
+    key!("agents.claude.git-instructions"),
+    key!("agents.codex.model-reasoning-summary"),
+    key!("agents.codex.model-verbosity"),
+    key!("agents.codex.file-opener"),
+    key!("agents.gemini.model-aliases"),
+    key!("agents.qwen.side-models"),
+    key!("agents.copilot.start-mode"),
+    key!("agents.copilot.max-autopilot-continues"),
+    key!("agents.copilot.auto-tier"),
+    key!("agents.copilot.secret-env-vars"),
+    key!("agents.cursor-cli.worktree-setup"),
+    key!("agents.cursor-cli.http1"),
+    key!("agents.opencode.formatters-enabled"),
+    key!("agents.opencode.formatters"),
+    key!("agents.opencode.share"),
+    key!("agents.goose.builtin-extensions"),
+    key!("agents.goose.recipe-paths"),
+    key!("agents.goose.recipe-repo"),
+    key!("agents.goose.search-paths"),
+    key!("agents.grok.load-envrc"),
+    key!("agents.grok.goal"),
+    key!("agents.grok.worktree-mode"),
+    key!("agents.agy.approval-mode"),
+    key!("agents.agy.artifact-review"),
+    key!("agents.agy.non-workspace-access"),
+    key!("agents.zcode.approval-mode"),
+    key!("agents.zcode.features"),
+    key!("agents.zcode.locale"),
+    key!("agents.minimax-code.approval-mode"),
+    key!("agents.minimax-code.model-source"),
+    key!("agents.minimax-code.model-variant"),
+    key!("agents.minimax-code.prompt-mode"),
+    key!("agents.minimax-code.data-contribution"),
+    key!(agent_specific::NATIVE),
+    key!("agents.cursor-cli.native-files.sandbox"),
+    key!("agents.opencode.native-files.tui"),
+    key!("agents.grok.native-files.sandbox"),
+    key!("agents.agy.native-files.keybindings"),
+    key!("agents.minimax-code.native-files.tui"),
 ];
 
 /// What the upkeep check observed for one key of a release
@@ -2884,11 +2944,13 @@ mod tests {
     #[test]
     fn a_key_without_a_record_is_unverified_in_every_agent() {
         for &agent in AgentSoftware::all() {
-            // Keys no schema declares yet (SAC-M12 adds them).
+            // Keys no schema declares (SAC-M12's agent-specific keys and
+            // `native` have records now; another agent's key, or a file id
+            // none lists, has none).
             for key in [
                 "no-such-key",
-                "agents.codex.model-verbosity",
-                "agents.claude.native",
+                "agents.claude.model-verbosity",
+                "agents.claude.native-files.none",
             ] {
                 let facet = config_facet(agent, Some("99.0.0"), key);
                 assert!(!facet.support.delivers(), "{agent:?} {key}: {facet:?}");

@@ -225,12 +225,33 @@ For each agent and concept, the delivered value is chosen in two steps:
    `agents.codex.web-search = false` beats a repository's `web-search = true`
    for Codex, and the repository value still reaches every other agent.
 
-The launch report names the form that supplied each delivered value, and
-`ah config <key> --explain` lists a shadowed shared value as shadowed for that
-agent. Security-critical keys keep their own rules in each form: a monotonic
-key is monotonic within each form, and the more specific form's value still
-needs consent when a repository or workspace layer sets it. This precedence is
-the manager's default, which the operator may revisit.
+The keys with a per-agent form are the section's keys that resolve per key:
+`permissions`, `effort`, `env`, `context`, the behaviour switches, `ui`, and
+the keys SAC-M11 promoted (`lsp` with `enabled` only). The named items
+(`commands`, `rules`, `skills`, `mcp-servers`, `subagents`, `output-styles`,
+`lsp.servers`), `hooks` and `instructions` are restricted to agents by their
+`agents` field (a rule with `apply = "always"` is per-agent instructions),
+and `model-tiers` is keyed by agent already.
+
+Specificity replaces a key that resolves to one value. A list the layers
+merge as a union (`permissions.allow`, `.ask`, `.deny`, `context.ignore`,
+`additional-directories` and the four `agent-sandbox` lists) gains the
+per-agent entries for that agent instead, so a narrowing set for every agent
+(a `deny` rule, a denied path) cannot be lifted for one agent by a more
+specific form; `env` is specific per variable. `permissions.strict` and
+`agent-sandbox.strict` turned off by a repository or workspace layer's
+per-agent form stay on when the shared form has them on, as within one form.
+
+The launch report names the form that supplied each delivered value (a
+per-agent value's line is keyed by the per-agent key, its layer column reads
+`agents.<agent> (<layer>)` and names the shared value it shadowed; a native
+leaf's reads `native (<layer>)`), and `ah config <key> --explain` lists a
+shadowed shared value as shadowed for that agent, naming the per-agent key and
+its layer. Security-critical keys keep their own rules in each form: a
+monotonic key is monotonic within each form, compared with the strictest
+value when no lower layer set that form, and the more specific form's value
+still needs consent when a repository or workspace layer sets it. This
+precedence is the manager's default, which the operator may revisit.
 
 ### One translator: configuration becomes an implicit Extension
 
@@ -670,14 +691,29 @@ launch-mode rule (no value set by the launch mode) and yield their own
 sandbox flag to `agent-sandbox`
 ([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
 
-☐ The rest extends:
+SAC-M12 (per-agent forms, agent-specific keys, the native pass-through) is
+implemented, awaiting approval:
 
-- the configuration facet's entries for the keys SAC-M12 adds;
-- per-agent forms, agent-specific keys and the native pass-through: the
-  per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
-  specificity resolution in `agent_config::resolve`, and the native merge and
-  launcher-owned paths in `crates/ah-agents/src/agent_config/native.rs` and
-  each launcher.
+- `crates/ah-config-types/src/agent_config/`: one table per agent in
+  `schema.rs` (`AgentsTable`, each agent's struct refusing unknown keys, its
+  per-agent forms declared once by `agent_table!`), the tables read as data
+  with the agent-specific keys' classes, the deprecated aliases and the
+  reserved names in `agents.rs`, the launcher-owned native paths in
+  `launcher_owned.rs`, the per-agent forms resolved by the section's own
+  resolver under the per-agent prefix and the specificity view
+  `AgentConfigResolution::for_agent` in `resolve.rs`, and two
+  `SecurityCriticalKey` entries (`AgentConfigNative`,
+  `AgentConfigAgentSpecific`);
+- `crates/ah-scenario-format/src/agent_question/config_facet/agent_specific.rs`:
+  the facet records of the agent-specific keys, `native` and
+  `native-files.<id>`;
+- `crates/ah-agents/src/agent_config/agent_specific.rs` and `native.rs`: the
+  emitters, planning into the session settings' outputs (a native leaf last,
+  shadowing a shared value it overlaps), and `strip_launcher_owned` and
+  `strip_launcher_owned_overrides`, which the Claude Code and Codex adapters
+  apply to the session's settings and `-c` arguments;
+  `plan_for_launch` plans every emitter against the agent's view and names
+  each line's form.
 
 ## Key Integration Tests
 
@@ -762,6 +798,18 @@ keyring, with its model requests read from the transparent request capture):
 `sac_m8_command_expands_in_real_agent` and
 `sac_m8_launch_report_matches_effect`.
 
+SAC-M12: `sac_m12_agent_specific_key_validated` and
+`sac_m12_repo_native_needs_consent`
+(`crates/ah-config-types/tests/agent_config_sac_m12.rs`);
+`sac_m12_per_agent_beats_shared_from_higher_layer`,
+`sac_m12_native_leaf_for_shared_concept_this_agent_only`,
+`sac_m12_native_launcher_owned_refused` and
+`sac_m12_never_writes_user_config`
+(`crates/ah-agents/tests/agent_config_sac_m12.rs`);
+`sac_m12_explain_shows_shadowed_shared_value`,
+`sac_m12_deprecated_alias_after_promotion` and
+`sac_m12_agent_specific_value_in_effect`
+(`crates/ah-cli/tests/agent_config_sac_m12.rs`).
+
 The later milestones name theirs, including SAC-M11
-(promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
-native pass-through).
+(promoted shared concepts).

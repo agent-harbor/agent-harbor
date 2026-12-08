@@ -49,7 +49,9 @@ use ah_scenario_format::agent_question::config_facet::session_settings::{
 use ah_scenario_format::agent_question::config_facet::{ConfigFacet, ConfigSupport, NativeForm};
 use serde_json::{Map, Value};
 
-use super::delivery::{AgentHome, DeliveryPlanner, LaunchSite, NativeSites};
+use super::delivery::{
+    AgentHome, DeliveryPlanner, LaunchSite, NO_SESSION_PRIVATE_LOCATION, NativeSites,
+};
 use super::keyed_files::{KeyedFile, KeyedFormat, LAUNCHER_SETTINGS_FLAG};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{AgentConfigInputs, ConceptEmitter, TargetAgent, applies_to};
@@ -87,6 +89,10 @@ impl ConceptEmitter for SessionSettings {
         super::ui_promoted::plan(resolution, &facets, &context, &mut out);
         super::agent_sandbox::plan(resolution, &facets, &context, &mut out);
         super::lsp::plan(resolution, &facets, &context, &mut out);
+        // SAC-M12: the agents' own keys, then the native pass-through last,
+        // so a native leaf for a shared concept is the value delivered.
+        super::agent_specific::plan(resolution, &facets, &mut out);
+        super::native::plan(resolution, &facets, &mut out);
         out.finish(target.agent, delivery, report);
     }
 }
@@ -798,9 +804,9 @@ fn doc_location(doc: SettingsDoc, home: &AgentHome) -> DocLocation {
                 launcher_rewrites,
             },
             AgentHome::Host(_) => DocLocation::Unavailable(format!(
-                "{agent} reads it only from ~/{file}, which delivery merges into only in an Agent \
-                 Harbor-managed home (`--home-isolation isolated`); this launch uses the user's \
-                 own home, whose file is never written"
+                "{NO_SESSION_PRIVATE_LOCATION}: {agent} reads it only from ~/{file}, which \
+                 delivery merges into only in an Agent Harbor-managed home (`--home-isolation \
+                 isolated`); this launch uses the user's own home, whose file is never written"
             )),
         }
     };

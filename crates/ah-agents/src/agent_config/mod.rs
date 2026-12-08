@@ -41,6 +41,7 @@
 //! model-tier resolver commands and subagents share is [`model_tiers`].
 
 pub mod agent_sandbox;
+pub mod agent_specific;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;
@@ -48,6 +49,7 @@ pub mod instructions;
 pub mod keyed_files;
 pub mod lsp;
 pub mod model_tiers;
+pub mod native;
 pub mod pending;
 pub mod permissions;
 pub mod promoted_forms;
@@ -388,12 +390,23 @@ pub fn plan_for_launch(
     let mut report = LaunchReport::new(target.agent.cli_arg(), target.version.clone());
     let mut planner = DeliveryPlanner::new(context);
     planner.set_launch(launch.clone());
+    // The section as this agent receives it: its per-agent forms over the
+    // shared values (`README.md` § Per-agent forms and precedence). Every
+    // emitter reads this view, so none of them needs to know the forms.
+    let projected = inputs.resolution.for_agent(target.agent.cli_arg());
+    let inputs = &AgentConfigInputs {
+        resolution: &projected,
+        extensions: inputs.extensions.clone(),
+        consent: inputs.consent,
+        hook_runtime: inputs.hook_runtime.clone(),
+    };
     for emitter in EMITTERS {
         emitter.plan(inputs, target, &mut planner, &mut report);
     }
     // After every emitter: commands and subagents both use the tiers.
     model_tiers::report_model_tiers(inputs.resolution, target, &mut report);
     report_resolution_outcomes(inputs.resolution, &mut report);
+    name_the_forms(inputs.resolution, &mut report);
     AgentConfigPlan {
         report,
         delivery: planner.finish(),
@@ -441,6 +454,64 @@ fn report_resolution_outcomes(resolution: &AgentConfigResolution, report: &mut L
             layer: fault.layer.to_string(),
             required: false,
         });
+    }
+}
+
+/// Name the form that supplied each value (`README.md` § Capability facets
+/// and the launch report: "the form that supplied it (shared, per-agent or
+/// native)"): a line a per-agent form supplied names that key and its layer,
+/// and the shared value it shadowed; a line of a deprecated alias's key
+/// carries the deprecation. Lines with neither came from the shared form
+/// (native leaves name themselves, `native (<layer>)`).
+fn name_the_forms(resolution: &AgentConfigResolution, report: &mut LaunchReport) {
+    for line in &mut report.lines {
+        let notes: Vec<_> = resolution
+            .forms_applied
+            .iter()
+            .filter(|note| {
+                line.key == note.key
+                    || line
+                        .key
+                        .strip_prefix(note.key.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            .collect();
+        let Some(note) = notes.last() else { continue };
+        line.key = format!("{}{}", note.per_agent_key, &line.key[note.key.len()..]);
+        let agent_table = note
+            .per_agent_key
+            .trim_start_matches("agent-config.")
+            .rsplit_once(&format!(
+                ".{}",
+                note.key.trim_start_matches("agent-config.")
+            ))
+            .map_or(note.per_agent_key.as_str(), |(table, _)| table)
+            .to_string();
+        let mut layer = format!("{agent_table} ({})", note.layer);
+        if let Some((value, shared_layer)) = &note.shadowed {
+            layer.push_str(&format!("; shared value {value} ({shared_layer}) shadowed"));
+        }
+        line.layer = layer;
+    }
+    for deprecated in &resolution.deprecated {
+        let mut annotated = false;
+        for line in report.lines.iter_mut().filter(|line| line.key == deprecated.replacement) {
+            line.key = deprecated.key.clone();
+            line.detail = format!("{}; {}", line.detail, deprecated.describe());
+            annotated = true;
+        }
+        if !annotated {
+            report.push(ReportLine {
+                key: deprecated.key.clone(),
+                kind: "setting".to_string(),
+                name: deprecated.key.trim_start_matches("agent-config.").to_string(),
+                result: ReportResult::Ignored,
+                detail: deprecated.describe(),
+                native_name: None,
+                layer: deprecated.layer.to_string(),
+                required: false,
+            });
+        }
     }
 }
 

@@ -400,6 +400,12 @@ pub const LAUNCH_MODE_FLAGS: &[(AgentSoftware, &str, FlagMode)] = &[
         "--tui-mode",
         FlagMode::InteractiveOnly,
     ),
+    // SAC-M12: `agents.minimax-code.prompt-mode` (`mcode exec --prompt-mode`).
+    (
+        AgentSoftware::MinimaxCode,
+        "--prompt-mode",
+        FlagMode::NonInteractiveOnly,
+    ),
 ];
 
 /// The launch mode that takes `flag` of `agent`, when only one does.

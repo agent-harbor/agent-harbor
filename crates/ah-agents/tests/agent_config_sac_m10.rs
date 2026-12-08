@@ -106,11 +106,52 @@ fn schema_paths(node: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
     for (name, child) in properties {
         let path = format!("{prefix}{name}");
         if path == "agents" {
-            let fields = child["additionalProperties"]["properties"]
-                .as_object()
-                .expect("agents.<agent> has properties");
-            for field in fields.keys() {
-                out.push(format!("agents.<agent>.{field}"));
+            // SAC-M12: one table per agent. The keys every table has are
+            // `agents.<agent>.<field>`; a per-agent form of a shared key is
+            // covered by the shared key's own facet key (the same record);
+            // the agent's own keys and `native-files` ids are spelled with
+            // the agent. An alias (`claude-code`, `mcode`) is its agent.
+            let agents = child["properties"].as_object().expect("agents has properties");
+            for (agent, table) in agents {
+                if ["claude-code", "mcode"].contains(&agent.as_str()) {
+                    continue;
+                }
+                // The keys every table shares are written once, in the
+                // definition each table references (`$ref`, SAC-M12).
+                let root: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../specs/config.schema.expected.json"
+                ))
+                .expect("the checked-in configuration schema parses");
+                let mut fields = table["properties"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("agents.{agent} has properties"));
+                if let Some(reference) = table["$ref"].as_str() {
+                    let name = reference.trim_start_matches("#/definitions/");
+                    let shared = root["definitions"][name]["properties"]
+                        .as_object()
+                        .unwrap_or_else(|| panic!("{reference} has properties"));
+                    fields.extend(shared.clone());
+                }
+                for (field, schema) in &fields {
+                    match field.as_str() {
+                        "model" | "effort" | "fallback-models" | "secondary-model" | "keymap"
+                        | "native" => out.push(format!("agents.<agent>.{field}")),
+                        "native-files" => {
+                            let files = schema["properties"]
+                                .as_object()
+                                .or_else(|| schema["anyOf"][0]["properties"].as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            for id in files.keys() {
+                                out.push(format!("agents.{agent}.native-files.{id}"));
+                            }
+                        }
+                        shared if properties.contains_key(shared) => {}
+                        "lsp" => {}
+                        own => out.push(format!("agents.{agent}.{own}")),
+                    }
+                }
             }
         } else if child.get("properties").is_some() {
             schema_paths(child, &format!("{path}."), out);
@@ -245,6 +286,14 @@ fn sac_m10_facet_entry_for_every_agent_and_concept() {
             .unwrap_or_else(|| panic!("{agent:?} has a seeded version"))
             .1;
         for key in CONFIG_KEYS {
+            // An agent's own key (`agents.claude.language`, SAC-M12) has a
+            // record for that agent only.
+            if !key.is_per_agent()
+                && key.key.starts_with("agents.")
+                && !key.key.starts_with(&format!("agents.{}.", agent.cli_arg()))
+            {
+                continue;
+            }
             let key = key.for_agent(agent);
             let facet = CONFIG_FACETS.lookup(agent, seeded, &key);
             log.record(&format!("{} {seeded:?} {key}", agent.cli_arg()), facet);
