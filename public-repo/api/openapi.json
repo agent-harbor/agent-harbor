@@ -17436,7 +17436,6 @@
         "required": [
           "id",
           "kind",
-          "session",
           "priority",
           "effectivePriority",
           "position",
@@ -17577,6 +17576,17 @@
             ],
             "description": "The `ah.manager.role` label of a Manager's own session."
           },
+          "note": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxNote",
+                "description": "The note of an [`InboxItemKind::UnreviewedNote`] item."
+              }
+            ]
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -17585,7 +17595,7 @@
           },
           "priority": {
             "$ref": "#/components/schemas/SessionPriority",
-            "description": "The session's user-set level."
+            "description": "The session's user-set level; an item without a session has its own\n(an unreviewed note's is `[voice.notes] inbox_priority` when the note\nwas stored)."
           },
           "question": {
             "type": [
@@ -17620,7 +17630,15 @@
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
           },
           "session": {
-            "$ref": "#/components/schemas/InboxSessionSummary"
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxSessionSummary",
+                "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
+              }
+            ]
           }
         }
       },
@@ -17638,7 +17656,8 @@
           "security_approval",
           "areq_approval",
           "interactive_command",
-          "call_verdict"
+          "call_verdict",
+          "unreviewed_note"
         ]
       },
       "InboxManagerComposing": {
@@ -17710,6 +17729,37 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "InboxNote": {
+        "type": "object",
+        "description": "The rough note an [`InboxItemKind::UnreviewedNote`] item stands for\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "id",
+          "capturedAt",
+          "surface"
+        ],
+        "properties": {
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the note was captured."
+          },
+          "excerpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The start of its redacted transcript, at most\n[`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)\nwhen transcription failed."
+          },
+          "id": {
+            "type": "string",
+            "description": "The note's id, the capturing client's UUID; the item's id is\n`note:<id>`."
+          },
+          "surface": {
+            "type": "string",
+            "description": "Where it was captured (`phone-app`, `webui`, …)."
           }
         }
       },
@@ -20655,7 +20705,7 @@
           },
           "spendLedger": {
             "type": "boolean",
-            "description": "The spend ledger (`circuitBreaker` spend fields)."
+            "description": "The spend ledger (`circuitBreaker` spend fields and\n`roles[].periodSpend`)."
           }
         }
       },
@@ -20736,6 +20786,17 @@
           "id": {
             "type": "string",
             "description": "The role id."
+          },
+          "periodSpend": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RoleSpendNode",
+                "description": "The role's accumulated spend in the current period and the share of\nits envelope it used, from the spend ledger. Absent when the ledger\nwas not read (`liveSources.spendLedger` is `false`), never zero-filled."
+              }
+            ]
           },
           "spendEnvelope": {
             "oneOf": [
@@ -24076,6 +24137,36 @@
               "type": "string"
             },
             "description": "Extras to remove from this role's union (by name; removals always win)."
+          }
+        }
+      },
+      "RoleSpendNode": {
+        "type": "object",
+        "description": "A role's accumulated spend in the current period: the calendar month in\nUTC, the period of its `[org.spend]` envelope. It is the `role` scope's\n`monthly` rollup of the spend ledger (`spend_window_rollups`), the\nledger's priced spend at API-equivalent rates\n(`specs/Spend-Circuit-Breakers.md` §\"Database Tables\").",
+        "required": [
+          "spentUsd"
+        ],
+        "properties": {
+          "envelopeRemainingPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`100 - envelopeUsedPercent`, floored at zero. Absent with\n`envelopeUsedPercent`."
+          },
+          "envelopeUsedPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`spent / envelope * 100` (unrounded; a zero envelope reports `100`).\nAbsent when the role has no envelope or an `unlimited` one."
+          },
+          "spentUsd": {
+            "type": "number",
+            "format": "double",
+            "description": "The role's spend this month, USD. `0` when the ledger was read and the\nrole has spent nothing."
           }
         }
       },

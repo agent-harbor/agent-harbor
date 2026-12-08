@@ -133,22 +133,29 @@
 
 ** IN2: ah-voice reaches remote STT, TTS and talker servers by URL
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IN0
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The =openai-audio-http= and =realtime-ws= backends of
+    - [x] The =openai-audio-http= and =realtime-ws= backends of
           Voice-Backend-System.md § Self-Hosted Server Backends, with the
-          discovery of IN-AREQ5.
-    - [ ] =llm-api-proxy= reads =/v1/node= (optional; Inference-Node.md
-          § External inference stacks).
+          discovery of IN-AREQ5: e3441f645c (discovery on first use, the
+          disagreement warning, the configurable manifest fields),
+          f76396c0a2 (the dialogue traits and =realtime-ws=), 3c73a8f6fe (the
+          control URL), 3d3b895fc4 (streamed WAV answers); all on =agents=.
 
 *** Verification
     - Tests against the node of IN1 and against a server with no discovery
       endpoint; read-only requests with fixture audio to the voice executor's
       current endpoints, with voice-mgr's agreement.
+    - Done 2026-12-07: =crates/ah-inference-node/tests/voice_client.rs= (the
+      real node, through its control URL and key; acf9564b27),
+      =crates/ah-voice/tests/openai_audio_http.rs= and =realtime_ws.rs= (a
+      server with no discovery, a control URL, a talker), and the live run
+      =crates/ah-voice/tests/live_voice_executor.rs= against the voice
+      executor (STT "Hello." / "Sure.", TTS 1.6 s of speech; voice-mgr agreed).
 
 ** IN3: The images exist in the shared image design, and run on a spare GPU next to the live services
    :PROPERTIES:
@@ -381,3 +388,21 @@
       "Safety:" verdicts; the hand-run LLM's =/health= and GPU memory are
       unchanged.
 
+** IN13: llm-api-proxy reads a node's /v1/node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN2
+   :complexity: small
+   :END:
+
+   Optional. Moved out of IN2 and deferred on 2026-12-07 (voice-mgr, with
+   the operator's IN2 option (a)): nothing needs it yet.
+
+*** Deliverables
+    - [ ] =llm-api-proxy= reads a node backend's =/v1/node= as
+          Inference-Node.md § External inference stacks describes, with the
+          discovery rules of IN-AREQ5.
+
+*** Verification
+    - A proxy test against a node with a manifest and against a backend
+      with no discovery endpoint.

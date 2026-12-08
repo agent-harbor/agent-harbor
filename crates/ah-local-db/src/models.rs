@@ -5310,6 +5310,10 @@ pub struct FeedbackRequestFilter {
     pub feedback_type: Option<FeedbackType>,
     /// Filter by session ID
     pub session_id: Option<String>,
+    /// Only the requests whose `reframes` names this inbox item: the
+    /// Manager's reframed questions of it (`specs/Manager-Agent.md`
+    /// FM-AREQ55).
+    pub reframes_item_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -5904,6 +5908,15 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
+        if filter.reframes_item_id.is_some() {
+            // `reframes` is JSONB on PostgreSQL and JSON text on SQLite.
+            sql.push_str(if is_postgres {
+                " AND reframes ->> 'inboxItemId' = ?"
+            } else {
+                " AND json_extract(reframes, '$.inboxItemId') = ?"
+            });
+        }
+
         match filter.order {
             FeedbackRequestOrder::NewestCreated => {
                 sql.push_str(" ORDER BY created_at DESC, id DESC");
@@ -5964,6 +5977,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref origin_channel) = filter.origin_channel {
             query = query.bind(origin_channel);
+        }
+
+        if let Some(ref item_id) = filter.reframes_item_id {
+            query = query.bind(item_id);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;

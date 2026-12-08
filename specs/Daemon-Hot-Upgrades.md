@@ -913,6 +913,11 @@ startup)`). If it fails after commit it records `failed-after-commit`.
    the standard log directory, which the successor writes like an auto-spawned
    daemon), and that stopping it makes the next `ah` command start a fresh
    daemon.
+   The drained predecessor says nothing to the fleet servers it is enrolled
+   with: no `Goodbye`, and its enrollment connections stay open until it
+   exits, so the successor takes the executor over without the servers
+   dropping it ([Auto-Daemonization.md](Auto-Daemonization.md) § _Automatic
+   fleet enrollment_, step 4).
 6. **Activation pointer.** Commit makes the activation the successor's. The
    coordinator publishes the activation pointer (`current.json`) as soon as it
    sees `committed` (or a later phase), which the successor records only once

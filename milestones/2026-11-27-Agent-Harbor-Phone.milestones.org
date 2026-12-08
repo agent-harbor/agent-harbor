@@ -192,7 +192,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item (the Notes page: 8e79b5c76a, WNOTES-AREQ1 approved 2026-12-04 by ZK; the inbox item is not started)
+    - [ ] The Notes list in the WebUI (8e79b5c76a, WNOTES-AREQ1 approved 2026-12-04 by ZK), and one inbox item per unreviewed note as Inbox-Prioritization.md § Inbox Items (=unreviewed_note=), REST-Service/API.md § Inbox and Communication-Channels.md § Rough Notes (=[voice.notes] inbox_priority=) specify (approved 2026-12-07 by ZK)
     - [ ] "Distil my notes": it calls the Manager's distil step once its owner has agreed and it exists
     - [ ] The proposal review: accept, edit or drop each proposal, with what accepting commits per Voice-Dictation-Intents
 
@@ -201,6 +201,10 @@
       file: webui/app/src/pages/notes/__tests__/notes-page.test.tsx
       description: WebUI-PRD WNOTES-AREQ1. The page ViewModel (notes-page-vm.test.ts: the status choice kept in the URL, each note's lines, a failed transcription, the secrets removed, the empty and unreadable states, delete with one confirmation and its failure), the notes routes' client (lib/notes/__tests__/notes-api.test.ts) and the View over the stand-in API; and phn_m4_note_capture_e2e on the phone-android profile against a real hub, which opens /notes after the capture, finds the note with its redacted transcript and deletes it from the page, its files leaving the hub
       status: passing (2026-12-04, 63 vitest tests on notes-page; phn_m4_note_capture_e2e on phone-android, 5.4 min, after a first attempt timed out at the daemon's 240 s start under a load of 210)
+    - test_name: phn_m5_unreviewed_note_items
+      file: crates/ah-rest-server/tests/voice_notes_users.rs
+      description: Inbox-Prioritization.md § Inbox Items, =unreviewed_note=; API.md § Inbox and =POST /api/v1/voice/notes=. Over HTTP, two users of one organization: the hub keeps the capturing user, a repeat is the same note only for that user and another user's id is refused (409); the note is one item of its capturer's inbox alone (=note:<id>=, no session, at =low=, entered at its capture, named "Note · …"), not under a project filter, not claimable, and leaves when deleted. With the store's, the selector's, the contract's and the WebUI's tests (inbox-vm.test.ts, inbox-page-path.test.ts, inbox-page.test.tsx)
+      status: pending
     - test_name: phn_m5_notes_review_e2e
       description: Playwright: 5 fixture notes are distilled through the Manager's step; each proposal cites its notes; accepting a task proposal saves a task draft and launches nothing
       status: pending

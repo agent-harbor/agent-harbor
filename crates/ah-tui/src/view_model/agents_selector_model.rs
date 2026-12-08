@@ -4274,7 +4274,7 @@ impl ViewModel {
             .items()
             .iter()
             .filter(|item| item.server.is_none())
-            .filter_map(|item| self.card_index_for_session(&item.session.id))
+            .filter_map(|item| self.card_index_for_session(&item.session.as_ref()?.id))
             .filter(|idx| self.task_search_filtered_indices.contains(idx))
             .find(|idx| focused.as_ref().is_none_or(|(focused, _)| focused != idx));
         match target {
@@ -4389,7 +4389,12 @@ impl ViewModel {
         let card = self.task_cards.get(idx)?.lock().ok()?;
         let sessions = self.card_session_ids(&card);
         let borrowed: Vec<&str> = sessions.iter().map(String::as_str).collect();
-        self.inbox.as_ref()?.item_for(&borrowed).map(|item| item.session.id.clone())
+        self.inbox
+            .as_ref()?
+            .item_for(&borrowed)?
+            .session
+            .as_ref()
+            .map(|session| session.id.clone())
     }
 
     /// The session a priority key changes on the focused card.
@@ -4401,7 +4406,8 @@ impl ViewModel {
         self.inbox
             .as_ref()
             .and_then(|inbox| inbox.item_for(&borrowed))
-            .map(|item| item.session.id.clone())
+            .and_then(|item| item.session.as_ref())
+            .map(|session| session.id.clone())
             .or_else(|| sessions.into_iter().next())
     }
 }

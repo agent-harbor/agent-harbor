@@ -1379,9 +1379,13 @@ impl LiveCommands {
             agent_capability = %agent_capability.basis,
             "monitoring the session's live commands"
         );
+        // The session id names the items the watchdog opens itself, for a
+        // command a person could answer that the agent did not hand over
+        // (the fallback routing of AAH-AREQ5, ICH1 D3).
         let background = ah_background_proc::BackgroundProcessManager::new(
             config.interactive_background.to_manager_config(),
-        );
+        )
+        .with_session_id(&session_id);
         // The session's crash-recovery lease exists from here on, before
         // anything is taken over: a recorder killed with `SIGKILL` leaves a
         // restarted Agent Harbor the session to look for, and every
@@ -2151,7 +2155,11 @@ impl LiveCommands {
         // trees: every tick, a tree left without interaction for
         // `[anti_halting.interactive_background] timeout` is terminated through
         // its containment handle (`specs/Agent-Anti-Halting.md` § "Cleanup
-        // Safety Guarantees" item 4). Nothing to do while none is taken over.
+        // Safety Guarantees" item 4) — unless a person could answer it: a
+        // command on a terminal showing a secret prompt, or one whose deadline
+        // came with no agent action since its timer last started, is handed
+        // to a person instead (the fallback routing, reported through the
+        // hand-over observer). Nothing to do while none is taken over.
         if !self.background.is_empty() {
             for expired in self.background.cleanup_expired() {
                 info!(

@@ -213,14 +213,17 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
     `CGSessionCopyCurrentDictionary` (absent while unlocked); the idle time
     is `CGEventSourceSecondsSinceLastEventType` over the combined session
     state and any input event; the session id is the dictionary's
-    `kCGSSessionIDKey`.
+    `kCGSSessionAuditIDKey`, the login session's audit session id (the
+    public dictionary omits `kCGSSessionIDKey`).
   - **Windows:** the lock is the session's `SessionFlags` from
     `WTSQuerySessionInformationW` (`WTSSessionInfoEx`), unknown when it
     says `WTS_SESSIONSTATE_UNKNOWN`; the idle time is `GetLastInputInfo`
     against `GetTickCount`; the session id is the process's
     (`ProcessIdToSessionId`).
 
-  _Approved 2026-12-07 by ZK (notif-routing A.12 back-ends)._
+  _Approved 2026-12-07 by ZK (notif-routing A.12 back-ends). The macOS
+  session id key corrected to `kCGSSessionAuditIDKey`, approved
+  2026-12-07 by ZK (notif-routing question 14)._
 
 - **Camera presence** (off by default). A device may tell whether the
   person at it is in front of the screen, from its camera. The operator

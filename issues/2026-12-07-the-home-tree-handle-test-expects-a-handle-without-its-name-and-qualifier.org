@@ -1,0 +1,26 @@
+#+TITLE: The home tree's handle test expects a handle without its name and qualifier
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/pages/home/__tests__/home-tree.test.ts= (=sessionToTreeSession=)
+  :owner: [[file:../milestones/2026-11-06-Session-Handles.milestones.org][Session-Handles.milestones.org]] (9397509bacc, SH-AREQ6 and WSID-AREQ1 amended, added =name= and =qualifier=)
+  :spec: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] WSID-AREQ1; [[file:../specs/Session-Handles.md][Session-Handles.md]] SH-AREQ6
+  :END:
+
+* Observed
+
+  =sessionToTreeSession > carries the handle the server sent, as sent
+  (WSID-AREQ1)= expects =node.handle= to equal
+  ={ text: 'ci-1:oauth', superseded: true }= and receives the same plus
+  =name: 'oauth'= and =qualifier: 'ci-1'=. The handle type gained the two
+  fields and the test was not updated (or the projection adds fields the
+  server did not send). The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] WSID-AREQ1: the tree carries
+  the handle the server sent. Decide whether =name= / =qualifier= are part of
+  it, and make the test and the projection agree.

@@ -14376,6 +14376,7 @@ fn starting_point_filesystem_snapshot_reference(
     }
 }
 
+mod adopted_runner;
 mod completion_gate;
 mod managed_launch;
 

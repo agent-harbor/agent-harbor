@@ -29,6 +29,19 @@ pub(crate) struct TakenOver {
     /// The hand-over while the command is **with a person**
     /// (`ah agent ask-user`); `None` while it is the agent's.
     pub(crate) with_person: Option<HandoverItem>,
+    /// Whether the command has been with a person (handed over by the agent
+    /// or the watchdog). It is then not handed over again at a deadline.
+    pub(crate) been_with_person: bool,
+    /// The terminal's byte count at the latest hand-back: a secret prompt
+    /// counts only when the command wrote more since, so the prompt a person
+    /// handed back does not bounce straight back to them.
+    pub(crate) bytes_at_hand_back: Option<u64>,
+    /// The terminal's byte count the secret-prompt check last looked at; the
+    /// screen is rendered again only when it changed.
+    pub(crate) screen_checked_at: Option<u64>,
+    /// Since when a secret prompt has been on the screen, as the watchdog
+    /// first saw it.
+    pub(crate) secret_prompt_since: Option<std::time::Instant>,
 }
 
 impl TakenOver {
@@ -38,6 +51,10 @@ impl TakenOver {
             containment,
             terminal,
             with_person: None,
+            been_with_person: false,
+            bytes_at_hand_back: None,
+            screen_checked_at: None,
+            secret_prompt_since: None,
         }
     }
 
@@ -48,6 +65,41 @@ impl TakenOver {
             .as_ref()
             .map(|terminal| terminal.snapshot(max_lines).recent_output)
             .unwrap_or_default()
+    }
+
+    /// Look at the screen again if the command wrote since the last look, and
+    /// keep [`Self::secret_prompt_since`] current: set (at `now`, or kept)
+    /// while the prompt is a secret one printed after the latest hand-back,
+    /// cleared otherwise. Costs one atomic load when nothing was written.
+    /// Only a command on a pseudo-terminal is looked at.
+    pub(crate) fn watch_for_secret_prompt(&mut self, now: std::time::Instant) {
+        let Some(terminal) = self.terminal.as_ref().filter(|terminal| terminal.is_terminal())
+        else {
+            return;
+        };
+        let bytes = terminal.total_bytes();
+        if self.screen_checked_at == Some(bytes) {
+            return;
+        }
+        self.screen_checked_at = Some(bytes);
+        let printed_since_hand_back = self.bytes_at_hand_back.is_none_or(|at| bytes > at);
+        let secret = printed_since_hand_back
+            && terminal
+                .prompt_line()
+                .is_some_and(|line| crate::handover::is_secret_prompt(&line));
+        self.secret_prompt_since = if secret {
+            Some(self.secret_prompt_since.unwrap_or(now))
+        } else {
+            None
+        };
+    }
+
+    /// The command was handed back to the agent: remember how much it had
+    /// written, so only a prompt it prints after this counts.
+    pub(crate) fn handed_back(&mut self) {
+        self.bytes_at_hand_back = self.terminal.as_ref().map(TerminalSession::total_bytes);
+        self.screen_checked_at = None;
+        self.secret_prompt_since = None;
     }
 
     /// Whether the tree has ended: no member of it is still running.

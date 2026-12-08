@@ -79,6 +79,15 @@ pub enum SettingsDoc {
     QwenSettings,
     /// ZCode's settings.
     ZcodeSettings,
+    /// Copilot CLI `$COPILOT_HOME/settings.json`, the file `copilot config`
+    /// writes (SAC-M11 measurement), which no launcher rewrites.
+    CopilotSettings,
+    /// Cursor CLI `~/.cursor/sandbox.json` (under the home directory, not
+    /// `CURSOR_CONFIG_DIR`).
+    CursorSandbox,
+    /// MiniMax Code's runtime settings, whose session-private location is
+    /// not known.
+    MinimaxSettings,
 }
 
 /// Where one native value goes.
@@ -114,6 +123,8 @@ pub enum Literal {
     Bool(bool),
     /// A string.
     Str(&'static str),
+    /// An integer (Antigravity's `historySize = 0`).
+    Int(i64),
 }
 
 /// One native write: a value at a target.
