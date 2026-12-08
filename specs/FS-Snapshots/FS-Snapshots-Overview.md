@@ -120,7 +120,7 @@ Decided by Zahary Karadjov on 2026-11-20.
 | ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
 | ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
 | Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
-| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit); FUSE experimental   | supported (WinFsp) |
 | AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
 | Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
 
@@ -131,7 +131,11 @@ covers agent workspaces, starting points, and session subsets
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
-when FSKit is unavailable.
+when FSKit is unavailable. On macOS, FUSE (FUSE-T or macFUSE) is an
+experimental transport for differential diagnosis and performance
+comparisons only: it is used only when named
+(`--fs-snapshots agentharborfs-fuse`), it is not part of the product for end
+users, and its test coverage may be more limited (operator, 2026-12-07).
 
 Two execution environments change what `auto` selects. Both were approved by
 Zahary Karadjov on 2026-11-21 (G6 v5, D7″ and D10).
@@ -383,8 +387,8 @@ Auto detection evaluates all available providers and picks the highest‑scoring
    enabled.
 2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
    only.
-3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
-   fallback) and Windows (WinFsp). It scores as preferred when its host can
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit) and Windows
+   (WinFsp). It scores as preferred when its host can
    be brought up for the path, and below Git otherwise. Interpose mode is
    experimental on all three, and on a host and in a VM guest it is
    considered only when named. In a devcontainer it is the provider of the
