@@ -93,7 +93,7 @@ is addressed to (Session-Handles.md SH-AREQ9) and for no other recipient.
   pending in the holder's queue until it expires.
 
 Rationale: the operator, 2026-11-17: "The notification system intended for
-reaching agents in the `ah agent monitor` mechanism. It needs to know that a
+reaching agents in the `ah agent notifications` mechanism. It needs to know that a
 particular session is the main manager". The home fleet's main manager is to
 get one digest of new actionable alerts per wake, built outside Agent Harbor,
 and the digest must never page. Its text is external content, so it stays
@@ -411,13 +411,20 @@ a session stopped on a confirmation screen Agent Harbor has just decided it must
 not answer is as halted as one stopped on a stalled command, and the substrate
 knows it with certainty rather than by diagnosis.
 
-| Kind                   | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `stall.concluded`      | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                |
-| `process.timeout`      | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                          |
-| `loop.detected`        | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                               |
-| `thinking.stall`       | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have     |
-| `safety.prompt.parked` | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                  | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen |
+| Kind                      | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                                                   |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stall.concluded`         | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                                            |
+| `process.timeout`         | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                                                      |
+| `loop.detected`           | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
+| `thinking.stall`          | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
+| `safety.prompt.parked`    | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                  | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
+| `session.memory_pressure` | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                        | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+
+`session.memory_pressure` joined this class by the operator's decision of
+2026-12-08 (Process-Memory-Bounds PMB-AREQ6, relayed by agent-upgrades). It is
+not a halt yet but warns of one the agent can still prevent: a recorder that
+stays over its cap sheds, restarts and finally detaches, so the session goes
+on unrecorded.
 
 #### The two behavioural detectors (M12)
 
@@ -562,8 +569,8 @@ gets one line per reminder; a reader attaching late, only the latest; the comman
 retracts whichever stands. Reminders go to the queue after an `in_band` conclusion too,
 where the first one has nothing to replace.
 
-**Choosing between `ah agent monitor` and auto-backgrounding for process timeouts:**
-While `ah agent monitor` is always bootstrapped at session start as the general
+**Choosing between `ah agent notifications` and auto-backgrounding for process timeouts:**
+While `ah agent notifications` is always bootstrapped at session start as the general
 notification channel (see § [Lifecycle](#lifecycle)), how a non-terminating or
 stalled **process** inside the current session is surfaced to the agent is
 governed by `[anti_halting.process_timeouts]` configuration and the third-party
@@ -572,7 +579,7 @@ agent's version-pinned capability model (see
 
 - **`monitor` delivery (with exponential backoff)**: The process timeout/stall is
   published as a Class 1 event onto the session's notification queue and
-  streamed by `ah agent monitor`. Because a live `ah agent monitor` reader
+  streamed by `ah agent notifications`. Because a live `ah agent notifications` reader
   advances its cursor past each delivered event—and an agent may initially choose
   to wait or be busy with other steps while a background process stays stuck—a
   process that continues not to terminate emits **periodic notifications with
@@ -590,7 +597,7 @@ agent's version-pinned capability model (see
   pipe with synthetic exit code `130`, and returns the `[AH-ANTI-HALT]`
   diagnostic block directly in the tool's output. This is used when a foreground
   tool call would otherwise block the agent harness from taking a turn to read
-  `ah agent monitor`; once the process is in the background, subsequent periodic
+  `ah agent notifications`; once the process is in the background, subsequent periodic
   timeout reminders for it follow the same exponential-backoff `monitor` schedule
   above.
 
@@ -994,7 +1001,7 @@ the notification:
 ```
 review <run-id> started: 6 reviewers
 report when finished: ah session report <run-id>
-if `ah agent monitor` is running, you will be notified when this finishes
+if `ah agent notifications` is running, you will be notified when this finishes
 ```
 
 The last line is conditional on purpose. The monitor is started by the session
@@ -1221,7 +1228,7 @@ written to a queue, a journal or the feed.
 ## The command
 
 ```text
-ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--format json]
+ah agent notifications [--session <id>] [--database <path>] [--since <event-id>] [--format json]
 ```
 
 - Streams events for the current session (resolved from the session environment)
@@ -1277,7 +1284,7 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   removes every other path"), so a monitor there reads a queue only through the
   monitor endpoint its launch binds, and that endpoint serves only the launch's
   own session. A monitor following **another** session from inside a sandbox —
-  `ah agent monitor --session <child>` from a sandboxed supervisor — is
+  `ah agent notifications --session <child>` from a sandboxed supervisor — is
   therefore **refused**. The error names the hidden database and says where the
   child's progress does arrive: a session an agent launched publishes
   `session.finished`, `session.slow` and `issue.confirmed` to the agent's
@@ -1383,15 +1390,15 @@ would otherwise refuse a whole batch the endpoint has already marked delivered.
 ## Lifecycle
 
 One monitor per agent session, started when the session starts so no early event
-is missed. Because `ah agent monitor` must run **inside** the third-party coding
+is missed. Because `ah agent notifications` must run **inside** the third-party coding
 agent's own background-command/stream-watching facility for the agent harness to
 route stdout lines back into the conversation, an external wrapper spawning
-`ah agent monitor` as a sibling process cannot attach it to the agent's internal
+`ah agent notifications` as a sibling process cannot attach it to the agent's internal
 tool watcher.
 
 ### Proxy first-response monitor bootstrap
 
-To guarantee that `ah agent monitor` is started under the agent harness's own
+To guarantee that `ah agent notifications` is started under the agent harness's own
 stream watcher without relying on the model remembering a system-prompt
 instruction, the LLM API proxy performs a **first-response monitor bootstrap**
 on the session's first main-loop request whenever the agent's version-pinned
@@ -1414,14 +1421,14 @@ and a one-shot launch must end after its answer
    (over HTTP/1.1 or HTTP/2) and a JSON message otherwise:
    - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-AREQ6)
    - Tool use: the agent harness's background stream-watching tool invoking
-     `ah agent monitor`.
-3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
-   harness runs the tool call, registering `ah agent monitor` under its native
+     `ah agent notifications`.
+3. **The agent harness starts `ah agent notifications` and sends Request #2**: The
+   harness runs the tool call, registering `ah agent notifications` under its native
    watcher, and sends its next LLM request carrying the `tool_result`.
 4. **Forward to the upstream provider**: The proxy forwards that request, and
    every later one, to the upstream provider, with the synthetic turn folded
    into a note (below). The synthetic turn is recorded in the audit ledger per
-   [Active-Proxy.md](Active-Proxy.md). From this point on, `ah agent monitor`
+   [Active-Proxy.md](Active-Proxy.md). From this point on, `ah agent notifications`
    is live inside the harness.
 
 **Which agents.** The capability record
@@ -1537,9 +1544,9 @@ session with two additions, and nothing broader:
   (`--since <id>`, § "Keeping the monitor armed: proxy re-arm after expiry").
   It admits nothing broader: not another subcommand, another `ah` binary,
   another session or database (a repeated `--session` or `--database` is
-  refused by `ah agent monitor` itself), and not a compound command, which
+  refused by `ah agent notifications` itself), and not a compound command, which
   Claude Code splits and checks part by part. Any other appended argument is
-  one of `ah agent monitor`'s own options or `ah`'s global ones, and none of
+  one of `ah agent notifications`'s own options or `ah`'s global ones, and none of
   them changes which session's queue the monitor reads. Its content is escaped
   as Claude Code serializes rules (`\` `\(` `\)`). It travels in a settings
   document because the `--allowedTools` list parser cuts a rule at a `)` inside
@@ -1646,7 +1653,7 @@ in-VM executor, not to the proxy.
 An agent the bootstrap does not reach starts its own monitor:
 [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
 § "Who starts it" says how. That is why every producer's advertisement stays
-conditional ("if `ah agent monitor` is running, you will be notified when this
+conditional ("if `ah agent notifications` is running, you will be notified when this
 finishes").
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
@@ -1759,7 +1766,7 @@ _Approved 2026-12-01 by ZK (record 16)._
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:
-`ah agent monitor --until-event` started as a **background shell command**
+`ah agent notifications --until-event` started as a **background shell command**
 (Claude Code's `Bash` with `run_in_background`, and the equivalent in any agent
 whose background commands notify on exit) blocks until the next admitted event or
 batch, prints it, and exits. A background command has no expiry, and its exit is
@@ -1785,7 +1792,7 @@ seed already holds the new entries and edits
 the record of the proposal._
 
 Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
-(`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
+(`@fleet-manager` or `@<plan-slug>`), `ah agent notifications` also delivers live **context
 file-group deltas** so the Manager's cached prefix stays synchronized with the three
 file groups on disk without restarting or compacting:
 
@@ -1811,7 +1818,7 @@ file groups on disk without restarting or compacting:
      framed as `[MANAGER-BEHAVIOR-DELTA path="<relative-path>"]`, generalizing the
      `manager-guide-watch` pattern.
 4. **Scoped routing for focused managers (`--scope <FILTER>`)**:
-   - `ah agent monitor --scope <list>` filters `manager_journal.entry` events by the
+   - `ah agent notifications --scope <list>` filters `manager_journal.entry` events by the
      entry's Org `:PROPERTIES:` drawer (`:SCOPE: fleet | campaign | repo`,
      `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`):
      - `@fleet-manager` runs with `--scope all` and receives every Manager Journal entry
@@ -2019,7 +2026,7 @@ supervisor_.
    agent callers_ every one of the twelve launching commands registers one
    before it starts work. So a run launched from a plain shell still has a
    resolvable recipient — itself — and its events wait in a queue
-   `ah agent monitor --session <run-id>` can open, because the row exists.
+   `ah agent notifications --session <run-id>` can open, because the row exists.
 
 These are different facts and both have to hold: "the agent sets `AH_SESSION_ID`
 for its children" and "a run is its own session". Putting them the other way
@@ -2061,7 +2068,7 @@ the label and the count) and never writes text it received.
 
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way
-`ah agent monitor` does, which is the asymmetry recorded in §_Implementation
+`ah agent notifications` does, which is the asymmetry recorded in §_Implementation
 gap_ — so an exported-but-empty variable must not become a queue key nothing can
 ever open.
 
@@ -2115,7 +2122,7 @@ to its own registration keeps its own ledger.
 **Where a chain of launches is concerned, the first exporter wins** and every
 launch below it forwards the pair unchanged, rather than re-deriving it from the
 `AH_SESSION_ID` it is about to replace. The reader this exists for is an agent
-with an `ah agent monitor` attached to its own queue; the id a launcher puts in
+with an `ah agent notifications` attached to its own queue; the id a launcher puts in
 `AH_SESSION_ID` is a recording id with no `sessions` row and no monitor, so
 re-deriving at each hop would point a grandchild at the one reader that cannot
 be reached instead of the one that can.
@@ -2135,7 +2142,7 @@ they have different answers:
   `ah review`. A blocker message goes to the direct parent unless it is such a
   node ([Sub-Session-Reporting.md § Which launches are sub-session launches](Sub-Session-Reporting.md#which-launches-are-sub-session-launches)).
 - _whose monitor is waiting for my events?_ — the **notification recipient**:
-  the outermost session with an `ah agent monitor` attached. For a reviewer
+  the outermost session with an `ah agent notifications` attached. For a reviewer
   that is the agent that ran `ah review`, carried in the launch envelope.
 
 When sub-session reporting exported the direct parent under the shared name, a
@@ -2280,7 +2287,7 @@ established two things that shape the design:
 
 ### The primitive: a session-scoped queue
 
-`ah agent monitor` is the queue's reader for agents that can tail a stream. For
+`ah agent notifications` is the queue's reader for agents that can tail a stream. For
 every other agent the same queue is drained by a different mechanism. One
 producer, several readers:
 
@@ -2618,7 +2625,7 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
   It binds the hook to the handed-down endpoint when that is scoped to its own
   session, and scrubs the names, and `AH_SANDBOX_SESSION_ID`, from the agent;
   the monitor's endpoint it sets back on the agent, with the session it is
-  scoped to, for the agent's own `ah agent monitor`.
+  scoped to, for the agent's own `ah agent notifications`.
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
   installing the hook, when no enclosing launcher handed it one, and a monitor
   endpoint for every session it sandboxes (§ "Active Proxy delivery").
@@ -2772,7 +2779,7 @@ endpoint when the proxy runs in a sandbox) is handed to:
 
 - a `proxy-inject` session, as its delivery;
 - a `native-stream` session, as its **fallback**. The monitor bootstrap starts
-  `ah agent monitor` only on a request that offers the stream tool, and the
+  `ah agent notifications` only on a request that offers the stream tool, and the
   provider can withhold it: Claude Code's `Monitor` is gated server-side and
   deferred behind tool search (§ "Background stream-watching tools (M9)"). Until
   the session's own monitor is attached, the note delivers its events.
@@ -3357,7 +3364,7 @@ closes it:
   A recorder that dies after typing but before claiming leaves the batch
   unclaimed although the agent saw it, and the next reader delivers it again.
   The design rejects a duplicate notice, which looks to the agent like a second
-  event, in favour of a lost one, which the agent's own `ah agent monitor` or
+  event, in favour of a lost one, which the agent's own `ah agent notifications` or
   the session report still shows.
 - _A two-phase "typing" mark that a later recorder releases_ cannot be decided.
   The recorder owns the agent's PTY, so the agent dies with it. Whether the
@@ -3458,7 +3465,7 @@ organization was read from the request instead of the authenticated context.
 - Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 - The queue is not yet recorded in the session's AHR nor rebuilt from it, and a cursor past the tail is not refused (§ "The session's AHR is the queue's durable log"; M15 of [the milestones](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org)).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent notifications` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

@@ -860,14 +860,28 @@ repos:
       # one) otherwise fails only in the release build. The pattern is the
       # gated crates (sandbox-fs, sandbox-cgroups, sandbox-core, sbx-helper),
       # the workspace crates they depend on, the lockfile and the Nix build of
-      # the check (`checks.<arch>-linux.sandbox-crates-musl`). Linux only.
+      # the check (`checks.<arch>-linux.sandbox-crates-musl`), the Cargo
+      # configuration and the flake. Linux only. The crate list is checked
+      # against `cargo metadata` by the hook below.
       - id: sandbox-crates-musl
         name: sandbox crates compile for the musl release target
         entry: bash scripts/hooks/check-sandbox-musl.sh
         language: system
-        files: ^(?:crates/(?:sandbox-(?:cgroups|core|devices|fs|net|proto|seccomp)|sbx-helper|ah-(?:automation-pacing|config-types|domain-types|hub-metrics|logging|proc-contain|process-output|rest-api-contract))/|Cargo\.(?:lock|toml)$|rust-toolchain(?:\.toml)?$|nix/(?:packages|workspace-rust-platform)\.nix$|flake\.lock$|scripts/hooks/check-sandbox-musl\.sh$)
+        files: ^(?:crates/(?:sandbox-(?:cgroups|core|devices|fs|net|proto|seccomp)|sbx-helper|ah-(?:automation-pacing|config-types|domain-types|hub-metrics|logging|proc-contain|process-output|rest-api-contract))/|Cargo\.(?:lock|toml)$|\.cargo/config\.toml$|rust-toolchain(?:\.toml)?$|nix/(?:packages|workspace-rust-platform)\.nix$|flake\.nix$|flake\.lock$|scripts/hooks/check-sandbox-musl\.sh$)
         pass_filenames: false
         stages: [pre-push, manual]
+
+      # The pattern above, recomputed: it must cover the whole workspace
+      # dependency closure of the crates the check builds and tests (read
+      # from the check in nix/packages.nix) and the build inputs that are not
+      # crates. Runs when the pattern, a crate manifest, the check or the
+      # test changes.
+      - id: sandbox-crates-musl-trigger
+        name: verify the sandbox-crates-musl trigger covers its crates
+        entry: python3 scripts/hooks/test_sandbox_musl_trigger.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Cargo\.toml|crates/[^/]+/Cargo\.toml|nix/packages\.nix|scripts/hooks/(?:check-sandbox-musl\.sh|test_sandbox_musl_trigger\.py))$
+        pass_filenames: false
 
       - id: clippy-workspace
         name: clippy (whole workspace)

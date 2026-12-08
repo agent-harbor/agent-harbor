@@ -42,7 +42,7 @@ pub const TUI_INJECT_READER: &str = "tui-inject";
 /// The readers that write events **into the agent's own stream** on the
 /// substrate's behalf, in place of a reader the agent runs itself: the Active
 /// Proxy note and TUI injection. A session is served by at most one of them
-/// (the tier record decides), but the session's own `ah agent monitor` skips
+/// (the tier record decides), but the session's own `ah agent notifications` skips
 /// what either delivered, and each skips what the other delivered, so a tier
 /// that changes between two launches of one session (a resume) never repeats
 /// an event either.

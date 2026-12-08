@@ -70,7 +70,7 @@ pub fn section_asset(tier: NotificationTier) -> Option<&'static str> {
 /// Which notification readers a launch armed for its session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArmedReaders {
-    /// The LLM API proxy starts `ah agent monitor` under the agent's verified
+    /// The LLM API proxy starts `ah agent notifications` under the agent's verified
     /// stream-watching tool (`native-stream`).
     pub monitor_bootstrap: bool,
     /// A notification hook verified for the agent's version is installed

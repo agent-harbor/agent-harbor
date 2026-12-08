@@ -916,6 +916,101 @@ async fn without_startup_reconciliation_only_a_live_recorder_reads_reconnecting(
     );
 }
 
+/// Issue 2026-12-08-the-session-view-never-sees-an-ah-lite-recorder-as-live:
+/// an `ah claude` launch records in-process, so its recorder's command line
+/// names no session (`specs/Session-Activity-States.md`, the bullet "A
+/// session whose recorder process ... still runs reads `running`"). The
+/// daemon's record of the recorder it attested is what names it, and the
+/// session view must read that record. The recorder here is a `sleep`, whose
+/// command line holds no `agent record --session-id`, as an ah-lite one's
+/// does not.
+///
+/// The session's row and recording end `interrupted` with no recorded exit
+/// (a daemon's mark), so a live recorder reads it `running`. Controls: a
+/// session with no recorded recorder stays `interrupted`, and the recorded
+/// one does too once its recorder exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ah_lite_recorder_without_a_session_id_argument_keeps_its_session_running() {
+    let mut log = TestLog::new("ah-lite-recorder");
+    let host = Host::new().await;
+    let harness = RestHarness::start_with_config_and_database(
+        Arc::new(TestTaskController::default()),
+        ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            api_key: None,
+            recordings_dir: Some(host.recordings.clone()),
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        host.db.clone(),
+    )
+    .await;
+    let (lite, unrecorded) = ("sess-ah-lite-live", "sess-ah-lite-unrecorded");
+    let marker = [SessionEvent::status(
+        SessionStatus::Interrupted,
+        now_ms() - 1_000,
+    )];
+    // Row and recording both ended `interrupted`, as a daemon's start marks
+    // them, so neither the detail nor the list reads `running` but for the
+    // recorder.
+    for session_id in [lite, unrecorded] {
+        host.previous_daemon_left(session_id, &marker).await;
+        host.sessions()
+            .update_status(session_id, "interrupted", Some("2026-12-08T00:00:00Z"))
+            .await
+            .unwrap();
+    }
+    let mut recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(&host.recordings, lite, recorder.0.id())
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let status = |view: ((String, bool), (String, bool))| (view.0.0, view.1.0);
+    let running = ("running".to_string(), "running".to_string());
+    let interrupted = ("interrupted".to_string(), "interrupted".to_string());
+    // The table of recorders is at most 2 s old.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let lite_view = loop {
+        let view = status(rest_view(&http, &harness, lite).await);
+        if view == running || tokio::time::Instant::now() >= deadline {
+            break view;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let unrecorded_view = status(rest_view(&http, &harness, unrecorded).await);
+    log.write(format!(
+        "recorder alive: lite={lite_view:?} unrecorded={unrecorded_view:?}"
+    ));
+    assert_eq!(
+        lite_view, running,
+        "a session whose attested recorder runs reads running, on its own and in the list"
+    );
+    assert_eq!(
+        unrecorded_view, interrupted,
+        "a session without a live recorder keeps its interrupted"
+    );
+
+    recorder.0.kill().unwrap();
+    recorder.0.wait().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let lite_view = loop {
+        let view = status(rest_view(&http, &harness, lite).await);
+        if view == interrupted || tokio::time::Instant::now() >= deadline {
+            break view;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    log.write(format!("recorder exited: lite={lite_view:?}"));
+    assert_eq!(
+        lite_view, interrupted,
+        "once its recorder exits, the session reads interrupted again"
+    );
+}
+
 /// Issue 2026-11-05-a-daemon-started-while-any-runner-lives-never-stops-the-sessions-its-predecessor-left-so-the-hub-keeps-them-running:
 /// after a crash, relaunched runners start the daemon, so a live runner is
 /// present at that start. A live runner spares its own session and no other.
