@@ -1156,8 +1156,9 @@ safely, so a privileged helper would add attack surface and buy nothing.
 with mode `0660`, and the person's user is in `tss`. On a host without that
 access, enrolment is refused with `no TPM access`, naming the `tss` group.
 
-_Proposed 2026-12-08 by the FES-M2 driver (Note 1206 restated the decision
-as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206 restated the decision as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
 which runs as its own system uid (`ah-key-custody`,
 `specs/Sensitive-Store-Key-Custody.md` § Tier 1), so the broker is what opens
 `/dev/tpmrm0`. The NixOS module therefore puts both the person's user, as
@@ -1188,7 +1189,9 @@ Linux reach the decision keys only through the broker's socket. A request from
 another user, or a signature without polkit's authentication, is refused and
 nothing is signed. No separate decision-helper binary is installed.
 
-_Proposed 2026-12-08 by the FES-M2 driver (Note 1206): the broker's wire._
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206): the broker's wire._
 The broker's line protocol gains `DECISION-CREATE <name>`,
 `DECISION-SIGN <name> <message> <prompt>` and `DECISION-DELETE <name>` (hex
 fields). Their answers are `DECISION-KEY` (the public half, uncompressed
