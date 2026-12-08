@@ -13,6 +13,14 @@ description = "Per-OS app binding of sensitive-store read keys: the SDS13 proof 
 # Only crates already in the lock. The macOS and Windows experiments are
 # design notes in the spec for now (SDS22, SDS23); on those platforms the
 # crate is the portable key and protocol modules only.
+[features]
+default = []
+# The TPM 2.0 backend of the decision service (APR-AREQ14), through tss-esapi,
+# which links the tpm2-tss system libraries (in the Nix dev shell). Linux only:
+# elsewhere the feature pulls no dependency, and build.rs emits the
+# `tpm_backend` cfg only on Linux, as ah-vault's `tpm` feature does.
+tpm = ["dep:tss-esapi"]
+
 [dependencies]
 getrandom = "0.3"
 hex = { workspace = true }
@@ -27,6 +35,9 @@ ah-process-output = { workspace = true }
 # (`libc::ptrace`, `geteuid`) and recompute a served MAC to check it
 # (`hmac`/`sha2`), reading no key bytes off the wire (`hex` for the message).
 hex = { workspace = true }
+# APR-AREQ14 (`tests/decision_keys.rs`): the fake TPM signs with software
+# P-256 keys, and the tests verify each signature.
+p256 = { version = "0.13", features = ["ecdsa"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 
@@ -35,6 +46,7 @@ tempfile = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 tokio = { workspace = true, features = ["rt", "time"] }
+tss-esapi = { version = "7.7", optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }

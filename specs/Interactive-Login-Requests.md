@@ -1188,6 +1188,19 @@ Linux reach the decision keys only through the broker's socket. A request from
 another user, or a signature without polkit's authentication, is refused and
 nothing is signed. No separate decision-helper binary is installed.
 
+_Proposed 2026-12-08 by the FES-M2 driver (Note 1206): the broker's wire._
+The broker's line protocol gains `DECISION-CREATE <name>`,
+`DECISION-SIGN <name> <message> <prompt>` and `DECISION-DELETE <name>` (hex
+fields). Their answers are `DECISION-KEY` (the public half, uncompressed
+SEC1), `SIGNATURE` (`r || s`) and `DONE`. The refusals are `no-decision-key`,
+`decision-key-exists`, `not-confirmed`, `no-tpm` and `no-polkit-agent`. A
+request reaches the decision service only after the broker's peer checks
+(a pinned Agent Harbor executable of the served user, untraced), and polkit
+is asked about the process that sent it. Each key file is `0600` in a `0700`
+directory of the broker's state. It holds the TPM's public and private areas
+and the key's random auth value. A name that is not a plain front-end name
+reaches no file.
+
 ### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
 
 > OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045):
