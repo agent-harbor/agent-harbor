@@ -434,3 +434,13 @@ the others:
 Keep E as an "expressive" alternative if the TUI themes grow a per-theme
 personality; its chips are the strongest kind cue of the three but cost the
 most colour per screen. D alone is the safest, closest to opencode.
+
+## 15. Colour: the account's theme in true colour
+
+Operator, 2026-12-08: the TUI should take over the terminal's colours with
+true-colour themes, by default the GUI's theme, with a TUI-only override
+([TUI-Color-Theme.md TCT-AREQ3](../TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)).
+The chosen direction is therefore designed first in the GUI themes' colours,
+with the page background painted on every cell. Deriving the colours from the
+terminal's own palette (§13) applies only when `[tui]` `theme = "terminal"`
+is chosen.
