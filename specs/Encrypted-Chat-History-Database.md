@@ -1827,6 +1827,21 @@ inside the index, before the candidate cap, on both backends.
   `imported_sessions`, an update of that column only: the transcript is not
   rendered again and the segments are not touched. An entry not yet reached
   matches neither `source:native` nor `source:imported`.
+  - **While the fill runs, a filtered search misses older sessions.** A
+    `source:` filter returns no entry whose `coding_source` is still NULL,
+    so until the fill finishes a search filtered by source can miss older
+    sessions that the same search without the filter finds. The catch-up
+    before a search fills at most its budget (`CATCH_UP_BUDGET`) and hands
+    the rest to the background task, so on a large index the fill spans
+    several searches.
+  - **No completion marker.** Nothing records that the fill has finished,
+    and the search response does not say whether entries are still
+    unfilled. The fill is complete when no coding entry has a NULL
+    `coding_source`: on SQLite, no `chat_sessions` row with
+    `session_kind = 'coding' AND coding_source IS NULL`; on PostgreSQL, no
+    `conversations` row of `source = 'session-history'` and
+    `owner_user_id = ''` with `coding_source IS NULL`. Only an operator with
+    access to the store can run that check; a REST caller cannot tell.
 - **Read.** The session index's lookup filters its candidates by the column
   before the candidate cap, and every coding hit carries the value as its
   `source` (Federated-Session-Search.md §5).
