@@ -1048,7 +1048,8 @@ capture or the agent's recorded session, never only on the written file).
   summary: A redirected connection is routed by its TLS SNI, not by the address it was made to. Several host names can share one provider address (Copilot CLI's =api.githubcopilot.com= and =api.individual.githubcopilot.com=). An SNI naming a routed host is intercepted under a certificate for that name. An SNI naming a host with no route is relayed unopened to that host's port 443, as a =CONNECT= to an unrouted host is tunnelled. Collection mode refuses it. The SNI is read without consuming the ClientHello, and a connection that has not sent its whole ClientHello record within 10 seconds is closed, neither intercepted nor relayed (review amendment, 2026-12-08: the bound the implementation needs, stated after the review found the read could spin forever).
   why: the shim redirects by address, and the listener had answered every name at a redirected address with the routed hosts' certificate, which broke every Copilot Individual launch under capture (=issues/2026-12-08-copilot-cli-fails-tls-under-transparent-capture-on-the-individual-plan-host.org=). The section was silent on a redirected connection for an unrouted name. The relay keeps the local listener's existing rule for unrouted =CONNECT= targets (enabling capture does not break unrelated traffic) and captures nothing new.
   commits: fix(llm-api-proxy): SAC-M8 route redirected TLS by its SNI
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (LLM-Request-Capture: relay unrouted SNI unopened)._
 
 ** SAC-M9: macOS legs
 :PROPERTIES:
@@ -1161,7 +1162,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M11: Shared keys promoted from the agent-specific survey
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2 SAC-M7 SAC-M10
 :END:
 
@@ -1291,7 +1292,8 @@ capture or the agent's recorded session, never only on the written file).
   summary: Grok: no headless =--max-turns= default; =--max-turns= only from =max-turns= or =AH_GROK_MAX_TURNS=; =--no-subagents= only for =subagent-delegation = false=. Muse: =exec= passes no =--no-foreign-personal-context=; =context.read-other-agents = false= is =-c context.foreign_personal_*=false= in every mode; =--disable-sandbox= yields to =agent-sandbox=.
   why: the operator's launch-mode ruling of 2026-12-06 applied to the SAC-M11 keys.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 Grok/Muse launch-mode entry)._
 - spec: specs/Shared-Agent-Configuration/Session-Settings.md
   sections: Tools and shell (=disabled-tools= native forms)
   summary: SAC-M6 follow-up: elsewhere a removed tool falls back to a bare =deny= rule decided and delivered by the permission emitter, never wider, reported on the =disabled-tools= line as at best partial(offered, refused); OpenCode =permission.<tool> = "deny"=; Codex, Muse, Qwen, Goose and the Cursor CLI report it unsupported (a weakening) with SAC-M6's reason; =permissions.strict= governs configured rules only; tool-removing switches take the same fallback; Grok =web_fetch=/=web_search= named. Replaces the text "reported =unsupported= until SAC-M6's permission emitter exists".
