@@ -6880,7 +6880,7 @@ fn send_prompt_acks(
     use crate::notification_inject::PromptOutcome;
     use ah_core::task_manager_wire::{
         PROMPT_ACK_AMBIGUOUS, PROMPT_ACK_DELIVERED, PROMPT_ACK_NOT_DELIVERED, PROMPT_ACK_PROCESSED,
-        PromptDeliveryAckPayload,
+        PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload,
     };
     for ack in tui_injection.take_prompt_acks() {
         let Some(link) = link else {
@@ -6891,8 +6891,11 @@ fn send_prompt_acks(
             PromptOutcome::NotDelivered(why) => (PROMPT_ACK_NOT_DELIVERED, why),
             PromptOutcome::Ambiguous(why) => (PROMPT_ACK_AMBIGUOUS, why),
             PromptOutcome::Processed => (PROMPT_ACK_PROCESSED, String::new()),
+            PromptOutcome::Unconfirmed => (PROMPT_ACK_UNCONFIRMED, String::new()),
         };
-        link.forward_frame(TaskManagerMessage::PromptDeliveryAck(
+        // Never dropped: a lost answer leaves the server holding the
+        // operation, and every later message to the session behind it.
+        link.queue_frame(TaskManagerMessage::PromptDeliveryAck(
             PromptDeliveryAckPayload {
                 operation_id: ack.operation_id.into_bytes(),
                 accepted,
